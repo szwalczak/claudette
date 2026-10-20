@@ -121,3 +121,41 @@ func TestBroadcastPanics(t *testing.T) {
 		{"Add (2,3)+(2)", func() { Add(New(2, 3), New(2)) }},
 	})
 }
+
+// BenchmarkAdd measures Add in GB/s, counting 12 bytes per element: two loads
+// and one store (derivation 5). Each operand grows by 4 from 16 KB, where a,
+// b and the result take 48 KB together and fit in L1, through L2, to 64 MB,
+// far beyond it (step 11). Beside Add, "loop" runs addLoop on preallocated
+// slices: the same additions without Add's call per element and allocation.
+func BenchmarkAdd(b *testing.B) {
+	for kb := 16; kb <= 64<<10; kb *= 4 { // KB per operand
+		n := kb * 256 // float32 elements
+		r := NewRNG(1)
+		x, y := Randn(r, n), Randn(r, n)
+		c := make([]float32, n)
+		size := fmt.Sprintf("%dKB", kb)
+		if kb >= 1<<10 {
+			size = fmt.Sprintf("%dMB", kb>>10)
+		}
+		bench := func(name string, f func()) {
+			b.Run(size+"/"+name, func(b *testing.B) {
+				b.SetBytes(12 * int64(n))
+				for b.Loop() {
+					f()
+				}
+			})
+		}
+		bench("Add", func() { Add(x, y) })
+		bench("loop", func() { addLoop(c, x.Data, y.Data) })
+	}
+}
+
+// addLoop sets c[i] = a[i] + b[i] for i < len(c): the flat loop of
+// elementwise, with the addition written out instead of called through f.
+// len(a) and len(b) must be at least len(c).
+func addLoop(c, a, b []float32) {
+	a, b = a[:len(c)], b[:len(c)] // no bounds checks on a[i] and b[i]
+	for i := range c {
+		c[i] = a[i] + b[i]
+	}
+}
