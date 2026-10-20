@@ -1,0 +1,233 @@
+package tensor
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+)
+
+// matmulKernels lists every matmul kernel (decision D5). TestMatMulKernels
+// and BenchmarkMatMul run each one.
+var matmulKernels = []struct {
+	name string
+	f    func(c, a, b []float32, m, k, n int)
+}{
+	{"naive", matmulNaive},
+}
+
+// matmulShape is the shape of a product (m×k)·(k×n), named m×k×n in test
+// and benchmark names.
+type matmulShape struct{ m, k, n int }
+
+func (s matmulShape) String() string { return fmt.Sprintf("%dx%dx%d", s.m, s.k, s.n) }
+
+// inputs returns row-major A (m×k) and B (k×n) with entries from N(0,1),
+// the same for every call with this shape.
+func (s matmulShape) inputs() (a, b []float32) {
+	r := NewRNG(1)
+	return Randn(r, s.m, s.k).Data, Randn(r, s.k, s.n).Data
+}
+
+// matmulRef returns C = A·B and |A|·|B| for row-major A (m×k) and B (k×n),
+// both computed in float64: the reference for checkMatMul (derivation 6).
+// A product of two float32 values is exact in float64 (24 + 24 bits < 53),
+// so the only error is in the float64 sums, about 2²⁹ times smaller than the
+// float32 bound being checked.
+func matmulRef(a, b []float32, m, k, n int) (c, abs []float64) {
+	c, abs = make([]float64, m*n), make([]float64, m*n)
+	for i := range m {
+		for j := range n {
+			for p := range k {
+				x := float64(a[i*k+p]) * float64(b[p*n+j])
+				c[i*n+j] += x
+				abs[i*n+j] += math.Abs(x)
+			}
+		}
+	}
+	return c, abs
+}
+
+// checkMatMul returns nil if got, an m×n result for A·B, is within the error
+// bound of derivation 6 at every element:
+//
+//	|ĉᵢⱼ − cᵢⱼ| ≤ γₖ·(|A|·|B|)ᵢⱼ,  γₖ = k·u / (1 − k·u),  u = 2⁻²⁴
+//
+// where c and |A|·|B| come from matmulRef. Otherwise it returns an error for
+// the first element outside the bound. For k = 0 the bound is 0, so C must be
+// exactly zero. The bound does not depend on the summation order, so it
+// checks every kernel.
+func checkMatMul(got, a, b []float32, m, k, n int) error {
+	want, abs := matmulRef(a, b, m, k, n)
+	const u = 0x1p-24 // float32 unit roundoff
+	gamma := float64(k) * u / (1 - float64(k)*u)
+	for i := range m {
+		for j := range n {
+			x := i*n + j
+			diff, bound := math.Abs(float64(got[x])-want[x]), gamma*abs[x]
+			// Every comparison with NaN is false, so !(diff ≤ bound) rejects a
+			// NaN, while diff > bound would let it through.
+			if !(diff <= bound) {
+				return fmt.Errorf("c[%d,%d] = %v, want %v ± %.3g", i, j, got[x], want[x], bound)
+			}
+		}
+	}
+	return nil
+}
+
+// TestMatMulRef checks the reference against a product computed by hand:
+//
+//	[ 1 −2  3] · [ 7  8]   [ 1·7 − 2·9 + 3·11   1·8 − 2·10 + 3·12]   [ 22  24]
+//	[−4  5 −6]   [ 9 10] = [−4·7 + 5·9 − 6·11  −4·8 + 5·10 − 6·12] = [−49 −54]
+//	             [11 12]
+//
+// With the signs dropped, the same sums give |A|·|B| = [[58 64] [139 154]].
+func TestMatMulRef(t *testing.T) {
+	c, abs := matmulRef([]float32{1, -2, 3, -4, 5, -6}, []float32{7, 8, 9, 10, 11, 12}, 2, 3, 2)
+	if want := []float64{22, 24, -49, -54}; !slices.Equal(c, want) {
+		t.Errorf("C = %v, want %v", c, want)
+	}
+	if want := []float64{58, 64, 139, 154}; !slices.Equal(abs, want) {
+		t.Errorf("|A|·|B| = %v, want %v", abs, want)
+	}
+}
+
+// TestCheckMatMul checks that the tolerance is tight enough to catch a
+// typical bug. At m = n = 4 and k = 1024, the size used in derivation 6, the
+// bound is about 0.04, and skipping one term shifts an element by one product
+// of two N(0,1) samples, about 0.6 on average.
+func TestCheckMatMul(t *testing.T) {
+	const m, k, n = 4, 1024, 4
+	a, b := matmulShape{m, k, n}.inputs()
+	tests := []struct {
+		name    string
+		mutate  func(c []float32)
+		wantErr bool
+	}{
+		{"correct", func(c []float32) {}, false},
+		{"last term skipped", func(c []float32) { // a loop bound off by one
+			for i := range m {
+				for j := range n {
+					c[i*n+j] -= a[i*k+k-1] * b[(k-1)*n+j]
+				}
+			}
+		}, true},
+		{"one NaN", func(c []float32) { c[5] = float32(math.NaN()) }, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := make([]float32, m*n)
+			matmulNaive(c, a, b, m, k, n)
+			tt.mutate(c)
+			if err := checkMatMul(c, a, b, m, k, n); (err != nil) != tt.wantErr {
+				t.Errorf("checkMatMul = %v; want an error: %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestMatMulKernels checks every kernel against the float64 reference, with
+// the bound from derivation 6. C starts out as NaN, so an element the kernel
+// does not write fails the check. The inputs must come out unchanged:
+// checkMatMul computes the reference from them after the call, so it would
+// accept a kernel that, say, cleared a before using it.
+func TestMatMulKernels(t *testing.T) {
+	shapes := []matmulShape{
+		{1, 1, 1},
+		{1, 7, 1},   // a dot product
+		{5, 1, 3},   // an outer product: k = 1, one rounding per element
+		{1, 13, 17}, // a row vector times a matrix
+		{17, 13, 1}, // a matrix times a column vector
+		{7, 11, 13}, // primes
+		{31, 37, 41},
+		{64, 64, 64},  // a multiple of 64
+		{65, 63, 127}, // next to multiples of 64
+		{3, 1031, 5},  // long dot products: k is a prime above 1024
+		{3, 0, 4},     // k = 0: C is all zeros
+		{0, 5, 3},     // empty C
+		{4, 5, 0},
+	}
+	for _, kr := range matmulKernels {
+		t.Run(kr.name, func(t *testing.T) {
+			for _, s := range shapes {
+				t.Run(s.String(), func(t *testing.T) {
+					a, b := s.inputs()
+					a0, b0 := slices.Clone(a), slices.Clone(b)
+					c := slices.Repeat([]float32{float32(math.NaN())}, s.m*s.n)
+					kr.f(c, a, b, s.m, s.k, s.n)
+					if !slices.Equal(a, a0) || !slices.Equal(b, b0) {
+						t.Error("the kernel changed its inputs")
+					}
+					if err := checkMatMul(c, a, b, s.m, s.k, s.n); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMatMul checks the wrapper: shapes, views as inputs, and empty
+// dimensions. The values are small integers, so float32 holds every product
+// and sum exactly.
+func TestMatMul(t *testing.T) {
+	tests := []struct {
+		name      string
+		a, b      *Tensor
+		wantShape []int
+		wantData  []float32
+	}{
+		// The product from TestMatMulRef.
+		{"(2,3)·(3,2)", FromSlice([]float32{1, -2, 3, -4, 5, -6}, 2, 3), FromSlice([]float32{7, 8, 9, 10, 11, 12}, 3, 2),
+			[]int{2, 2}, []float32{22, 24, -49, -54}},
+		// [[0 3] [1 4] [2 5]] · [[1] [10]]: the strided view is copied first.
+		{"strided (3,2)·(2,1)", transposedView(), FromSlice([]float32{1, 10}, 2, 1), []int{3, 1}, []float32{30, 41, 52}},
+		{"(1,1)·(1,1)", FromSlice([]float32{3}, 1, 1), FromSlice([]float32{-2}, 1, 1), []int{1, 1}, []float32{-6}},
+		{"k = 0", New(2, 0), New(0, 3), []int{2, 3}, []float32{0, 0, 0, 0, 0, 0}},
+		{"m = 0", New(0, 3), New(3, 2), []int{0, 2}, nil},
+		{"n = 0", New(2, 3), New(3, 0), []int{2, 0}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkTensor(t, MatMul(tt.a, tt.b), tt.wantShape, tt.wantData)
+		})
+	}
+}
+
+func TestMatMulPanics(t *testing.T) {
+	testPanics(t, []panicCase{
+		{"inner dimensions differ", func() { MatMul(New(2, 3), New(2, 3)) }},
+		{"a is 1-D", func() { MatMul(New(3), New(3, 2)) }},
+		{"b is 1-D", func() { MatMul(New(2, 3), New(3)) }},
+		{"b is 3-D", func() { MatMul(New(2, 3), New(3, 2, 1)) }},
+		{"scalars", func() { MatMul(New(), New()) }},
+	})
+}
+
+// BenchmarkMatMul runs every kernel on the sizes from the benchmark protocol:
+// square N = 64 … 2048, which crosses the cache sizes, and an MLP layer,
+// (2048×256)·(256×1024). Besides ns/op it reports GFLOPS, 2·m·k·n per
+// product (derivation 5); after the loop, b.N holds the total number of
+// iterations.
+func BenchmarkMatMul(b *testing.B) {
+	sizes := []matmulShape{
+		{64, 64, 64}, {128, 128, 128}, {256, 256, 256}, {512, 512, 512},
+		{1024, 1024, 1024}, {2048, 2048, 2048},
+		{2048, 256, 1024},
+	}
+	for _, kr := range matmulKernels {
+		b.Run(kr.name, func(b *testing.B) {
+			for _, s := range sizes {
+				b.Run(s.String(), func(b *testing.B) {
+					x, y := s.inputs() // not a, b: b is the benchmark
+					c := make([]float32, s.m*s.n)
+					for b.Loop() {
+						kr.f(c, x, y, s.m, s.k, s.n)
+					}
+					flops := 2 * float64(s.m) * float64(s.k) * float64(s.n)
+					b.ReportMetric(flops*float64(b.N)/b.Elapsed().Seconds()/1e9, "GFLOPS")
+				})
+			}
+		})
+	}
+}
