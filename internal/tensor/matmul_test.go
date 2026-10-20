@@ -19,6 +19,7 @@ var matmulKernels = []matmulKernel{
 	{"naive", matmulNaive},
 	{"ikj", matmulIKJ},
 	{"tiled", matmulTiled},
+	{"blocked", matmulBlocked},
 }
 
 // matmulTestKernels are the kernels the tests run: matmulKernels plus
@@ -149,7 +150,9 @@ func TestCheckMatMul(t *testing.T) {
 	}
 }
 
-// matmulTestShapes are the shapes every kernel is tested on.
+// matmulTestShapes are the shapes every kernel is tested on. Among them, m
+// and n take every remainder mod 4, and values below 4: matmulBlocked's rows
+// and columns left over, and no full 4×4 block.
 var matmulTestShapes = []matmulShape{
 	{1, 1, 1},
 	{1, 7, 1},   // a dot product
@@ -161,7 +164,8 @@ var matmulTestShapes = []matmulShape{
 	{64, 64, 64},  // a multiple of 64
 	{65, 63, 127}, // next to multiples of 64
 	{3, 1031, 5},  // long dot products: k is a prime above 1024
-	{3, 0, 4},     // k = 0: C is all zeros
+	{10, 3, 6},    // 4×4 blocks with 2 rows and 2 columns left over
+	{5, 0, 6},     // k = 0: C is all zeros
 	{0, 5, 3},     // empty C
 	{4, 5, 0},
 }
