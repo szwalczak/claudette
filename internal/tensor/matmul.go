@@ -51,3 +51,32 @@ func matmulNaive(c, a, b []float32, m, k, n int) {
 		}
 	}
 }
+
+// matmulIKJ computes C = A·B like matmulNaive (same buffers, lengths and
+// overlap rule), with loop order i-k-j (derivation 5). Row i of C is the sum
+// of the rows of B, each scaled by one element of row i of A:
+//
+//	c[i,:] = 0,  then  c[i,:] += a[i,p]·b[p,:]  for p = 0, 1, …, k−1
+//
+// The inner loop walks a row of B and a row of C sequentially, and its
+// iterations are independent: no chain through one accumulator. Each cᵢⱼ
+// still gets its terms in the order p = 0, 1, …, k−1, starting from 0, as in
+// matmulNaive.
+//
+// The rows are subslices, so the inner loop indexes them by j alone, with no
+// i·n + j to compute, and ranging over ci needs no bounds check on ci[j].
+func matmulIKJ(c, a, b []float32, m, k, n int) {
+	for i := range m {
+		ci := c[i*n : i*n+n] // row i of C
+		clear(ci)
+		for p, aip := range a[i*k : i*k+k] { // aip = A[i,p]
+			bp := b[p*n : p*n+n] // row p of B
+			// bp and ci both have length n, but the compiler cannot prove
+			// it. This reslice tells it, and drops the bounds check on bp[j].
+			bp = bp[:len(ci)]
+			for j := range ci {
+				ci[j] += aip * bp[j]
+			}
+		}
+	}
+}

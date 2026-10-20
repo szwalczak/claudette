@@ -8,12 +8,14 @@ import (
 )
 
 // matmulKernels lists every matmul kernel (decision D5). TestMatMulKernels
-// and BenchmarkMatMul run each one.
+// and BenchmarkMatMul run each one. Naive comes first:
+// TestMatMulKernelsBitForBit compares the others with it.
 var matmulKernels = []struct {
 	name string
 	f    func(c, a, b []float32, m, k, n int)
 }{
 	{"naive", matmulNaive},
+	{"ikj", matmulIKJ},
 }
 
 // matmulShape is the shape of a product (m×k)·(k×n), named m×k×n in test
@@ -126,30 +128,32 @@ func TestCheckMatMul(t *testing.T) {
 	}
 }
 
+// matmulTestShapes are the shapes every kernel is tested on.
+var matmulTestShapes = []matmulShape{
+	{1, 1, 1},
+	{1, 7, 1},   // a dot product
+	{5, 1, 3},   // an outer product: k = 1, one rounding per element
+	{1, 13, 17}, // a row vector times a matrix
+	{17, 13, 1}, // a matrix times a column vector
+	{7, 11, 13}, // primes
+	{31, 37, 41},
+	{64, 64, 64},  // a multiple of 64
+	{65, 63, 127}, // next to multiples of 64
+	{3, 1031, 5},  // long dot products: k is a prime above 1024
+	{3, 0, 4},     // k = 0: C is all zeros
+	{0, 5, 3},     // empty C
+	{4, 5, 0},
+}
+
 // TestMatMulKernels checks every kernel against the float64 reference, with
 // the bound from derivation 6. C starts out as NaN, so an element the kernel
 // does not write fails the check. The inputs must come out unchanged:
 // checkMatMul computes the reference from them after the call, so it would
 // accept a kernel that, say, cleared a before using it.
 func TestMatMulKernels(t *testing.T) {
-	shapes := []matmulShape{
-		{1, 1, 1},
-		{1, 7, 1},   // a dot product
-		{5, 1, 3},   // an outer product: k = 1, one rounding per element
-		{1, 13, 17}, // a row vector times a matrix
-		{17, 13, 1}, // a matrix times a column vector
-		{7, 11, 13}, // primes
-		{31, 37, 41},
-		{64, 64, 64},  // a multiple of 64
-		{65, 63, 127}, // next to multiples of 64
-		{3, 1031, 5},  // long dot products: k is a prime above 1024
-		{3, 0, 4},     // k = 0: C is all zeros
-		{0, 5, 3},     // empty C
-		{4, 5, 0},
-	}
 	for _, kr := range matmulKernels {
 		t.Run(kr.name, func(t *testing.T) {
-			for _, s := range shapes {
+			for _, s := range matmulTestShapes {
 				t.Run(s.String(), func(t *testing.T) {
 					a, b := s.inputs()
 					a0, b0 := slices.Clone(a), slices.Clone(b)
@@ -162,6 +166,35 @@ func TestMatMulKernels(t *testing.T) {
 						t.Error(err)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestMatMulKernelsBitForBit checks the prediction of derivation 6. Every
+// kernel adds the terms of each cᵢⱼ in the order p = 0, 1, …, k−1, starting
+// from 0, and the compiler treats each x*y + z the same way (on arm64 it
+// fuses it into one FMADDS), so every kernel gives naive's result bit for
+// bit. Correctness rests on TestMatMulKernels: a kernel that fails only here
+// sums in another order or rounds differently.
+func TestMatMulKernelsBitForBit(t *testing.T) {
+	for _, kr := range matmulKernels[1:] { // all but naive, the first
+		t.Run(kr.name, func(t *testing.T) {
+			for _, s := range matmulTestShapes {
+				a, b := s.inputs()
+				want, got := make([]float32, s.m*s.n), make([]float32, s.m*s.n)
+				matmulNaive(want, a, b, s.m, s.k, s.n)
+				kr.f(got, a, b, s.m, s.k, s.n)
+				// Compare bits, not values: == would equate −0 with +0.
+				differ := 0
+				for x := range got {
+					if math.Float32bits(got[x]) != math.Float32bits(want[x]) {
+						differ++
+					}
+				}
+				if differ > 0 {
+					t.Errorf("%v: %d of %d elements differ from naive", s, differ, len(got))
+				}
 			}
 		})
 	}
