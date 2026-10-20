@@ -59,10 +59,7 @@ func TestAdd(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := Add(tt.a, tt.b)
-			if !slices.Equal(got.Shape, tt.wantShape) || !slices.Equal(got.Data, tt.wantData) {
-				t.Errorf("shape %v, data %v; want %v, %v", got.Shape, got.Data, tt.wantShape, tt.wantData)
-			}
+			checkTensor(t, Add(tt.a, tt.b), tt.wantShape, tt.wantData)
 		})
 	}
 }
@@ -108,10 +105,7 @@ func TestScale(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := tt.x.Scale(tt.s)
-			if !slices.Equal(got.Shape, tt.x.Shape) || !slices.Equal(got.Data, tt.wantData) {
-				t.Errorf("shape %v, data %v; want %v, %v", got.Shape, got.Data, tt.x.Shape, tt.wantData)
-			}
+			checkTensor(t, tt.x.Scale(tt.s), tt.x.Shape, tt.wantData)
 		})
 	}
 }

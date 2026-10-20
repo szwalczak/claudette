@@ -24,6 +24,15 @@ func transposedView() *Tensor {
 	return &Tensor{Data: seq(6), Shape: []int{3, 2}, Strides: []int{1, 3}}
 }
 
+// checkTensor fails the test unless got has shape wantShape and holds exactly
+// wantData in Data, as a tensor fresh from an op does.
+func checkTensor(t *testing.T, got *Tensor, wantShape []int, wantData []float32) {
+	t.Helper()
+	if !slices.Equal(got.Shape, wantShape) || !slices.Equal(got.Data, wantData) {
+		t.Errorf("shape %v, data %v; want %v, %v", got.Shape, got.Data, wantShape, wantData)
+	}
+}
+
 // panicCase is a call that must panic with one of our own messages.
 type panicCase struct {
 	name string
