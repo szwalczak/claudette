@@ -47,6 +47,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 go test ./...                          # all tests
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
+benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
 go vet ./...
 go run ./cmd/fetch                             # download datasets into data/
 go tool pprof cpu.prof
