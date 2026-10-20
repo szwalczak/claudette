@@ -15,7 +15,8 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
   we write it ourselves or ask first.
 - No external numerical oracle (e.g. PyTorch): correctness comes from gradcheck tests and the GPT-2 weights.
 - Datasets and weights (Tiny Shakespeare, TinyStories, Wolne Lektury, GPT-2) are data, not libraries,
-  so downloading them is fine. We work with both English and Polish text.
+  so downloading them is fine. We work with both English and Polish text. Every dataset is
+  registered in `internal/fetch` with a pinned SHA-256 and stored verbatim in `data/`.
 
 ## How we work
 
@@ -44,28 +45,33 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 
 ```sh
 go test ./...                          # all tests
-go test -run TestName ./tensor         # a single test
-go test -bench . -benchmem ./tensor    # benchmarks
+go test -run TestName ./internal/tensor        # a single test
+go test -bench . -benchmem ./internal/tensor   # benchmarks
 go vet ./...
-go run ./cmd/<tool>
+go run ./cmd/fetch                             # download datasets into data/
 go tool pprof cpu.prof
 ```
 
-## Layout (planned; directories appear as phases progress)
+## Layout (directories appear as phases progress)
+
+No `src/` (a GOPATH-era convention). Following the official Go module layout for projects
+that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/          # programs: fetch, train, sample, tokenize
-tensor/       # tensor, matmul, RNG (phase 1)
-micrograd/    # scalar autograd (phase 2)
-nn/           # layers with Forward/Backward (phases 4–5)
-optim/        # SGD, Adam, AdamW, LR schedules (phase 5)
-tokenizer/    # character-level and BPE (phases 3, 6)
-dataset/      # corpus loading, batching (phases 3, 8)
-gpt/          # transformer model (phase 7+)
-plot/         # CSV → SVG charts (phase 4+)
-tasks/        # roadmap and per-phase plans
-data/         # raw data, not in git
-checkpoints/  # saved weights, not in git
+cmd/              # programs: fetch (phase 0); later train, sample, tokenize
+internal/         # library code, importable only from inside this module
+  fetch/          # dataset download and checksum verification (phase 0)
+  tensor/         # tensor, matmul, RNG (phase 1)
+  micrograd/      # scalar autograd (phase 2)
+  nn/             # layers with Forward/Backward (phases 4–5)
+  optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
+  tokenizer/      # character-level and BPE (phases 3, 6)
+  dataset/        # corpus loading, cleaning, batching (phases 3, 8)
+  gpt/            # transformer model (phase 7+)
+  plot/           # CSV → SVG charts (phase 4+)
+tasks/            # roadmap and per-phase plans
+data/             # downloaded datasets, not in git
+checkpoints/      # saved weights, not in git
 ```
 
 ## Tasks
