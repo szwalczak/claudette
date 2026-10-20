@@ -7,15 +7,36 @@ import (
 	"testing"
 )
 
-// matmulKernels lists every matmul kernel (decision D5). TestMatMulKernels
-// and BenchmarkMatMul run each one. Naive comes first:
-// TestMatMulKernelsBitForBit compares the others with it.
-var matmulKernels = []struct {
+// matmulKernel is a matmul kernel and its name in test and benchmark names.
+type matmulKernel struct {
 	name string
 	f    func(c, a, b []float32, m, k, n int)
-}{
+}
+
+// matmulKernels lists every matmul kernel (decision D5); BenchmarkMatMul
+// runs each one.
+var matmulKernels = []matmulKernel{
 	{"naive", matmulNaive},
 	{"ikj", matmulIKJ},
+	{"tiled", matmulTiled},
+}
+
+// matmulTestKernels are the kernels the tests run: matmulKernels plus
+// matmulTiledBy with tiles of 1 (one element per block) and 3 (a clipped
+// last block along most dimensions of matmulTestShapes). Naive comes first:
+// TestMatMulKernelsBitForBit compares the others with it.
+var matmulTestKernels = slices.Concat(matmulKernels, tiledKernels(1, 3))
+
+// tiledKernels returns matmulTiledBy with each of the tile sizes, named
+// "tiled<size>".
+func tiledKernels(sizes ...int) []matmulKernel {
+	kernels := make([]matmulKernel, len(sizes))
+	for i, size := range sizes {
+		kernels[i] = matmulKernel{fmt.Sprintf("tiled%d", size), func(c, a, b []float32, m, k, n int) {
+			matmulTiledBy(c, a, b, m, k, n, size)
+		}}
+	}
+	return kernels
 }
 
 // matmulShape is the shape of a product (m×k)·(k×n), named m×k×n in test
@@ -151,7 +172,7 @@ var matmulTestShapes = []matmulShape{
 // checkMatMul computes the reference from them after the call, so it would
 // accept a kernel that, say, cleared a before using it.
 func TestMatMulKernels(t *testing.T) {
-	for _, kr := range matmulKernels {
+	for _, kr := range matmulTestKernels {
 		t.Run(kr.name, func(t *testing.T) {
 			for _, s := range matmulTestShapes {
 				t.Run(s.String(), func(t *testing.T) {
@@ -178,7 +199,7 @@ func TestMatMulKernels(t *testing.T) {
 // bit. Correctness rests on TestMatMulKernels: a kernel that fails only here
 // sums in another order or rounds differently.
 func TestMatMulKernelsBitForBit(t *testing.T) {
-	for _, kr := range matmulKernels[1:] { // all but naive, the first
+	for _, kr := range matmulTestKernels[1:] { // all but naive, the first
 		t.Run(kr.name, func(t *testing.T) {
 			for _, s := range matmulTestShapes {
 				a, b := s.inputs()
@@ -234,21 +255,37 @@ func TestMatMulPanics(t *testing.T) {
 		{"b is 1-D", func() { MatMul(New(2, 3), New(3)) }},
 		{"b is 3-D", func() { MatMul(New(2, 3), New(3, 2, 1)) }},
 		{"scalars", func() { MatMul(New(), New()) }},
+		// With m > 0 either would loop forever, as i₀ += t never reaches m. With
+		// m = 0 a missing check fails fast instead: there is no panic.
+		{"tile size 0", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, 0) }},
+		{"negative tile size", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, -1) }},
 	})
 }
 
-// BenchmarkMatMul runs every kernel on the sizes from the benchmark protocol:
+// BenchmarkMatMul runs every kernel on the sizes from the benchmark protocol.
+func BenchmarkMatMul(b *testing.B) {
+	benchmarkKernels(b, matmulKernels)
+}
+
+// BenchmarkTileSize sweeps matmulTiled's tile size around the 64 that
+// derivation 5 suggests (step 8). Its name leaves out MatMul, so the
+// benchmark protocol (-bench MatMul) skips it.
+func BenchmarkTileSize(b *testing.B) {
+	benchmarkKernels(b, tiledKernels(16, 32, 64, 128, 256))
+}
+
+// benchmarkKernels runs each kernel on the sizes from the benchmark protocol:
 // square N = 64 … 2048, which crosses the cache sizes, and an MLP layer,
 // (2048×256)·(256×1024). Besides ns/op it reports GFLOPS, 2·m·k·n per
 // product (derivation 5); after the loop, b.N holds the total number of
 // iterations.
-func BenchmarkMatMul(b *testing.B) {
+func benchmarkKernels(b *testing.B, kernels []matmulKernel) {
 	sizes := []matmulShape{
 		{64, 64, 64}, {128, 128, 128}, {256, 256, 256}, {512, 512, 512},
 		{1024, 1024, 1024}, {2048, 2048, 2048},
 		{2048, 256, 1024},
 	}
-	for _, kr := range matmulKernels {
+	for _, kr := range kernels {
 		b.Run(kr.name, func(b *testing.B) {
 			for _, s := range sizes {
 				b.Run(s.String(), func(b *testing.B) {
