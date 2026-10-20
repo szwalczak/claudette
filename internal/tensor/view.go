@@ -5,10 +5,10 @@ import (
 	"slices"
 )
 
-// Views (derivation 2): Transpose and Reshape return a new Shape and Strides
-// over the same Data. Making a view costs O(number of dimensions) and moves no
-// data, and a write through any view is visible in every tensor that shares
-// the buffer. Contiguous is the one function here that may copy.
+// Views (derivation 2): Transpose, Reshape and BroadcastTo return a new Shape
+// and Strides over the same Data. Making a view costs O(number of dimensions)
+// and moves no data, and a write through any view is visible in every tensor
+// that shares the buffer. Contiguous is the one function here that may copy.
 
 // Transpose returns a view with axes p and q swapped (derivation 2):
 //
@@ -79,4 +79,37 @@ func (t *Tensor) Reshape(shape ...int) *Tensor {
 	}
 	// A contiguous tensor's elements are Data[:n]; Data itself may be longer.
 	return FromSlice(t.Data[:n], shape...)
+}
+
+// BroadcastTo returns a view of t with the given shape, by the NumPy rules
+// (derivation 2). The shapes are aligned from the right: shape may add
+// dimensions on the left, and each dimension of t must equal its target or
+// be 1. Added and stretched dimensions get stride 0, so every index along
+// them reads the same element:
+//
+//	v.At(i₀, …, iₙ₋₁) = t.At(j₀, …, jₘ₋₁), jₖ = iₙ₋ₘ₊ₖ, or 0 where t.Shape[k] = 1
+//
+// Example: a (3) tensor with strides (1) broadcast to (2,3) has strides (0,1).
+// One element of Data appears at many indices of the view, so the view must
+// never be written through.
+//
+// Panics if any target dimension is negative, if shape has fewer dimensions
+// than t, or if a dimension of t is neither 1 nor equal to its target.
+func (t *Tensor) BroadcastTo(shape ...int) *Tensor {
+	numel(shape) // panics on a negative dimension
+
+	lead := len(shape) - len(t.Shape) // dimensions added on the left
+	if lead < 0 {
+		panic(fmt.Sprintf("tensor: cannot broadcast %v to %v: fewer dimensions", t.Shape, shape))
+	}
+	strides := make([]int, len(shape)) // stays 0 on added and stretched dimensions
+	for k, d := range t.Shape {
+		switch target := shape[lead+k]; {
+		case d == target:
+			strides[lead+k] = t.Strides[k]
+		case d != 1:
+			panic(fmt.Sprintf("tensor: cannot broadcast %v to %v: dimension %d is %d, not 1 or %d", t.Shape, shape, k, d, target))
+		}
+	}
+	return &Tensor{Data: t.Data, Shape: slices.Clone(shape), Strides: strides}
 }

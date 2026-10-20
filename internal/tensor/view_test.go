@@ -74,6 +74,9 @@ func TestIsContiguous(t *testing.T) {
 		{"size-1 axis moved", New(1, 3).Transpose(0, 1), true},
 		// Shape (0,3,2), strides (6,1,3): there are no elements to misplace.
 		{"empty, transposed", New(0, 2, 3).Transpose(1, 2), true},
+		// Shape (2,3), strides (0,1): both rows read the same three elements.
+		{"broadcast", New(3).BroadcastTo(2, 3), false},
+		{"broadcast to an added size-1 axis", New(3).BroadcastTo(1, 3), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,6 +177,43 @@ func TestReshapeSharesData(t *testing.T) {
 	}
 }
 
+// TestBroadcastTo checks the strides of each view, and the elements it shows
+// through them: Contiguous copies them out in row-major order.
+func TestBroadcastTo(t *testing.T) {
+	tests := []struct {
+		name        string
+		x           *Tensor
+		shape       []int
+		wantStrides []int
+		wantData    []float32 // the view's elements in row-major order
+	}{
+		{"bias (3) to (2,3)", FromSlice(seq(3), 3), []int{2, 3}, []int{0, 1}, []float32{0, 1, 2, 0, 1, 2}},
+		{"column (2,1) to (2,3)", FromSlice(seq(2), 2, 1), []int{2, 3}, []int{1, 0}, []float32{0, 0, 0, 1, 1, 1}},
+		{"scalar to (2,2)", FromSlice([]float32{7}), []int{2, 2}, []int{0, 0}, []float32{7, 7, 7, 7}},
+		{"same shape", FromSlice(seq(3), 3), []int{3}, []int{1}, seq(3)},
+		{"(1,3) to (2,1,3)", FromSlice(seq(3), 1, 3), []int{2, 1, 3}, []int{0, 3, 1}, []float32{0, 1, 2, 0, 1, 2}},
+		{"strided (3,2) to (4,3,2)", transposedView(), []int{4, 3, 2}, []int{0, 1, 3}, slices.Repeat([]float32{0, 3, 1, 4, 2, 5}, 4)},
+		{"(1) to (0)", FromSlice(seq(1), 1), []int{0}, []int{0}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := tt.x.BroadcastTo(tt.shape...)
+			if !slices.Equal(v.Shape, tt.shape) || !slices.Equal(v.Strides, tt.wantStrides) {
+				t.Errorf("shape %v, strides %v; want %v, %v", v.Shape, v.Strides, tt.shape, tt.wantStrides)
+			}
+			if &v.Data[0] != &tt.x.Data[0] {
+				t.Error("BroadcastTo copied Data")
+			}
+			// A contiguous tensor's elements are Data[:Size()]; for the empty
+			// view, Contiguous returns v itself, with its 1-element Data.
+			c := v.Contiguous()
+			if got := c.Data[:c.Size()]; !slices.Equal(got, tt.wantData) {
+				t.Errorf("elements %v, want %v", got, tt.wantData)
+			}
+		})
+	}
+}
+
 func TestViewPanics(t *testing.T) {
 	x := New(2, 3)
 	testPanics(t, []panicCase{
@@ -183,5 +223,8 @@ func TestViewPanics(t *testing.T) {
 		{"Reshape to a different size", func() { x.Reshape(4, 2) }},
 		{"Reshape to negative dimensions", func() { x.Reshape(-2, -3) }}, // their product is 6
 		{"Reshape of a non-contiguous view", func() { x.Transpose(0, 1).Reshape(6) }},
+		{"BroadcastTo fewer dimensions", func() { x.BroadcastTo(3) }},
+		{"BroadcastTo a dimension that is not 1", func() { x.BroadcastTo(4, 3) }},
+		{"BroadcastTo a negative dimension", func() { New(1).BroadcastTo(-1) }}, // 1 would stretch to it
 	})
 }

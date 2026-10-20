@@ -88,9 +88,10 @@ func TestShapeIsCopied(t *testing.T) {
 	shape := []int{2, 3}
 	x := New(shape...)
 	y := FromSlice(seq(6), shape...)
+	z := FromSlice(seq(3), 3).BroadcastTo(shape...)
 	shape[0] = 99
-	if x.Shape[0] != 2 || y.Shape[0] != 2 {
-		t.Errorf("tensor shapes changed with the caller's slice: %v, %v", x.Shape, y.Shape)
+	if x.Shape[0] != 2 || y.Shape[0] != 2 || z.Shape[0] != 2 {
+		t.Errorf("tensor shapes changed with the caller's slice: %v, %v, %v", x.Shape, y.Shape, z.Shape)
 	}
 }
 
