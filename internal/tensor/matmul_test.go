@@ -215,16 +215,41 @@ func TestMatMulKernelsBitForBit(t *testing.T) {
 				want, got := make([]float32, s.m*s.n), make([]float32, s.m*s.n)
 				matmulNaive(want, a, b, s.m, s.k, s.n)
 				kr.f(got, a, b, s.m, s.k, s.n)
-				// Compare bits, not values: == would equate −0 with +0.
-				differ := 0
-				for x := range got {
-					if math.Float32bits(got[x]) != math.Float32bits(want[x]) {
-						differ++
-					}
-				}
-				if differ > 0 {
+				if differ := bitDiffs(got, want); differ > 0 {
 					t.Errorf("%v: %d of %d elements differ from naive", s, differ, len(got))
 				}
+			}
+		})
+	}
+}
+
+// bitDiffs returns how many elements of got and want, of equal length, differ
+// in their bits. Bits, not values: == would equate −0 with +0.
+func bitDiffs(got, want []float32) int {
+	differ := 0
+	for x := range got {
+		if math.Float32bits(got[x]) != math.Float32bits(want[x]) {
+			differ++
+		}
+	}
+	return differ
+}
+
+// TestMatMulDispatch runs MatMul just below parallelMin, where it uses
+// matmulBlocked, and at it, where it uses matmulParallel. Either way the
+// result is naive's bit for bit (derivation 6); which kernel ran shows only
+// in the speed.
+func TestMatMulDispatch(t *testing.T) {
+	const n = 64
+	m := parallelMin / (n * n)
+	for _, s := range []matmulShape{{m - 1, n, n}, {m, n, n}} {
+		t.Run(s.String(), func(t *testing.T) {
+			a, b := s.inputs()
+			want := make([]float32, s.m*s.n)
+			matmulNaive(want, a, b, s.m, s.k, s.n)
+			got := MatMul(FromSlice(a, s.m, s.k), FromSlice(b, s.k, s.n))
+			if differ := bitDiffs(got.Data, want); differ > 0 {
+				t.Errorf("%d of %d elements differ from naive", differ, len(want))
 			}
 		})
 	}

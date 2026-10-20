@@ -21,6 +21,11 @@ import (
 // The sum is accumulated in float32 (decision D4); derivation 6 bounds its
 // error. For k = 0 every sum is empty, so C is all zeros.
 //
+// It runs the fastest kernel (step 12): matmulBlocked on one core, or
+// matmulParallel on every core once m·k·n reaches parallelMin. Both add the
+// terms of each cᵢⱼ in the order of matmulNaive, so the result does not
+// depend on the choice, nor on the number of cores (derivation 6).
+//
 // Panics unless a and b are 2-D and a.Shape[1] == b.Shape[0].
 func MatMul(a, b *Tensor) *Tensor {
 	if len(a.Shape) != 2 || len(b.Shape) != 2 || a.Shape[1] != b.Shape[0] {
@@ -28,10 +33,19 @@ func MatMul(a, b *Tensor) *Tensor {
 	}
 	m, k, n := a.Shape[0], a.Shape[1], b.Shape[1]
 	c := New(m, n)
+	kernel := matmulParallel
+	if m*k*n < parallelMin {
+		kernel = matmulBlocked
+	}
 	// A contiguous tensor's elements are Data[:Size()]; Data itself may be longer.
-	matmulNaive(c.Data, a.Contiguous().Data[:m*k], b.Contiguous().Data[:k*n], m, k, n)
+	kernel(c.Data, a.Contiguous().Data[:m*k], b.Contiguous().Data[:k*n], m, k, n)
 	return c
 }
+
+// parallelMin is the size m·k·n from which MatMul runs on every core: 64³,
+// about 0.5 MFLOP, 18 µs on one core. For smaller products, starting the
+// workers and waking their threads costs more than they save (step 10).
+const parallelMin = 64 * 64 * 64
 
 // matmulNaive computes C = A·B on row-major buffers: a holds A (m×k), b holds
 // B (k×n) and c receives C (m×n), so len(a) = m·k, len(b) = k·n and
