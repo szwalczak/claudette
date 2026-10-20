@@ -95,6 +95,31 @@ func (t *Tensor) offset(idx []int) int {
 	return off
 }
 
+// forEachOffset calls fn with the Data offset Σ iₖ·Strides[k] of every
+// element, in row-major order (last index fastest). It follows Strides, so it
+// visits a view's elements in the view's own order. A scalar has one offset,
+// 0; an empty tensor has none.
+func (t *Tensor) forEachOffset(fn func(off int)) {
+	var walk func(dim, off int)
+	walk = func(dim, off int) {
+		if dim == len(t.Shape) {
+			fn(off)
+			return
+		}
+		for i := range t.Shape[dim] {
+			walk(dim+1, off+i*t.Strides[dim])
+		}
+	}
+	walk(0, 0)
+}
+
+// checkAxis panics unless 0 ≤ axis < len(Shape).
+func (t *Tensor) checkAxis(axis int) {
+	if axis < 0 || axis >= len(t.Shape) {
+		panic(fmt.Sprintf("tensor: axis %d out of range for shape %v", axis, t.Shape))
+	}
+}
+
 // String formats the tensor the way NumPy prints arrays: nested brackets, one
 // row per line, a blank line between 2-D blocks, and every element
 // right-aligned to the widest one. A scalar is its bare value. Elements use
@@ -104,23 +129,15 @@ func (t *Tensor) offset(idx []int) int {
 //	[[ 1  2  3]
 //	 [-4  5 60]]
 func (t *Tensor) String() string {
-	// First pass: format the elements in row-major order, following Strides
-	// so that views print correctly, and find the widest one.
+	// First pass: format the elements in row-major order and find the
+	// widest one.
 	var cells []string
 	width := 0
-	var collect func(dim, off int)
-	collect = func(dim, off int) {
-		if dim == len(t.Shape) {
-			c := strconv.FormatFloat(float64(t.Data[off]), 'g', -1, 32)
-			cells = append(cells, c)
-			width = max(width, len(c))
-			return
-		}
-		for i := range t.Shape[dim] {
-			collect(dim+1, off+i*t.Strides[dim])
-		}
-	}
-	collect(0, 0)
+	t.forEachOffset(func(off int) {
+		c := strconv.FormatFloat(float64(t.Data[off]), 'g', -1, 32)
+		cells = append(cells, c)
+		width = max(width, len(c))
+	})
 
 	// Second pass: brackets and separators. The cells are already in order,
 	// so only the shape matters here.

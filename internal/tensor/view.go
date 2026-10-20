@@ -1,0 +1,82 @@
+package tensor
+
+import (
+	"fmt"
+	"slices"
+)
+
+// Views (derivation 2): Transpose and Reshape return a new Shape and Strides
+// over the same Data. Making a view costs O(number of dimensions) and moves no
+// data, and a write through any view is visible in every tensor that shares
+// the buffer. Contiguous is the one function here that may copy.
+
+// Transpose returns a view with axes p and q swapped (derivation 2):
+//
+//	Shape[p] ↔ Shape[q], Strides[p] ↔ Strides[q]
+//	v.At(…, j, …, i, …) = t.At(…, i, …, j, …)   (i at axis p of t, j at axis q)
+//
+// Example: a (2,3) tensor with strides (3,1) becomes (3,2) with strides (1,3).
+// Transpose(p, p) is a view identical to t.
+//
+// Panics unless 0 ≤ p, q < len(Shape).
+func (t *Tensor) Transpose(p, q int) *Tensor {
+	t.checkAxis(p)
+	t.checkAxis(q)
+	v := &Tensor{Data: t.Data, Shape: slices.Clone(t.Shape), Strides: slices.Clone(t.Strides)}
+	v.Shape[p], v.Shape[q] = v.Shape[q], v.Shape[p]
+	v.Strides[p], v.Strides[q] = v.Strides[q], v.Strides[p]
+	return v
+}
+
+// IsContiguous reports whether every element (i₀, …, iₙ₋₁) is at the
+// row-major offset Σ iₖ·rₖ, where r = rowMajorStrides(Shape) (derivation 2).
+// Only then can Reshape reinterpret Data without copying.
+//
+// Strides[k] contributes to an offset only when iₖ ≥ 1, so it is not compared
+// on a dimension of size 1, and not at all in an empty tensor, which has no
+// elements to address.
+func (t *Tensor) IsContiguous() bool {
+	if t.Size() == 0 {
+		return true
+	}
+	want := rowMajorStrides(t.Shape)
+	for k, d := range t.Shape {
+		if d > 1 && t.Strides[k] != want[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// Contiguous returns t itself if it is contiguous, so the result may share
+// Data with t. Otherwise it returns a new contiguous tensor c of the same
+// shape: c.At(idx) = t.At(idx) for every index, with the elements copied in
+// row-major order.
+func (t *Tensor) Contiguous() *Tensor {
+	if t.IsContiguous() {
+		return t
+	}
+	data := make([]float32, 0, t.Size())
+	t.forEachOffset(func(off int) { data = append(data, t.Data[off]) })
+	return FromSlice(data, t.Shape...)
+}
+
+// Reshape returns a view with a new shape over the same elements in the same
+// row-major order: the n-th element of t (counting row-major) is the n-th
+// element of the result. The result shares Data with t.
+// Example: [[0 1 2] [3 4 5]] reshaped to (3,2) is [[0 1] [2 3] [4 5]], not
+// the transpose [[0 3] [1 4] [2 5]].
+//
+// Panics if t is not contiguous (call Contiguous first), if any dimension is
+// negative, or if the new shape has a different number of elements.
+func (t *Tensor) Reshape(shape ...int) *Tensor {
+	if !t.IsContiguous() {
+		panic(fmt.Sprintf("tensor: Reshape of a non-contiguous view (shape %v, strides %v); call Contiguous first", t.Shape, t.Strides))
+	}
+	n := t.Size()
+	if m := numel(shape); m != n {
+		panic(fmt.Sprintf("tensor: cannot reshape %v (%d elements) to %v (%d elements)", t.Shape, n, shape, m))
+	}
+	// A contiguous tensor's elements are Data[:n]; Data itself may be longer.
+	return FromSlice(t.Data[:n], shape...)
+}

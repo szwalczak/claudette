@@ -17,19 +17,35 @@ func seq(n int) []float32 {
 	return s
 }
 
-// transposedView builds a transposed view by hand, before Transpose exists:
-// the buffer of [[0 1 2] [3 4 5]] seen as shape (3,2) with strides (1,3), so
-// (i, j) reads offset i + 3j.
+// transposedView is the transpose of [[0 1 2] [3 4 5]] built by hand from
+// derivation 2, independently of Transpose: the same buffer seen as shape
+// (3,2) with strides (1,3), so (i, j) reads offset i + 3j.
 func transposedView() *Tensor {
 	return &Tensor{Data: seq(6), Shape: []int{3, 2}, Strides: []int{1, 3}}
 }
 
-// panicValue runs f and returns the value it panicked with, or nil if it
-// returned normally.
-func panicValue(f func()) (v any) {
-	defer func() { v = recover() }()
-	f()
-	return nil
+// panicCase is a call that must panic with one of our own messages.
+type panicCase struct {
+	name string
+	f    func()
+}
+
+// testPanics runs every case as a subtest. Our own checks panic with a
+// "tensor: " message. Anything else, no panic or a runtime error such as an
+// index out of range in Data, means one of those checks is missing.
+func testPanics(t *testing.T, cases []panicCase) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			defer func() {
+				v := recover()
+				if msg, ok := v.(string); !ok || !strings.HasPrefix(msg, "tensor: ") {
+					t.Errorf("panic value = %v, want a message starting with \"tensor: \"", v)
+				}
+			}()
+			c.f()
+		})
+	}
 }
 
 func TestNew(t *testing.T) {
@@ -131,10 +147,7 @@ func TestAtFollowsStrides(t *testing.T) {
 
 func TestPanics(t *testing.T) {
 	x := New(2, 3)
-	tests := []struct {
-		name string
-		f    func()
-	}{
+	testPanics(t, []panicCase{
 		{"New negative dimension", func() { New(2, -1) }},
 		{"FromSlice negative dimension", func() { FromSlice(nil, 0, -1) }},
 		{"FromSlice data too short", func() { FromSlice(seq(5), 2, 3) }},
@@ -146,18 +159,7 @@ func TestPanics(t *testing.T) {
 		{"At on a scalar with an index", func() { New().At(0) }},
 		{"At on an empty dimension", func() { New(2, 0, 3).At(0, 0, 0) }},
 		{"Set out of range", func() { x.Set(1, 2, 0) }},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Our own checks panic with a "tensor: " message. Anything else,
-			// no panic or a runtime error such as an index out of range in
-			// Data, means one of those checks is missing.
-			v := panicValue(tt.f)
-			if msg, ok := v.(string); !ok || !strings.HasPrefix(msg, "tensor: ") {
-				t.Errorf("panic value = %v, want a message starting with \"tensor: \"", v)
-			}
-		})
-	}
+	})
 }
 
 func TestString(t *testing.T) {
