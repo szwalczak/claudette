@@ -1,6 +1,11 @@
 package tensor
 
-import "fmt"
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
 
 // Matrix multiplication (derivations 5 and 6). MatMul checks shapes and makes
 // its inputs contiguous; the kernels work on contiguous row-major buffers with
@@ -205,4 +210,63 @@ func matmulBlocked(c, a, b []float32, m, k, n int) {
 	}
 	matmulIKJBlock(c, a, b, k, n, 0, m4, n4, n) // the columns left over
 	matmulIKJBlock(c, a, b, k, n, m4, m, 0, n)  // the rows left over
+}
+
+// parallelRows is the number of rows of C in each block of matmulParallelBy:
+// the height of matmulBlocked's 4×4 block, so only the last block has rows
+// left over. Every 4 rows read all of B whatever the block size, so smaller
+// blocks cost only more steps of the counter, and leave less work for the
+// slowest core at the end (derivation 5). Of 4, 8, 16 and 32 rows, 4 was the
+// fastest (step 10).
+const parallelRows = 4
+
+// matmulParallel computes C = A·B like matmulNaive (same buffers, lengths and
+// overlap rule): it is matmulParallelBy with one worker for each thread the
+// Go scheduler runs at once, runtime.GOMAXPROCS(0), 8 on the M3.
+func matmulParallel(c, a, b []float32, m, k, n int) {
+	matmulParallelBy(c, a, b, m, k, n, runtime.GOMAXPROCS(0))
+}
+
+// matmulParallelBy computes C = A·B like matmulNaive, with up to w workers
+// running matmulBlocked at once, each on its own blocks of rows of C
+// (derivation 5). The rows I = [i₀, i₁) of C need only the same rows of A,
+// and all of B:
+//
+//	c[I,:] = a[I,:]·B
+//
+// In row-major order these rows are the subslices c[i₀n : i₁n] and
+// a[i₀k : i₁k], so matmulBlocked computes them unchanged. The workers write
+// disjoint rows of C and only read A and B, so they need no locks. A worker
+// that finishes a block takes the next one from a shared counter, so faster
+// cores do more blocks (dynamic scheduling). The caller is one of the workers,
+// and returns when every block is done.
+//
+// Each cᵢⱼ is computed by matmulBlocked, so its terms come in the order
+// p = 0, 1, …, k−1, starting from 0, as in matmulNaive.
+//
+// Panics if w < 1.
+func matmulParallelBy(c, a, b []float32, m, k, n, w int) {
+	if w < 1 {
+		panic(fmt.Sprintf("tensor: %d workers, want at least 1", w))
+	}
+	var next atomic.Int64 // the first row of the next block to take
+	work := func() {
+		for {
+			i0 := int(next.Add(parallelRows)) - parallelRows // Add returns the new value
+			if i0 >= m {
+				return
+			}
+			i1 := min(i0+parallelRows, m)
+			matmulBlocked(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n)
+		}
+	}
+	// The caller is one of the workers. No more workers than blocks: the
+	// others would only start and find nothing left to take.
+	blocks := (m + parallelRows - 1) / parallelRows
+	var wg sync.WaitGroup
+	for range min(w, blocks) - 1 {
+		wg.Go(work)
+	}
+	work()
+	wg.Wait()
 }

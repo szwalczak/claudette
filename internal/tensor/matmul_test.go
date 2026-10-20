@@ -20,21 +20,26 @@ var matmulKernels = []matmulKernel{
 	{"ikj", matmulIKJ},
 	{"tiled", matmulTiled},
 	{"blocked", matmulBlocked},
+	{"parallel", matmulParallel},
 }
 
 // matmulTestKernels are the kernels the tests run: matmulKernels plus
 // matmulTiledBy with tiles of 1 (one element per block) and 3 (a clipped
-// last block along most dimensions of matmulTestShapes). Naive comes first:
-// TestMatMulKernelsBitForBit compares the others with it.
-var matmulTestKernels = slices.Concat(matmulKernels, tiledKernels(1, 3))
+// last block along most dimensions of matmulTestShapes), and matmulParallelBy
+// with 1 worker (the caller alone) and 3 (fewer than the blocks of some shapes,
+// more than those of others). Naive comes first: TestMatMulKernelsBitForBit
+// compares the others with it.
+var matmulTestKernels = slices.Concat(matmulKernels,
+	kernelsBy("tiled", matmulTiledBy, 1, 3), kernelsBy("parallel", matmulParallelBy, 1, 3))
 
-// tiledKernels returns matmulTiledBy with each of the tile sizes, named
-// "tiled<size>".
-func tiledKernels(sizes ...int) []matmulKernel {
-	kernels := make([]matmulKernel, len(sizes))
-	for i, size := range sizes {
-		kernels[i] = matmulKernel{fmt.Sprintf("tiled%d", size), func(c, a, b []float32, m, k, n int) {
-			matmulTiledBy(c, a, b, m, k, n, size)
+// kernelsBy returns one kernel for each of the values x: f with its last
+// argument set to x, named name followed by x. For matmulTiledBy x is the
+// tile size, for matmulParallelBy the number of workers.
+func kernelsBy(name string, f func(c, a, b []float32, m, k, n, x int), xs ...int) []matmulKernel {
+	kernels := make([]matmulKernel, len(xs))
+	for i, x := range xs {
+		kernels[i] = matmulKernel{fmt.Sprintf("%s%d", name, x), func(c, a, b []float32, m, k, n int) {
+			f(c, a, b, m, k, n, x)
 		}}
 	}
 	return kernels
@@ -263,35 +268,49 @@ func TestMatMulPanics(t *testing.T) {
 		// m = 0 a missing check fails fast instead: there is no panic.
 		{"tile size 0", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, 0) }},
 		{"negative tile size", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, -1) }},
+		// Without the check, the caller would do all the work alone.
+		{"0 workers", func() { matmulParallelBy(nil, nil, nil, 0, 0, 0, 0) }},
 	})
+}
+
+// benchmarkShapes are the sizes from the benchmark protocol: square
+// N = 64 … 2048, which crosses the cache sizes, and an MLP layer,
+// (2048×256)·(256×1024).
+var benchmarkShapes = []matmulShape{
+	{64, 64, 64}, {128, 128, 128}, {256, 256, 256}, {512, 512, 512},
+	{1024, 1024, 1024}, {2048, 2048, 2048},
+	{2048, 256, 1024},
 }
 
 // BenchmarkMatMul runs every kernel on the sizes from the benchmark protocol.
 func BenchmarkMatMul(b *testing.B) {
-	benchmarkKernels(b, matmulKernels)
+	benchmarkKernels(b, matmulKernels, benchmarkShapes)
 }
 
 // BenchmarkTileSize sweeps matmulTiled's tile size around the 64 that
 // derivation 5 suggests (step 8). Its name leaves out MatMul, so the
 // benchmark protocol (-bench MatMul) skips it.
 func BenchmarkTileSize(b *testing.B) {
-	benchmarkKernels(b, tiledKernels(16, 32, 64, 128, 256))
+	benchmarkKernels(b, kernelsBy("tiled", matmulTiledBy, 16, 32, 64, 128, 256), benchmarkShapes)
 }
 
-// benchmarkKernels runs each kernel on the sizes from the benchmark protocol:
-// square N = 64 … 2048, which crosses the cache sizes, and an MLP layer,
-// (2048×256)·(256×1024). Besides ns/op it reports GFLOPS, 2·m·k·n per
-// product (derivation 5); after the loop, b.N holds the total number of
-// iterations.
-func benchmarkKernels(b *testing.B, kernels []matmulKernel) {
-	sizes := []matmulShape{
-		{64, 64, 64}, {128, 128, 128}, {256, 256, 256}, {512, 512, 512},
-		{1024, 1024, 1024}, {2048, 2048, 2048},
-		{2048, 256, 1024},
-	}
+// BenchmarkWorkers measures matmulParallelBy's speedup over matmulBlocked
+// with 1, 2, 4 and 8 workers (step 10). Besides the protocol sizes it runs
+// N = 32 and 48, between which parallelism starts to pay off. Like
+// BenchmarkTileSize, the benchmark protocol skips it.
+func BenchmarkWorkers(b *testing.B) {
+	kernels := slices.Concat([]matmulKernel{{"blocked", matmulBlocked}},
+		kernelsBy("parallel", matmulParallelBy, 1, 2, 4, 8))
+	benchmarkKernels(b, kernels, slices.Concat([]matmulShape{{32, 32, 32}, {48, 48, 48}}, benchmarkShapes))
+}
+
+// benchmarkKernels runs each kernel on each of the shapes. Besides ns/op it
+// reports GFLOPS, 2·m·k·n per product (derivation 5); after the loop, b.N
+// holds the total number of iterations.
+func benchmarkKernels(b *testing.B, kernels []matmulKernel, shapes []matmulShape) {
 	for _, kr := range kernels {
 		b.Run(kr.name, func(b *testing.B) {
-			for _, s := range sizes {
+			for _, s := range shapes {
 				b.Run(s.String(), func(b *testing.B) {
 					x, y := s.inputs() // not a, b: b is the benchmark
 					c := make([]float32, s.m*s.n)
