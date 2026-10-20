@@ -1,0 +1,13 @@
+# rag-mcp (managed)
+.rag/
+.cache/
+
+# datasets and training artifacts
+data/
+checkpoints/
+
+# go profiling and test binaries
+*.prof
+*.test
+
+.DS_Store
