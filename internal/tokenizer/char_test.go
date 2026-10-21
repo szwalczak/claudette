@@ -1,42 +1,14 @@
 package tokenizer
 
 import (
-	"errors"
-	"io/fs"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
+	"llm/internal/testutil"
 )
-
-// realData is the data directory, seen from this package. It is not in git, so
-// tests that need it skip when it is missing.
-const realData = "../../data"
-
-// experiment skips t under go test -short. Experiments log the numbers for the
-// Results of tasks/03-bigram.md.
-func experiment(t *testing.T) {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("experiment; run without -short")
-	}
-}
-
-// loadReal loads and cleans a real corpus, or skips t if it was not fetched.
-func loadReal(t *testing.T, name string) string {
-	t.Helper()
-	text, err := dataset.Load(realData, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("%v; run go run ./cmd/fetch", err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return text
-}
 
 // vocabulary returns the characters of c in id order.
 func vocabulary(t *testing.T, c *Char) string {
@@ -249,7 +221,7 @@ func TestRealCorpora(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			text := loadReal(t, tt.name)
+			text := testutil.Corpus(t, tt.name)
 			c := NewChar(text)
 			if c.Size() != tt.v {
 				t.Errorf("V = %d, want %d", c.Size(), tt.v)
@@ -279,26 +251,18 @@ func TestRealCorpora(t *testing.T) {
 	}
 }
 
-func runeCounts(s string) map[rune]int {
-	counts := map[rune]int{}
-	for _, r := range s {
-		counts[r]++
-	}
-	return counts
-}
-
 // TestBytesVersusCharacters compares the two ways to cut text into tokens that
 // a Polish corpus makes different: by character (this package) and by byte
 // (phase 6). It also shows what a vocabulary built from one language does to
 // the other, the reason an "unknown character" is an error here and the reason
 // BPE works on bytes: 256 byte values cover every text of every language.
 func TestBytesVersusCharacters(t *testing.T) {
-	experiment(t)
+	testutil.Experiment(t)
 	names := []string{"shakespeare", "pan-tadeusz"}
 	texts, counts := map[string]string{}, map[string]map[rune]int{}
 	for _, name := range names {
-		texts[name] = loadReal(t, name)
-		counts[name] = runeCounts(texts[name])
+		texts[name] = testutil.Corpus(t, name)
+		counts[name] = testutil.RuneCounts(texts[name])
 	}
 
 	for _, name := range names {
