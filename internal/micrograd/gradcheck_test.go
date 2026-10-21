@@ -2,12 +2,13 @@ package micrograd
 
 import (
 	"math"
+	"slices"
 	"testing"
 )
 
-// u is the unit roundoff of float64: a correctly rounded result is within a
-// factor 1 ± u of the exact one.
-const u = 0x1p-53
+// unitRoundoff is u = 2⁻⁵³, the unit roundoff of float64: a correctly rounded
+// result is within a factor 1 ± u of the exact one.
+const unitRoundoff = 0x1p-53
 
 // diffFunc approximates f′(x) from values of f near x, with step h.
 type diffFunc func(f func(float64) float64, x, h float64) float64
@@ -48,7 +49,7 @@ func TestCentralDiff(t *testing.T) {
 	cube := func(x float64) float64 { return x * x * x }
 	tests := []struct {
 		name       string
-		f, df, d3f func(float64) float64
+		f, df, d3f func(float64) float64 // f, f′ and f‴
 		xs         []float64
 	}{
 		{"exp", math.Exp, math.Exp, math.Exp, []float64{-1, 0, 1, 3}},
@@ -59,7 +60,7 @@ func TestCentralDiff(t *testing.T) {
 		for _, x := range tt.xs {
 			for _, h := range []float64{1e-3, 1e-6} {
 				got, want := centralDiff(tt.f, x, h), tt.df(x)
-				lead := h*h/6*math.Abs(tt.d3f(x)) + u*(2*math.Abs(tt.f(x))+math.Abs(x*want))/h
+				lead := h*h/6*math.Abs(tt.d3f(x)) + unitRoundoff*(2*math.Abs(tt.f(x))+math.Abs(x*want))/h
 				if err := math.Abs(got - want); err > 2*lead {
 					t.Errorf("%s′(%v), h = %g: got %.17g, want %.17g; error %.2e > bound %.2e",
 						tt.name, x, h, got, want, err, 2*lead)
@@ -88,48 +89,51 @@ func TestDiffErrorVsStep(t *testing.T) {
 		var sum float64
 		for i := range points {
 			x := 0.5 + float64(i)/points
-			sum += math.Abs(diff(math.Exp, x, h)-math.Exp(x)) / math.Exp(x)
+			exact := math.Exp(x)
+			sum += math.Abs(diff(math.Exp, x, h)-exact) / exact
 		}
 		return sum / points
 	}
 
-	type curve struct {
+	var steps []float64 // 10⁻² … 10⁻¹², 5 per decade
+	for k := 10; k <= 60; k++ {
+		steps = append(steps, math.Pow(10, -float64(k)/5))
+	}
+
+	curves := []struct {
 		name    string
 		diff    diffFunc
 		predict func(h float64) float64 // predicted relative error
 		hStar   float64                 // predicted best step
-		bestH   float64                 // measured best step
-		bestErr float64                 // measured error at bestH
+	}{
+		{"central", centralDiff,
+			func(h float64) float64 { return h*h/6 + unitRoundoff/h }, math.Cbrt(3 * unitRoundoff)},
+		{"forward", forwardDiff,
+			func(h float64) float64 { return h/2 + 2*unitRoundoff/h }, 2 * math.Sqrt(unitRoundoff)},
 	}
-	curves := []*curve{
-		{name: "central", diff: centralDiff,
-			predict: func(h float64) float64 { return h*h/6 + u/h }, hStar: math.Cbrt(3 * u)},
-		{name: "forward", diff: forwardDiff,
-			predict: func(h float64) float64 { return h/2 + 2*u/h }, hStar: 2 * math.Sqrt(u)},
+	errs := make([][]float64, len(curves)) // errs[i][j]: curve i at steps[j]
+	for i, c := range curves {
+		for _, h := range steps {
+			errs[i] = append(errs[i], meanRelErr(c.diff, h))
+		}
 	}
 
-	t.Logf("%-9s  %-9s %-9s  %-9s %-9s", "h", "central", "predicted", "forward", "predicted")
-	for k := 10; k <= 60; k++ {
-		h := math.Pow(10, -float64(k)/5)
-		var errs [2]float64
-		for i, c := range curves {
-			errs[i] = meanRelErr(c.diff, h)
-			if c.bestErr == 0 || errs[i] < c.bestErr {
-				c.bestH, c.bestErr = h, errs[i]
-			}
-		}
-		t.Logf("%-9.2e  %-9.2e %-9.2e  %-9.2e %-9.2e", h,
-			errs[0], curves[0].predict(h), errs[1], curves[1].predict(h))
+	t.Logf("%-9s  %-9s %-9s  %-9s %s", "h", "central", "predicted", "forward", "predicted")
+	for j, h := range steps {
+		t.Logf("%-9.2e  %-9.2e %-9.2e  %-9.2e %.2e", h,
+			errs[0][j], curves[0].predict(h), errs[1][j], curves[1].predict(h))
 	}
 
 	within4 := func(got, want float64) bool { return got >= want/4 && got <= want*4 }
-	for _, c := range curves {
+	for i, c := range curves {
+		bestErr := slices.Min(errs[i])
+		bestH := steps[slices.Index(errs[i], bestErr)]
 		errStar := c.predict(c.hStar)
 		t.Logf("%s: best h %.2e (predicted %.2e), error %.2e (predicted %.2e)",
-			c.name, c.bestH, c.hStar, c.bestErr, errStar)
-		if !within4(c.bestH, c.hStar) || !within4(c.bestErr, errStar) {
+			c.name, bestH, c.hStar, bestErr, errStar)
+		if !within4(bestH, c.hStar) || !within4(bestErr, errStar) {
 			t.Errorf("%s: best h %.2e with error %.2e, want within 4× of h* = %.2e and %.2e",
-				c.name, c.bestH, c.bestErr, c.hStar, errStar)
+				c.name, bestH, bestErr, c.hStar, errStar)
 		}
 	}
 }
