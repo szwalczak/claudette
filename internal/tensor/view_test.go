@@ -155,6 +155,9 @@ func TestReshape(t *testing.T) {
 		{"(1,1) to scalar", FromSlice([]float32{7}, 1, 1).Reshape(), "7"},
 		{"transposed size-1 axis", FromSlice(seq(3), 1, 3).Transpose(0, 1).Reshape(3), "[0 1 2]"},
 		{"transposed, then Contiguous", x.Transpose(0, 1).Contiguous().Reshape(6), "[0 3 1 4 2 5]"},
+		// Shape (2,0) over the one element of New(1): Data is longer than the
+		// view, so Reshape must take Data[:0], or FromSlice rejects its length.
+		{"empty broadcast view", New(1).BroadcastTo(2, 0).Reshape(0, 5), "[]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
