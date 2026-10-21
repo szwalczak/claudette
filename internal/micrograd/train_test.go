@@ -3,6 +3,7 @@ package micrograd
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -317,14 +318,20 @@ func TestXORSharpness(t *testing.T) {
 	}
 }
 
+// moonsMLP returns the moons task and a 2-16-16-1 MLP with act hidden units,
+// both drawn from seed: the data first, then the weights, as in cmd/micrograd.
+func moonsMLP(seed uint64, act Activation) (task, *MLP) {
+	r := tensor.NewRNG(seed)
+	moons := moonsTask(r)
+	return moons, NewMLP(r, 2, []int{16, 16, 1}, act)
+}
+
 // TestTrainMoons is the training test of step 8: a 2-16-16-1 ReLU MLP on 100
 // moons points with noise 0.1 (seed 1, data first, then the weights), hinge
 // loss, learning rate 0.3, reaches at least 97% training accuracy within 100
 // steps.
 func TestTrainMoons(t *testing.T) {
-	r := tensor.NewRNG(1)
-	moons := moonsTask(r)
-	m := NewMLP(r, 2, []int{16, 16, 1}, ReLU)
+	moons, m := moonsMLP(1, ReLU)
 	losses := moons.train(m, 0.3, 100, 0, true)
 	loss, acc := moons.evaluate(m)
 	t.Logf("hinge loss %.3f at the start, %.3f after %d steps; accuracy %.2f", losses[0], loss, len(losses), acc)
@@ -349,9 +356,7 @@ func TestMoonsActivation(t *testing.T) {
 	} {
 		var accs, losses []float64
 		for seed := range uint64(5) {
-			r := tensor.NewRNG(seed)
-			moons := moonsTask(r)
-			m := NewMLP(r, 2, []int{16, 16, 1}, act.act)
+			moons, m := moonsMLP(seed, act.act)
 			moons.train(m, 0.3, 100, 0, true)
 			loss, acc := moons.evaluate(m)
 			accs, losses = append(accs, acc), append(losses, loss)
@@ -361,4 +366,34 @@ func TestMoonsActivation(t *testing.T) {
 		}
 		t.Logf("%s: after 100 steps, accuracy %.2f, hinge loss %.3f", act.name, accs, losses)
 	}
+}
+
+// BenchmarkMoonsStep measures one training step of TestTrainMoons and of
+// cmd/micrograd's defaults (step 9): forward on 100 moons points through a
+// 2-16-16-1 ReLU MLP, the hinge loss, ZeroGrad, Backward and the update at
+// learning rate 0.3. Each iteration builds its own graph, as training does.
+// Besides ns/op it reports the nodes of one step's graph (the 337 parameters
+// included); the time, bytes and allocations per node; and MFLOPS, millions
+// per second of the 6·P·n FLOPs that one step's arithmetic takes on matrices
+// (derivation 9).
+func BenchmarkMoonsStep(b *testing.B) {
+	moons, m := moonsMLP(1, ReLU)
+	nodes := float64(len(moons.loss(scoresOf(m, moons.xs), moons.ys).topoSort()))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for b.Loop() {
+		moons.train(m, 0.3, 1, 0, true)
+	}
+	runtime.ReadMemStats(&after)
+	// After a NaN or infinite loss, train skips Backward and the update, and
+	// so does every later step: the benchmark would time the forward pass only.
+	if loss, _ := moons.evaluate(m); !(loss < math.Inf(1)) {
+		b.Fatalf("loss %v after %d steps", loss, b.N)
+	}
+	steps, secs := float64(b.N), b.Elapsed().Seconds()
+	b.ReportMetric(nodes, "nodes/op")
+	b.ReportMetric(secs*1e9/steps/nodes, "ns/node")
+	b.ReportMetric(float64(after.TotalAlloc-before.TotalAlloc)/steps/nodes, "B/node")
+	b.ReportMetric(float64(after.Mallocs-before.Mallocs)/steps/nodes, "allocs/node")
+	b.ReportMetric(6*float64(len(m.Parameters())*len(moons.xs))*steps/secs/1e6, "MFLOPS")
 }
