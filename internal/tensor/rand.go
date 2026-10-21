@@ -5,8 +5,9 @@ import (
 	"math/rand/v2"
 )
 
-// RNG draws normal samples for weight initialization. Make one with NewRNG;
-// the zero value is not usable. It is not safe for concurrent use.
+// RNG draws normal and uniform samples for weight initialization and data.
+// Make one with NewRNG; the zero value is not usable. It is not safe for
+// concurrent use.
 type RNG struct {
 	src      *rand.Rand // uniform samples from a PCG generator
 	spare    float64    // Z₁ of the last Box–Muller pair, valid if hasSpare
@@ -41,6 +42,12 @@ func (r *RNG) Normal() float64 {
 	r.spare, r.hasSpare = radius*sin, true
 	return radius * cos
 }
+
+// Float64 returns a sample from U(0, 1), uniform on [0, 1) with 53 random
+// bits, as math/rand/v2's Float64 gives it: mean 1/2, variance 1/12. It reads
+// the same stream as Normal, so the samples depend on the seed and on the
+// order of the calls to both.
+func (r *RNG) Float64() float64 { return r.src.Float64() }
 
 // Randn returns a new contiguous tensor of shape (d₀, …, dₙ₋₁) whose elements
 // are the next d₀·…·dₙ₋₁ samples of r.Normal() in row-major order, rounded to

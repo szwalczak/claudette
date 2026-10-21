@@ -54,12 +54,11 @@ func forwardDiff(f func(float64) float64, x, h float64) float64 {
 // compare with !(err <= tol), which a NaN fails, not with err > tol.
 // params must be leaves, and loss must build a new graph from their current
 // Data every time it is called. gradCheck zeroes the params' Grad before its
-// Backward, and puts each perturbed Data back to its saved value rather than
-// stepping back by h, which need not give back x exactly.
+// Backward, so on return each Grad holds the analytic gradient, and it puts
+// each perturbed Data back to its saved value rather than stepping back by h,
+// which need not give back x exactly.
 func gradCheck(loss func() *Value, params []*Value) float64 {
-	for _, p := range params {
-		p.Grad = 0
-	}
+	ZeroGrad(params)
 	loss().Backward()
 	var maxErr float64
 	for _, p := range params {
