@@ -118,7 +118,8 @@ func TestMLPForward(t *testing.T) {
 
 // TestNNPanics checks that Forward panics with its own message on a wrong
 // number of inputs, too many as well as too few, and on an unknown activation,
-// not with a runtime error from an index or a nil pointer further on.
+// not with a runtime error from an index or a nil pointer further on; and
+// that MSE and Accuracy panic when the scores and labels differ in number.
 func TestNNPanics(t *testing.T) {
 	m := NewMLP(tensor.NewRNG(1), 2, []int{3, 1}, Tanh)
 	tests := []struct {
@@ -128,6 +129,8 @@ func TestNNPanics(t *testing.T) {
 		{"1 input for 2", func() { m.Forward(Leaves([]float64{1})) }},
 		{"3 inputs for 2", func() { m.Forward(Leaves([]float64{1, 2, 3})) }},
 		{"activation 3", func() { (&Neuron{B: New(0), Act: 3}).Forward(nil) }},
+		{"MSE, 2 scores for 1 label", func() { MSE(Leaves([]float64{1, 2}), []float64{1}) }},
+		{"Accuracy, 1 score for 2 labels", func() { Accuracy(Leaves([]float64{1}), []float64{1, -1}) }},
 	}
 	for _, tt := range tests {
 		func() {
@@ -160,9 +163,9 @@ func TestLeavesZeroGrad(t *testing.T) {
 
 // TestMLPGradCheck runs gradCheck on every parameter of a 2-3-3-1 MLP, with
 // tanh and with ReLU hidden units, at 10 initializations (seeds 0–9). The
-// loss is the MSE (1/4)·Σ (sᵢ − yᵢ)² over 4 points from N(0, 1)² with labels
-// ±1. For ReLU a pre-activation within h of the kink would spoil the
-// difference, but that has probability about 10⁻⁶ (derivation 5).
+// loss is the MSE over 4 points from N(0, 1)² with labels ±1. For ReLU a
+// pre-activation within h of the kink would spoil the difference, but that
+// has probability about 10⁻⁶ (derivation 5).
 //
 // With tanh every parameter must also get a nonzero gradient, as it does
 // almost surely: otherwise a Parameters that returned copies of the weights,
@@ -187,13 +190,7 @@ func TestMLPGradCheck(t *testing.T) {
 			for i := range xs {
 				xs[i] = []float64{r.Normal(), r.Normal()}
 			}
-			loss := func() *Value {
-				terms := make([]*Value, len(xs))
-				for i, x := range xs {
-					terms[i] = m.Forward(Leaves(x))[0].Sub(New(ys[i])).Pow(2)
-				}
-				return Sum(terms...).Mul(New(1 / float64(len(xs))))
-			}
+			loss := func() *Value { return MSE(scoresOf(m, xs), ys) }
 			params := m.Parameters()
 			worst = max(worst, gradCheck(loss, params))
 			for i, p := range params {
@@ -209,6 +206,63 @@ func TestMLPGradCheck(t *testing.T) {
 		t.Logf("%s: max error %.1e, zero gradients %d of %d", tt.name, worst, zeros, total)
 		if !(worst <= gradTol) { // not >, so that a NaN fails
 			t.Errorf("%s: max error %.1e, want ≤ %.0e", tt.name, worst, gradTol)
+		}
+	}
+}
+
+// scoresOf returns m's first output on each point of xs, as new graphs.
+func scoresOf(m *MLP, xs [][]float64) []*Value {
+	s := make([]*Value, len(xs))
+	for i, x := range xs {
+		s[i] = m.Forward(Leaves(x))[0]
+	}
+	return s
+}
+
+// TestMSE checks MSE's value and its gradient ∂L/∂sᵢ = 2(sᵢ − yᵢ)/n
+// (derivation 8). With n = 4 every number is exact in float64; the MSE of no
+// scores is NaN.
+func TestMSE(t *testing.T) {
+	tests := []struct {
+		s, y, grad []float64
+		want       float64
+	}{
+		// (0 + 9 + 2.25 + 4)/4; 2·(0, −3, 1.5, 2)/4
+		{[]float64{1, -2, 0.5, 3}, []float64{1, 1, -1, 1}, []float64{0, -1.5, 0.75, 1}, 3.8125},
+		{[]float64{-3}, []float64{1}, []float64{-8}, 16},
+		{nil, nil, nil, math.NaN()},
+	}
+	for _, tt := range tests {
+		s := Leaves(tt.s)
+		loss := MSE(s, tt.y)
+		loss.Backward()
+		if !same(loss.Data, tt.want) {
+			t.Errorf("MSE(%v, %v) = %v, want %v", tt.s, tt.y, loss.Data, tt.want)
+		}
+		for i, v := range s {
+			if v.Grad != tt.grad[i] {
+				t.Errorf("MSE(%v, %v): ∂L/∂s%d = %v, want %v", tt.s, tt.y, i, v.Grad, tt.grad[i])
+			}
+		}
+	}
+}
+
+// TestAccuracy checks that a point counts as correct exactly when its score
+// has the sign of its label: a score of 0 or NaN is wrong.
+func TestAccuracy(t *testing.T) {
+	tests := []struct {
+		s, y []float64
+		want float64
+	}{
+		{[]float64{2, -0.5, 0.1, -3}, []float64{1, -1, 1, -1}, 1},
+		{[]float64{2, -0.5, 0.1, -3}, []float64{-1, 1, -1, 1}, 0},
+		{[]float64{2, 0, math.NaN(), -3}, []float64{1, 1, 1, 1}, 0.25},
+		{[]float64{0, 0}, []float64{1, -1}, 0},
+		{nil, nil, math.NaN()},
+	}
+	for _, tt := range tests {
+		if got := Accuracy(Leaves(tt.s), tt.y); !same(got, tt.want) {
+			t.Errorf("Accuracy(%v, %v) = %v, want %v", tt.s, tt.y, got, tt.want)
 		}
 	}
 }

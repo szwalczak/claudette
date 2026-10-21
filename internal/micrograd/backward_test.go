@@ -156,6 +156,7 @@ func TestGradCheck(t *testing.T) {
 		{"a − b", 2, nil, func(p []*Value) *Value { return p[0].Sub(p[1]) }},
 		{"a / b", 2, nonzero, func(p []*Value) *Value { return p[0].Div(p[1]) }},
 		{"neuron", 5, nil, func(p []*Value) *Value { return Sum(p[0].Mul(p[1]), p[2].Mul(p[3]), p[4]).Tanh() }},
+		{"MSE", 3, nil, func(p []*Value) *Value { return MSE(p, []float64{1, -1, 0.5}) }},
 	}
 	r := tensor.NewRNG(1)
 	for _, tt := range tests {

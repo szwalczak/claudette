@@ -78,13 +78,15 @@ func TestDomainEdges(t *testing.T) {
 		{"relu −2", (*Value).ReLU, -2, 0, 0},
 		{"relu NaN", (*Value).ReLU, nan, nan, 0},
 	}
-	same := func(x, y float64) bool { return x == y || math.IsNaN(x) && math.IsNaN(y) }
 	for _, tt := range tests {
 		if data, grad := valueAndGrad(tt.f, tt.a); !same(data, tt.data) || !same(grad, tt.grad) {
 			t.Errorf("%s: value %v, gradient %v; want %v, %v", tt.name, data, grad, tt.data, tt.grad)
 		}
 	}
 }
+
+// same reports whether x and y are equal or both NaN.
+func same(x, y float64) bool { return x == y || math.IsNaN(x) && math.IsNaN(y) }
 
 // TestComposedOps checks the values of Neg, Sub and Div, which are built from
 // the primitives (D4). Gradcheck cannot catch a wrong formula here, such as

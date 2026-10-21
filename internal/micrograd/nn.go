@@ -162,3 +162,43 @@ func Leaves(xs []float64) []*Value {
 	}
 	return vs
 }
+
+// MSE returns the mean squared error of the scores against the labels
+// (derivation 8):
+//
+//	L = (1/n)·Σᵢ (sᵢ − yᵢ)²    ∂L/∂sᵢ = 2(sᵢ − yᵢ)/n
+//
+// It is built from Sub, Pow, Sum and Mul, so its gradient comes from theirs.
+// Every score is pulled toward its label, even one already on the right side
+// with a margin. The MSE of no scores is 0·(1/0) = NaN. It panics if
+// len(scores) != len(ys).
+func MSE(scores []*Value, ys []float64) *Value {
+	checkLabels(scores, ys)
+	terms := make([]*Value, len(scores))
+	for i, s := range scores {
+		terms[i] = s.Sub(New(ys[i])).Pow(2)
+	}
+	return Sum(terms...).Mul(New(1 / float64(len(scores))))
+}
+
+// Accuracy returns the fraction of points classified correctly, those whose
+// score has the sign of the label: yᵢ·sᵢ > 0 for labels ±1 (D8). A score of 0,
+// on the decision boundary, or NaN counts as wrong. The accuracy of no points
+// is 0/0 = NaN. It panics if len(scores) != len(ys).
+func Accuracy(scores []*Value, ys []float64) float64 {
+	checkLabels(scores, ys)
+	var correct int
+	for i, s := range scores {
+		if ys[i]*s.Data > 0 {
+			correct++
+		}
+	}
+	return float64(correct) / float64(len(scores))
+}
+
+// checkLabels panics unless there is one label per score.
+func checkLabels(scores []*Value, ys []float64) {
+	if len(scores) != len(ys) {
+		panic(fmt.Sprintf("micrograd: %d scores but %d labels", len(scores), len(ys)))
+	}
+}
