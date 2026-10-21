@@ -52,23 +52,24 @@ var example = []struct {
 	{"e", -6, -2}, {"d", 4, -2}, {"L", -8, 1},
 }
 
-// exampleGraph builds the graph of example and returns its nodes in the order
-// of the table, labeled; L is the last.
-func exampleGraph() []*Value {
+// exampleGraph builds the graph of example and returns its nodes, labeled, in
+// the order of the table, and its root L, the last of them.
+func exampleGraph() (nodes []*Value, L *Value) {
 	a, b, c, f := New(2), New(-3), New(10), New(-2)
 	e := a.Mul(b)
 	d := e.Add(c)
-	L := d.Mul(f)
-	nodes := []*Value{a, b, c, f, e, d, L}
+	L = d.Mul(f)
+	nodes = []*Value{a, b, c, f, e, d, L}
 	for i, n := range nodes {
 		n.Label = example[i].label
 	}
-	return nodes
+	return nodes, L
 }
 
 // TestForwardExample checks the value of every node of derivation 1's example.
 func TestForwardExample(t *testing.T) {
-	for i, n := range exampleGraph() {
+	nodes, _ := exampleGraph()
+	for i, n := range nodes {
 		if want := example[i].data; n.Data != want {
 			t.Errorf("%s = %v, want %v", n.Label, n.Data, want)
 		}

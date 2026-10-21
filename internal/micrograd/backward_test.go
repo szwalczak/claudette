@@ -11,8 +11,8 @@ import (
 // the table computed by hand there. The gradients are small integers, so they
 // must match exactly.
 func TestBackwardExample(t *testing.T) {
-	nodes := exampleGraph()
-	nodes[len(nodes)-1].Backward()
+	nodes, L := exampleGraph()
+	L.Backward()
 	for i, n := range nodes {
 		if want := example[i].grad; n.Grad != want {
 			t.Errorf("∂L/∂%s = %v, want %v", n.Label, n.Grad, want)
@@ -44,14 +44,20 @@ func TestBackwardReusedNode(t *testing.T) {
 	}
 }
 
-// TestTopoSort checks derivation 3 on several graphs: every node is listed
-// exactly once, after all its inputs, and the root comes last. In the diamond
-// L = (u + c)·(u·c), u = a·b, the nodes u and c have two consumers each;
-// without the visited set u, a, b and c would be listed twice.
-func TestTopoSort(t *testing.T) {
-	a, b, c := New(2), New(3), New(-1)
+// diamond returns L = (u + c)·(u·c) with u = a·b: a graph of 7 nodes in which
+// u and c have two consumers each, so it is a DAG with shared nodes rather
+// than a tree (derivation 3).
+func diamond(a, b, c *Value) *Value {
 	u := a.Mul(b)
-	ex := exampleGraph()
+	return u.Add(c).Mul(u.Mul(c))
+}
+
+// TestTopoSort checks derivation 3 on several graphs: every node is listed
+// exactly once, after all its inputs, and the root comes last. Without the
+// visited set, u, a, b and c of the diamond would be listed twice.
+func TestTopoSort(t *testing.T) {
+	a := New(2)
+	nodes, L := exampleGraph()
 	tests := []struct {
 		name  string
 		root  *Value
@@ -59,8 +65,8 @@ func TestTopoSort(t *testing.T) {
 	}{
 		{"leaf", New(1), 1},
 		{"a · a", a.Mul(a), 2},
-		{"example", ex[len(ex)-1], len(ex)},
-		{"diamond", u.Add(c).Mul(u.Mul(c)), 7},
+		{"example", L, len(nodes)},
+		{"diamond", diamond(New(2), New(3), New(-1)), 7},
 	}
 	for _, tt := range tests {
 		order := tt.root.topoSort()
@@ -86,8 +92,7 @@ func TestTopoSort(t *testing.T) {
 // leaves the interior gradients as they were, since those are reset first.
 // A lone leaf is a graph of its own: each Backward on it adds ∂x/∂x = 1.
 func TestBackwardTwice(t *testing.T) {
-	nodes := exampleGraph()
-	L := nodes[len(nodes)-1]
+	nodes, L := exampleGraph()
 	L.Backward()
 	L.Backward()
 	for i, n := range nodes {
@@ -124,10 +129,7 @@ func TestGradCheck(t *testing.T) {
 		{"a · b", 2, func(p []*Value) *Value { return p[0].Mul(p[1]) }},
 		{"a · a", 1, func(p []*Value) *Value { return p[0].Mul(p[0]) }},
 		{"(a·b + c)·f", 4, func(p []*Value) *Value { return p[0].Mul(p[1]).Add(p[2]).Mul(p[3]) }},
-		{"diamond (u + c)·(u·c), u = a·b", 3, func(p []*Value) *Value {
-			u := p[0].Mul(p[1])
-			return u.Add(p[2]).Mul(u.Mul(p[2]))
-		}},
+		{"diamond", 3, func(p []*Value) *Value { return diamond(p[0], p[1], p[2]) }},
 	}
 	r := tensor.NewRNG(1)
 	for _, tt := range tests {
@@ -150,7 +152,7 @@ func TestGradCheck(t *testing.T) {
 				}
 			}
 		}
-		t.Logf("%-32s max error %.1e", tt.name, worst)
+		t.Logf("%-12s max error %.1e", tt.name, worst)
 		if worst > gradTol {
 			t.Errorf("%s: max error %.1e > %.0e", tt.name, worst, gradTol)
 		}
