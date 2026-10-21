@@ -119,7 +119,8 @@ func TestMLPForward(t *testing.T) {
 // TestNNPanics checks that Forward panics with its own message on a wrong
 // number of inputs, too many as well as too few, and on an unknown activation,
 // not with a runtime error from an index or a nil pointer further on; and
-// that MSE and Accuracy panic when the scores and labels differ in number.
+// that the losses and Accuracy panic when the scores and labels differ in
+// number.
 func TestNNPanics(t *testing.T) {
 	m := NewMLP(tensor.NewRNG(1), 2, []int{3, 1}, Tanh)
 	tests := []struct {
@@ -130,6 +131,7 @@ func TestNNPanics(t *testing.T) {
 		{"3 inputs for 2", func() { m.Forward(Leaves([]float64{1, 2, 3})) }},
 		{"activation 3", func() { (&Neuron{B: New(0), Act: 3}).Forward(nil) }},
 		{"MSE, 2 scores for 1 label", func() { MSE(Leaves([]float64{1, 2}), []float64{1}) }},
+		{"Hinge, 2 scores for 1 label", func() { Hinge(Leaves([]float64{1, 2}), []float64{1}) }},
 		{"Accuracy, 1 score for 2 labels", func() { Accuracy(Leaves([]float64{1}), []float64{1, -1}) }},
 	}
 	for _, tt := range tests {
@@ -242,6 +244,35 @@ func TestMSE(t *testing.T) {
 		for i, v := range s {
 			if v.Grad != tt.grad[i] {
 				t.Errorf("MSE(%v, %v): ∂L/∂s%d = %v, want %v", tt.s, tt.y, i, v.Grad, tt.grad[i])
+			}
+		}
+	}
+}
+
+// TestHinge checks the hinge loss and its gradient ∂L/∂sᵢ = −yᵢ/n where
+// yᵢsᵢ < 1, else 0 (derivation 8): a point with a margin of 1 or more adds
+// nothing, also exactly at the kink yᵢsᵢ = 1. Every number is exact in
+// float64; the hinge loss of no scores is NaN.
+func TestHinge(t *testing.T) {
+	tests := []struct {
+		s, y, grad []float64
+		want       float64
+	}{
+		// (0 + 0.5 + 2 + 2)/4; margins 2, 0.5, −1, −1
+		{[]float64{2, 0.5, -1, 1}, []float64{1, 1, 1, -1}, []float64{0, -0.25, -0.25, 0.25}, 1.125},
+		{[]float64{1, -1}, []float64{1, -1}, []float64{0, 0}, 0}, // margins exactly 1
+		{nil, nil, nil, math.NaN()},
+	}
+	for _, tt := range tests {
+		s := Leaves(tt.s)
+		loss := Hinge(s, tt.y)
+		loss.Backward()
+		if !same(loss.Data, tt.want) {
+			t.Errorf("Hinge(%v, %v) = %v, want %v", tt.s, tt.y, loss.Data, tt.want)
+		}
+		for i, v := range s {
+			if v.Grad != tt.grad[i] {
+				t.Errorf("Hinge(%v, %v): ∂L/∂s%d = %v, want %v", tt.s, tt.y, i, v.Grad, tt.grad[i])
 			}
 		}
 	}

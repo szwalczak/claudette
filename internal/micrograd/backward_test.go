@@ -157,6 +157,8 @@ func TestGradCheck(t *testing.T) {
 		{"a / b", 2, nonzero, func(p []*Value) *Value { return p[0].Div(p[1]) }},
 		{"neuron", 5, nil, func(p []*Value) *Value { return Sum(p[0].Mul(p[1]), p[2].Mul(p[3]), p[4]).Tanh() }},
 		{"MSE", 3, nil, func(p []*Value) *Value { return MSE(p, []float64{1, -1, 0.5}) }},
+		// kinks at s = ±1, where a draw comes within h with probability about 10⁻⁶
+		{"hinge", 3, nil, func(p []*Value) *Value { return Hinge(p, []float64{1, -1, 1}) }},
 	}
 	r := tensor.NewRNG(1)
 	for _, tt := range tests {

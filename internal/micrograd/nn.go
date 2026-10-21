@@ -173,10 +173,31 @@ func Leaves(xs []float64) []*Value {
 // with a margin. The MSE of no scores is 0·(1/0) = NaN. It panics if
 // len(scores) != len(ys).
 func MSE(scores []*Value, ys []float64) *Value {
+	return meanLoss(scores, ys, func(s *Value, y float64) *Value { return s.Sub(New(y)).Pow(2) })
+}
+
+// Hinge returns the mean hinge (max-margin) loss of the scores against labels
+// ±1 (derivation 8):
+//
+//	L = (1/n)·Σᵢ max(0, 1 − yᵢsᵢ)    ∂L/∂sᵢ = −yᵢ/n if yᵢsᵢ < 1, else 0
+//
+// It is built as ReLU(1 − y·s) per point, so its gradient comes from the ops;
+// at the kink yᵢsᵢ = 1 it is 0, as ReLU′(0) is (D6). A point on the right side
+// with a margin of at least 1 adds nothing to the loss or the gradient: only
+// points near the boundary or on its wrong side move it. The hinge loss of no
+// scores is NaN. It panics if len(scores) != len(ys).
+func Hinge(scores []*Value, ys []float64) *Value {
+	return meanLoss(scores, ys, func(s *Value, y float64) *Value { return New(1).Sub(New(y).Mul(s)).ReLU() })
+}
+
+// meanLoss returns (1/n)·Σᵢ f(sᵢ, yᵢ) over the n scores: the terms f builds,
+// one Sum, and a product with the constant 1/n. For n = 0 that is
+// 0·(1/0) = NaN. It panics if len(scores) != len(ys).
+func meanLoss(scores []*Value, ys []float64, f func(s *Value, y float64) *Value) *Value {
 	checkLabels(scores, ys)
 	terms := make([]*Value, len(scores))
 	for i, s := range scores {
-		terms[i] = s.Sub(New(ys[i])).Pow(2)
+		terms[i] = f(s, ys[i])
 	}
 	return Sum(terms...).Mul(New(1 / float64(len(scores))))
 }
