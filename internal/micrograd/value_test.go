@@ -33,7 +33,7 @@ func TestOps(t *testing.T) {
 			t.Errorf("%s: Data %v, op %q, Grad %v; want %v, %q, 0", tt.name, v.Data, v.op, v.Grad, tt.data, tt.op)
 		}
 		if !slices.Equal(v.inputs, tt.inputs) {
-			t.Errorf("%s: inputs %v, want %v", tt.name, v.inputs, tt.inputs)
+			t.Errorf("%s: inputs %v, want the operands %v themselves (same pointers)", tt.name, v.inputs, tt.inputs)
 		}
 		if !slices.Equal(v.local, tt.local) {
 			t.Errorf("%s: local %v, want %v", tt.name, v.local, tt.local)
@@ -65,13 +65,10 @@ func TestForwardExample(t *testing.T) {
 	}
 }
 
-// labeled sets v's label and gradient and returns v, so that a test table can
-// build a described node in one expression.
-func labeled(v *Value, label string, grad float64) *Value {
-	v.Label, v.Grad = label, grad
-	return v
-}
-
+// TestString checks the one-line format with and without a label and an op.
+// String reads only Data, Grad, Label and op, so most nodes are written as
+// literals; the sum 0.1 + 0.2 is computed at run time to get a float64 whose
+// shortest exact form is long.
 func TestString(t *testing.T) {
 	tests := []struct {
 		name string
@@ -79,11 +76,11 @@ func TestString(t *testing.T) {
 		want string
 	}{
 		{"leaf", New(2), "2 (grad 0)"},
-		{"labeled leaf", labeled(New(2), "a", 6), "a = 2 (grad 6)"},
+		{"labeled leaf", &Value{Data: 2, Grad: 6, Label: "a"}, "a = 2 (grad 6)"},
 		{"op", New(2).Mul(New(-3)), "-6 (*, grad 0)"},
-		{"labeled op", labeled(New(4).Mul(New(-2)), "L", 1), "L = -8 (*, grad 1)"},
+		{"labeled op", &Value{Data: -8, Grad: 1, Label: "L", op: "*"}, "L = -8 (*, grad 1)"},
 		{"shortest exact form", New(0.1).Add(New(0.2)), "0.30000000000000004 (+, grad 0)"},
-		{"exponent", labeled(New(1e-8), "x", -2.5e20), "x = 1e-08 (grad -2.5e+20)"},
+		{"exponent", &Value{Data: 1e-8, Grad: -2.5e20, Label: "x"}, "x = 1e-08 (grad -2.5e+20)"},
 	}
 	for _, tt := range tests {
 		if got := tt.v.String(); got != tt.want {
