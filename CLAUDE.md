@@ -36,6 +36,9 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 
 - Contract before code: every layer and op has a comment with input/output shapes,
   the forward formula and the gradient formula.
+- Each package has one package comment, which names the phase plan. It goes in the file
+  named after the package (`tensor/tensor.go`), or in `doc.go` if there is no such file
+  (`micrograd`).
 - Model in float32. Numerical gradient tests in float64, or with a tolerance suited to float32.
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.

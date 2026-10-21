@@ -1,6 +1,6 @@
 // Package fetch downloads datasets into a local directory and verifies every
 // file against a pinned SHA-256 checksum, so all experiments run on
-// byte-identical data.
+// byte-identical data. The plan is in tasks/00-foundation.md.
 package fetch
 
 import (
