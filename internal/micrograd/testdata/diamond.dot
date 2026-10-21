@@ -1,0 +1,27 @@
+digraph {
+	rankdir=LR
+	node [shape=record]
+	n0 [label="{a | data 2 | grad -33}"]
+	n1 [label="{b | data 3 | grad -22}"]
+	n2 [label="{data 6 | grad -11}"]
+	n2op [label="*" shape=circle]
+	n2op -> n2
+	n0 -> n2op [label="3"]
+	n1 -> n2op [label="2"]
+	n3 [label="{c | data -1 | grad 24}"]
+	n4 [label="{data 5 | grad -6}"]
+	n4op [label="+" shape=circle]
+	n4op -> n4
+	n2 -> n4op [label="1"]
+	n3 -> n4op [label="1"]
+	n5 [label="{data -6 | grad 5}"]
+	n5op [label="*" shape=circle]
+	n5op -> n5
+	n2 -> n5op [label="-1"]
+	n3 -> n5op [label="6"]
+	n6 [label="{L | data -30 | grad 1}"]
+	n6op [label="*" shape=circle]
+	n6op -> n6
+	n4 -> n6op [label="-6"]
+	n5 -> n6op [label="5"]
+}
