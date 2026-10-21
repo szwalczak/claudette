@@ -57,9 +57,10 @@ func (v *Value) Dump(w io.Writer) error {
 // {label | data | grad}, without the label field if the label is empty, and
 // a node computed by an op gets a circle with the op between it and its
 // inputs. Each edge from an input to the circle is labelled with the local
-// derivative ∂(node)/∂(input); an input used twice (a·a) gets two edges. Numbers are rounded to 4 significant digits to keep
-// the boxes small; Dump shows them exactly. Nodes are named n0, n1, … in
-// topological order, so the output is deterministic. Render it with
+// derivative ∂(node)/∂(input); an input used twice (a·a) gets two edges.
+// Numbers are rounded to 4 significant digits to keep the boxes small; Dump
+// shows them exactly. Nodes are named n0, n1, … in topological order, so the
+// output is deterministic. Render it with
 //
 //	dot -Tsvg graph.dot -o graph.svg
 //

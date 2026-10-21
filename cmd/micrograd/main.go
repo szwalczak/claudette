@@ -5,13 +5,13 @@
 //
 //	go run ./cmd/micrograd [flags]
 //
-// It prints the loss and the training accuracy at the start and after every
-// tenth of the steps, then the decision boundary as ASCII art: '.' where the
-// MLP's score is negative or zero (class −1), ' ' where it is positive (+1),
-// and the training points on top, 'o' for label −1 and 'x' for +1, in upper
-// case where the MLP gets them wrong. XOR is trained on the MSE, the moons
-// (100 points, noise 0.1) on the hinge loss (decision D8 in
-// tasks/02-micrograd.md). For example:
+// It prints the loss (to 4 significant digits) and the training accuracy at
+// the start and after every tenth of the steps, then the decision boundary as
+// ASCII art: '.' where the MLP's score is negative or zero (class −1), ' '
+// where it is positive (+1), and the training points on top, 'o' for label −1
+// and 'x' for +1, in upper case where the MLP gets them wrong. XOR is trained
+// on the MSE, the moons (100 points, noise 0.1) on the hinge loss (decision
+// D8 in tasks/02-micrograd.md). For example:
 //
 //	go run ./cmd/micrograd -act tanh
 //	go run ./cmd/micrograd -task xor -hidden 4 -act tanh -lr 0.1 -steps 300
@@ -109,13 +109,10 @@ func run(w io.Writer, cfg config) error {
 	every := max(1, cfg.steps/10)
 	var scores []*micrograd.Value
 	for step := 0; ; step++ {
-		scores = make([]*micrograd.Value, len(xs))
-		for i, x := range xs {
-			scores[i] = m.Forward(micrograd.Leaves(x))[0]
-		}
+		scores = scoresOf(m, xs)
 		loss := lossOf(scores, ys)
 		if step%every == 0 || step == cfg.steps {
-			if _, err := fmt.Fprintf(w, "step %*d  loss %.4f  accuracy %5.1f%%\n",
+			if _, err := fmt.Fprintf(w, "step %*d  loss %-9.4g  accuracy %5.1f%%\n",
 				digits, step, loss.Data, 100*micrograd.Accuracy(scores, ys)); err != nil {
 				return err
 			}
@@ -131,6 +128,16 @@ func run(w io.Writer, cfg config) error {
 	}
 	_, err = io.WriteString(w, "\n"+boundary(m, xs, ys, scores, 64))
 	return err
+}
+
+// scoresOf returns m's score, its first output, on each point of xs, each
+// as a new graph.
+func scoresOf(m *micrograd.MLP, xs [][]float64) []*micrograd.Value {
+	scores := make([]*micrograd.Value, len(xs))
+	for i, x := range xs {
+		scores[i] = m.Forward(micrograd.Leaves(x))[0]
+	}
+	return scores
 }
 
 // parseWidths parses comma-separated positive layer widths such as "16,16",
@@ -154,10 +161,11 @@ func parseWidths(s string) ([]int, error) {
 // by a tenth on each side, in cols columns and as many rows as keep the
 // picture's proportions with characters twice as tall as wide: '.' where the
 // score at a cell's centre is ≤ 0 (class −1, as in Accuracy), ' ' where it
-// is > 0. Each point of xs is drawn on top in the cell it falls in, 'o' for
-// label −1 and 'x' for +1, in upper case if its score in scores has the
-// wrong sign. Every row ends in a newline. The points must not all share an
-// x or a y coordinate, or the box would have no width or height.
+// is > 0 or NaN (after training diverged). Each point of xs is drawn on top
+// in the cell it falls in, 'o' for label −1 and 'x' for +1, in upper case if
+// its score in scores has the wrong sign. Every row ends in a newline. The
+// points must not all share an x or a y coordinate, or the box would have no
+// width or height.
 func boundary(m *micrograd.MLP, xs [][]float64, ys []float64, scores []*micrograd.Value, cols int) string {
 	lo := []float64{math.Inf(1), math.Inf(1)}
 	hi := []float64{math.Inf(-1), math.Inf(-1)}

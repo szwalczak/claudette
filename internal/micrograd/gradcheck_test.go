@@ -99,7 +99,7 @@ func TestCentralDiff(t *testing.T) {
 			for _, h := range []float64{1e-3, 1e-6} {
 				got, want := centralDiff(tt.f, x, h), tt.df(x)
 				lead := h*h/6*math.Abs(tt.d3f(x)) + unitRoundoff*(2*math.Abs(tt.f(x))+math.Abs(x*want))/h
-				if err := math.Abs(got - want); err > 2*lead {
+				if err := math.Abs(got - want); !(err <= 2*lead) { // a NaN fails
 					t.Errorf("%s′(%v), h = %g: got %.17g, want %.17g; error %.2e > bound %.2e",
 						tt.name, x, h, got, want, err, 2*lead)
 				}

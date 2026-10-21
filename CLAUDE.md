@@ -39,6 +39,8 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 - Model in float32. Numerical gradient tests in float64, or with a tolerance suited to float32.
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.
+- Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.
+- Experiments are tests that log their numbers with `t.Logf`; they skip under `go test -short`.
 - Code passes `gofmt` and `go vet`.
 
 ## Commands
@@ -51,6 +53,7 @@ go test -bench . -benchmem ./internal/tensor   # benchmarks
 benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
 go vet ./...
 go run ./cmd/fetch                             # download datasets into data/
+go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go tool pprof cpu.prof
 ```
 
@@ -60,7 +63,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0); later train, sample, tokenize
+cmd/              # programs: fetch (phase 0), micrograd (phase 2); later train, sample, tokenize
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
