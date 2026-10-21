@@ -34,14 +34,22 @@ func TestBackwardReusedNode(t *testing.T) {
 		{"a · a · a", func(a *Value) *Value { return a.Mul(a).Mul(a) }, 27},            // 3a²
 		{"(a + a) · a", func(a *Value) *Value { return a.Add(a).Mul(a) }, 12},          // 4a
 		{"a · a + a · a", func(a *Value) *Value { return a.Mul(a).Add(a.Mul(a)) }, 12}, // 4a
+		{"Σ(a, a, a)", func(a *Value) *Value { return Sum(a, a, a) }, 3},
 	}
 	for _, tt := range tests {
-		a := New(3)
-		tt.f(a).Backward()
-		if a.Grad != tt.want {
-			t.Errorf("%s: ∂/∂a = %v, want %v", tt.name, a.Grad, tt.want)
+		if _, got := valueAndGrad(tt.f, 3); got != tt.want {
+			t.Errorf("%s: ∂/∂a = %v, want %v", tt.name, got, tt.want)
 		}
 	}
+}
+
+// valueAndGrad returns f(x) and f′(x), computed by Backward from a new leaf
+// holding x.
+func valueAndGrad(f func(*Value) *Value, x float64) (value, grad float64) {
+	a := New(x)
+	v := f(a)
+	v.Backward()
+	return v.Data, a.Grad
 }
 
 // diamond returns L = (u + c)·(u·c) with u = a·b: a graph of 7 nodes in which
@@ -114,22 +122,40 @@ func TestBackwardTwice(t *testing.T) {
 	}
 }
 
-// TestGradCheck runs gradCheck on Add, Mul and expressions that reuse a node,
-// at 100 random points each (every parameter from N(0, 1), fixed seed). The
+// TestGradCheck runs gradCheck on every op and on expressions that reuse a
+// node, at 100 random points each (every parameter from N(0, 1), fixed seed).
+// Where an op needs it, a draw x is moved away from a domain edge or kink
+// (derivation 2) by at least 0.1, far beyond the step h: to 0.1 + |x| for
+// ln a and √a, and away from 0 with its sign kept for ReLU and 1/b. The
 // parameters are the same leaves at every point, so a stale gradient left from
 // the previous point would show up as an error, and after each check their
 // Data must be exactly the values drawn.
 func TestGradCheck(t *testing.T) {
+	positive := func(x float64) float64 { return 0.1 + math.Abs(x) }
+	nonzero := func(x float64) float64 { return math.Copysign(0.1+math.Abs(x), x) }
 	tests := []struct {
-		name string
-		n    int // number of parameters p[0], p[1], …
-		f    func(p []*Value) *Value
+		name   string
+		n      int                   // number of parameters p[0], p[1], …
+		domain func(float64) float64 // moves a draw into f's domain; nil: all of ℝ
+		f      func(p []*Value) *Value
 	}{
-		{"a + b", 2, func(p []*Value) *Value { return p[0].Add(p[1]) }},
-		{"a · b", 2, func(p []*Value) *Value { return p[0].Mul(p[1]) }},
-		{"a · a", 1, func(p []*Value) *Value { return p[0].Mul(p[0]) }},
-		{"(a·b + c)·f", 4, func(p []*Value) *Value { return p[0].Mul(p[1]).Add(p[2]).Mul(p[3]) }},
-		{"diamond", 3, func(p []*Value) *Value { return diamond(p[0], p[1], p[2]) }},
+		{"a + b", 2, nil, func(p []*Value) *Value { return p[0].Add(p[1]) }},
+		{"a · b", 2, nil, func(p []*Value) *Value { return p[0].Mul(p[1]) }},
+		{"a · a", 1, nil, func(p []*Value) *Value { return p[0].Mul(p[0]) }},
+		{"(a·b + c)·f", 4, nil, func(p []*Value) *Value { return p[0].Mul(p[1]).Add(p[2]).Mul(p[3]) }},
+		{"diamond", 3, nil, func(p []*Value) *Value { return diamond(p[0], p[1], p[2]) }},
+		{"a²", 1, nil, func(p []*Value) *Value { return p[0].Pow(2) }},
+		{"√a", 1, positive, func(p []*Value) *Value { return p[0].Pow(0.5) }},
+		{"a⁻¹", 1, nonzero, func(p []*Value) *Value { return p[0].Pow(-1) }},
+		{"exp a", 1, nil, func(p []*Value) *Value { return p[0].Exp() }},
+		{"log a", 1, positive, func(p []*Value) *Value { return p[0].Log() }},
+		{"tanh a", 1, nil, func(p []*Value) *Value { return p[0].Tanh() }},
+		{"relu a", 1, nonzero, func(p []*Value) *Value { return p[0].ReLU() }},
+		{"Σ(a, b, c)", 3, nil, func(p []*Value) *Value { return Sum(p[0], p[1], p[2]) }},
+		{"−a", 1, nil, func(p []*Value) *Value { return p[0].Neg() }},
+		{"a − b", 2, nil, func(p []*Value) *Value { return p[0].Sub(p[1]) }},
+		{"a / b", 2, nonzero, func(p []*Value) *Value { return p[0].Div(p[1]) }},
+		{"neuron", 5, nil, func(p []*Value) *Value { return Sum(p[0].Mul(p[1]), p[2].Mul(p[3]), p[4]).Tanh() }},
 	}
 	r := tensor.NewRNG(1)
 	for _, tt := range tests {
@@ -143,6 +169,9 @@ func TestGradCheck(t *testing.T) {
 			drawn := make([]float64, tt.n)
 			for i, p := range params {
 				p.Data = r.Normal()
+				if tt.domain != nil {
+					p.Data = tt.domain(p.Data)
+				}
 				drawn[i] = p.Data
 			}
 			worst = max(worst, gradCheck(loss, params))
@@ -153,8 +182,8 @@ func TestGradCheck(t *testing.T) {
 			}
 		}
 		t.Logf("%-12s max error %.1e", tt.name, worst)
-		if worst > gradTol {
-			t.Errorf("%s: max error %.1e > %.0e", tt.name, worst, gradTol)
+		if !(worst <= gradTol) { // not >, so that a NaN fails
+			t.Errorf("%s: max error %.1e, want ≤ %.0e", tt.name, worst, gradTol)
 		}
 	}
 }
@@ -176,7 +205,7 @@ func TestGradCheckCatchesBug(t *testing.T) {
 		buggyMul := func() *Value {
 			return &Value{Data: a.Data * b.Data, op: "*", inputs: []*Value{a, b}, local: []float64{2 * b.Data, a.Data}}
 		}
-		if got := gradCheck(buggyMul, []*Value{a, b}); math.Abs(got-tt.want) > gradTol {
+		if got := gradCheck(buggyMul, []*Value{a, b}); !(math.Abs(got-tt.want) <= gradTol) { // a NaN fails
 			t.Errorf("b = %v: error %v, want %v", tt.b, got, tt.want)
 		}
 	}

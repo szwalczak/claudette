@@ -49,7 +49,9 @@ func forwardDiff(f func(float64) float64, x, h float64) float64 {
 //
 //	err = |analytic − numeric| / max(1, |analytic|, |numeric|)
 //
-// which is relative for large gradients and absolute for small ones.
+// which is relative for large gradients and absolute for small ones. A NaN or
+// infinite gradient gives a NaN error, and the max keeps it, so callers must
+// compare with !(err <= tol), which a NaN fails, not with err > tol.
 // params must be leaves, and loss must build a new graph from their current
 // Data every time it is called. gradCheck zeroes the params' Grad before its
 // Backward, and puts each perturbed Data back to its saved value rather than
