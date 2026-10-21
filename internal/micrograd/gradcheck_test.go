@@ -10,6 +10,14 @@ import (
 // result is within a factor 1 ± u of the exact one.
 const unitRoundoff = 0x1p-53
 
+// Gradcheck settings (derivation 5). With h = 10⁻⁶ a correct gradient is off
+// by about 10⁻¹⁰·max(1, |L|) (step 1), and a real bug, such as a missing
+// factor or a wrong sign, by order 1; the tolerance lies between the two.
+const (
+	gradStep = 1e-6
+	gradTol  = 1e-6
+)
+
 // diffFunc approximates f′(x) from values of f near x, with step h.
 type diffFunc func(f func(float64) float64, x, h float64) float64
 
@@ -33,6 +41,35 @@ func centralDiff(f func(float64) float64, x, h float64) float64 {
 // comparison only (TestDiffErrorVsStep).
 func forwardDiff(f func(float64) float64, x, h float64) float64 {
 	return (f(x+h) - f(x)) / h
+}
+
+// gradCheck compares the gradient that Backward computes for each parameter
+// with a central difference of the loss (derivation 5) and returns the
+// largest error
+//
+//	err = |analytic − numeric| / max(1, |analytic|, |numeric|)
+//
+// which is relative for large gradients and absolute for small ones.
+// params must be leaves, and loss must build a new graph from their current
+// Data every time it is called. gradCheck zeroes the params' Grad before its
+// Backward, and puts each perturbed Data back to its saved value rather than
+// stepping back by h, which need not give back x exactly.
+func gradCheck(loss func() *Value, params []*Value) float64 {
+	for _, p := range params {
+		p.Grad = 0
+	}
+	loss().Backward()
+	var maxErr float64
+	for _, p := range params {
+		x := p.Data
+		numeric := centralDiff(func(xp float64) float64 {
+			p.Data = xp
+			return loss().Data
+		}, x, gradStep)
+		p.Data = x
+		maxErr = max(maxErr, math.Abs(p.Grad-numeric)/max(1, math.Abs(p.Grad), math.Abs(numeric)))
+	}
+	return maxErr
 }
 
 // TestCentralDiff checks centralDiff against exact derivatives. The error must

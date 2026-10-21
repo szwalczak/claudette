@@ -41,26 +41,36 @@ func TestOps(t *testing.T) {
 	}
 }
 
-// TestForwardExample computes derivation 1's example L = (a·b + c)·f at
-// a = 2, b = −3, c = 10, f = −2: e = a·b = −6, d = e + c = 4, L = d·f = −8.
-// The values are small integers, so float64 gets them exactly.
-func TestForwardExample(t *testing.T) {
+// example is derivation 1's table for L = (a·b + c)·f at a = 2, b = −3,
+// c = 10, f = −2, with e = a·b and d = e + c: every node with its value and
+// ∂L/∂node. All are small integers, so float64 computes them exactly.
+var example = []struct {
+	label      string
+	data, grad float64
+}{
+	{"a", 2, 6}, {"b", -3, -4}, {"c", 10, -2}, {"f", -2, 4},
+	{"e", -6, -2}, {"d", 4, -2}, {"L", -8, 1},
+}
+
+// exampleGraph builds the graph of example and returns its nodes in the order
+// of the table, labeled; L is the last.
+func exampleGraph() []*Value {
 	a, b, c, f := New(2), New(-3), New(10), New(-2)
 	e := a.Mul(b)
 	d := e.Add(c)
 	L := d.Mul(f)
-	tests := []struct {
-		name string
-		v    *Value
-		want float64
-	}{
-		{"e = a·b", e, -6},
-		{"d = e + c", d, 4},
-		{"L = d·f", L, -8},
+	nodes := []*Value{a, b, c, f, e, d, L}
+	for i, n := range nodes {
+		n.Label = example[i].label
 	}
-	for _, tt := range tests {
-		if tt.v.Data != tt.want {
-			t.Errorf("%s = %v, want %v", tt.name, tt.v.Data, tt.want)
+	return nodes
+}
+
+// TestForwardExample checks the value of every node of derivation 1's example.
+func TestForwardExample(t *testing.T) {
+	for i, n := range exampleGraph() {
+		if want := example[i].data; n.Data != want {
+			t.Errorf("%s = %v, want %v", n.Label, n.Data, want)
 		}
 	}
 }
