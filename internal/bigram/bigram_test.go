@@ -325,11 +325,24 @@ func TestNLLBadInputPanics(t *testing.T) {
 	}
 }
 
+// unseenPairs returns how many consecutive pairs of ids have a count of 0 in c:
+// the pairs that the MLE of c gives probability 0.
+func unseenPairs(c *Counts, ids []int) int {
+	n := 0
+	for t := 0; t+1 < len(ids); t++ {
+		if c.C[ids[t]*c.V+ids[t+1]] == 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // realText is a corpus cut into ids, with the 90/10 split of D3.
 type realText struct {
-	tok        *tokenizer.Char
-	v          int
-	train, val []int
+	tok          *tokenizer.Char
+	v            int
+	train, val   []int
+	chars, bytes int // the length of the cleaned text in characters and in UTF-8 bytes
 }
 
 func loadText(t testing.TB, name string) realText {
@@ -341,7 +354,7 @@ func loadText(t testing.TB, name string) realText {
 		t.Fatal(err)
 	}
 	train, val := dataset.Split(ids, 0.1)
-	return realText{tok, tok.Size(), train, val}
+	return realText{tok, tok.Size(), train, val, len(ids), len(text)}
 }
 
 // TestCountingReferenceValues reproduces the numbers of the planning simulation
@@ -388,13 +401,7 @@ func TestCountingReferenceValues(t *testing.T) {
 			if share := float64(maxRow) / float64(tt.trainPairs); !(math.Abs(share-tt.maxRowShare) <= 5e-5) {
 				t.Errorf("largest Nᵢ/N = %.4f, want %.4f", share, tt.maxRowShare)
 			}
-			unseen := 0
-			for s := 0; s+1 < len(text.val); s++ {
-				if c.C[text.val[s]*c.V+text.val[s+1]] == 0 {
-					unseen++
-				}
-			}
-			if unseen != tt.valUnseen {
+			if unseen := unseenPairs(c, text.val); unseen != tt.valUnseen {
 				t.Errorf("%d val pairs unseen in train, want %d", unseen, tt.valUnseen)
 			}
 

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
@@ -271,14 +272,18 @@ func TestSampleSeeds(t *testing.T) {
 }
 
 // TestSamples is for reading: 300 characters from each rung of the ladder of
-// TestLadder, in both languages, from the same seed. The better the loss, the
-// more the text looks like the language.
+// TestLadder, in both languages, from the same seed, and from the neural model
+// next to the counting one (step 8). The better the loss, the more the text
+// looks like the language.
 func TestSamples(t *testing.T) {
 	testutil.Experiment(t)
 	for _, name := range corpora {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			text := loadText(t, name)
 			c := Count(text.train, text.v)
+			neural := NewModel(text.v)
+			neural.Train(c.Pairs(), Pairs{}, 30, 3000, 3000)
 			models := []struct {
 				name string
 				p    *tensor.Tensor
@@ -287,6 +292,7 @@ func TestSamples(t *testing.T) {
 				{"unigram", unigramProbs(text.train, text.v, 0)},
 				{"bigram, alpha 0", c.Probs(0)},
 				{"bigram, alpha 1", c.Probs(1)},
+				{"neural bigram, 3000 steps at lr 30 (cmd/bigram's defaults)", neural.Probs()},
 			}
 			for _, m := range models {
 				sample, err := text.tok.Decode(Sample(m.p, tensor.NewRNG(1), startID(t, text), 300))
@@ -698,8 +704,8 @@ func trainCheckpoints(m *Model, train, val Pairs, lr float32, checkpoints []int)
 //   - (b) lr·t·gap at the checkpoints, for the 1/t of derivation 8;
 //   - (c) the rows: KL(P̂ᵢ ‖ pᵢ) of the most frequent and the rarest rows;
 //   - (d) the val loss along the way, against the best smoothed counting model
-//     of TestSmoothing's grid: the model stopped at its best val step is
-//     smoothed, since it still puts mass on pairs it has not seen.
+//     (smoothedVal): the model stopped at its best val step is smoothed, since
+//     it still puts mass on pairs it has not seen.
 func TestTrainingDynamics(t *testing.T) {
 	testutil.Experiment(t)
 	const lr = 100
@@ -764,8 +770,7 @@ func TestTrainingDynamics(t *testing.T) {
 			}
 
 			// (d)
-			_, valCounting := sweep(c.Probs, text, []float64{0.01, 0.1, 0.5, 1, 2})
-			bestCounting := slices.Min(valCounting)
+			bestCounting, _ := smoothedVal(text.train, text.val, text.v)
 			best := 0
 			for k, p := range log {
 				if p.Val < log[best].Val {
@@ -803,5 +808,86 @@ func BenchmarkStep(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// smoothedVal returns the val loss of the counting model of train at the best α
+// of TestSmoothing's grid widened by 5, and that α.
+func smoothedVal(train, val []int, v int) (float64, float64) {
+	alphas := []float64{0.01, 0.1, 0.5, 1, 2, 5}
+	c := Count(train, v)
+	losses := make([]float64, len(alphas))
+	for k, alpha := range alphas {
+		losses[k] = NLL(c.Probs(alpha), val)
+	}
+	best := argmin(losses)
+	return losses[best], alphas[best]
+}
+
+// TestLanguages is done-when item 4: English against Polish, with the counting
+// model (the minimum of the neural one, step 7). The loss in bits per
+// character, times characters per byte, is the loss in bits per byte of
+// UTF-8; Polish spends 2 bytes on ą, ę, ł, ż, …, so per byte it looks more
+// predictable even where per character it is less: the conversion measures the
+// encoding, not the language.
+func TestLanguages(t *testing.T) {
+	testutil.Experiment(t)
+	type row struct{ val, perByte float64 }
+	results := map[string]row{}
+	for _, name := range corpora {
+		text := loadText(t, name)
+		perByte := float64(text.chars) / float64(text.bytes)
+		train := NLL(Count(text.train, text.v).Probs(0), text.train)
+		val, alpha := smoothedVal(text.train, text.val, text.v)
+		lnV := math.Log(float64(text.v))
+		t.Logf("%s: V = %d, ln V = %.4f nats = %.3f bits; %d characters in %d bytes, %.4f characters per byte",
+			name, text.v, lnV, bits(lnV), text.chars, text.bytes, perByte)
+		for _, l := range []struct {
+			what string
+			nats float64
+		}{{"train, alpha 0", train}, {fmt.Sprintf("val, alpha %v", alpha), val}} {
+			t.Logf("  %-14s %.4f nats = %.3f bits per character = %.3f bits per byte",
+				l.what, l.nats, bits(l.nats), bits(l.nats)*perByte)
+		}
+		results[name] = row{val, perByte}
+	}
+	en, pl := results["shakespeare"], results["pan-tadeusz"]
+	if !(pl.val > en.val && bits(pl.val)*pl.perByte < bits(en.val)*en.perByte) {
+		t.Errorf("val: Polish %.4f against English %.4f nats per character; per byte %.3f against %.3f bits;"+
+			" want Polish higher per character and lower per byte", pl.val, en.val, bits(pl.val)*pl.perByte, bits(en.val)*en.perByte)
+	}
+}
+
+// TestCorpusSize asks whether the 2.5× smaller Pan Tadeusz is at a
+// disadvantage: Shakespeare's train text cut to Pan Tadeusz's 401,077
+// characters, scored on the same val text by the best smoothed counting model.
+// Which part is kept matters more than how much: the val text (the end of the
+// file) is most like the text just before it. The whole text cut to Pan
+// Tadeusz's length and split again is also logged; its val text is another
+// passage, so its loss does not compare.
+func TestCorpusSize(t *testing.T) {
+	testutil.Experiment(t)
+	full := loadText(t, "shakespeare")
+	polish := loadText(t, "pan-tadeusz")
+	cut := len(polish.train)
+	cutTrain, cutVal := dataset.Split(slices.Concat(full.train, full.val)[:polish.chars], 0.1)
+	losses := map[string]float64{}
+	for _, run := range []struct {
+		name       string
+		train, val []int
+	}{
+		{"all of train", full.train, full.val},
+		{"its beginning", full.train[:cut], full.val},
+		{"its end", full.train[len(full.train)-cut:], full.val},
+		{"text cut", cutTrain, cutVal},
+	} {
+		val, alpha := smoothedVal(run.train, run.val, full.v)
+		n := unseenPairs(Count(run.train, full.v), run.val)
+		t.Logf("%-13s train %7d, val %6d characters: val loss %.4f (alpha %v); val pairs unseen in train %4d (%.2f%%)",
+			run.name, len(run.train), len(run.val), val, alpha, n, 100*float64(n)/float64(len(run.val)-1))
+		losses[run.name] = val
+	}
+	if !(losses["its end"] < losses["its beginning"] && losses["its beginning"] > losses["all of train"]) {
+		t.Errorf("val losses %v: want the beginning of train worse than all of it and than its end", losses)
 	}
 }
