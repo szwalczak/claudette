@@ -56,12 +56,13 @@ func descentBound(c *Counts) float64 { return 4 / slices.Max(rowShares(c)) }
 // than the rounding of a loss over n pairs: a float64 sum of n terms is off by
 // at most n·2⁻⁵³ times the sum, and the loss is at most its first value, ln V.
 // Near the minimum W is float32 and cannot stand still: the steps move it by
-// an ulp to and fro, and the loss jitters at that level.
+// an ulp to and fro, and the loss jitters at that level. A NaN loss counts as
+// a rise, and so does the step after it.
 func rises(log []Point, n int) []int {
 	tol := float64(n) * 0x1p-53 * log[0].Train
 	var up []int
 	for k := 1; k < len(log); k++ {
-		if log[k].Train-log[k-1].Train > tol {
+		if !(log[k].Train-log[k-1].Train <= tol) {
 			up = append(up, log[k].Step)
 		}
 	}
@@ -101,6 +102,9 @@ func TestTrainLossDoesNotRise(t *testing.T) {
 	}
 	if up := rises(NewModel(4).Train(p, Pairs{}, float32(100*bound), 500, 1), len(p.Y)); len(up) == 0 {
 		t.Errorf("lr = 100 × %.2f: the loss never rose; the check is not checking", bound)
+	}
+	if up := rises([]Point{{0, 1, 0}, {1, math.NaN(), 0}, {2, 0.5, 0}}, 1); !slices.Equal(up, []int{1, 2}) {
+		t.Errorf("a NaN loss at step 1 gives rises at %v, want [1 2]", up)
 	}
 }
 

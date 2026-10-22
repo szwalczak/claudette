@@ -1,7 +1,8 @@
 // Package bigram is the first language model of the project: the probability of
 // the next character given only the previous one, a V × V matrix of transition
 // probabilities, built twice: by counting (bigram.go), and by a neural model
-// that learns a table of logits by gradient descent (model.go, softmax.go).
+// that learns a table of logits by gradient descent (model.go, softmax.go,
+// train.go).
 // The plan and derivations are in tasks/03-bigram.md.
 //
 // Conventions:

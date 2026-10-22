@@ -39,7 +39,9 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 - Each package has one package comment, which names the phase plan. It goes in the file
   named after the package (`tensor/tensor.go`), or in `doc.go` if there is no such file
   (`micrograd`).
-- Model in float32. Numerical gradient tests in float64, or with a tolerance suited to float32.
+- Model in float32. Numerical gradient tests in float64, or with a tolerance suited to float32:
+  a float32 parameter is perturbed to float32(x ± h), so divide by the step actually taken,
+  not by 2h (h = 10⁻³, tolerance 10⁻⁵; derivation 9 of `tasks/03-bigram.md`).
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.
 - Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.
@@ -57,6 +59,7 @@ benchstat old.txt new.txt                      # compare benchmark runs (go inst
 go vet ./...
 go run ./cmd/fetch                             # download datasets into data/
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
+go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go tool pprof cpu.prof
 ```
 
@@ -66,15 +69,17 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2); later train, sample, tokenize
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3); later train, sample, tokenize
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
   micrograd/      # scalar autograd (phase 2)
+  bigram/         # the bigram model, counted and learned; softmax + cross-entropy (phase 3)
   nn/             # layers with Forward/Backward (phases 4–5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, batching (phases 3, 8)
+  testutil/       # helpers shared by tests: real corpora, the experiment gate (phase 3)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

@@ -20,12 +20,13 @@ var corpora = []string{"shakespeare", "pan-tadeusz"}
 // bits converts nats to bits.
 func bits(nats float64) float64 { return nats / math.Ln2 }
 
-// sweep returns the train and val loss of the model probs(α) for every α.
-func sweep(probs func(alpha float64) *tensor.Tensor, text realText, alphas []float64) (train, val []float64) {
+// sweep returns the loss of the model probs(α) on the train and the val ids,
+// for every α.
+func sweep(probs func(alpha float64) *tensor.Tensor, trainIDs, valIDs []int, alphas []float64) (train, val []float64) {
 	for _, alpha := range alphas {
 		p := probs(alpha)
-		train = append(train, NLL(p, text.train))
-		val = append(val, NLL(p, text.val))
+		train = append(train, NLL(p, trainIDs))
+		val = append(val, NLL(p, valIDs))
 	}
 	return train, val
 }
@@ -60,7 +61,7 @@ func TestSmoothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			text := loadText(t, name)
 			c := Count(text.train, text.v)
-			train, val := sweep(c.Probs, text, alphas)
+			train, val := sweep(c.Probs, text.train, text.val, alphas)
 			t.Logf("%s: V = %d, ln V = %.4f nats", name, text.v, math.Log(float64(text.v)))
 			for k, alpha := range alphas {
 				t.Logf("  alpha %-5v train %.4f  val %.4f", alpha, train[k], val[k])
@@ -98,9 +99,9 @@ func TestLadder(t *testing.T) {
 			// Train loss at α = 0 (what training can reach); val loss at the best α.
 			unigram := func(alpha float64) *tensor.Tensor { return unigramProbs(text.train, text.v, alpha) }
 			uniTrain := NLL(unigram(0), text.train)
-			_, uniVal := sweep(unigram, text, alphas)
+			_, uniVal := sweep(unigram, text.train, text.val, alphas)
 			biTrain := NLL(c.Probs(0), text.train)
-			_, biVal := sweep(c.Probs, text, alphas)
+			_, biVal := sweep(c.Probs, text.train, text.val, alphas)
 			uniBest, biBest := uniVal[argmin(uniVal)], biVal[argmin(biVal)]
 
 			t.Logf("%s (nats, bits per character):", name)
@@ -815,11 +816,7 @@ func BenchmarkStep(b *testing.B) {
 // of TestSmoothing's grid widened by 5, and that α.
 func smoothedVal(train, val []int, v int) (float64, float64) {
 	alphas := []float64{0.01, 0.1, 0.5, 1, 2, 5}
-	c := Count(train, v)
-	losses := make([]float64, len(alphas))
-	for k, alpha := range alphas {
-		losses[k] = NLL(c.Probs(alpha), val)
-	}
+	_, losses := sweep(Count(train, v).Probs, train, val, alphas)
 	best := argmin(losses)
 	return losses[best], alphas[best]
 }
