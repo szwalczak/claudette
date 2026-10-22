@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"llm/internal/nn"
 	"llm/internal/tensor"
 )
 
@@ -75,10 +76,10 @@ func NewModel(v int) *Model {
 // It is forward only: Grad is left as it is.
 //
 // Panics if an id of p is outside [0, V), X and Y differ in length, or the
-// weights are not as softmaxCE wants them (B of them, finite, ≥ 0, with a
-// positive sum; so p must have at least one pair).
+// weights are not as nn.SoftmaxCrossEntropy wants them (B of them, finite,
+// ≥ 0, with a positive sum; so p must have at least one pair).
 func (m *Model) Loss(p Pairs) float64 {
-	return softmaxCE(m.gather(p.X), p.Y, p.Weight, nil)
+	return nn.SoftmaxCrossEntropy(m.gather(p.X), p.Y, p.Weight, nil)
 }
 
 // LossGrad returns Loss(p) and sets Grad to ∂L/∂W (derivation 7): the gradient
@@ -94,29 +95,21 @@ func (m *Model) Loss(p Pairs) float64 {
 func (m *Model) LossGrad(p Pairs) float64 {
 	z := m.gather(p.X)
 	dz := tensor.New(z.Shape...)
-	loss := softmaxCE(z, p.Y, p.Weight, dz)
+	loss := nn.SoftmaxCrossEntropy(z, p.Y, p.Weight, dz)
 	m.scatterAdd(p.X, dz)
 	return loss
 }
 
 // Probs returns the model's V×V transition matrix, the softmax of every row of
-// W (derivation 5), computed in float64 and rounded once to float32:
+// W (derivation 5), computed in float64 and rounded once to float32 by
+// nn.Softmax:
 //
 //	P[i][j] = e^(W[i][j]−mᵢ) / Σₖ e^(W[i][k]−mᵢ),   mᵢ = maxₖ W[i][k]
 //
 // It is row-stochastic for any finite W, and it is what NLL and Sample take
 // (D4).
 func (m *Model) Probs() *tensor.Tensor {
-	v := m.V
-	p := tensor.New(v, v)
-	e := make([]float64, v)
-	for i := range v {
-		_, s := expShifted(m.W.Data[i*v:(i+1)*v], e)
-		for j := range v {
-			p.Data[i*v+j] = float32(e[j] / s)
-		}
-	}
-	return p
+	return nn.Softmax(m.W)
 }
 
 // gather returns the logits of the examples whose previous ids are x, a new

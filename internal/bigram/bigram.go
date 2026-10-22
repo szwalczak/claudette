@@ -1,10 +1,11 @@
 // Package bigram is the first language model of the project: the probability of
 // the next character given only the previous one, a V × V matrix of transition
 // probabilities, built twice: by counting (bigram.go), and by a neural model
-// that learns a table of logits by gradient descent (model.go, softmax.go,
-// train.go).
-// The plan and derivations are in tasks/03-bigram.md; CountAt and NLLAt, which
-// count and score the targets of a chunked split, are from tasks/04-mlp.md.
+// that learns a table of logits by gradient descent (model.go, train.go).
+// The plan and derivations are in tasks/03-bigram.md. tasks/04-mlp.md added
+// CountAt and NLLAt, which count and score the targets of a chunked split, and
+// moved the softmax, the cross-entropy and the draw of a sample, first written
+// here, to internal/nn.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V) (internal/tokenizer).
@@ -21,6 +22,7 @@ import (
 	"fmt"
 	"math"
 
+	"llm/internal/nn"
 	"llm/internal/tensor"
 )
 
@@ -182,8 +184,9 @@ func pairAt(who string, ids []int, t, v int) (i, j int) {
 }
 
 // Sample walks the Markov chain of p (derivation 4): starting from the id
-// first, it draws n times the next id from the row of the previous one, and
-// returns the n ids drawn. first itself is not part of the result.
+// first, it draws n times the next id from the row of the previous one (with
+// nn.Draw), and returns the n ids drawn. first itself is not part of the
+// result.
 //
 //	idₜ₊₁ ~ P[idₜ, ·],   id₀ = first
 //
@@ -215,37 +218,10 @@ func Sample(p *tensor.Tensor, rng *tensor.RNG, first, n int) []int {
 	ids := make([]int, n)
 	prev := first
 	for t := range ids {
-		prev = draw(p.Data[prev*v:(prev+1)*v], rng.Float64())
+		prev = nn.Draw(p.Data[prev*v:(prev+1)*v], rng.Float64())
 		ids[t] = prev
 	}
 	return ids
-}
-
-// draw inverts the cumulative distribution of row at u ∈ [0, 1): it returns
-// the first j with Σₖ≤ⱼ rowₖ > u, summed in float64, left to right. A uniform
-// u makes P(j) = rowⱼ.
-//
-// Contract:
-//   - an entry with row[j] = 0 is never returned: the sum does not move at j
-//   - the rounding of a float32 row can leave its total below 1, and a u above
-//     the total then finds no j; the result is the last j with row[j] > 0 (not
-//     len(row)−1, which may be an impossible character)
-//
-// Panics if no entry of row is positive.
-func draw(row []float32, u float64) int {
-	var cum float64
-	for j, x := range row {
-		cum += float64(x)
-		if u < cum {
-			return j
-		}
-	}
-	for j := len(row) - 1; j >= 0; j-- {
-		if row[j] > 0 {
-			return j
-		}
-	}
-	panic(fmt.Sprintf("bigram: draw: no entry of the row %v is positive", row))
 }
 
 // vocabSize returns V for a V×V matrix p. who names the caller in the panic

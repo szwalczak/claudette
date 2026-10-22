@@ -1,6 +1,8 @@
 // Package testutil holds the helpers that the tests of several packages share:
-// the gate for experiments and the loader of the real corpora. Only tests
-// import it. The plan is in tasks/03-bigram.md.
+// the gate for experiments, the loader of the real corpora, and the gradient
+// check of float32 parameters (gradcheck.go). Only tests import it. The plans
+// are in tasks/03-bigram.md, and tasks/04-mlp.md for the gradient check's move
+// here.
 package testutil
 
 import (

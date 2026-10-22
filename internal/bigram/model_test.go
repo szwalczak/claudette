@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
@@ -109,7 +110,7 @@ func TestOneHotMatMulIsGather(t *testing.T) {
 		t.Errorf("X·W = %v, gather = %v", zx.Data, z.Data)
 	}
 	dz := tensor.New(z.Shape...)
-	softmaxCE(z, p.Y, nil, dz)
+	nn.SoftmaxCrossEntropy(z, p.Y, nil, dz)
 	m.LossGrad(p)
 	xtdz := tensor.MatMul(x.Transpose(0, 1), dz)
 	for i, g := range m.Grad.Data {
@@ -128,10 +129,10 @@ func TestModelGradCheck(t *testing.T) {
 	for name, p := range pairSets(a.ids, v) {
 		m := randomModel(2, v)
 		m.LossGrad(p)
-		err := gradCheck(func() float64 { return m.Loss(p) }, m.W.Data, m.Grad.Data, gradStep)
+		err := testutil.GradCheck(func() float64 { return m.Loss(p) }, m.W.Data, m.Grad.Data, testutil.GradStep)
 		t.Logf("%s: largest error %.2e", name, err)
-		if !(err <= gradTol) {
-			t.Errorf("%s: largest error %v, want ≤ %v", name, err, gradTol)
+		if !(err <= testutil.GradTol) {
+			t.Errorf("%s: largest error %v, want ≤ %v", name, err, testutil.GradTol)
 		}
 	}
 }

@@ -41,7 +41,8 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
   (`micrograd`).
 - Model in float32. Numerical gradient tests in float64, or with a tolerance suited to float32:
   a float32 parameter is perturbed to float32(x ± h), so divide by the step actually taken,
-  not by 2h (h = 10⁻³, tolerance 10⁻⁵; derivation 9 of `tasks/03-bigram.md`).
+  not by 2h (h = 10⁻³, tolerance 10⁻⁵; derivation 9 of `tasks/03-bigram.md`). This is
+  `testutil.GradCheck` with `testutil.GradStep` and `testutil.GradTol`.
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.
 - Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.
@@ -74,12 +75,12 @@ internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
   micrograd/      # scalar autograd (phase 2)
-  bigram/         # the bigram model, counted and learned; softmax + cross-entropy (phase 3)
-  nn/             # layers with Forward/Backward (phases 4–5)
+  bigram/         # the bigram model, counted and learned (phase 3)
+  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phases 4–5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, batching (phases 3, 8)
-  testutil/       # helpers shared by tests: real corpora, the experiment gate (phase 3)
+  testutil/       # helpers shared by tests: real corpora, the experiment gate, the gradient check (phases 3–4)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
