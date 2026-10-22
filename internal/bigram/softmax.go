@@ -76,12 +76,7 @@ func softmaxCE(logits *tensor.Tensor, y []int, w []float32, dz *tensor.Tensor) f
 	var sum float64         // Σₖ wₖ ℓₖ
 	for k, target := range y {
 		row := z[k*v : (k+1)*v]
-		m := float64(slices.Max(row))
-		var s float64
-		for j, x := range row {
-			e[j] = math.Exp(float64(x) - m)
-			s += e[j]
-		}
+		m, s := expShifted(row, e)
 		sum += weight(k) * (m + math.Log(s) - float64(row[target]))
 		if dz != nil {
 			c := weight(k) / total
@@ -96,4 +91,18 @@ func softmaxCE(logits *tensor.Tensor, y []int, w []float32, dz *tensor.Tensor) f
 		}
 	}
 	return sum / total
+}
+
+// expShifted computes the stable pieces of softmax and LSE for one row z
+// (derivation 5): it fills e with e^(zⱼ−m), m = maxⱼ zⱼ, and returns m and
+// s = Σⱼ e^(zⱼ−m), summed left to right. Then pⱼ = eⱼ/s and LSE(z) = m + ln s.
+// Every exponent is ≤ 0 and the largest term is 1, so nothing overflows and
+// s ≥ 1. len(e) must be len(z).
+func expShifted(z []float32, e []float64) (m, s float64) {
+	m = float64(slices.Max(z))
+	for j, x := range z {
+		e[j] = math.Exp(float64(x) - m)
+		s += e[j]
+	}
+	return m, s
 }

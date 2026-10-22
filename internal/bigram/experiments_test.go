@@ -417,3 +417,44 @@ func TestNaiveSoftmax(t *testing.T) {
 			c.z, c.y, naiveCE64(c.z, c.y), softmaxCE(tensor.FromSlice(c.z, 1, 2), []int{c.y}, nil, nil))
 	}
 }
+
+// BenchmarkOneHot times the two routes of derivation 7 for B = 4096 pairs over
+// V = 65 (the Shakespeare vocabulary), each over its useful part: the model's
+// gather and scatter-add (B·V copies and adds, on one core) against
+// tensor.MatMul with the one-hot matrix X and with Xᵀ (B·V² multiply-adds; at
+// this size MatMul runs on every core). X and Xᵀ are built once, outside the
+// timing, so the matrix products are timed alone.
+//
+//	go test -run '^$' -bench OneHot ./internal/bigram
+func BenchmarkOneHot(b *testing.B) {
+	const batch, v = 4096, 65
+	rng := tensor.NewRNG(1)
+	m := randomModel(1, v)
+	x := make([]int, batch)
+	for k := range x {
+		x[k] = int(rng.Float64() * v)
+	}
+	dz := tensor.Randn(rng, batch, v)
+	onehot := oneHot(x, v)
+	onehotT := onehot.Transpose(0, 1).Contiguous()
+	b.Run("forward/gather", func(b *testing.B) {
+		for b.Loop() {
+			m.gather(x)
+		}
+	})
+	b.Run("forward/matmul", func(b *testing.B) {
+		for b.Loop() {
+			tensor.MatMul(onehot, m.W)
+		}
+	})
+	b.Run("backward/scatter-add", func(b *testing.B) {
+		for b.Loop() {
+			m.scatterAdd(x, dz)
+		}
+	})
+	b.Run("backward/matmul", func(b *testing.B) {
+		for b.Loop() {
+			tensor.MatMul(onehotT, dz)
+		}
+	})
+}
