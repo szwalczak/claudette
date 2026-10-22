@@ -243,3 +243,54 @@ func TestContextLength(t *testing.T) {
 		})
 	}
 }
+
+// TestSampleSeeds repeats the check of TestSampleCorpus for 8 seeds and logs how
+// far the sample's loss is from the train loss (the planning run:
+// −0.0006 … +0.0017 for Shakespeare, −0.0001 … +0.0019 for Pan Tadeusz).
+func TestSampleSeeds(t *testing.T) {
+	testutil.Experiment(t)
+	for _, name := range corpora {
+		t.Run(name, func(t *testing.T) {
+			text := loadText(t, name)
+			var gaps []float64
+			var condZ, letterZ float64
+			for seed := uint64(1); seed <= 8; seed++ {
+				s := sampleCorpus(t, text, seed)
+				s.check(t)
+				gaps = append(gaps, s.gap)
+				condZ, letterZ = max(condZ, s.condZ), max(letterZ, s.letterZ)
+			}
+			t.Logf("%s: loss gap over 8 seeds %+.5f … %+.5f; largest z: transitions %.2f, letters %.2f",
+				name, slices.Min(gaps), slices.Max(gaps), condZ, letterZ)
+		})
+	}
+}
+
+// TestSamples is for reading: 300 characters from each rung of the ladder of
+// TestLadder, in both languages, from the same seed. The better the loss, the
+// more the text looks like the language.
+func TestSamples(t *testing.T) {
+	testutil.Experiment(t)
+	for _, name := range corpora {
+		t.Run(name, func(t *testing.T) {
+			text := loadText(t, name)
+			c := Count(text.train, text.v)
+			models := []struct {
+				name string
+				p    *tensor.Tensor
+			}{
+				{"uniform", Count(nil, text.v).Probs(0)},
+				{"unigram", unigramProbs(text.train, text.v, 0)},
+				{"bigram, alpha 0", c.Probs(0)},
+				{"bigram, alpha 1", c.Probs(1)},
+			}
+			for _, m := range models {
+				sample, err := text.tok.Decode(Sample(m.p, tensor.NewRNG(1), startID(t, text), 300))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("%s, %s, train loss %.3f nats:\n%s", name, m.name, NLL(m.p, text.train), sample)
+			}
+		})
+	}
+}

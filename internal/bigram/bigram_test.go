@@ -327,6 +327,7 @@ func TestNLLBadInputPanics(t *testing.T) {
 
 // realText is a corpus cut into ids, with the 90/10 split of D3.
 type realText struct {
+	tok        *tokenizer.Char
 	v          int
 	train, val []int
 }
@@ -340,7 +341,7 @@ func loadText(t testing.TB, name string) realText {
 		t.Fatal(err)
 	}
 	train, val := dataset.Split(ids, 0.1)
-	return realText{tok.Size(), train, val}
+	return realText{tok, tok.Size(), train, val}
 }
 
 // TestCountingReferenceValues reproduces the numbers of the planning simulation
@@ -411,6 +412,357 @@ func TestCountingReferenceValues(t *testing.T) {
 			if got, want := NLL(c.Probs(0), text.train), entropyLoss(c); !(math.Abs(got-want) <= 1e-6) {
 				t.Errorf("train loss %.7f differs from the average row entropy %.7f", got, want)
 			}
+		})
+	}
+}
+
+// TestDraw inverts the cumulative sum by hand: for the row (¼, ¼, ½) the sums
+// are ¼, ½, 1, so u in [0, ¼) gives 0, [¼, ½) gives 1 and [½, 1) gives 2; the
+// ends of the intervals belong to the cell on the right (the sum must exceed u).
+func TestDraw(t *testing.T) {
+	tests := []struct {
+		name string
+		row  []float32
+		u    float64
+		want int
+	}{
+		{"start", []float32{0.25, 0.25, 0.5}, 0, 0},
+		{"just below the first sum", []float32{0.25, 0.25, 0.5}, 0.2499, 0},
+		{"at the first sum", []float32{0.25, 0.25, 0.5}, 0.25, 1},
+		{"inside the middle", []float32{0.25, 0.25, 0.5}, 0.4, 1},
+		{"at the second sum", []float32{0.25, 0.25, 0.5}, 0.5, 2},
+		{"largest u", []float32{0.25, 0.25, 0.5}, math.Nextafter(1, 0), 2},
+		// Zero cells are skipped, also at the start and at the end.
+		{"zero first cell, u = 0", []float32{0, 0.5, 0, 0.5, 0}, 0, 1},
+		{"zero cell in the middle", []float32{0, 0.5, 0, 0.5, 0}, 0.5, 3},
+		{"zero last cell, largest u", []float32{0, 0.5, 0, 0.5, 0}, math.Nextafter(1, 0), 3},
+		{"deterministic row", []float32{0, 0, 1, 0}, 0.999, 2},
+		{"single cell", []float32{1}, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := draw(tt.row, tt.u); got != tt.want {
+				t.Errorf("draw(%v, %v) = %d, want %d", tt.row, tt.u, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDrawRowSumsBelowOne: float32(0.9) and float32(0.1) round down and up to
+// 0.89999997615… and 0.10000000149…, which add up to 0.99999997765…, so a u in
+// [that sum, 1) finds no cell. The answer must be the last cell with P > 0, not
+// the last cell of the row, which has probability 0. The largest float32
+// below 1 is the same case with a single positive cell, the first one.
+func TestDrawRowSumsBelowOne(t *testing.T) {
+	tests := []struct {
+		row  []float32
+		want int
+	}{
+		{[]float32{0.9, 0.1, 0, 0}, 1},
+		{[]float32{math.Nextafter32(1, 0), 0, 0}, 0},
+	}
+	for _, tt := range tests {
+		var sum float64
+		for _, x := range tt.row {
+			sum += float64(x)
+		}
+		if !(sum < 0.99999999) {
+			t.Fatalf("the row %v sums to %v, the test needs a sum below 0.99999999", tt.row, sum)
+		}
+		for _, u := range []float64{0.99999999, math.Nextafter(1, 0)} {
+			if got := draw(tt.row, u); got != tt.want {
+				t.Errorf("draw(%v, %v) = %d, want %d", tt.row, u, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestDrawRowWithoutProbabilityPanics(t *testing.T) {
+	for _, row := range [][]float32{{}, {0}, {0, 0, 0}} {
+		testutil.MustPanic(t, "draw from a row with no positive entry", func() { draw(row, 0.5) })
+	}
+}
+
+// TestSampleDeterministicMatrix: a matrix with a single 1 in each row has no
+// randomness, so the sample is a fixed walk: here the cycle 0 → 1 → 2 → 0, and
+// 3 is a fixed point.
+func TestSampleDeterministicMatrix(t *testing.T) {
+	p := tensor.FromSlice([]float32{
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		1, 0, 0, 0,
+		0, 0, 0, 1,
+	}, 4, 4)
+	tests := []struct {
+		first, n int
+		want     []int
+	}{
+		{0, 7, []int{1, 2, 0, 1, 2, 0, 1}},
+		{2, 4, []int{0, 1, 2, 0}},
+		{3, 3, []int{3, 3, 3}},
+		{1, 1, []int{2}},
+		{1, 0, []int{}},
+	}
+	for _, tt := range tests {
+		got := Sample(p, tensor.NewRNG(1), tt.first, tt.n)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("Sample(first = %d, n = %d) = %v, want %v", tt.first, tt.n, got, tt.want)
+		}
+	}
+}
+
+// TestSampleReadsViews: the transpose of the cycle above is the cycle backwards.
+func TestSampleReadsViews(t *testing.T) {
+	cycle := tensor.FromSlice([]float32{
+		0, 1, 0,
+		0, 0, 1,
+		1, 0, 0,
+	}, 3, 3)
+	got := Sample(cycle.Transpose(0, 1), tensor.NewRNG(1), 0, 4)
+	if want := []int{2, 1, 0, 2}; !slices.Equal(got, want) {
+		t.Errorf("Sample of the transposed matrix = %v, want %v", got, want)
+	}
+}
+
+func TestSampleSameSeed(t *testing.T) {
+	a := newAbra(t)
+	v := a.tok.Size()
+	p := Count(a.ids, v).Probs(1)
+	same1 := Sample(p, tensor.NewRNG(7), 1, 200)
+	same2 := Sample(p, tensor.NewRNG(7), 1, 200)
+	other := Sample(p, tensor.NewRNG(8), 1, 200)
+	if !slices.Equal(same1, same2) {
+		t.Error("the same seed gave two different samples")
+	}
+	if slices.Equal(same1, other) {
+		t.Error("two seeds gave the same sample of 200 ids")
+	}
+	// The draws are consecutive values of rng.Float64, one per id.
+	rng := tensor.NewRNG(7)
+	var want []int
+	prev := 1
+	for range 200 {
+		prev = draw(p.Data[prev*v:(prev+1)*v], rng.Float64())
+		want = append(want, prev)
+	}
+	if !slices.Equal(same1, want) {
+		t.Error("Sample does not draw one Float64 per id, in order")
+	}
+}
+
+func TestSampleBadInputPanics(t *testing.T) {
+	p := tensor.FromSlice([]float32{0, 1, 1, 0}, 2, 2)
+	rng := tensor.NewRNG(1)
+	testutil.MustPanic(t, "Sample of a 1-D tensor", func() { Sample(tensor.New(4), rng, 0, 1) })
+	testutil.MustPanic(t, "Sample of a non-square matrix", func() { Sample(tensor.New(2, 3), rng, 0, 1) })
+	// n = 0: no row is read, so only the check of first can panic.
+	testutil.MustPanic(t, "Sample with first = V", func() { Sample(p, rng, 2, 0) })
+	testutil.MustPanic(t, "Sample with first < 0", func() { Sample(p, rng, -1, 0) })
+	testutil.MustPanic(t, "Sample with n < 0", func() { Sample(p, rng, 0, -1) })
+	testutil.MustPanic(t, "Sample of a zero row", func() { Sample(tensor.New(2, 2), rng, 0, 1) })
+}
+
+// minExpected is the smallest expected count at which a cell is compared with
+// its probability: below it a count has a heavy Poisson tail and a 5σ band is
+// not a safe test (step 4 of the plan: at 20, a planning run reached 4.8σ).
+const minExpected = 100
+
+// maxTransitionZ compares the transitions of walk with p. Given that the walk
+// is in i exactly Nᵢ times, the successors are Nᵢ independent draws from row
+// i (the Markov property), so the count of j is Binomial(Nᵢ, Pᵢⱼ). It returns
+// the largest |z|, z = (count − NᵢPᵢⱼ)/√(NᵢPᵢⱼ(1−Pᵢⱼ)), over the cells with
+// 0 < P < 1 and NᵢP ≥ minExpected, and the number of such cells. A transition
+// with P = 0 is an impossible event: maxZ = +Inf.
+func maxTransitionZ(p *tensor.Tensor, walk []int) (maxZ float64, cells int) {
+	v := p.Shape[0]
+	visits := make([]int, v)
+	seen := make([]int, v*v)
+	for t := 0; t+1 < len(walk); t++ {
+		visits[walk[t]]++
+		seen[walk[t]*v+walk[t+1]]++
+	}
+	for i := range v {
+		for j := range v {
+			prob, count := float64(p.Data[i*v+j]), float64(seen[i*v+j])
+			expected := float64(visits[i]) * prob
+			switch {
+			case prob == 0 && count > 0:
+				maxZ = math.Inf(1)
+			case prob > 0 && prob < 1 && expected >= minExpected:
+				maxZ = max(maxZ, math.Abs(count-expected)/math.Sqrt(expected*(1-prob)))
+				cells++
+			}
+		}
+	}
+	return maxZ, cells
+}
+
+// maxLetterZ compares the frequency of every id in walk with freq: the largest
+// |z|, z = (count − nπ)/√(nπ(1−π)), over the ids with nπ ≥ minExpected. It is
+// the z-score of independent draws; the steps of a walk are correlated, so
+// the true standard error is somewhat larger, and the 5σ band is the check.
+func maxLetterZ(walk []int, freq []float64) float64 {
+	n := float64(len(walk))
+	count := make([]int, len(freq))
+	for _, id := range walk {
+		count[id]++
+	}
+	var maxZ float64
+	for j, pi := range freq {
+		if expected := n * pi; pi < 1 && expected >= minExpected {
+			maxZ = max(maxZ, math.Abs(float64(count[j])-expected)/math.Sqrt(expected*(1-pi)))
+		}
+	}
+	return maxZ
+}
+
+// frequencies returns the share of every id of [0, v) in ids.
+func frequencies(ids []int, v int) []float64 {
+	count := make([]int, v)
+	for _, id := range ids {
+		count[id]++
+	}
+	freq := make([]float64, v)
+	for j, c := range count {
+		freq[j] = float64(c) / float64(len(ids))
+	}
+	return freq
+}
+
+// walkOf is the sample with its first id in front: the whole walk.
+func walkOf(p *tensor.Tensor, seed uint64, first, n int) []int {
+	return append([]int{first}, Sample(p, tensor.NewRNG(seed), first, n)...)
+}
+
+// TestSampleFrequencies draws 10⁵ ids from the MLE of abracadabra!: each
+// cell of p is within 5 standard errors of its frequency in the walk, and the
+// impossible pairs (P = 0) never occur.
+func TestSampleFrequencies(t *testing.T) {
+	a := newAbra(t)
+	p := Count(a.ids, a.tok.Size()).Probs(0)
+	walk := walkOf(p, 1, a.ids[0], 100_000)
+	maxZ, cells := maxTransitionZ(p, walk)
+	// Row a has 4 cells with 0 < P < 1; row "!", which has no counts, is
+	// uniform and has 6; the other rows are deterministic.
+	if cells != 10 {
+		t.Errorf("compared %d cells, want 10", cells)
+	}
+	t.Logf("largest z over %d cells: %.2f", cells, maxZ)
+	if !(maxZ <= 5) {
+		t.Errorf("largest z = %v, want ≤ 5", maxZ)
+	}
+}
+
+// TestSampleChecksCatchWrongModels: the test above can fail. Walks drawn from a
+// matrix that differs from p are far outside 5 standard errors: a smoothed one
+// (it enters the cells with P = 0), and one whose row a has the probabilities
+// ⅒, ½, ⅕, ⅕ instead of ⅕, ⅖, ⅕, ⅕ for "!", b, c, d.
+func TestSampleChecksCatchWrongModels(t *testing.T) {
+	a := newAbra(t)
+	c := Count(a.ids, a.tok.Size())
+	biased := c.Probs(0)
+	biased.Data[a.cell(t, "a!")] = 0.1
+	biased.Data[a.cell(t, "ab")] = 0.5
+	for name, wrong := range map[string]*tensor.Tensor{"smoothed": c.Probs(0.5), "biased": biased} {
+		walk := walkOf(wrong, 1, a.ids[0], 100_000)
+		if maxZ, _ := maxTransitionZ(c.Probs(0), walk); !(maxZ > 5) {
+			t.Errorf("%s walk: largest z = %v, want > 5", name, maxZ)
+		}
+	}
+}
+
+// TestZScores checks the two statistics by hand.
+func TestZScores(t *testing.T) {
+	// 0→0 ×300, 0→1 ×100, 1→0 ×100: the walk is in 0 400 times, so the cells
+	// (0,0) and (0,1) of P = [[½, ½], [1, 0]] expect 200 each, with σ =
+	// √(400·¼) = 10, and z = ±100/10. The row of 1 is deterministic: skipped.
+	p := tensor.FromSlice([]float32{0.5, 0.5, 1, 0}, 2, 2)
+	walk := slices.Repeat([]int{0}, 301)
+	walk = append(walk, slices.Repeat([]int{1, 0}, 100)...)
+	if maxZ, cells := maxTransitionZ(p, walk); maxZ != 10 || cells != 2 {
+		t.Errorf("maxTransitionZ = %v over %d cells, want 10 over 2", maxZ, cells)
+	}
+	if maxZ, _ := maxTransitionZ(p, []int{0, 1, 1}); !math.IsInf(maxZ, 1) {
+		t.Errorf("a transition with P = 0 gives z = %v, want +Inf", maxZ)
+	}
+
+	// 300 zeros and 100 ones against (½, ½): expected 200 each, σ = √(200·½) = 10.
+	// Against (0.9, 0.1) the one expects 40 < 100, so it is skipped; the zero
+	// expects 360 with σ = √(360·0.1) = 6, and sees 300: z = −10.
+	walk = append(slices.Repeat([]int{0}, 300), slices.Repeat([]int{1}, 100)...)
+	for _, tt := range []struct {
+		freq []float64
+		want float64
+	}{
+		{[]float64{0.5, 0.5}, 10},
+		{[]float64{0.75, 0.25}, 0},
+		{[]float64{0.9, 0.1}, 10},
+	} {
+		if got := maxLetterZ(walk, tt.freq); !(math.Abs(got-tt.want) <= 1e-9) {
+			t.Errorf("maxLetterZ(freq %v) = %v, want %v", tt.freq, got, tt.want)
+		}
+	}
+}
+
+// sampleStats is derivation 4 on a real corpus: 10⁶ ids drawn from the MLE of
+// the train text, starting from "\n" (D2).
+type sampleStats struct {
+	condZ   float64 // largest |z| of a transition (maxTransitionZ)
+	cells   int     // how many cells it compared
+	letterZ float64 // largest |z| of a letter frequency (maxLetterZ)
+	gap     float64 // the loss of the sample under P minus the train loss
+}
+
+// startID is the id of "\n", where the samples start (D2).
+func startID(t testing.TB, text realText) int {
+	t.Helper()
+	ids, err := text.tok.Encode("\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids[0]
+}
+
+// sampleCorpus draws the walk of sampleStats from text with seed and measures it.
+func sampleCorpus(t testing.TB, text realText, seed uint64) sampleStats {
+	t.Helper()
+	p := Count(text.train, text.v).Probs(0)
+	walk := walkOf(p, seed, startID(t, text), 1_000_000)
+	var s sampleStats
+	s.condZ, s.cells = maxTransitionZ(p, walk)
+	s.letterZ = maxLetterZ(walk, frequencies(text.train, text.v))
+	s.gap = NLL(p, walk) - NLL(p, text.train)
+	return s
+}
+
+// check fails t unless the sample is within 5 standard errors of P and of the
+// corpus, and within 0.01 nats of the train loss.
+func (s sampleStats) check(t testing.TB) {
+	t.Helper()
+	if s.cells < 100 {
+		t.Errorf("only %d cells were compared", s.cells)
+	}
+	if !(s.condZ <= 5) {
+		t.Errorf("a conditional frequency is %.2f standard errors from P, want ≤ 5", s.condZ)
+	}
+	if !(s.letterZ <= 5) {
+		t.Errorf("a letter frequency is %.2f standard errors from the corpus, want ≤ 5", s.letterZ)
+	}
+	if !(math.Abs(s.gap) <= 0.01) {
+		t.Errorf("the loss of the sample is %+.5f from the train loss, want within 0.01", s.gap)
+	}
+}
+
+// TestSampleCorpus (derivation 4): 10⁶ characters drawn from the counting model
+// of a corpus have its conditional frequencies, its letter frequencies, and
+// the loss that the model predicts for them (the entropy rate, which for the
+// MLE is the train loss).
+func TestSampleCorpus(t *testing.T) {
+	for _, name := range corpora {
+		t.Run(name, func(t *testing.T) {
+			s := sampleCorpus(t, loadText(t, name), 1)
+			t.Logf("%d cells, largest z: transitions %.2f, letters %.2f; loss gap %+.5f", s.cells, s.condZ, s.letterZ, s.gap)
+			s.check(t)
 		})
 	}
 }

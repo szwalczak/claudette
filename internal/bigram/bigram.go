@@ -106,10 +106,7 @@ func (c *Counts) Probs(alpha float64) *tensor.Tensor {
 //
 // Panics unless p is a square matrix and both ids of every pair are in [0, V).
 func NLL(p *tensor.Tensor, ids []int) float64 {
-	if len(p.Shape) != 2 || p.Shape[0] != p.Shape[1] {
-		panic(fmt.Sprintf("bigram: NLL: P has shape %v, want a square matrix", p.Shape))
-	}
-	v := p.Shape[0]
+	v := vocabSize("NLL", p)
 	if len(ids) < 2 {
 		return math.NaN()
 	}
@@ -123,4 +120,80 @@ func NLL(p *tensor.Tensor, ids []int) float64 {
 		sum -= math.Log(float64(p.Data[i*v+j]))
 	}
 	return sum / float64(len(ids)-1)
+}
+
+// Sample walks the Markov chain of p (derivation 4): starting from the id
+// first, it draws n times the next id from the row of the previous one, and
+// returns the n ids drawn. first itself is not part of the result.
+//
+//	idₜ₊₁ ~ P[idₜ, ·],   id₀ = first
+//
+// Contract:
+//   - an entry with P = 0 is never drawn: with α = 0 every pair of the sample
+//     occurs in the training text, except after a character that has no
+//     successor there (its row is uniform)
+//   - the same p, seed, first and n give the same sample; the draws consume n
+//     values of rng.Float64, one per id
+//   - n = 0 gives an empty sample
+//   - a long sample has the letter frequencies of the training text, and under
+//     P its loss approaches the entropy rate Σᵢ πᵢ H(Pᵢ), which for the MLE is
+//     the training loss
+//
+// p must be row-stochastic: every row non-negative and summing to 1. Only the
+// rows that the walk enters are read, and a view is read through Contiguous.
+//
+// Panics unless p is a square matrix, first is in [0, V), n ≥ 0 and each row
+// that the walk enters has a positive entry.
+func Sample(p *tensor.Tensor, rng *tensor.RNG, first, n int) []int {
+	v := vocabSize("Sample", p)
+	if first < 0 || first >= v {
+		panic(fmt.Sprintf("bigram: Sample: first = %d is outside [0, %d)", first, v))
+	}
+	if n < 0 {
+		panic(fmt.Sprintf("bigram: Sample: n = %d, want n ≥ 0", n))
+	}
+	p = p.Contiguous()
+	ids := make([]int, n)
+	prev := first
+	for t := range ids {
+		prev = draw(p.Data[prev*v:(prev+1)*v], rng.Float64())
+		ids[t] = prev
+	}
+	return ids
+}
+
+// draw inverts the cumulative distribution of row at u ∈ [0, 1): it returns
+// the first j with Σₖ≤ⱼ rowₖ > u, summed in float64, left to right. A uniform
+// u makes P(j) = rowⱼ.
+//
+// Contract:
+//   - an entry with row[j] = 0 is never returned: the sum does not move at j
+//   - the rounding of a float32 row can leave its total below 1, and a u above
+//     the total then finds no j; the result is the last j with row[j] > 0 (not
+//     len(row)−1, which may be an impossible character)
+//
+// Panics if no entry of row is positive.
+func draw(row []float32, u float64) int {
+	var cum float64
+	for j, x := range row {
+		cum += float64(x)
+		if u < cum {
+			return j
+		}
+	}
+	for j := len(row) - 1; j >= 0; j-- {
+		if row[j] > 0 {
+			return j
+		}
+	}
+	panic(fmt.Sprintf("bigram: draw: no entry of the row %v is positive", row))
+}
+
+// vocabSize returns V for a V×V matrix p. who names the caller in the panic
+// for any other shape.
+func vocabSize(who string, p *tensor.Tensor) int {
+	if len(p.Shape) != 2 || p.Shape[0] != p.Shape[1] {
+		panic(fmt.Sprintf("bigram: %s: P has shape %v, want a square matrix", who, p.Shape))
+	}
+	return p.Shape[0]
 }
