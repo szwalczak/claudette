@@ -1,6 +1,8 @@
 // Package dataset loads a corpus from the data directory, cleans it, and splits
-// the token ids of the cleaned text into a training and a validation part.
-// The plan is in tasks/03-bigram.md; batching comes in phase 8.
+// the cleaned text: contiguously into a training and a validation part
+// (tasks/03-bigram.md), or by chunks into the target positions of a training, a
+// validation and a test part (chunks.go, tasks/04-mlp.md). Batching comes in
+// phase 8.
 //
 // Conventions:
 //   - fetch stores files verbatim; everything that changes the text happens
@@ -98,9 +100,7 @@ func cleanPanTadeusz(raw string) string {
 // Contract:
 //   - len(train) = ⌊len(ids)·(1−valFrac)⌋ and train ++ val = ids: the cut is
 //     contiguous, with no shuffling, and val is the end of the text
-//   - the floor is exact for decimal fractions: in float64, 90·(1−0.3) is
-//     62.99999999999999, which would round down to 62 instead of 63, so the
-//     product is nudged up by a relative 10⁻¹² first
+//   - the floor is exact for decimal fractions (floorFrac)
 //   - train and val share ids's memory, but appending to train cannot
 //     overwrite val
 //   - valFrac = 0 gives an empty val, valFrac = 1 an empty train
@@ -110,6 +110,13 @@ func Split(ids []int, valFrac float64) (train, val []int) {
 	if !(0 <= valFrac && valFrac <= 1) {
 		panic(fmt.Sprintf("dataset: Split: valFrac = %v, want 0 ≤ valFrac ≤ 1", valFrac))
 	}
-	cut := int(math.Floor(float64(len(ids)) * (1 - valFrac) * (1 + 1e-12)))
+	cut := floorFrac(len(ids), 1-valFrac)
 	return ids[:cut:cut], ids[cut:]
+}
+
+// floorFrac returns ⌊n·f⌋, exact for decimal fractions: in float64, 90·(1−0.3)
+// is 62.99999999999999, which would round down to 62 instead of 63, so the
+// product is nudged up by a relative 10⁻¹² first.
+func floorFrac(n int, f float64) int {
+	return int(math.Floor(float64(n) * f * (1 + 1e-12)))
 }

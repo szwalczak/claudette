@@ -120,7 +120,8 @@ func TestLadder(t *testing.T) {
 }
 
 // ngram is the experiment-only counting model with a context of k characters:
-// a map from the last k ids to a row of V counts. For k = 1 it is Counts.
+// a map from the last k ids to a row of V counts. For k = 1 it is Counts, for
+// k = 0 the unigram (every context is the empty one).
 type ngram struct {
 	k, v   int
 	rows   map[uint64]int // context → index of its row
@@ -137,9 +138,11 @@ func contextKey(ids []int, t, k, v int) uint64 {
 	return key
 }
 
-func newNgram(ids []int, k, v int) *ngram {
+// newNgram counts the targets ids[t] at the positions t ≥ k in pos (as CountAt
+// does for k = 1), each in the row of its context ids[t−k : t].
+func newNgram(ids, pos []int, k, v int) *ngram {
 	m := &ngram{k: k, v: v, rows: map[uint64]int{}}
-	for t := k; t < len(ids); t++ {
+	for _, t := range pos {
 		key := contextKey(ids, t, k, v)
 		r, ok := m.rows[key]
 		if !ok {
@@ -154,19 +157,18 @@ func newNgram(ids []int, k, v int) *ngram {
 	return m
 }
 
-// scored is a text prepared for scoring: for every position t ≥ k the row of
-// its context (−1 if the model has never seen it) and the id that follows.
+// scored is a text prepared for scoring: for every position t ≥ k to score, the
+// row of its context (−1 if the model has never seen it) and the target ids[t].
 type scored struct{ row, next []int }
 
-func (m *ngram) prepare(ids []int) scored {
-	var s scored
-	for t := m.k; t < len(ids); t++ {
+func (m *ngram) prepare(ids, pos []int) scored {
+	s := scored{make([]int, len(pos)), make([]int, len(pos))}
+	for n, t := range pos {
 		r, ok := m.rows[contextKey(ids, t, m.k, m.v)]
 		if !ok {
 			r = -1
 		}
-		s.row = append(s.row, r)
-		s.next = append(s.next, ids[t])
+		s.row[n], s.next[n] = r, ids[t]
 	}
 	return s
 }
@@ -213,8 +215,9 @@ func TestContextLength(t *testing.T) {
 			t.Logf("%s: V = %d", name, text.v)
 			var trainLoss, valLoss, unseen []float64
 			for k := 1; k <= maxK; k++ {
-				m := newNgram(text.train, k, text.v)
-				train, val := m.prepare(text.train), m.prepare(text.val)
+				trainPos := span(k, len(text.train))
+				m := newNgram(text.train, trainPos, k, text.v)
+				train, val := m.prepare(text.train, trainPos), m.prepare(text.val, span(k, len(text.val)))
 				var tr, va []float64
 				for _, alpha := range alphas {
 					tr = append(tr, m.nll(train, alpha))

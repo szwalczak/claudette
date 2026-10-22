@@ -3,7 +3,8 @@
 // probabilities, built twice: by counting (bigram.go), and by a neural model
 // that learns a table of logits by gradient descent (model.go, softmax.go,
 // train.go).
-// The plan and derivations are in tasks/03-bigram.md.
+// The plan and derivations are in tasks/03-bigram.md; CountAt and NLLAt, which
+// count and score the targets of a chunked split, are from tasks/04-mlp.md.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V) (internal/tokenizer).
@@ -50,6 +51,25 @@ func Count(ids []int, v int) *Counts {
 	c := &Counts{V: v, C: make([]int, v*v)}
 	for t := 0; t+1 < len(ids); t++ {
 		c.C[ids[t]*v+ids[t+1]]++
+	}
+	return c
+}
+
+// CountAt counts the pairs (ids[t−1], ids[t]) for the positions t in pos: the
+// counts of the targets of one part of a split (D1 of tasks/04-mlp.md), each
+// with the character before it, which may lie in a chunk of another part.
+//
+// Contract:
+//   - Σ C = len(pos); a position listed twice is counted twice
+//   - Count(ids, v) = CountAt(ids, [1, 2, …, len(ids)−1], v)
+//
+// Panics if a position is outside [1, len(ids)) or an id of its pair is
+// outside [0, v).
+func CountAt(ids, pos []int, v int) *Counts {
+	c := &Counts{V: v, C: make([]int, v*v)}
+	for _, t := range pos {
+		i, j := pairAt("CountAt", ids, t, v)
+		c.C[i*v+j]++
 	}
 	return c
 }
@@ -113,14 +133,52 @@ func NLL(p *tensor.Tensor, ids []int) float64 {
 	}
 	p = p.Contiguous()
 	var sum float64
-	for t := 0; t+1 < len(ids); t++ {
-		i, j := ids[t], ids[t+1]
-		if i < 0 || i >= v || j < 0 || j >= v {
-			panic(fmt.Sprintf("bigram: NLL: pair (%d, %d) at index %d is outside [0, %d)", i, j, t, v))
-		}
+	for t := 1; t < len(ids); t++ {
+		i, j := pairAt("NLL", ids, t, v)
 		sum -= math.Log(float64(p.Data[i*v+j]))
 	}
 	return sum / float64(len(ids)-1)
+}
+
+// NLLAt returns the mean negative log-likelihood, in nats, of the targets at
+// the positions pos of the text ids under the transition matrix p, each given
+// the character before it (D1 of tasks/04-mlp.md):
+//
+//	L = −(1/N) Σ_{t ∈ pos} ln P[ids[t−1], ids[t]],   N = len(pos)
+//
+// Contract:
+//   - NLL(p, ids) = NLLAt(p, ids, [1, 2, …, len(ids)−1]), bit for bit: the same
+//     loop over the same terms, in the same order
+//   - +Inf if some pair has P = 0; NaN if pos is empty
+//   - the sum is taken in float64, in the order of pos
+//
+// A p that is a view is read through Contiguous.
+//
+// Panics unless p is a square matrix, every position is in [1, len(ids)) and
+// both ids of its pair are in [0, V).
+func NLLAt(p *tensor.Tensor, ids, pos []int) float64 {
+	v := vocabSize("NLLAt", p)
+	p = p.Contiguous()
+	var sum float64
+	for _, t := range pos {
+		i, j := pairAt("NLLAt", ids, t, v)
+		sum -= math.Log(float64(p.Data[i*v+j]))
+	}
+	return sum / float64(len(pos))
+}
+
+// pairAt returns the pair (ids[t−1], ids[t]) that ends at position t. who names
+// the caller in the panic for a position outside [1, len(ids)) or an id
+// outside [0, v).
+func pairAt(who string, ids []int, t, v int) (i, j int) {
+	if t < 1 || t >= len(ids) {
+		panic(fmt.Sprintf("bigram: %s: position %d is outside [1, %d)", who, t, len(ids)))
+	}
+	i, j = ids[t-1], ids[t]
+	if i < 0 || i >= v || j < 0 || j >= v {
+		panic(fmt.Sprintf("bigram: %s: pair (%d, %d) at position %d is outside [0, %d)", who, i, j, t, v))
+	}
+	return i, j
 }
 
 // Sample walks the Markov chain of p (derivation 4): starting from the id

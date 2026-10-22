@@ -1,6 +1,7 @@
 package bigram
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -325,6 +326,122 @@ func TestNLLBadInputPanics(t *testing.T) {
 	}
 }
 
+// span returns the positions lo, lo+1, …, hi−1.
+func span(lo, hi int) []int {
+	pos := make([]int, 0, max(hi-lo, 0))
+	for t := lo; t < hi; t++ {
+		pos = append(pos, t)
+	}
+	return pos
+}
+
+// TestCountAt: at the positions 1 … T−1 CountAt is Count. abracadabra! has a at
+// positions 0, 3, 5, 7, 10, b at 1 and 8, c at 4, so the positions 1, 4 and 5
+// end the pairs ab, ac and ca, and 8 ends ab again.
+func TestCountAt(t *testing.T) {
+	a := newAbra(t)
+	v := a.tok.Size()
+	if got, want := CountAt(a.ids, span(1, len(a.ids)), v), Count(a.ids, v); got.V != want.V || !slices.Equal(got.C, want.C) {
+		t.Errorf("CountAt at the positions 1 … T−1 = %v, Count = %v", got, want)
+	}
+	tests := []struct {
+		name string
+		pos  []int
+		want map[string]int
+	}{
+		{"positions 1, 4, 5", []int{1, 4, 5}, map[string]int{"ab": 1, "ac": 1, "ca": 1}},
+		{"a position listed twice counts twice", []int{1, 8, 1}, map[string]int{"ab": 3}},
+		{"no positions", nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := CountAt(a.ids, tt.pos, v)
+			for _, pair := range abraPairs() {
+				if got := c.C[a.cell(t, pair)]; got != tt.want[pair] {
+					t.Errorf("C[%s] = %d, want %d", pair, got, tt.want[pair])
+				}
+			}
+		})
+	}
+}
+
+func TestCountAtBadInputPanics(t *testing.T) {
+	ids := []int{0, 1, 2, 0}
+	for _, pos := range [][]int{{0}, {4}, {-1}, {1, 2, 9}} {
+		testutil.MustPanic(t, fmt.Sprintf("CountAt at the positions %v", pos), func() { CountAt(ids, pos, 3) })
+	}
+	for _, ids := range [][]int{{0, 3}, {3, 0}, {-1, 0}, {0, -1}} {
+		testutil.MustPanic(t, fmt.Sprintf("CountAt with the ids %v", ids), func() { CountAt(ids, []int{1}, 3) })
+	}
+}
+
+// TestNLLAtIsNLL: at the positions 1 … T−1 NLLAt adds the same terms as NLL in
+// the same order, so the two agree bit for bit, also for a view and for +Inf.
+func TestNLLAtIsNLL(t *testing.T) {
+	a := newAbra(t)
+	c := Count(a.ids, a.tok.Size())
+	unseen, err := a.tok.Encode("abd") // "bd" never occurs in the text: +Inf under the MLE
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		p    *tensor.Tensor
+		ids  []int
+	}{
+		{"MLE", c.Probs(0), a.ids},
+		{"alpha 0.5", c.Probs(0.5), a.ids},
+		{"a transposed view", c.Probs(0.5).Transpose(0, 1), a.ids},
+		{"an unseen pair", c.Probs(0), unseen},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, want := NLLAt(tt.p, tt.ids, span(1, len(tt.ids))), NLL(tt.p, tt.ids); got != want {
+				t.Errorf("NLLAt at the positions 1 … T−1 = %v, NLL = %v", got, want)
+			}
+		})
+	}
+	if got := NLLAt(c.Probs(0), a.ids, nil); !math.IsNaN(got) {
+		t.Errorf("NLLAt at no positions = %v, want NaN", got)
+	}
+}
+
+// TestNLLAtHandComputed: under the MLE the pairs ending at the positions 1, 4
+// and 5 (ab, ac, ca; see TestCountAt) have probabilities 2/5, 1/5 and 1.
+func TestNLLAtHandComputed(t *testing.T) {
+	a := newAbra(t)
+	p := Count(a.ids, a.tok.Size()).Probs(0)
+	want := -(math.Log(0.4) + math.Log(0.2)) / 3
+	if got := NLLAt(p, a.ids, []int{1, 4, 5}); !(math.Abs(got-want) <= 1e-6) {
+		t.Errorf("NLLAt = %v, want %v", got, want)
+	}
+}
+
+// TestNLLAtOfMLEIsAverageRowEntropy is TestNLLOfMLEIsAverageRowEntropy at a
+// subset of the positions: the MLE of the counts at the positions scores them
+// with the average row entropy of those counts.
+func TestNLLAtOfMLEIsAverageRowEntropy(t *testing.T) {
+	a := newAbra(t)
+	pos := []int{1, 2, 3, 5, 8, 9, 11}
+	c := CountAt(a.ids, pos, a.tok.Size())
+	if got, want := NLLAt(c.Probs(0), a.ids, pos), entropyLoss(c); !(math.Abs(got-want) <= 1e-6) {
+		t.Errorf("NLLAt = %v, Σ (Nᵢ/N) H(Pᵢ) = %v", got, want)
+	}
+}
+
+func TestNLLAtBadInputPanics(t *testing.T) {
+	ids := []int{0, 1, 2, 0}
+	p := Count(ids, 3).Probs(0)
+	testutil.MustPanic(t, "NLLAt of a 1-D tensor", func() { NLLAt(tensor.New(9), ids, []int{1}) })
+	testutil.MustPanic(t, "NLLAt of a non-square matrix", func() { NLLAt(tensor.New(3, 4), ids, []int{1}) })
+	for _, pos := range [][]int{{0}, {4}, {-1}, {1, 2, 9}} {
+		testutil.MustPanic(t, fmt.Sprintf("NLLAt at the positions %v", pos), func() { NLLAt(p, ids, pos) })
+	}
+	for _, ids := range [][]int{{0, 3}, {3, 0}, {-1, 0}, {1, -1}} {
+		testutil.MustPanic(t, fmt.Sprintf("NLLAt with the ids %v", ids), func() { NLLAt(p, ids, []int{1}) })
+	}
+}
+
 // unseenPairs returns how many consecutive pairs of ids have a count of 0 in c:
 // the pairs that the MLE of c gives probability 0.
 func unseenPairs(c *Counts, ids []int) int {
@@ -341,6 +458,7 @@ func unseenPairs(c *Counts, ids []int) int {
 type realText struct {
 	tok          *tokenizer.Char
 	v            int
+	ids          []int // the whole text, for the chunked split of tasks/04-mlp.md
 	train, val   []int
 	chars, bytes int // the length of the cleaned text in characters and in UTF-8 bytes
 }
@@ -354,7 +472,7 @@ func loadText(t testing.TB, name string) realText {
 		t.Fatal(err)
 	}
 	train, val := dataset.Split(ids, 0.1)
-	return realText{tok, tok.Size(), train, val, len(ids), len(text)}
+	return realText{tok, tok.Size(), ids, train, val, len(ids), len(text)}
 }
 
 // TestCountingReferenceValues reproduces the numbers of the planning simulation

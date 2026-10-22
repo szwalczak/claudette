@@ -1,0 +1,283 @@
+package dataset_test
+
+import (
+	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"testing"
+
+	"llm/internal/dataset"
+	"llm/internal/testutil"
+)
+
+// numChunks returns how many chunks of the given size the ascending positions
+// pos touch.
+func numChunks(pos []int, chunk int) int {
+	n := 0
+	for i, x := range pos {
+		if i == 0 || x/chunk != pos[i-1]/chunk {
+			n++
+		}
+	}
+	return n
+}
+
+// checkChunks checks the contract of ChunkSplit on s: each part is strictly
+// ascending, together they hold every position of [0, total) once, every chunk
+// lies whole in one part, and Val and Test touch nVal and nTest chunks.
+func checkChunks(t *testing.T, s dataset.Positions, total, chunk, nVal, nTest int) {
+	t.Helper()
+	part := make([]int, total) // 1 + the index of the part of every position; 0: in none
+	for p, pos := range [][]int{s.Train, s.Val, s.Test} {
+		for i, x := range pos {
+			switch {
+			case x < 0 || x >= total:
+				t.Fatalf("part %d: position %d is outside [0, %d)", p, x, total)
+			case i > 0 && x <= pos[i-1]:
+				t.Fatalf("part %d is not strictly ascending at index %d", p, i)
+			case part[x] != 0:
+				t.Fatalf("position %d is in parts %d and %d", x, part[x]-1, p)
+			}
+			part[x] = p + 1
+		}
+	}
+	for x, p := range part {
+		if p == 0 {
+			t.Fatalf("position %d is in no part", x)
+		}
+		if x%chunk != 0 && p != part[x-1] {
+			t.Fatalf("chunk %d is cut at position %d", x/chunk, x)
+		}
+	}
+	if gotVal, gotTest := numChunks(s.Val, chunk), numChunks(s.Test, chunk); gotVal != nVal || gotTest != nTest {
+		t.Errorf("val and test hold %d and %d chunks, want %d and %d", gotVal, gotTest, nVal, nTest)
+	}
+}
+
+func TestChunkSplit(t *testing.T) {
+	tests := []struct {
+		name              string
+		total, chunk      int
+		valFrac, testFrac float64
+		nVal, nTest       int // chunks
+	}{
+		{"Tiny Shakespeare size", 1115394, 1000, 0.1, 0.1, 111, 111},
+		{"Pan Tadeusz size", 445642, 1000, 0.1, 0.1, 44, 44},
+		{"a short last chunk", 2500, 1000, 0.34, 0.34, 1, 1},
+		{"a text shorter than a chunk is one train chunk", 10, 1000, 0.1, 0.1, 0, 0},
+		{"fractions of 0: all train", 100, 10, 0, 0, 0, 0},
+		{"valFrac 1: all val", 100, 10, 1, 0, 10, 0},
+		{"chunks of one position", 50, 1, 0.2, 0.3, 10, 15},
+		// In float64, 90·0.7 is 62.99999999999999: without the nudge, 62.
+		{"floors exact for decimal fractions", 90, 1, 0.3, 0.7, 27, 63},
+		{"empty text", 0, 1000, 0.1, 0.1, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := dataset.ChunkSplit(tt.total, tt.chunk, tt.valFrac, tt.testFrac, 1)
+			checkChunks(t, s, tt.total, tt.chunk, tt.nVal, tt.nTest)
+		})
+	}
+}
+
+func TestChunkSplitSeeds(t *testing.T) {
+	split := func(seed uint64) dataset.Positions { return dataset.ChunkSplit(1115394, 1000, 0.1, 0.1, seed) }
+	if !reflect.DeepEqual(split(1), split(1)) {
+		t.Error("the same seed gives two different splits")
+	}
+	if a, b := split(1), split(2); slices.Equal(a.Val, b.Val) || slices.Equal(a.Test, b.Test) {
+		t.Error("seeds 1 and 2 give the same val or test part")
+	}
+}
+
+// TestChunkSplitShuffleIsUniform: with 3 chunks, one each in val and test, a
+// split is an order of the shuffle, and each of the 3! = 6 orders must come up
+// about equally often over 6,000 seeds: 1,000 ± 29 times (binomial, p = 1/6),
+// so ±150 is 5 standard deviations. A shuffle with j = ⌊u·i⌋ (Sattolo's, which
+// makes only cycles) would give 2 of the 6 orders.
+func TestChunkSplitShuffleIsUniform(t *testing.T) {
+	counts := map[[2]int]int{} // (the val chunk, the test chunk) → how often
+	for seed := range uint64(6000) {
+		s := dataset.ChunkSplit(3, 1, 1.0/3, 1.0/3, seed)
+		counts[[2]int{s.Val[0], s.Test[0]}]++
+	}
+	if len(counts) != 6 {
+		t.Errorf("%d of the 6 orders come up: %v", len(counts), counts)
+	}
+	for order, n := range counts {
+		if !(math.Abs(float64(n)-1000) <= 150) {
+			t.Errorf("val, test = %v comes up %d times in 6,000, want 1,000 ± 150", order, n)
+		}
+	}
+}
+
+func TestChunkSplitBadArgumentsPanic(t *testing.T) {
+	tests := []struct {
+		total, chunk      int
+		valFrac, testFrac float64
+	}{
+		{100, 0, 0.1, 0.1},
+		{100, -1, 0.1, 0.1},
+		{-1, 10, 0.1, 0.1},
+		{100, 10, -0.1, 0.1},
+		{100, 10, 0.1, -0.1},
+		{100, 10, math.NaN(), 0.1},
+		{100, 10, 0.1, math.NaN()},
+		{100, 10, math.Inf(1), 0},
+		{100, 10, 0.6, 0.5}, // a sum above 1
+	}
+	for _, tt := range tests {
+		testutil.MustPanic(t, fmt.Sprintf("ChunkSplit%v", tt), func() {
+			dataset.ChunkSplit(tt.total, tt.chunk, tt.valFrac, tt.testFrac, 1)
+		})
+	}
+}
+
+// TestChunkSplitReferenceSizes reproduces the split of the planning simulation
+// (the reference values of tasks/04-mlp.md). It depends on the corpora only
+// through their lengths, so it reads none. The sizes after From(16) say which
+// part holds the first chunk (Shakespeare: test; Pan Tadeusz: train) and the
+// sizes before it which part holds the short last one (train in both), so they
+// check the shuffle too.
+func TestChunkSplitReferenceSizes(t *testing.T) {
+	tests := []struct {
+		name           string
+		total          int
+		chunks         [3]int // train, val, test
+		sizes, sizes16 [3]int // positions, before and after From(16)
+	}{
+		{"shakespeare", 1115394, [3]int{894, 111, 111}, [3]int{893394, 111000, 111000}, [3]int{893394, 111000, 110984}},
+		{"pan-tadeusz", 445642, [3]int{358, 44, 44}, [3]int{357642, 44000, 44000}, [3]int{357626, 44000, 44000}},
+	}
+	lens := func(s dataset.Positions) [3]int { return [3]int{len(s.Train), len(s.Val), len(s.Test)} }
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := dataset.ChunkSplit(tt.total, 1000, 0.1, 0.1, 1)
+			if got := [3]int{numChunks(s.Train, 1000), numChunks(s.Val, 1000), numChunks(s.Test, 1000)}; got != tt.chunks {
+				t.Errorf("chunks: train / val / test %v, want %v", got, tt.chunks)
+			}
+			if got := lens(s); got != tt.sizes {
+				t.Errorf("positions: train / val / test %v, want %v", got, tt.sizes)
+			}
+			if got := lens(s.From(16)); got != tt.sizes16 {
+				t.Errorf("positions after From(16): train / val / test %v, want %v", got, tt.sizes16)
+			}
+		})
+	}
+}
+
+// TestChunkSplitContextsAcrossParts checks a claim of D1: with n = 8, under 1%
+// of the targets of each part have a context that reaches into a chunk of
+// another part. Only the first 8 positions of a chunk can, and only when the
+// chunk before is in another part: about 0.8% · 0.9 for val and test, and
+// 0.8% · 0.2 for train. The context ids[t−8 : t] spans at most two chunks, so
+// it reaches into another part exactly when position t−8 is in one.
+func TestChunkSplitContextsAcrossParts(t *testing.T) {
+	const total, n = 1115394, 8
+	s := dataset.ChunkSplit(total, 1000, 0.1, 0.1, 1)
+	part := make([]int, total)
+	for p, pos := range [][]int{s.Train, s.Val, s.Test} {
+		for _, x := range pos {
+			part[x] = p
+		}
+	}
+	s16 := s.From(16)
+	for p, pos := range [][]int{s16.Train, s16.Val, s16.Test} {
+		across := 0
+		for _, x := range pos {
+			if part[x-n] != p {
+				across++
+			}
+		}
+		share := float64(across) / float64(len(pos))
+		t.Logf("part %d: %d of %d targets (%.2f%%) have a context reaching into another part", p, across, len(pos), 100*share)
+		if !(share < 0.01) {
+			t.Errorf("part %d: %.2f%% of the contexts reach into another part, want under 1%%", p, 100*share)
+		}
+	}
+}
+
+func TestPositionsFrom(t *testing.T) {
+	s := dataset.Positions{Train: []int{0, 3, 5, 9}, Val: []int{1, 2, 7}, Test: []int{4, 6, 8}}
+	tests := []struct {
+		t0   int
+		want dataset.Positions
+	}{
+		{-5, s},
+		{0, s},
+		{3, dataset.Positions{Train: []int{3, 5, 9}, Val: []int{7}, Test: []int{4, 6, 8}}},
+		{8, dataset.Positions{Train: []int{9}, Test: []int{8}}},
+		{10, dataset.Positions{}},
+	}
+	for _, tt := range tests {
+		got := s.From(tt.t0)
+		if !slices.Equal(got.Train, tt.want.Train) || !slices.Equal(got.Val, tt.want.Val) || !slices.Equal(got.Test, tt.want.Test) {
+			t.Errorf("From(%d) = %v, want %v", tt.t0, got, tt.want)
+		}
+	}
+}
+
+// TestKeepChunks keeps chunks of 1,000 from the odd positions of [17, 80000):
+// 80 chunks, the first of them partial, none of them whole in pos.
+func TestKeepChunks(t *testing.T) {
+	var pos []int
+	for x := 17; x < 80000; x += 2 {
+		pos = append(pos, x)
+	}
+	tests := []struct {
+		frac  float64
+		wantK int // ⌊frac·80⌋
+	}{{0, 0}, {0.03, 2}, {0.1, 8}, {0.5, 40}, {0.7, 56}, {1, 80}}
+	for _, tt := range tests {
+		t.Run(fmt.Sprint(tt.frac), func(t *testing.T) {
+			kept := dataset.KeepChunks(pos, 1000, tt.frac, 5)
+			if got := numChunks(kept, 1000); got != tt.wantK {
+				t.Errorf("%d chunks kept, want %d", got, tt.wantK)
+			}
+			if !slices.IsSorted(kept) {
+				t.Error("the result is not ascending")
+			}
+			chunks := map[int]bool{}
+			for _, x := range kept {
+				chunks[x/1000] = true
+			}
+			// The result is pos restricted to the kept chunks, so whole chunks and nothing else.
+			var want []int
+			for _, x := range pos {
+				if chunks[x/1000] {
+					want = append(want, x)
+				}
+			}
+			if !slices.Equal(kept, want) {
+				t.Error("the result is not the positions of pos in the kept chunks")
+			}
+		})
+	}
+
+	if a, b := dataset.KeepChunks(pos, 1000, 0.5, 5), dataset.KeepChunks(pos, 1000, 0.5, 5); !slices.Equal(a, b) {
+		t.Error("the same seed keeps different chunks")
+	}
+	if a, b := dataset.KeepChunks(pos, 1000, 0.5, 5), dataset.KeepChunks(pos, 1000, 0.5, 6); slices.Equal(a, b) {
+		t.Error("seeds 5 and 6 keep the same chunks")
+	}
+}
+
+func TestKeepChunksBadArgumentsPanic(t *testing.T) {
+	tests := []struct {
+		pos   []int
+		chunk int
+		frac  float64
+	}{
+		{[]int{3, 2}, 10, 0.5},
+		{[]int{2, 2}, 10, 0.5},
+		{[]int{-1, 5}, 10, 0.5},
+		{[]int{1, 2}, 0, 0.5},
+		{[]int{1, 2}, 10, -0.1},
+		{[]int{1, 2}, 10, 1.1},
+		{[]int{1, 2}, 10, math.NaN()},
+	}
+	for _, tt := range tests {
+		testutil.MustPanic(t, fmt.Sprintf("KeepChunks%v", tt), func() { dataset.KeepChunks(tt.pos, tt.chunk, tt.frac, 1) })
+	}
+}
