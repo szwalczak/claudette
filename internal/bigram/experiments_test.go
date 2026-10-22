@@ -2,8 +2,12 @@ package bigram
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"llm/internal/tensor"
@@ -457,4 +461,347 @@ func BenchmarkOneHot(b *testing.B) {
 			tensor.MatMul(onehotT, dz)
 		}
 	})
+}
+
+// trainRuns trains a new model on train for each learning rate, all at once
+// (the runs share nothing but the read-only pairs), and returns their logs.
+func trainRuns(train, val Pairs, v int, rates []float32, steps, every int) [][]Point {
+	logs := make([][]Point, len(rates))
+	var wg sync.WaitGroup
+	for k, lr := range rates {
+		wg.Go(func() { logs[k] = NewModel(v).Train(train, val, lr, steps, every) })
+	}
+	wg.Wait()
+	return logs
+}
+
+// lambdaMax returns the largest eigenvalue of H = diag(p) − ppᵀ, the Hessian of
+// cross-entropy in the logits (derivation 6), by power iteration followed by
+// the Rayleigh quotient xᵀHx. H is positive semi-definite and Hx is
+// pⱼ(xⱼ − p·x), so no matrix is formed.
+func lambdaMax(p []float64) float64 {
+	hx := func(x []float64) []float64 {
+		var dot float64
+		for j := range x {
+			dot += p[j] * x[j]
+		}
+		y := make([]float64, len(x))
+		for j := range x {
+			y[j] = p[j] * (x[j] - dot)
+		}
+		return y
+	}
+	x := make([]float64, len(p))
+	for j := range x {
+		x[j] = float64(j + 1) // not orthogonal to the top eigenvector in practice
+	}
+	for range 1000 {
+		y := hx(x)
+		var norm float64
+		for _, yj := range y {
+			norm += yj * yj
+		}
+		if norm == 0 {
+			return 0
+		}
+		for j := range x {
+			x[j] = y[j] / math.Sqrt(norm)
+		}
+	}
+	var quotient float64
+	for j, yj := range hx(x) {
+		quotient += x[j] * yj
+	}
+	return quotient
+}
+
+// curvature returns maxᵢ (Nᵢ/N)·λ_max(diag(P̂ᵢ) − P̂ᵢP̂ᵢᵀ), the largest eigenvalue of
+// the Hessian of the train loss at the counting model (derivation 8: the rows
+// decouple), and the row it comes from. Gradient descent near the minimum is
+// stable for lr < 2/curvature. Derivation 8's bound puts λ_max ≤ ½ instead.
+func curvature(c *Counts) (float64, int) {
+	mle := c.Probs(0)
+	var worst float64
+	var row int
+	for i, share := range rowShares(c) { // a row without data has share 0
+		p := make([]float64, c.V)
+		for j := range p {
+			p[j] = float64(mle.Data[i*c.V+j])
+		}
+		if h := share * lambdaMax(p); h > worst {
+			worst, row = h, i
+		}
+	}
+	return worst, row
+}
+
+// halfUnit is half a unit in the last digit of a printed number: the
+// tolerance of a value that rounds to it, such as 0.0005 for "0.176".
+func halfUnit(printed string) float64 {
+	_, decimals, _ := strings.Cut(printed, ".")
+	return 0.5 * math.Pow(10, -float64(len(decimals)))
+}
+
+// TestLearningRate is experiments 7(a) and 7(b), on the weighted pairs of both
+// corpora: the gap between the train loss and its minimum, the counting
+// model's (derivation 8), for lr = 3, 10, 30, 100 over 3,000 steps. Every rate
+// here is below the local threshold of TestStabilityThreshold, so the loss
+// falls at every step. The planning simulation's gaps are reproduced to the
+// digits it printed; the gap depends on lr·t; and it falls about as 1/t.
+func TestLearningRate(t *testing.T) {
+	testutil.Experiment(t)
+	rates := []float32{3, 10, 30, 100}
+	reference := map[string]map[float32][3]string{ // gaps after 100, 1000, 3000 steps
+		"shakespeare": {10: {"0.386", "0.064", "0.023"}, 30: {"0.176", "0.0234", "0.0083"}},
+		"pan-tadeusz": {10: {"0.515", "0.085", "0.032"}, 30: {"0.234", "0.032", "0.0118"}},
+	}
+	for _, name := range corpora {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			text := loadText(t, name)
+			c := Count(text.train, text.v)
+			train := c.Pairs()
+			minimum := NLL(c.Probs(0), text.train)
+			logs := trainRuns(train, Pairs{}, text.v, rates, 3000, 1)
+			logOf := map[float32][]Point{}
+			for k, lr := range rates {
+				logOf[lr] = logs[k]
+			}
+			gap := func(lr float32, step int) float64 { return logOf[lr][step].Train - minimum }
+			t.Logf("%s: gap to the counting train loss %.4f", name, minimum)
+			for _, lr := range rates {
+				log := logOf[lr]
+				t.Logf("  lr %3v: t = 10: %.4f, 100: %.4f, 1000: %.5f, 3000: %.5f", lr, gap(lr, 10), gap(lr, 100), gap(lr, 1000), gap(lr, 3000))
+				if up := rises(log, len(text.train)-1); len(up) > 0 {
+					t.Errorf("lr %v: the loss rose at steps %v", lr, up)
+				}
+			}
+
+			for lr, gaps := range reference[name] {
+				for k, step := range []int{100, 1000, 3000} {
+					want, _ := strconv.ParseFloat(gaps[k], 64)
+					if got := gap(lr, step); !(math.Abs(got-want) <= halfUnit(gaps[k])) {
+						t.Errorf("lr %v, t = %d: gap %.5f, the planning simulation %s", lr, step, got, gaps[k])
+					}
+				}
+			}
+			// lr·t = 30,000 three ways, and 3,000 four ways.
+			for _, same := range [][][2]int{{{10, 3000}, {30, 1000}, {100, 300}}, {{3, 1000}, {10, 300}, {30, 100}, {100, 30}}} {
+				var parts []string
+				var gaps []float64
+				for _, run := range same {
+					gaps = append(gaps, gap(float32(run[0]), run[1]))
+					parts = append(parts, fmt.Sprintf("lr %d, t = %d: %.5f", run[0], run[1], gaps[len(gaps)-1]))
+				}
+				spread := (slices.Max(gaps) - slices.Min(gaps)) / slices.Min(gaps)
+				t.Logf("  lr·t = %d: %s (spread %.1f%%)", same[0][0]*same[0][1], strings.Join(parts, "; "), 100*spread)
+				if same[0][0]*same[0][1] == 30000 && !(spread <= 0.01) {
+					t.Errorf("at lr·t = 30,000 the gaps differ by %.1f%%, want ≤ 1%%", 100*spread)
+				}
+			}
+			// 1/t: from t = 1000 to 3000 the gap falls about 3 times; lr·t·gap
+			// levels off.
+			fall := gap(30, 1000) / gap(30, 3000)
+			t.Logf("  lr 30: the gap falls %.2f times from t = 1000 to 3000; lr·t·gap at lr·t = 3·10⁴, 9·10⁴, 3·10⁵: %.0f, %.0f, %.0f",
+				fall, 3e4*gap(30, 1000), 9e4*gap(30, 3000), 3e5*gap(100, 3000))
+			if !(fall >= 2.5 && fall <= 3) {
+				t.Errorf("the gap falls %.2f times from t = 1000 to 3000, want 2.5 to 3", fall)
+			}
+			if g := gap(30, 3000); !(g <= 0.02) {
+				t.Errorf("lr 30, 3,000 steps: gap %v, want ≤ 0.02 (done-when item 2)", g)
+			}
+		})
+	}
+}
+
+// TestStabilityThreshold is the rest of experiment 7(a): where gradient descent
+// stops descending. Derivation 8's guarantee is lr < 4/maxᵢ(Nᵢ/N), from the
+// worst curvature λ_max(H) ≤ ½. Near the minimum the curvature of row i is
+// (Nᵢ/N)·λ_max(diag(P̂ᵢ) − P̂ᵢP̂ᵢᵀ), and gradient descent is stable for lr below 2
+// over the largest of these. 10% below that, the loss falls at every one of
+// 1,000 steps; 10% above, it rises.
+func TestStabilityThreshold(t *testing.T) {
+	testutil.Experiment(t)
+	for _, name := range corpora {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			text := loadText(t, name)
+			c := Count(text.train, text.v)
+			h, row := curvature(c)
+			threshold := 2 / h
+			char, _ := text.tok.Decode([]int{row})
+			t.Logf("%s: bound 4/maxᵢ(Nᵢ/N) = %.1f; curvature at the minimum %.4f (row %q), so 2/curvature = %.1f",
+				name, descentBound(c), h, char, threshold)
+			rates := []float32{float32(0.9 * threshold), float32(1.1 * threshold)}
+			logs := trainRuns(c.Pairs(), Pairs{}, text.v, rates, 1000, 1)
+			below, above := rises(logs[0], len(text.train)-1), rises(logs[1], len(text.train)-1)
+			first := -1
+			if len(above) > 0 {
+				first = above[0]
+			}
+			t.Logf("  lr %.1f: the loss rose %d times; lr %.1f: %d times, first at step %d", rates[0], len(below), rates[1], len(above), first)
+			if len(below) > 0 || len(above) == 0 {
+				t.Errorf("lr 0.9 × %.1f rose %d times, lr 1.1 × it %d times; want 0 and some", threshold, len(below), len(above))
+			}
+		})
+	}
+}
+
+// klRows returns, for every row with data, KL(P̂ᵢ ‖ pᵢ) = Σⱼ P̂ᵢⱼ ln(P̂ᵢⱼ/pᵢⱼ): how far
+// the model's row is from the counting row, in nats. Row i adds (Nᵢ/N)·KLᵢ to
+// the gap (derivation 8); a row without data gets NaN.
+func klRows(c *Counts, p *tensor.Tensor) []float64 {
+	mle := c.Probs(0)
+	shares := rowShares(c)
+	kl := make([]float64, c.V)
+	for i := range c.V {
+		if shares[i] == 0 {
+			kl[i] = math.NaN()
+			continue
+		}
+		for j := range c.V {
+			if q := float64(mle.Data[i*c.V+j]); q > 0 {
+				kl[i] += q * math.Log(q/float64(p.Data[i*c.V+j]))
+			}
+		}
+	}
+	return kl
+}
+
+// trainCheckpoints trains m on train at lr up to each checkpoint in turn,
+// logging every 100 steps (the checkpoints are multiples of 100), and returns
+// the whole log with the steps counted from the start, and m's Probs at each
+// checkpoint. Train goes on from the current W, so the segments are one run;
+// the first point of a segment repeats the last point of the one before, and
+// is dropped.
+func trainCheckpoints(m *Model, train, val Pairs, lr float32, checkpoints []int) (log []Point, probs []*tensor.Tensor) {
+	done := 0
+	for _, step := range checkpoints {
+		segment := m.Train(train, val, lr, step-done, 100)
+		if len(log) > 0 {
+			segment = segment[1:]
+		}
+		for _, p := range segment {
+			p.Step += done
+			log = append(log, p)
+		}
+		done = step
+		probs = append(probs, m.Probs())
+	}
+	return log, probs
+}
+
+// TestTrainingDynamics is experiments 7(b) to 7(d) from one long run on each
+// corpus, at lr = 100 (below both thresholds) for 30,000 steps, which is
+// lr·t = 3·10⁶, a hundred thousand steps at lr = 30:
+//
+//   - (b) lr·t·gap at the checkpoints, for the 1/t of derivation 8;
+//   - (c) the rows: KL(P̂ᵢ ‖ pᵢ) of the most frequent and the rarest rows;
+//   - (d) the val loss along the way, against the best smoothed counting model
+//     of TestSmoothing's grid: the model stopped at its best val step is
+//     smoothed, since it still puts mass on pairs it has not seen.
+func TestTrainingDynamics(t *testing.T) {
+	testutil.Experiment(t)
+	const lr = 100
+	checkpoints := []int{100, 1000, 3000, 10000, 30000}
+	for _, name := range corpora {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			text := loadText(t, name)
+			c := Count(text.train, text.v)
+			train, val := c.Pairs(), Count(text.val, text.v).Pairs()
+			minimum := NLL(c.Probs(0), text.train)
+
+			order := make([]int, c.V) // rows with data, most frequent first
+			shares := rowShares(c)
+			for i := range order {
+				order[i] = i
+			}
+			slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(shares[b], shares[a]) })
+			order = slices.DeleteFunc(order, func(i int) bool { return shares[i] == 0 })
+			top, rare := order[:10], order[len(order)-10:]
+
+			log, probs := trainCheckpoints(NewModel(text.v), train, val, lr, checkpoints)
+			kls := make([][]float64, len(checkpoints))
+			for k, p := range probs {
+				kls[k] = klRows(c, p)
+			}
+
+			// (b)
+			var scaled []string
+			for _, step := range checkpoints {
+				g := log[slices.IndexFunc(log, func(p Point) bool { return p.Step == step })].Train - minimum
+				scaled = append(scaled, fmt.Sprintf("%.0f", float64(lr*step)*g))
+			}
+			t.Logf("%s: lr·t·gap at t = %v: %s", name, checkpoints, strings.Join(scaled, ", "))
+
+			// (c)
+			describe := func(rows []int) string {
+				var parts []string
+				for _, i := range rows {
+					char, _ := text.tok.Decode([]int{i})
+					parts = append(parts, fmt.Sprintf("%q %.4f%%: %.3f / %.3f / %.4f",
+						char, 100*shares[i], kls[0][i], kls[1][i], kls[3][i]))
+				}
+				return strings.Join(parts, "\n    ")
+			}
+			t.Logf("  KL of a row at t = 100 / 1000 / 10000, most frequent rows:\n    %s", describe(top[:5]))
+			t.Logf("  rarest rows:\n    %s", describe(rare[5:]))
+			median := func(rows []int, kl []float64) float64 {
+				values := make([]float64, len(rows))
+				for k, i := range rows {
+					values[k] = kl[i]
+				}
+				slices.Sort(values)
+				return (values[len(values)/2-1] + values[len(values)/2]) / 2
+			}
+			for k, step := range checkpoints {
+				mt, mr := median(top, kls[k]), median(rare, kls[k])
+				t.Logf("  t = %5d: median KL of the 10 most frequent rows %.5f, of the 10 rarest %.4f", step, mt, mr)
+				if !(mt < mr) {
+					t.Errorf("t = %d: the frequent rows are not ahead: %v against %v", step, mt, mr)
+				}
+			}
+
+			// (d)
+			_, valCounting := sweep(c.Probs, text, []float64{0.01, 0.1, 0.5, 1, 2})
+			bestCounting := slices.Min(valCounting)
+			best := 0
+			for k, p := range log {
+				if p.Val < log[best].Val {
+					best = k
+				}
+			}
+			last := log[len(log)-1]
+			t.Logf("  val: best %.5f at t = %d (lr·t = %.1e), %.5f at t = %d; best smoothed counting %.5f; difference %+.5f",
+				log[best].Val, log[best].Step, float64(lr*log[best].Step), last.Val, last.Step, bestCounting, log[best].Val-bestCounting)
+			if !(last.Val > log[best].Val) {
+				t.Errorf("the val loss has not turned up by t = %d", last.Step)
+			}
+			if !(math.Abs(log[best].Val-bestCounting) <= 0.005) {
+				t.Errorf("early-stopped val %v, best counting %v: want within 0.005", log[best].Val, bestCounting)
+			}
+		})
+	}
+}
+
+// BenchmarkStep is experiment 7(e): one step of gradient descent (LossGrad and
+// the update of Train) on Shakespeare's train text, per example (AllPairs,
+// 1,003,853 rows of logits) and weighted (Counts.Pairs, 1,380 rows).
+//
+//	go test -run '^$' -bench Step -benchtime 10x ./internal/bigram
+func BenchmarkStep(b *testing.B) {
+	text := loadText(b, "shakespeare")
+	for _, name := range []string{"AllPairs", "Counts.Pairs"} {
+		p := pairSets(text.train, text.v)[name]
+		b.Run(name, func(b *testing.B) {
+			m := NewModel(text.v)
+			for b.Loop() {
+				m.LossGrad(p)
+				for i, g := range m.Grad.Data { // the update of Train
+					m.W.Data[i] -= 30 * g
+				}
+			}
+		})
+	}
 }
