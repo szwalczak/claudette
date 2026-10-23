@@ -64,6 +64,7 @@ go vet ./...
 go run ./cmd/fetch                             # download datasets into data/
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
+go run ./cmd/plot -y 'loss (nats)' loss.csv    # CSV → loss.svg: the first column is x, one line per other column
 go tool pprof cpu.prof
 ```
 
@@ -73,7 +74,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3); later train, sample, tokenize
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot (phase 4); later train, sample, tokenize
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)

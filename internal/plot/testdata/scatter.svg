@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="720" height="450" viewBox="0 0 720 450" font-family="system-ui, sans-serif" font-size="12">
+<rect width="720" height="450" fill="#fcfcfb"/>
+<line x1="178.3" y1="48" x2="178.3" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="178.3" y="414" text-anchor="middle" fill="#52514e">-2</text>
+<line x1="299.3" y1="48" x2="299.3" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="299.3" y="414" text-anchor="middle" fill="#52514e">-1</text>
+<line x1="420.3" y1="48" x2="420.3" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="420.3" y="414" text-anchor="middle" fill="#52514e">0</text>
+<line x1="541.3" y1="48" x2="541.3" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="541.3" y="414" text-anchor="middle" fill="#52514e">1</text>
+<line x1="662.3" y1="48" x2="662.3" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="662.3" y="414" text-anchor="middle" fill="#52514e">2</text>
+<line x1="72" y1="329.9" x2="696" y2="329.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="333.9" text-anchor="end" fill="#52514e">-1</text>
+<line x1="72" y1="208.9" x2="696" y2="208.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="212.9" text-anchor="end" fill="#52514e">0</text>
+<line x1="72" y1="87.9" x2="696" y2="87.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="91.9" text-anchor="end" fill="#52514e">1</text>
+<path d="M72 48V394H696" fill="none" stroke="#c3c2b7" stroke-width="1"/>
+<text x="72" y="28" font-size="16" font-weight="600" fill="#0b0b0b">Embeddings, d = 2</text>
+<circle cx="480.8" cy="63.7" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="487.8" y="67.7" fill="#0b0b0b">a</text>
+<circle cx="492.9" cy="87.9" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="499.9" y="91.9" fill="#0b0b0b">e</text>
+<circle cx="486.8" cy="75.8" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="493.8" y="79.8" fill="#0b0b0b">ą</text>
+<circle cx="275.1" cy="245.2" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="282.1" y="249.2" fill="#0b0b0b">&lt;</text>
+<circle cx="299.3" cy="269.4" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="306.3" y="273.4" fill="#0b0b0b">&amp;</text>
+<circle cx="432.4" cy="378.3" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="439.4" y="382.3" fill="#0b0b0b">␣</text>
+</svg>

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="720" height="450" viewBox="0 0 720 450" font-family="system-ui, sans-serif" font-size="12">
+<rect width="720" height="450" fill="#fcfcfb"/>
+<line x1="100.4" y1="48" x2="100.4" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="100.4" y="414" text-anchor="middle" fill="#52514e">0</text>
+<line x1="213.8" y1="48" x2="213.8" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="213.8" y="414" text-anchor="middle" fill="#52514e">200</text>
+<line x1="327.3" y1="48" x2="327.3" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="327.3" y="414" text-anchor="middle" fill="#52514e">400</text>
+<line x1="440.7" y1="48" x2="440.7" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="440.7" y="414" text-anchor="middle" fill="#52514e">600</text>
+<line x1="554.2" y1="48" x2="554.2" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="554.2" y="414" text-anchor="middle" fill="#52514e">800</text>
+<line x1="667.6" y1="48" x2="667.6" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="667.6" y="414" text-anchor="middle" fill="#52514e">1000</text>
+<line x1="72" y1="353.9" x2="696" y2="353.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="357.9" text-anchor="end" fill="#52514e">2.5</text>
+<line x1="72" y1="267.1" x2="696" y2="267.1" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="271.1" text-anchor="end" fill="#52514e">3.0</text>
+<line x1="72" y1="180.2" x2="696" y2="180.2" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="184.2" text-anchor="end" fill="#52514e">3.5</text>
+<line x1="72" y1="93.3" x2="696" y2="93.3" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="97.3" text-anchor="end" fill="#52514e">4.0</text>
+<path d="M72 48V394H696" fill="none" stroke="#c3c2b7" stroke-width="1"/>
+<text x="72" y="28" font-size="16" font-weight="600" fill="#0b0b0b">A loss curve, broken by NaN and ±Inf</text>
+<text x="384" y="436" text-anchor="middle" fill="#52514e">step</text>
+<text transform="translate(20 221) rotate(-90)" text-anchor="middle" fill="#52514e">loss (nats)</text>
+<path d="M100.4 63.7L157.1 249.7L213.8 317.4L270.5 345.3L327.3 357.4L384.0 364.4L440.7 369.6L497.5 373.1L554.2 374.8L610.9 376.5L667.6 378.3" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M100.4 63.7L157.1 246.2L213.8 312.2L270.5 338.3L327.3 348.7M440.7 353.9l0 0M554.2 355.7L610.9 355.7" fill="none" stroke="#eb6834" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="668" y1="58" x2="688" y2="58" stroke="#2a78d6" stroke-width="2" stroke-linecap="round"/>
+<text x="660" y="62" text-anchor="end" fill="#0b0b0b">train</text>
+<line x1="668" y1="76" x2="688" y2="76" stroke="#eb6834" stroke-width="2" stroke-linecap="round"/>
+<text x="660" y="80" text-anchor="end" fill="#0b0b0b">val</text>
+</svg>
