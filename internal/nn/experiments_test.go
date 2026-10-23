@@ -136,3 +136,92 @@ func TestNaiveSoftmax(t *testing.T) {
 			c.z, c.y, naiveCE64(c.z, c.y), SoftmaxCrossEntropy(tensor.FromSlice(c.z, 1, 2), []int{c.y}, nil, nil))
 	}
 }
+
+// The experiments of phase 4 (tasks/04-mlp.md).
+
+// TestLinearGradCheckStep measures the error of the gradient check of Linear
+// (derivation 11) against the step h, through the probe loss, on the layer of
+// TestLinearGradCheck (a batch of 5 through 4×3) and on a larger one (16
+// through 32×16). The probe loss is linear in every number that the check
+// moves, so the central difference has no truncation error: what is left is
+// the float32 rounding of the layer's outputs divided by the step. Moving a
+// number by h moves every output it enters by h times a weight or an input,
+// and their rounding grows with them, so E(h) ≈ δ₀/h + E∞: the error falls as
+// 1/h up to h ≈ 0.1, then levels off near E∞, the rounding (2⁻²⁴ relative) of
+// outputs of order 1.
+func TestLinearGradCheckStep(t *testing.T) {
+	testutil.Experiment(t)
+	steps := []float64{1e-4, 1e-3, 1e-2, 1e-1, 1, 10}
+	for _, size := range []struct{ b, in, out int }{{5, 4, 3}, {16, 32, 16}} {
+		l, x, r := newTestLinear(1, size.b, size.in, size.out)
+		dx := linearGrads(l, x, r)
+		f := func() float64 { return probe(r, l.Forward(x)) }
+		var errs []float64
+		for _, h := range steps {
+			var err float64
+			for _, p := range linearChecks(l, x, dx) {
+				err = max(err, testutil.GradCheck(f, p.x, p.g, h))
+			}
+			errs = append(errs, err)
+			t.Logf("batch %d through %d×%d, h = %.0e: largest error %.1e, h·error %.1e",
+				size.b, size.in, size.out, h, err, h*err)
+		}
+		at3, at1 := slices.Index(steps, 1e-3), slices.Index(steps, linearStep)
+		if ratio := errs[at3] / errs[at1]; !(ratio >= 100 && ratio <= 10000) {
+			t.Errorf("batch %d: from h = 10⁻³ to 1 the error falls %.0f times, want about 1000 (1/h)", size.b, ratio)
+		}
+		if !(errs[at1] <= linearTol/10) {
+			t.Errorf("batch %d: error %v at h = 1, want ten times below the tolerance %v", size.b, errs[at1], linearTol)
+		}
+	}
+}
+
+// BenchmarkLinear times the two linear layers of the main model (D4), on a
+// batch of B = 64: the hidden layer, n·d = 128 inputs to H = 256 units, and
+// the output layer, 256 to V = 65 logits. forward and backward are Linear's
+// passes, with GFLOPS from derivation 2's count (2·B·I·O and 4·B·I·O); matmul
+// is the forward product alone, as phase 1 measured MatMul; copies are the two
+// transposed copies that Backward makes for MatMul, Xᵀ and Wᵀ, whose share is
+// D4's question (step 3's Results: the kernels are decided in step 8).
+//
+//	go test -run '^$' -bench Linear ./internal/nn
+func BenchmarkLinear(b *testing.B) {
+	for _, layer := range []struct {
+		name    string
+		in, out int
+	}{{"hidden", 128, 256}, {"output", 256, 65}} {
+		const batch = 64
+		rng := tensor.NewRNG(1)
+		l := NewLinear(layer.in, layer.out, 1/float32(math.Sqrt(float64(layer.in))), rng)
+		x, dy := tensor.Randn(rng, batch, layer.in), tensor.Randn(rng, batch, layer.out)
+		flops := 2 * float64(batch*layer.in*layer.out)
+		gflops := func(b *testing.B, perOp float64) {
+			b.ReportMetric(perOp*float64(b.N)/b.Elapsed().Seconds()/1e9, "GFLOPS")
+		}
+		b.Run(layer.name+"/forward", func(b *testing.B) {
+			for b.Loop() {
+				l.Forward(x)
+			}
+			gflops(b, flops)
+		})
+		b.Run(layer.name+"/backward", func(b *testing.B) {
+			l.Forward(x)
+			for b.Loop() {
+				l.Backward(dy)
+			}
+			gflops(b, 2*flops)
+		})
+		b.Run(layer.name+"/matmul", func(b *testing.B) {
+			for b.Loop() {
+				tensor.MatMul(x, l.W.W)
+			}
+			gflops(b, flops)
+		})
+		b.Run(layer.name+"/copies", func(b *testing.B) {
+			for b.Loop() {
+				x.Transpose(0, 1).Contiguous()
+				l.W.W.Transpose(0, 1).Contiguous()
+			}
+		})
+	}
+}

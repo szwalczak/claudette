@@ -193,6 +193,7 @@ func TestBroadcastTo(t *testing.T) {
 		{"bias (3) to (2,3)", FromSlice(seq(3), 3), []int{2, 3}, []int{0, 1}, []float32{0, 1, 2, 0, 1, 2}},
 		{"column (2,1) to (2,3)", FromSlice(seq(2), 2, 1), []int{2, 3}, []int{1, 0}, []float32{0, 0, 0, 1, 1, 1}},
 		{"scalar to (2,2)", FromSlice([]float32{7}), []int{2, 2}, []int{0, 0}, []float32{7, 7, 7, 7}},
+		{"scalar to (3)", FromSlice([]float32{7}), []int{3}, []int{0}, []float32{7, 7, 7}}, // a 1-D view: one row
 		{"same shape", FromSlice(seq(3), 3), []int{3}, []int{1}, seq(3)},
 		{"(1,3) to (2,1,3)", FromSlice(seq(3), 1, 3), []int{2, 1, 3}, []int{0, 3, 1}, []float32{0, 1, 2, 0, 1, 2}},
 		{"strided (3,2) to (4,3,2)", transposedView(), []int{4, 3, 2}, []int{0, 1, 3}, slices.Repeat([]float32{0, 3, 1, 4, 2, 5}, 4)},

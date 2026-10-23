@@ -52,13 +52,29 @@ func (t *Tensor) IsContiguous() bool {
 // Data with t. Otherwise it returns a new contiguous tensor c of the same
 // shape: c.At(idx) = t.At(idx) for every index, with the elements copied in
 // row-major order.
+//
+// The rows along the last axis are copied by a plain loop, and only their
+// starts are visited by forEachOffset, whose two closure calls per element
+// made the transposed copies of a linear layer's backward pass cost 3 ns an
+// element, 35% of the layer's time (step 3 of tasks/04-mlp.md).
 func (t *Tensor) Contiguous() *Tensor {
 	if t.IsContiguous() {
 		return t
 	}
-	data := make([]float32, 0, t.Size())
-	t.forEachOffset(func(off int) { data = append(data, t.Data[off]) })
-	return FromSlice(data, t.Shape...)
+	// A view that is not contiguous has a dimension of 2 or more, so it has a
+	// last axis.
+	last := len(t.Shape) - 1
+	n, stride := t.Shape[last], t.Strides[last]
+	starts := &Tensor{Data: t.Data, Shape: t.Shape[:last], Strides: t.Strides[:last]}
+	c := New(t.Shape...)
+	out := c.Data
+	starts.forEachOffset(func(off int) {
+		for j := range out[:n] {
+			out[j] = t.Data[off+j*stride]
+		}
+		out = out[n:]
+	})
+	return c
 }
 
 // Reshape returns a view with a new shape over the same elements in the same
