@@ -1,0 +1,137 @@
+package mlp
+
+import (
+	"math"
+	"slices"
+	"testing"
+
+	"llm/internal/dataset"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+	"llm/internal/tokenizer"
+)
+
+// The experiments of step 6 of tasks/04-mlp.md.
+
+// corpusIDs returns the cleaned corpus name as character ids, and the size of
+// its vocabulary, or skips t if the corpus has not been fetched.
+func corpusIDs(t *testing.T, name string) (ids []int, v int) {
+	t.Helper()
+	text := testutil.Corpus(t, name)
+	tok := tokenizer.NewChar(text)
+	ids, err := tok.Encode(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids, tok.Size()
+}
+
+// TestInitialization measures derivation 10 on the main model (n = 8, d = 16,
+// H = 256, tanh, seed 1) at D5's initialization, over the val positions of
+// D1's split. For one context e, a pre-activation a = e·W₁[:, j] is a sum of
+// Gaussians, so over the draw of W₁ it is exactly N(0, ‖e‖²/(n·d)): over C's
+// draw too its variance is 1, and for the C that was drawn it is the mean of
+// ‖e‖²/(n·d) over the contexts. A unit is saturated when |tanh(a)| > 0.99,
+// |a| > atanh(0.99) = 2.65: for a ~ N(0, 1) that has probability 0.8%, and
+// the mean of tanh′(a) = 1 − tanh²(a) is 0.61. Step 8(e) compares the share
+// of saturated units after training with this one.
+func TestInitialization(t *testing.T) {
+	testutil.Experiment(t)
+	edge := math.Atanh(0.99)
+	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
+		t.Run(name, func(t *testing.T) {
+			ids, v := corpusIDs(t, name)
+			pos := dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(MaxContext).Val
+			m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
+			n, in, units := m.Config.Context, m.Config.Context*m.Config.Emb, m.Config.Hidden
+			var count, saturated int
+			var sum, sumSq, predicted, predictedShare, slope float64
+			for batch := range slices.Chunk(pos, lossBatch) {
+				e := m.Emb.Forward(m.contexts(ids, batch), n)
+				a := m.Hidden.Forward(e)
+				for r := range len(batch) {
+					var norm float64 // ‖e‖² of row r
+					for _, x := range e.Data[r*in : (r+1)*in] {
+						norm += float64(x) * float64(x)
+					}
+					s := math.Sqrt(norm / float64(in)) // the standard deviation of row r's a over W₁
+					predicted += norm / float64(in)
+					predictedShare += math.Erfc(edge / (s * math.Sqrt2))
+					for _, x := range a.Data[r*units : (r+1)*units] {
+						ar := float64(x)
+						sum, sumSq = sum+ar, sumSq+ar*ar
+						y := math.Tanh(ar)
+						slope += 1 - y*y
+						if math.Abs(y) > 0.99 {
+							saturated++
+						}
+					}
+				}
+				count += len(batch) * units
+			}
+			rows := float64(len(pos))
+			mean := sum / float64(count)
+			variance := sumSq/float64(count) - mean*mean
+			predicted /= rows
+			share, wantShare := float64(saturated)/float64(count), predictedShare/rows
+			t.Logf("%d val positions × %d units: mean of a %.4f, variance %.4f; mean ‖e‖²/nd %.4f",
+				len(pos), units, mean, variance, predicted)
+			t.Logf("mean tanh′(a) %.4f; saturated units %.2f%%, %.2f%% from N(0, ‖e‖²/nd) row by row",
+				slope/float64(count), 100*share, 100*wantShare)
+
+			if !(math.Abs(variance/predicted-1) <= 0.05) {
+				t.Errorf("variance %v, want within 5%% of the mean ‖e‖²/nd %v", variance, predicted)
+			}
+			if !(math.Abs(share/wantShare-1) <= 0.25) {
+				t.Errorf("saturated share %v, want within 25%% of %v", share, wantShare)
+			}
+		})
+	}
+}
+
+// TestModelGradCheckStep measures the error of the gradient check of the
+// whole model (derivation 11) against the step h, as step 5 measured it for a
+// chain through the probe loss: the small model of TestModelGradCheck, all
+// five parameters, the largest error over 8 seeds, dividing by the realized
+// and by the nominal step. f is the mean cross-entropy, whose ∂f/∂Z =
+// (P − Y)/B is smaller than the probe's r ~ N(0, 1), and so are the
+// gradients and the rounding they carry: the floor should be below the
+// chain's 8.3·10⁻⁵ (step 5's Results).
+func TestModelGradCheckStep(t *testing.T) {
+	testutil.Experiment(t)
+	const seeds = 8
+	steps := []float64{1e-1, 3e-2, 1e-2, 5e-3, 3e-3, 1e-3, 3e-4, 1e-4}
+	at := func(h float64) int { return slices.Index(steps, h) }
+	for _, act := range acts {
+		realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
+		var largest float64 // the largest |g|
+		for seed := range uint64(seeds) {
+			m, ids, pos := newSmall(seed+1, act)
+			m.LossGrad(ids, pos)
+			f := func() float64 { return m.Loss(ids, pos) }
+			for _, p := range m.Params() {
+				for _, g := range p.Grad.Data {
+					largest = max(largest, math.Abs(float64(g)))
+				}
+				for k, h := range steps {
+					r, n := testutil.GradCheckSteps(f, p.W.Data, p.Grad.Data, h)
+					realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
+				}
+			}
+		}
+		t.Logf("%s: the largest |g| %.2f", act, largest)
+		for k, h := range steps {
+			t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", act, h, realized[k], nominal[k])
+		}
+
+		if ratio := realized[at(1e-1)] / realized[at(1e-2)]; !(ratio >= 50 && ratio <= 200) {
+			t.Errorf("%s: from h = 0.1 to 0.01 the error falls %.0f times, want about 100 (h²)", act, ratio)
+		}
+		if ratio := realized[at(1e-4)] / realized[at(1e-3)]; !(ratio >= 3) {
+			t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", act, ratio)
+		}
+		if e := realized[at(testutil.GradStep32)]; !(e <= testutil.GradTol32/10) {
+			t.Errorf("%s: error %v at h = %v, want ten times below the tolerance %v", act, e, testutil.GradStep32, testutil.GradTol32)
+		}
+	}
+}

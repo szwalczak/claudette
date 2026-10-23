@@ -103,12 +103,12 @@ func TestNewLinear(t *testing.T) {
 		t.Errorf("W has mean %.4f and standard deviation %.4f, want 0 and 0.25", mean, std)
 	}
 	for name, data := range map[string][]float32{"b": l.B.W.Data, "W.Grad": l.W.Grad.Data, "B.Grad": l.B.Grad.Data} {
-		if !isZero(data) {
+		if !testutil.IsZero(data) {
 			t.Errorf("%s is not all zeros", name)
 		}
 	}
 
-	if zero := NewLinear(3, 2, 0, nil); !isZero(zero.W.W.Data) {
+	if zero := NewLinear(3, 2, 0, nil); !testutil.IsZero(zero.W.W.Data) {
 		t.Errorf("std = 0 gives W = %v, want zeros", zero.W.W.Data)
 	}
 }
@@ -223,7 +223,7 @@ func TestLinearBadInputPanics(t *testing.T) {
 	l.Forward(ones(4, 3))
 	for _, shape := range [][]int{{2}, {5, 2}, {4, 1}, {4, 3}, {4, 2, 1}} {
 		testutil.MustPanic(t, fmt.Sprintf("Backward of dy %v after a batch of 4", shape), func() { l.Backward(ones(shape...)) })
-		if !isZero(l.W.Grad.Data) || !isZero(l.B.Grad.Data) {
+		if !testutil.IsZero(l.W.Grad.Data) || !testutil.IsZero(l.B.Grad.Data) {
 			t.Errorf("Backward of dy %v wrote gradients before it panicked: %v, %v", shape, l.W.Grad.Data, l.B.Grad.Data)
 			l.W.ZeroGrad()
 			l.B.ZeroGrad()

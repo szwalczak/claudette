@@ -8,6 +8,7 @@ package testutil
 import (
 	"errors"
 	"io/fs"
+	"slices"
 	"testing"
 
 	"llm/internal/dataset"
@@ -63,6 +64,11 @@ func OneHot(x []int, v int) *tensor.Tensor {
 		o.Set(1, k, i)
 	}
 	return o
+}
+
+// IsZero reports whether every number of xs is 0.
+func IsZero(xs []float32) bool {
+	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })
 }
 
 // MustPanic fails t unless f panics. what names the call in the message.

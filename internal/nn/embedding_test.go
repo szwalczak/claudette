@@ -94,7 +94,7 @@ func TestEmbeddingIsOneHotProduct(t *testing.T) {
 	if !slices.Equal(e.Table.Grad.Data, want.Data) {
 		t.Errorf("dC = %v, Σ X_qᵀ·dE_q = %v", e.Table.Grad.Data, want.Data)
 	}
-	if last := e.Table.Grad.Data[(v-1)*d:]; !isZero(last) {
+	if last := e.Table.Grad.Data[(v-1)*d:]; !testutil.IsZero(last) {
 		t.Errorf("the row of an id that never occurs has the gradient %v, want 0", last)
 	}
 }
@@ -161,7 +161,7 @@ func TestNewEmbedding(t *testing.T) {
 	if want := tensor.Randn(tensor.NewRNG(1), 5, 3); !slices.Equal(e.Table.W.Shape, want.Shape) || !slices.Equal(e.Table.W.Data, want.Data) {
 		t.Errorf("table %v, want the draws %v", e.Table.W, want)
 	}
-	if !isZero(e.Table.Grad.Data) {
+	if !testutil.IsZero(e.Table.Grad.Data) {
 		t.Errorf("the gradient starts at %v, want 0", e.Table.Grad.Data)
 	}
 	for _, size := range [][2]int{{0, 3}, {5, 0}, {-1, 3}} {
@@ -177,7 +177,7 @@ func TestEmbeddingNoContexts(t *testing.T) {
 		t.Errorf("Forward of no ids has shape %v, want [0 6]", got.Shape)
 	}
 	e.Backward(tensor.New(0, 6))
-	if !isZero(e.Table.Grad.Data) {
+	if !testutil.IsZero(e.Table.Grad.Data) {
 		t.Errorf("Backward of no contexts left the gradient %v", e.Table.Grad.Data)
 	}
 }
@@ -197,7 +197,7 @@ func TestEmbeddingBadInputPanics(t *testing.T) {
 	e.Forward([]int{0, 1, 2, 3}, 2)
 	for _, shape := range [][]int{{8}, {3, 4}, {2, 2}, {2, 6}, {2, 4, 1}} {
 		testutil.MustPanic(t, fmt.Sprintf("Backward of dE %v after 2 contexts of 2", shape), func() { e.Backward(ones(shape...)) })
-		if !isZero(e.Table.Grad.Data) {
+		if !testutil.IsZero(e.Table.Grad.Data) {
 			t.Errorf("Backward of dE %v wrote the gradient %v before it panicked", shape, e.Table.Grad.Data)
 			e.Table.ZeroGrad()
 		}

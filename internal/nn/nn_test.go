@@ -35,11 +35,6 @@ func asView(m *tensor.Tensor) *tensor.Tensor {
 	return m.Transpose(0, 1).Contiguous().Transpose(0, 1)
 }
 
-// isZero reports whether every number of xs is 0.
-func isZero(xs []float32) bool {
-	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })
-}
-
 // checked is one tensor that a gradient check moves, x, and the analytic
 // gradient that the check compares with, g.
 type checked struct {
@@ -58,7 +53,7 @@ func TestNewParam(t *testing.T) {
 			t.Errorf("shape %v: W is not the tensor given", shape)
 		}
 		if !slices.Equal(p.Grad.Shape, shape) || !p.Grad.IsContiguous() ||
-			!isZero(p.Grad.Data) {
+			!testutil.IsZero(p.Grad.Data) {
 			t.Errorf("shape %v: Grad is %v, want contiguous zeros of the shape of W", shape, p.Grad)
 		}
 		for i := range p.Grad.Data {
@@ -85,7 +80,7 @@ func TestZeroGrad(t *testing.T) {
 		grad[i] = float32(i) - 2.5
 	}
 	p.ZeroGrad()
-	if !isZero(grad) {
+	if !testutil.IsZero(grad) {
 		t.Errorf("after ZeroGrad the gradient is %v", grad)
 	}
 	if !slices.Equal(p.W.Data, saved) {

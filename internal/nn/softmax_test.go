@@ -155,7 +155,7 @@ func TestSoftmaxCrossEntropyWeights(t *testing.T) {
 		t.Errorf("a weight of 0 gives %v, leaving the row out %v", withZero, without)
 	}
 	if !slices.Equal(slices.Concat(dzZero.Data[:v], dzZero.Data[2*v:]), dzWithout.Data) ||
-		!isZero(dzZero.Data[v:2*v]) {
+		!testutil.IsZero(dzZero.Data[v:2*v]) {
 		t.Errorf("a weight of 0: dz = %v, want the rows of %v around a row of zeros", dzZero.Data, dzWithout.Data)
 	}
 
@@ -400,7 +400,7 @@ func TestSoftmaxCrossEntropyChecksBeforeWriting(t *testing.T) {
 		dz := tensor.New(3, 4)
 		targets, w := bad()
 		testutil.MustPanic(t, "SoftmaxCrossEntropy with a "+name+" in the last row", func() { SoftmaxCrossEntropy(logits, targets, w, dz) })
-		if !isZero(dz.Data) {
+		if !testutil.IsZero(dz.Data) {
 			t.Errorf("%s in the last row: dz was written before the panic: %v", name, dz.Data)
 		}
 	}

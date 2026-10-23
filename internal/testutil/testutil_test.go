@@ -3,6 +3,7 @@ package testutil
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 )
@@ -43,6 +44,27 @@ func TestOneHot(t *testing.T) {
 	}
 	for _, id := range []int{-1, 3} {
 		MustPanic(t, fmt.Sprintf("OneHot of id %d over 3", id), func() { OneHot([]int{0, id}, 3) })
+	}
+}
+
+// TestIsZero: true for no numbers and for zeros of either sign, false for any
+// other number, NaN included.
+func TestIsZero(t *testing.T) {
+	nan := float32(math.NaN())
+	tests := []struct {
+		xs   []float32
+		want bool
+	}{
+		{nil, true},
+		{[]float32{0, float32(math.Copysign(0, -1)), 0}, true},
+		{[]float32{0, 0, 1e-30}, false},
+		{[]float32{-2, 0}, false},
+		{[]float32{nan}, false},
+	}
+	for _, tt := range tests {
+		if got := IsZero(tt.xs); got != tt.want {
+			t.Errorf("IsZero(%v) = %v, want %v", tt.xs, got, tt.want)
+		}
 	}
 }
 

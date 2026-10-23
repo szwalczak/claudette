@@ -80,6 +80,7 @@ internal/         # library code, importable only from inside this module
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3)
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phases 4–5)
+  mlp/            # the MLP language model of Bengio 2003 (phase 4)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, batching (phases 3, 8)
