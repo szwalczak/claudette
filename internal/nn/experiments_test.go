@@ -17,7 +17,8 @@ import (
 // against the step h, on the weighted N(0, 3²) batch of
 // TestSoftmaxCrossEntropyGradCheck, dividing by the realized step and by the
 // nominal 2h. The realized error is the truncation, h²/6·|f‴|, down to the
-// rounding of g to float32, 2⁻²⁵·|g|. The nominal one also carries the rounding
+// rounding of g to float32, 2⁻²⁵·|g| (every |g| is below 1, so the errors are
+// absolute). The nominal one also carries the rounding
 // of xᵢ ± h to float32, up to ulp(xᵢ)/2h relative, which grows as h shrinks: at
 // testutil.GradStep it would fail a correct gradient.
 func TestGradCheckStep(t *testing.T) {
@@ -28,12 +29,7 @@ func TestGradCheckStep(t *testing.T) {
 	steps := []float64{1e-1, 1e-2, 1e-3, 1e-4, 1e-5}
 	var realized, nominal []float64
 	for _, h := range steps {
-		var errR, errN float64
-		for i := range logits.Data {
-			r, n := testutil.CentralDiff32(f, logits.Data, i, h)
-			errR = max(errR, math.Abs(float64(dz.Data[i])-r))
-			errN = max(errN, math.Abs(float64(dz.Data[i])-n))
-		}
+		errR, errN := testutil.GradCheckSteps(f, logits.Data, dz.Data, h)
 		realized, nominal = append(realized, errR), append(nominal, errN)
 		t.Logf("h = %.0e: largest error %.2e (realized step), %.2e (nominal step)", h, errR, errN)
 	}
@@ -173,6 +169,151 @@ func TestLinearGradCheckStep(t *testing.T) {
 		if !(errs[at1] <= linearTol/10) {
 			t.Errorf("batch %d: error %v at h = 1, want ten times below the tolerance %v", size.b, errs[at1], linearTol)
 		}
+	}
+}
+
+// chain is Linear → activation → Linear: the MLP of step 6 without its
+// embedding and its loss, at the sizes of that step's gradient check (B = 5
+// contexts of n·d = 12 inputs, H = 6, V = 7).
+type chain struct {
+	hidden, out *Linear
+	act         activation
+}
+
+// newChain returns a chain through act, an input x from N(0, 1) (the
+// embeddings of D5) and a probe r, all from seed. W₁ is N(0, 1/12) (D5), W₂
+// N(0, 0.5²) and both biases N(0, 0.3²), so that every gradient is non-zero.
+func newChain(seed uint64, act activation) (c *chain, x, r *tensor.Tensor) {
+	rng := tensor.NewRNG(seed)
+	c = &chain{NewLinear(12, 6, float32(1/math.Sqrt(12)), rng), NewLinear(6, 7, 0.5, rng), act}
+	copy(c.hidden.B.W.Data, tensor.Randn(rng, 6).Scale(0.3).Data)
+	copy(c.out.B.W.Data, tensor.Randn(rng, 7).Scale(0.3).Data)
+	return c, tensor.Randn(rng, 5, 12), tensor.Randn(rng, 5, 7)
+}
+
+func (c *chain) forward(x *tensor.Tensor) *tensor.Tensor {
+	return c.out.Forward(c.act.Forward(c.hidden.Forward(x)))
+}
+
+// checks runs a forward and a backward pass on x with dY = r, from zero
+// gradients, and returns the tensors of a gradient check: x and the four
+// parameters, with their gradients.
+func (c *chain) checks(x, r *tensor.Tensor) []checked {
+	for _, p := range []*Param{c.hidden.W, c.hidden.B, c.out.W, c.out.B} {
+		p.ZeroGrad()
+	}
+	c.forward(x)
+	dx := c.hidden.Backward(c.act.Backward(c.out.Backward(r)))
+	return []checked{
+		{"x", x.Data, dx.Data},
+		{"W₁", c.hidden.W.W.Data, c.hidden.W.Grad.Data}, {"b₁", c.hidden.B.W.Data, c.hidden.B.Grad.Data},
+		{"W₂", c.out.W.W.Data, c.out.W.Grad.Data}, {"b₂", c.out.B.W.Data, c.out.B.Grad.Data},
+	}
+}
+
+// TestActivationGradCheckStep measures the error of the gradient check
+// (derivation 11) against the step h, dividing by the realized and by the
+// nominal step, as the largest over 8 seeds: for Tanh and GELU alone, through
+// the probe loss on 16 × 32 inputs from N(0, 2²), and for a chain
+// Linear → activation → Linear (x and all four parameters). f is nonlinear in
+// what the check moves, so the truncation error h²·|f‴|/6 is back at large
+// steps, while the float32 rounding of the forward pass, δ/h, grows at small
+// ones. The chain's floor is higher than an activation's: its matrix products
+// sum in float32, and moving one number re-rounds every output it reaches.
+// The floor near h = 5·10⁻³ fixes testutil.GradStep32 and GradTol32, a
+// tolerance ten times above it.
+func TestActivationGradCheckStep(t *testing.T) {
+	testutil.Experiment(t)
+	const seeds = 8
+	steps := []float64{1e-1, 3e-2, 1e-2, 5e-3, 3e-3, 1e-3, 3e-4, 1e-4}
+	// A setup builds, from a seed, the f of a gradient check and the tensors
+	// it moves, with their gradients.
+	type setup func(seed uint64) (f func() float64, checks []checked)
+	alone := func(i int) setup {
+		return func(seed uint64) (func() float64, []checked) {
+			a := newActivations()[i].a
+			x, r := activationInputs(seed, 16, 32)
+			a.Forward(x)
+			dx := a.Backward(r)
+			return func() float64 { return probe(r, a.Forward(x)) }, []checked{{"x", x.Data, dx.Data}}
+		}
+	}
+	inChain := func(i int) setup {
+		return func(seed uint64) (func() float64, []checked) {
+			c, x, r := newChain(seed, newActivations()[i].a)
+			return func() float64 { return probe(r, c.forward(x)) }, c.checks(x, r)
+		}
+	}
+	type run struct {
+		name  string
+		setup setup
+	}
+	var runs []run
+	for i, c := range newActivations() {
+		runs = append(runs, run{c.name, alone(i)}, run{"Linear → " + c.name + " → Linear", inChain(i)})
+	}
+
+	at := func(h float64) int { return slices.Index(steps, h) }
+	for _, run := range runs {
+		realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
+		for seed := range uint64(seeds) {
+			f, checks := run.setup(seed + 1)
+			for k, h := range steps {
+				for _, p := range checks {
+					r, n := testutil.GradCheckSteps(f, p.x, p.g, h)
+					realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
+				}
+			}
+		}
+		for k, h := range steps {
+			t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", run.name, h, realized[k], nominal[k])
+		}
+
+		if ratio := realized[at(1e-1)] / realized[at(1e-2)]; !(ratio >= 50 && ratio <= 200) {
+			t.Errorf("%s: from h = 0.1 to 0.01 the error falls %.0f times, want about 100 (h²)", run.name, ratio)
+		}
+		if ratio := realized[at(1e-4)] / realized[at(1e-3)]; !(ratio >= 3) {
+			t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", run.name, ratio)
+		}
+		if e := realized[at(testutil.GradStep32)]; !(e <= testutil.GradTol32/10) {
+			t.Errorf("%s: error %v at h = %v, want ten times below the tolerance %v", run.name, e, testutil.GradStep32, testutil.GradTol32)
+		}
+		if e := realized[at(testutil.GradStep)]; !(e > testutil.GradTol) {
+			t.Errorf("%s: error %v at phase 3's step %v, want above its tolerance %v", run.name, e, testutil.GradStep, testutil.GradTol)
+		}
+	}
+}
+
+// TestGELUTanhForm compares GELU's tanh form, as Forward and Backward compute
+// it, with the exact GELU, x·Φ(x) with Φ(x) = ½·(1 + erf(x/√2)), and its
+// derivative Φ(x) + x·φ(x), on x from −8 to 8 in steps of 10⁻³. Both
+// differences stay below 10⁻³ (the prediction in Results), yet far above the
+// float32 rounding: the two are different functions, and GPT-2's weights were
+// trained with the tanh form, which is why phases 7 and 10 need it (D6).
+func TestGELUTanhForm(t *testing.T) {
+	testutil.Experiment(t)
+	const n = 16001
+	x := tensor.New(n)
+	for i := range n {
+		x.Data[i] = float32(-8 + float64(i)/1000)
+	}
+	var a GELU
+	g, dg := a.Forward(x), a.Backward(ones(n))
+	var worst, worstD, at, atD float64
+	for i, xi := range x.Data {
+		v := float64(xi)
+		phi := 0.5 * (1 + math.Erf(v/math.Sqrt2))
+		pdf := math.Exp(-v*v/2) / math.Sqrt(2*math.Pi)
+		if d := math.Abs(float64(g.Data[i]) - v*phi); d > worst {
+			worst, at = d, v
+		}
+		if d := math.Abs(float64(dg.Data[i]) - (phi + v*pdf)); d > worstD {
+			worstD, atD = d, v
+		}
+	}
+	t.Logf("largest |tanh form − x·Φ(x)| = %.2e at x = %.3f; of the derivatives %.2e at x = %.3f", worst, at, worstD, atD)
+	if !(worst <= 1e-3 && worstD <= 1e-3) {
+		t.Errorf("the tanh form differs from the exact GELU by %v, its derivative by %v; want both ≤ 10⁻³", worst, worstD)
 	}
 }
 

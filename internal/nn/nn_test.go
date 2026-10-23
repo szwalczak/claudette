@@ -29,6 +29,12 @@ func ones(shape ...int) *tensor.Tensor {
 	return t
 }
 
+// asView returns a view of the matrix m that is not contiguous and holds m's
+// numbers: a transposed copy of m, transposed back.
+func asView(m *tensor.Tensor) *tensor.Tensor {
+	return m.Transpose(0, 1).Contiguous().Transpose(0, 1)
+}
+
 // isZero reports whether every number of xs is 0.
 func isZero(xs []float32) bool {
 	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })

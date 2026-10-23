@@ -42,7 +42,10 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 - Model in float32. Numerical gradient tests in float64, or with a tolerance suited to float32:
   a float32 parameter is perturbed to float32(x ± h), so divide by the step actually taken,
   not by 2h (h = 10⁻³, tolerance 10⁻⁵; derivation 9 of `tasks/03-bigram.md`). This is
-  `testutil.GradCheck` with `testutil.GradStep` and `testutil.GradTol`.
+  `testutil.GradCheck` with `testutil.GradStep` and `testutil.GradTol`. A forward pass that
+  itself rounds to float32 has a higher floor: `testutil.GradStep32` and `GradTol32` (h = 5·10⁻³,
+  tolerance 10⁻³; derivation 11 of `tasks/04-mlp.md`), or h = 1 for a layer that is linear in
+  what the check moves.
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.
 - Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.

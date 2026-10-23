@@ -196,7 +196,6 @@ func TestLinearGradientsAccumulate(t *testing.T) {
 // gradients of its contiguous copy, bit for bit.
 func TestLinearReadsViews(t *testing.T) {
 	l, x, r := newTestLinear(5, 5, 4, 3)
-	asView := func(c *tensor.Tensor) *tensor.Tensor { return c.Transpose(0, 1).Contiguous().Transpose(0, 1) }
 	run := func(x, r *tensor.Tensor) []float32 {
 		y := l.Forward(x).Data
 		dx := linearGrads(l, x, r).Data

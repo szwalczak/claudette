@@ -84,3 +84,17 @@ func TestGradCheck(t *testing.T) {
 		t.Errorf("an f that returns NaN gives the error %v, want NaN", got)
 	}
 }
+
+// TestGradCheckSteps: the first error is GradCheck's, the second is against
+// the nominal difference, with the same normalization. On TestCentralDiff32's
+// f, slopes (3, −2) at x = (1, 0.5), the right gradient has a realized error
+// of 0. Its nominal error is largest at x[0]: the slope 3 times
+// (h₊ + h₋)/2h − 1 = 33555·2⁻²⁴/2h − 1 = 2.9·10⁻⁵, divided by ‖g‖∞ = 3.
+func TestGradCheckSteps(t *testing.T) {
+	const h = 1e-3
+	x, g := []float32{1, 0.5}, []float32{3, -2}
+	realized, nominal := GradCheckSteps(linear(g, x), x, g, h)
+	if want := 33555*0x1p-24/(2*h) - 1; realized != 0 || !(math.Abs(nominal-want) <= 1e-12) {
+		t.Errorf("errors %v (realized) and %v (nominal), want 0 and %v", realized, nominal, want)
+	}
+}

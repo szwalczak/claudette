@@ -148,7 +148,7 @@ func TestEmbeddingReadsViews(t *testing.T) {
 	e.Backward(dE)
 	want := slices.Clone(e.Table.Grad.Data)
 	e.Table.ZeroGrad()
-	e.Backward(dE.Transpose(0, 1).Contiguous().Transpose(0, 1))
+	e.Backward(asView(dE))
 	if !slices.Equal(e.Table.Grad.Data, want) {
 		t.Error("a view of dE gives another gradient than its contiguous copy")
 	}
