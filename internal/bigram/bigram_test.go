@@ -443,6 +443,64 @@ func TestNLLAtBadInputPanics(t *testing.T) {
 	}
 }
 
+// TestBaseline: the lowest val loss over alphas of the bigram counted at the
+// train positions, and its α. In abracadabra! the train positions 1, 4, 6 end
+// ab, ac, ad, so row a has 3 counts. At position 8 (ab again) a small α wins,
+// at 11 (a!, never seen) the largest, and three of 8 with one of 11 put the
+// best α inside the grid, at 0.3.
+func TestBaseline(t *testing.T) {
+	a := newAbra(t)
+	v := a.tok.Size()
+	train := []int{1, 2, 4, 6, 7, 9}
+	for _, tt := range []struct {
+		val   []int
+		alpha float64
+	}{{[]int{8}, 0.001}, {[]int{11}, 2}, {[]int{8, 8, 8, 11}, 0.3}} {
+		want := math.Inf(1)
+		for _, alpha := range alphas {
+			want = min(want, NLLAt(CountAt(a.ids, train, v).Probs(alpha), a.ids, tt.val))
+		}
+		if got, alpha := Baseline(a.ids, train, tt.val, v); got != want || alpha != tt.alpha {
+			t.Errorf("val %v: Baseline = %v at α %v, want %v at α %v", tt.val, got, alpha, want, tt.alpha)
+		}
+	}
+}
+
+// TestBestAlpha: the lowest loss over alphas and its α, wherever it is in the
+// grid; the first α of a tie; a NaN never wins against a number; the first α
+// when every loss is +Inf or NaN.
+func TestBestAlpha(t *testing.T) {
+	for _, best := range alphas {
+		distance := func(a float64) float64 { return math.Abs(math.Log(a / best)) }
+		if loss, alpha := bestAlpha(distance); loss != 0 || alpha != best {
+			t.Errorf("the distance from %v: bestAlpha = %v at α %v, want 0 at α %v", best, loss, alpha, best)
+		}
+	}
+	tests := []struct {
+		name            string
+		val             func(alpha float64) float64
+		loss, wantAlpha float64
+	}{
+		{"a tie", func(a float64) float64 { return min(1, a) }, 0.001, 0.001},
+		{"a tie at the end", func(a float64) float64 { return -min(1, a) }, -1, 1},
+		{"NaN at the start", func(a float64) float64 {
+			if a < 0.01 {
+				return math.NaN()
+			}
+			return a
+		}, 0.01, 0.01},
+		{"+Inf everywhere", func(float64) float64 { return math.Inf(1) }, math.Inf(1), 0.001},
+	}
+	for _, tt := range tests {
+		if loss, alpha := bestAlpha(tt.val); loss != tt.loss || alpha != tt.wantAlpha {
+			t.Errorf("%s: bestAlpha = %v at α %v, want %v at α %v", tt.name, loss, alpha, tt.loss, tt.wantAlpha)
+		}
+	}
+	if loss, alpha := bestAlpha(func(float64) float64 { return math.NaN() }); !math.IsNaN(loss) || alpha != 0.001 {
+		t.Errorf("NaN everywhere: bestAlpha = %v at α %v, want NaN at the first α", loss, alpha)
+	}
+}
+
 // unseenPairs returns how many consecutive pairs of ids have a count of 0 in c:
 // the pairs that the MLE of c gives probability 0.
 func unseenPairs(c *Counts, ids []int) int {

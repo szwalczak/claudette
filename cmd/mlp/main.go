@@ -1,0 +1,258 @@
+// Command mlp trains the character language model of Bengio et al. (2003) on a
+// corpus and reports how well it predicts held-out text (tasks/04-mlp.md).
+//
+// Usage:
+//
+//	go run ./cmd/mlp [flags]
+//
+// The corpus (-corpus shakespeare or pan-tadeusz) is read from -data, which
+// cmd/fetch fills, cleaned and cut into characters. Its positions are split by
+// chunks of 1,000 characters into train, val and test, 80/10/10 (D1), and the
+// first 16 positions are nobody's target. The model reads -context characters,
+// each as an embedding of -emb numbers, through -hidden units of -act (tanh or
+// gelu) to the logits of the next character (derivation 1), initialized by D5
+// with -seed. It trains by -steps steps of minibatch SGD (D7): -batch train
+// positions drawn per step with the seed -seed + 1, the rate -lr for the first
+// -drop of the steps and -lr/10 after them, and the L2 regularization -l2 on
+// the weights and embeddings.
+//
+// The program prints the size of the vocabulary V, the split, the baseline
+// (the counted bigram at the α that suits val best), the model and its number
+// of parameters, and every -every steps a line with the mean minibatch loss
+// since the last line, the loss on a sample of train as large as val, and the
+// val loss. At the end it prints the train (sample) and val loss in nats, bits
+// per character and bits per byte of UTF-8. A minibatch loss that is not
+// finite stops training, and is reported. -csv writes the log as
+// step,batch,train,val, and -svg draws it. The test split is never read. For
+// example:
+//
+//	go run ./cmd/mlp
+//	go run ./cmd/mlp -corpus pan-tadeusz -act gelu -csv loss.csv -svg loss.svg
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+
+	"llm/internal/bigram"
+	"llm/internal/dataset"
+	"llm/internal/mlp"
+	"llm/internal/plot"
+	"llm/internal/tensor"
+	"llm/internal/tokenizer"
+)
+
+// The split of D1.
+const (
+	chunk             = 1000
+	valFrac, testFrac = 0.1, 0.1
+	splitSeed         = 1
+	firstTarget       = mlp.MaxContext // the positions below it are nobody's target
+)
+
+// config holds the flag values.
+type config struct {
+	data, corpus         string
+	context, emb, hidden int
+	act                  string
+	batch, steps, every  int
+	lr, drop, l2         float64
+	seed                 uint64 // seeds the initialization, and seed + 1 the batches
+	csv, svg             string // files for the log and its chart; "" for none
+}
+
+func main() {
+	var cfg config
+	flag.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
+	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "corpus: shakespeare or pan-tadeusz")
+	flag.IntVar(&cfg.context, "context", 8, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
+	flag.IntVar(&cfg.emb, "emb", 16, "numbers per embedding d")
+	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H")
+	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layer: tanh or gelu")
+	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
+	flag.Float64Var(&cfg.lr, "lr", 0.3, "learning rate η")
+	flag.Float64Var(&cfg.drop, "drop", 0.8, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop")
+	flag.Float64Var(&cfg.l2, "l2", 0, "L2 regularization λ of the weights and embeddings")
+	flag.IntVar(&cfg.steps, "steps", 50000, "number of training steps")
+	flag.IntVar(&cfg.every, "every", 2500, "steps between two lines of the log")
+	flag.Uint64Var(&cfg.seed, "seed", 1, "random seed of the initialization; seed + 1 draws the batches")
+	flag.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
+	flag.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
+	flag.Parse()
+	if err := run(os.Stdout, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "mlp:", err)
+		os.Exit(2)
+	}
+}
+
+// validate returns an error for flag values that the model or the training
+// cannot take.
+func validate(cfg config) error {
+	switch {
+	case cfg.act != "tanh" && cfg.act != "gelu":
+		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.act)
+	case cfg.context < 1 || cfg.context > mlp.MaxContext:
+		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
+	case cfg.emb < 1 || cfg.hidden < 1 || cfg.batch < 1 || cfg.every < 1:
+		return fmt.Errorf("emb = %d, hidden = %d, batch = %d, every = %d: want each ≥ 1", cfg.emb, cfg.hidden, cfg.batch, cfg.every)
+	case cfg.steps < 0:
+		return fmt.Errorf("negative number of steps %d", cfg.steps)
+	case !(cfg.lr > 0 && cfg.lr <= math.MaxFloat32):
+		return fmt.Errorf("lr = %v, want a positive number up to %g", cfg.lr, math.MaxFloat32)
+	case !(cfg.drop > 0 && cfg.drop <= 1):
+		return fmt.Errorf("drop = %v, want a share of the steps in (0, 1]", cfg.drop)
+	case !(cfg.l2 >= 0 && cfg.l2 <= math.MaxFloat32):
+		return fmt.Errorf("l2 = %v, want a number from 0 to %g", cfg.l2, math.MaxFloat32)
+	}
+	return nil
+}
+
+// corpus is a cleaned text cut into character ids, with the split of D1.
+type corpus struct {
+	tok   *tokenizer.Char
+	ids   []int
+	bytes int // the length of the text in UTF-8 bytes
+	split dataset.Positions
+}
+
+// load reads, cleans, tokenizes and splits the corpus name in dir. A missing
+// file gets a hint to run cmd/fetch; a text too short for a val split is an
+// error.
+func load(dir, name string) (*corpus, error) {
+	text, err := dataset.Load(dir, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = fmt.Errorf("%w (run go run ./cmd/fetch)", err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	tok := tokenizer.NewChar(text)
+	ids, err := tok.Encode(text)
+	if err != nil {
+		return nil, err
+	}
+	split := dataset.ChunkSplit(len(ids), chunk, valFrac, testFrac, splitSeed).From(firstTarget)
+	if len(split.Val) == 0 {
+		return nil, fmt.Errorf("%s has %d characters, too few for a val split: D1 puts a tenth of its chunks of %d characters there",
+			name, len(ids), chunk)
+	}
+	return &corpus{tok: tok, ids: ids, bytes: len(text), split: split}, nil
+}
+
+// run trains the model that cfg describes on its corpus and writes the report
+// to w, the progress lines as training goes; with -csv and -svg it also writes
+// the log and its chart to those files. It returns an error for an invalid
+// cfg, a corpus that cannot be loaded or is too short to split, or the first
+// failed write.
+func run(w io.Writer, cfg config) error {
+	if err := validate(cfg); err != nil {
+		return err
+	}
+	c, err := load(cfg.data, cfg.corpus)
+	if err != nil {
+		return err
+	}
+	v, s := c.tok.Size(), c.split
+	baseline, alpha := bigram.Baseline(c.ids, s.Train, s.Val, v)
+	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Act: cfg.act},
+		tensor.NewRNG(cfg.seed))
+	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
+
+	out := &printer{w: w}
+	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
+		cfg.corpus, len(c.ids), c.bytes, v, math.Log(float64(v)))
+	out.printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
+		chunk, firstTarget, len(s.Train), len(s.Val), len(s.Test))
+	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
+	out.printf("model: n = %d, d = %d, H = %d, %s: %d parameters\n",
+		cfg.context, cfg.emb, cfg.hidden, cfg.act, m.NumParams())
+	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v", cfg.steps, cfg.batch,
+		float64(cfg.steps)*float64(cfg.batch)/float64(len(s.Train)), cfg.lr)
+	if dropAt > 0 && dropAt < cfg.steps { // DropAt = 0: never
+		out.printf(", lr/10 from step %d", dropAt)
+	}
+	out.printf(", l2 %v, seed %d\n", cfg.l2, cfg.seed)
+
+	digits := len(fmt.Sprint(cfg.steps))
+	log := m.Train(c.ids, s.Train, s.Val, mlp.TrainConfig{
+		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, DropAt: dropAt,
+		LR: float32(cfg.lr), L2: float32(cfg.l2), Seed: cfg.seed + 1,
+		Report: func(p mlp.Point) {
+			out.printf("step %*d  batch %6.4f  train %.4f  val %.4f\n", digits, p.Step, p.Batch, p.Train, p.Val)
+		},
+	})
+	last := log[len(log)-1]
+	if last.Stopped() {
+		out.printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
+	}
+	for _, part := range []struct {
+		name string
+		nats float64
+		note string
+	}{
+		{"train", last.Train, fmt.Sprintf(" (a sample of %d positions)", min(len(s.Val), len(s.Train)))},
+		{"val", last.Val, ""},
+	} {
+		bits := part.nats / math.Ln2
+		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
+			part.name, part.nats, bits, bits*float64(len(c.ids))/float64(c.bytes), part.note)
+	}
+	if out.err != nil {
+		return out.err
+	}
+	if cfg.csv != "" {
+		if err := writeCSV(cfg.csv, log); err != nil {
+			return err
+		}
+	}
+	if cfg.svg != "" {
+		title := fmt.Sprintf("MLP on %s: n = %d, d = %d, H = %d, %s, lr %v", cfg.corpus, cfg.context, cfg.emb, cfg.hidden, cfg.act, cfg.lr)
+		return writeSVG(cfg.svg, title, log)
+	}
+	return nil
+}
+
+// writeCSV writes log to the file path with mlp.WriteCSV, creating or
+// truncating it. It returns the errors of writing and of closing the file.
+func writeCSV(path string, log []mlp.Point) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(mlp.WriteCSV(f, log), f.Close())
+}
+
+// writeSVG draws log with plot.Lines into the file path, creating or
+// truncating it: the three losses against the step. It returns the errors of
+// writing and of closing the file.
+func writeSVG(path, title string, log []mlp.Point) error {
+	x := make([]float64, len(log))
+	batch, train, val := make([]float64, len(log)), make([]float64, len(log)), make([]float64, len(log))
+	for k, p := range log {
+		x[k], batch[k], train[k], val[k] = float64(p.Step), p.Batch, p.Train, p.Val
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	series := []plot.Series{{Name: "batch", Y: batch}, {Name: "train", Y: train}, {Name: "val", Y: val}}
+	return errors.Join(plot.Lines(f, title, "step", "loss (nats)", x, series), f.Close())
+}
+
+// printer writes formatted text to w. After the first failed write it writes
+// nothing more, and err keeps that error, so that run can check it once.
+type printer struct {
+	w   io.Writer
+	err error
+}
+
+func (p *printer) printf(format string, args ...any) {
+	if p.err == nil {
+		_, p.err = fmt.Fprintf(p.w, format, args...)
+	}
+}

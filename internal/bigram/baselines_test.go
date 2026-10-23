@@ -12,24 +12,11 @@ import (
 // The counting baselines of phase 4 (step 1 of tasks/04-mlp.md): the models of
 // phase 3, counted and scored at the target positions of the chunked split.
 
-// baselineAlphas is the grid of α of phase 4's counting baselines.
-var baselineAlphas = []float64{0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1, 2}
-
 // ladderRow is what TestBaselines records for one counting model.
 type ladderRow struct {
 	train      float64 // loss at the train positions, α = 0
-	val, alpha float64 // loss at the val positions, at the best α of baselineAlphas
+	val, alpha float64 // loss at the val positions, at the best α of alphas
 	unseen     float64 // the share of val positions whose context train never had, in %
-}
-
-// bestAlpha returns the smallest val(α) over baselineAlphas, and its α.
-func bestAlpha(val func(alpha float64) float64) (loss, alpha float64) {
-	vals := make([]float64, len(baselineAlphas))
-	for i, alpha := range baselineAlphas {
-		vals[i] = val(alpha)
-	}
-	best := argmin(vals)
-	return vals[best], baselineAlphas[best]
 }
 
 // fitNgram counts the model with a context of k characters at the train
@@ -39,14 +26,6 @@ func fitNgram(ids []int, s dataset.Positions, k, v int) (*ngram, ladderRow) {
 	train, val := m.prepare(ids, s.Train), m.prepare(ids, s.Val)
 	loss, alpha := bestAlpha(func(alpha float64) float64 { return m.nll(val, alpha) })
 	return m, ladderRow{m.nll(train, 0), loss, alpha, 100 * val.unseen()}
-}
-
-// bigramBaseline is the val loss of the bigram counted at the train positions
-// of s, at the best α of baselineAlphas: the baseline of done-when item 2 of
-// tasks/04-mlp.md.
-func bigramBaseline(ids []int, s dataset.Positions, v int) (val, alpha float64) {
-	c := CountAt(ids, s.Train, v)
-	return bestAlpha(func(alpha float64) float64 { return NLLAt(c.Probs(alpha), ids, s.Val) })
 }
 
 // contiguousSplit is D1's comparison: the first 80% of the positions are
@@ -154,7 +133,8 @@ func TestBaselineSpread(t *testing.T) {
 			for i, chunk := range chunks {
 				var vals []float64
 				for seed := uint64(1); seed <= 8; seed++ {
-					val, _ := bigramBaseline(text.ids, dataset.ChunkSplit(len(text.ids), chunk, 0.1, 0.1, seed).From(16), text.v)
+					s := dataset.ChunkSplit(len(text.ids), chunk, 0.1, 0.1, seed).From(16)
+					val, _ := Baseline(text.ids, s.Train, s.Val, text.v)
 					vals = append(vals, val)
 				}
 				lo, hi := slices.Min(vals), slices.Max(vals)

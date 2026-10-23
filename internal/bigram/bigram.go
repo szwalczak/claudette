@@ -4,6 +4,7 @@
 // that learns a table of logits by gradient descent (model.go, train.go).
 // The plan and derivations are in tasks/03-bigram.md. tasks/04-mlp.md added
 // CountAt and NLLAt, which count and score the targets of a chunked split, and
+// Baseline, the counted bigram that the MLP of phase 4 is compared with; and it
 // moved the softmax, the cross-entropy and the draw of a sample, first written
 // here, to internal/nn.
 //
@@ -167,6 +168,36 @@ func NLLAt(p *tensor.Tensor, ids, pos []int) float64 {
 		sum -= math.Log(float64(p.Data[i*v+j]))
 	}
 	return sum / float64(len(pos))
+}
+
+// alphas is the grid of α of the counting baselines of phase 4 (step 1 of
+// tasks/04-mlp.md): each counting model is scored at the α of the grid that
+// gives it the lowest val loss.
+var alphas = []float64{0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1, 2}
+
+// Baseline returns the val loss of the bigram counted at the train positions
+// (CountAt) and scored at the val positions (NLLAt), at the α of the grid
+// 0.001, 0.003, …, 1, 2 (alphas) that gives the lowest val loss, and that α:
+// the baseline of done-when item 2 of
+// tasks/04-mlp.md, which cmd/mlp prints next to the MLP.
+//
+// Panics as CountAt and NLLAt do.
+func Baseline(ids, train, val []int, v int) (loss, alpha float64) {
+	c := CountAt(ids, train, v)
+	return bestAlpha(func(alpha float64) float64 { return NLLAt(c.Probs(alpha), ids, val) })
+}
+
+// bestAlpha returns the lowest val(α) over alphas, and its α: the first of a
+// tie, and the first α if every loss is +Inf or NaN. A NaN never wins against
+// a number.
+func bestAlpha(val func(alpha float64) float64) (loss, alpha float64) {
+	loss, alpha = val(alphas[0]), alphas[0]
+	for _, a := range alphas[1:] {
+		if l := val(a); l < loss || math.IsNaN(loss) && !math.IsNaN(l) {
+			loss, alpha = l, a
+		}
+	}
+	return loss, alpha
 }
 
 // pairAt returns the pair (ids[t−1], ids[t]) that ends at position t. who names

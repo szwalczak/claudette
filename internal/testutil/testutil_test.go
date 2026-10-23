@@ -88,3 +88,24 @@ func TestMustPanic(t *testing.T) {
 		t.Error("MustPanic did not fail a function that returns normally")
 	}
 }
+
+// TestLongExperiment: without LLM_LONG=1 a long experiment skips, with it
+// it runs (unless -short, which skips every experiment).
+func TestLongExperiment(t *testing.T) {
+	for _, tt := range []struct {
+		env  string
+		runs bool
+	}{{"", false}, {"0", false}, {"true", false}, {"1", !testing.Short()}} {
+		t.Run("LLM_LONG="+tt.env, func(t *testing.T) {
+			t.Setenv("LLM_LONG", tt.env)
+			ran := false
+			t.Run("experiment", func(t *testing.T) {
+				LongExperiment(t)
+				ran = true
+			})
+			if ran != tt.runs {
+				t.Errorf("the experiment ran: %v, want %v", ran, tt.runs)
+			}
+		})
+	}
+}

@@ -50,6 +50,8 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 - Table-driven tests, deterministic RNG seeds.
 - Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.
 - Experiments are tests that log their numbers with `t.Logf`; they skip under `go test -short`.
+  Those that run for more than about a minute also skip unless `LLM_LONG=1`
+  (`testutil.LongExperiment`).
 - Code passes `gofmt` and `go vet`.
 
 ## Commands
@@ -64,7 +66,10 @@ go vet ./...
 go run ./cmd/fetch                             # download datasets into data/
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
+go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
 go run ./cmd/plot -y 'loss (nats)' loss.csv    # CSV → loss.svg: the first column is x, one line per other column
+LLM_LONG=1 go test ./internal/mlp              # also the experiments that run for minutes
+LLM_CHARTS=tasks/04-mlp go test ./internal/mlp # experiments also draw their charts into that directory
 go tool pprof cpu.prof
 ```
 
@@ -74,7 +79,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot (phase 4); later train, sample, tokenize
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4); later train, sample, tokenize
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)

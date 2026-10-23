@@ -1,13 +1,15 @@
 // Package testutil holds the helpers that the tests of several packages share:
-// the gate for experiments, the loader of the real corpora, one-hot matrices,
-// and the gradient check of float32 parameters (gradcheck.go). Only tests
-// import it. The plans are in tasks/03-bigram.md, and in tasks/04-mlp.md for
-// the gradient check and OneHot, which moved here from the tests of bigram.
+// the gates for experiments and long experiments, the loader of the real
+// corpora, one-hot matrices, and the gradient check of float32 parameters
+// (gradcheck.go). Only tests import it. The plans are in tasks/03-bigram.md,
+// and in tasks/04-mlp.md for the gradient check and OneHot, which moved here
+// from the tests of bigram, and for LongExperiment.
 package testutil
 
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"slices"
 	"testing"
 
@@ -26,6 +28,19 @@ func Experiment(t testing.TB) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("experiment; run without -short")
+	}
+}
+
+// LongExperiment skips t as Experiment does, and also unless the environment
+// variable LLM_LONG is 1: experiments that run for more than about a minute
+// (D11 of tasks/04-mlp.md), so that go test ./... stays within about two
+// minutes. An environment variable and not a test flag, since go test ./...
+// -long would fail in every package that does not define the flag.
+func LongExperiment(t testing.TB) {
+	t.Helper()
+	Experiment(t)
+	if os.Getenv("LLM_LONG") != "1" {
+		t.Skip("long experiment; run with LLM_LONG=1")
 	}
 }
 

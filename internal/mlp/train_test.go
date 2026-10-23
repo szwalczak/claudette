@@ -1,0 +1,448 @@
+package mlp
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"llm/internal/plot"
+	"llm/internal/tensor"
+)
+
+// TestStepByHand (D7, derivation 8): one step with L2 moves every weight by
+// −lr·(g + l2·w) and every bias by −lr·g, computed here in float64 from the
+// numbers before the step; they agree to float32 rounding. l2 = 0.5 is large,
+// so that a decayed bias would be off by lr·l2·|b| ≈ 0.05. Grad is left as it
+// is.
+func TestStepByHand(t *testing.T) {
+	const lr, l2 = 0.3, 0.5
+	m, ids, pos := newSmall(1, "tanh")
+	m.LossGrad(ids, pos)
+	before := make([][]float32, 0, 5)
+	for _, p := range m.Params() {
+		before = append(before, slices.Clone(p.W.Data))
+	}
+	grads := gradients(m)
+	m.Step(lr, l2)
+	for i, p := range m.Params() {
+		decay := float64(l2)
+		if i == 2 || i == 4 { // b₁ and b₂
+			decay = 0
+		}
+		for j, got := range p.W.Data {
+			w, g := float64(before[i][j]), float64(grads[i][j])
+			if want := w - lr*(g+decay*w); !(math.Abs(float64(got)-want) <= 1e-6) {
+				t.Errorf("%s[%d] = %v after the step, want %v − %v·(%v + %v·%v) = %v",
+					paramNames[i], j, got, w, lr, g, decay, w, want)
+			}
+		}
+		if !slices.Equal(p.Grad.Data, grads[i]) {
+			t.Errorf("Step changed the gradient of %s", paramNames[i])
+		}
+	}
+}
+
+// TestWeightDecay (derivation 8): with a zero gradient, every step multiplies
+// a weight by 1 − lr·l2 and leaves a bias alone. With lr = l2 = 0.5 every
+// product is exact in float32 (0.75ᵏ needs the bits of 3ᵏ, under 2²⁴ for
+// k ≤ 15), so after k steps a weight of 1 is 0.75ᵏ exactly.
+func TestWeightDecay(t *testing.T) {
+	const steps = 10
+	m := New(small("gelu"), tensor.NewRNG(1))
+	for _, p := range m.Params() {
+		for j := range p.W.Data {
+			p.W.Data[j] = 1
+		}
+	}
+	for range steps {
+		m.Step(0.5, 0.5)
+	}
+	for i, p := range m.Params() {
+		want := float32(math.Pow(0.75, steps))
+		if i == 2 || i == 4 {
+			want = 1
+		}
+		for j, got := range p.W.Data {
+			if got != want {
+				t.Errorf("%s[%d] = %v after %d steps, want %v", paramNames[i], j, got, steps, want)
+			}
+		}
+	}
+}
+
+// TestRate (D7): LR before DropAt, LR/10 from it on, and LR throughout if
+// DropAt = 0.
+func TestRate(t *testing.T) {
+	const lr = float32(0.3)
+	tests := []struct {
+		dropAt, step int
+		want         float32
+	}{
+		{0, 0, lr}, {0, 1000, lr},
+		{4, 0, lr}, {4, 3, lr}, {4, 4, lr / 10}, {4, 1000, lr / 10},
+		{1, 0, lr}, {1, 1, lr / 10},
+	}
+	for _, tt := range tests {
+		tc := TrainConfig{LR: lr, DropAt: tt.dropAt}
+		if got := tc.rate(tt.step); got != tt.want {
+			t.Errorf("DropAt %d: rate(%d) = %v, want %v", tt.dropAt, tt.step, got, tt.want)
+		}
+	}
+}
+
+// trainByHand is Train's contract written out step by step, for
+// TestTrainIsTheLoop: from one RNG the train sample and then the batches;
+// ZeroGrad, LossGrad and Step at LR (LR/10 from DropAt on, unless DropAt = 0);
+// a point at step 0, every Every steps and after the last, with the mean of
+// the minibatch losses since the last point; and a stop, logged, at the first
+// loss that is not finite.
+func trainByHand(m *Model, ids, train, val []int, tc TrainConfig) []Point {
+	rng := tensor.NewRNG(tc.Seed)
+	sample := trainSample(rng, train, len(val))
+	point := func(step int, losses []float64) Point {
+		batch := math.NaN()
+		if len(losses) > 0 {
+			var sum float64
+			for _, l := range losses {
+				sum += l
+			}
+			batch = sum / float64(len(losses))
+		}
+		return Point{step, batch, m.Loss(ids, sample), m.Loss(ids, val)}
+	}
+	log := []Point{point(0, nil)}
+	var losses []float64
+	for s := 0; s < tc.Steps; s++ {
+		pos := make([]int, tc.Batch)
+		draw(rng, train, pos)
+		m.ZeroGrad()
+		loss := m.LossGrad(ids, pos)
+		losses = append(losses, loss)
+		if !finite(loss) {
+			return append(log, point(s+1, losses))
+		}
+		lr := tc.LR
+		if tc.DropAt != 0 && s >= tc.DropAt {
+			lr = tc.LR / 10
+		}
+		m.Step(lr, tc.L2)
+		if (s+1)%tc.Every == 0 || s+1 == tc.Steps {
+			log = append(log, point(s+1, losses))
+			losses = nil
+		}
+	}
+	return log
+}
+
+// sameLog reports whether two logs are equal to the bit, NaN included.
+func sameLog(a, b []Point) bool {
+	bits := func(x float64) uint64 { return math.Float64bits(x) }
+	return slices.EqualFunc(a, b, func(p, q Point) bool {
+		return p.Step == q.Step && bits(p.Batch) == bits(q.Batch) && bits(p.Train) == bits(q.Train) && bits(p.Val) == bits(q.Val)
+	})
+}
+
+// sameParams reports whether two models have the same parameters, to the bit.
+func sameParams(a, b *Model) bool {
+	bits := func(x float32) uint32 { return math.Float32bits(x) }
+	for i, p := range a.Params() {
+		if !slices.EqualFunc(p.W.Data, b.Params()[i].W.Data, func(x, y float32) bool { return bits(x) == bits(y) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestTrainIsTheLoop: Train gives the log of trainByHand to the bit, and the
+// same parameters, for a plain run, a drop of the rate, L2, a number of steps
+// that Every does not divide, no steps, a val split larger than train (the
+// sample is then all of train), and a rate so large that the loss stops being
+// finite. Report sees every point of the log, in order.
+func TestTrainIsTheLoop(t *testing.T) {
+	plain := TrainConfig{Batch: 4, Steps: 12, Every: 3, LR: 0.3, Seed: 9}
+	tests := []struct {
+		name   string
+		change func(tc *TrainConfig)
+		short  bool // val larger than train
+		stops  bool // the loss stops being finite
+	}{
+		{"plain", func(tc *TrainConfig) {}, false, false},
+		{"drop", func(tc *TrainConfig) { tc.DropAt = 5 }, false, false},
+		{"l2", func(tc *TrainConfig) { tc.L2 = 0.1 }, false, false},
+		{"steps not a multiple of every", func(tc *TrainConfig) { tc.Steps = 13 }, false, false},
+		{"no steps", func(tc *TrainConfig) { tc.Steps = 0 }, false, false},
+		{"val larger than train", func(tc *TrainConfig) {}, true, false},
+		{"diverging", func(tc *TrainConfig) { tc.LR, tc.Steps = 1e30, 50 }, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tc := plain
+			tt.change(&tc)
+			rng := tensor.NewRNG(8)
+			m := New(small("tanh"), rng)
+			ids := randomText(rng, 200, m.Config.V)
+			train, val := span(3, 150), span(150, 200)
+			if tt.short {
+				train, val = span(3, 20), span(20, 200)
+			}
+			byHand := New(m.Config, tensor.NewRNG(8))
+			want := trainByHand(byHand, ids, train, val, tc)
+
+			var reported []Point
+			tc.Report = func(p Point) { reported = append(reported, p) }
+			got := m.Train(ids, train, val, tc)
+			if !sameLog(got, want) {
+				t.Errorf("log %v, want %v", got, want)
+			}
+			if !sameLog(reported, got) {
+				t.Errorf("Report saw %v, the log is %v", reported, got)
+			}
+			if !sameParams(m, byHand) {
+				t.Error("Train and the loop by hand end with different parameters")
+			}
+
+			last := got[len(got)-1]
+			if last.Stopped() != tt.stops {
+				t.Errorf("the last point %+v: Stopped = %v, want %v", last, last.Stopped(), tt.stops)
+			}
+			if tt.stops && !(last.Step < tc.Steps) {
+				t.Errorf("a diverging run logged %d steps of %d, want a stop", last.Step, tc.Steps)
+			}
+			if !tt.stops && last.Step != tc.Steps {
+				t.Errorf("the last point is at step %d, want %d", last.Step, tc.Steps)
+			}
+			t.Logf("%d points, the last %+v", len(got), last)
+		})
+	}
+}
+
+// TestTrainStopsAtInf: a minibatch loss of +Inf stops training as NaN does.
+// A bias of −Inf gives character 0 the probability 0, so the first batch with
+// a target 0 has the loss +Inf, while every gradient stays finite (D7: the
+// stop is at the first loss that is not finite, whatever the gradients).
+func TestTrainStopsAtInf(t *testing.T) {
+	rng := tensor.NewRNG(8)
+	m := New(small("tanh"), rng)
+	ids := randomText(rng, 200, m.Config.V)
+	m.Out.B.W.Data[0] = float32(math.Inf(-1))
+	log := m.Train(ids, span(3, 150), span(150, 200), TrainConfig{Batch: 4, Steps: 50, Every: 10, LR: 0.3, Seed: 9})
+	if last := log[len(log)-1]; !last.Stopped() || !math.IsInf(last.Batch, 1) || !(last.Step < 50) {
+		t.Errorf("the last point %+v, want a stop before step 50 with Batch +Inf", last)
+	} else {
+		t.Logf("stopped at step %d", last.Step)
+	}
+}
+
+// TestTrainLog: the points are at steps 0, Every, 2·Every, … and the last
+// step; the first is the model of D5, before any batch, whose losses are ln V
+// on both splits, up to the float64 rounding of a mean of 50 equal terms; and
+// two runs with one seed give the same log to the bit, while another seed
+// gives another.
+func TestTrainLog(t *testing.T) {
+	run := func(seed uint64) []Point {
+		rng := tensor.NewRNG(1)
+		m := New(small("gelu"), rng)
+		ids := randomText(rng, 300, m.Config.V)
+		return m.Train(ids, span(3, 250), span(250, 300), TrainConfig{Batch: 8, Steps: 25, Every: 10, LR: 0.3, Seed: seed})
+	}
+	log := run(1)
+	var steps []int
+	for _, p := range log {
+		steps = append(steps, p.Step)
+	}
+	if want := []int{0, 10, 20, 25}; !slices.Equal(steps, want) {
+		t.Errorf("points at steps %v, want %v", steps, want)
+	}
+	lnV := math.Log(7)
+	if p := log[0]; !math.IsNaN(p.Batch) || !(math.Abs(p.Train-lnV) <= 1e-14) || !(math.Abs(p.Val-lnV) <= 1e-14) {
+		t.Errorf("the first point %+v, want batch NaN and both losses ln 7 = %v", p, lnV)
+	}
+	if again := run(1); !sameLog(again, log) {
+		t.Errorf("one seed gave two logs:\n%v\n%v", log, again)
+	}
+	if other := run(2); sameLog(other, log) {
+		t.Errorf("seeds 1 and 2 gave the same log %v", log)
+	}
+}
+
+// TestTrainSample (D7): the train sample is len(val) distinct positions of
+// train, ascending, all of train without a draw if that is not more; each
+// position is in it with probability n/N, checked over 10,000 draws of 3 of
+// 10 positions to within 5 standard errors.
+func TestTrainSample(t *testing.T) {
+	train := span(100, 110)
+	for _, n := range []int{10, 50} {
+		rng := tensor.NewRNG(1)
+		if got := trainSample(rng, train, n); !slices.Equal(got, train) {
+			t.Errorf("a sample of %d of 10 positions is %v, want train", n, got)
+		}
+		if rng.Float64() != tensor.NewRNG(1).Float64() {
+			t.Errorf("a sample of %d of 10 positions drew from the RNG, want no draw", n)
+		}
+	}
+
+	const draws, n = 10000, 3
+	rng := tensor.NewRNG(2)
+	counts := map[int]int{}
+	for range draws {
+		s := trainSample(rng, train, n)
+		if len(s) != n || !slices.IsSorted(s) || len(slices.Compact(slices.Clone(s))) != n {
+			t.Fatalf("sample %v, want %d distinct positions, ascending", s, n)
+		}
+		for _, x := range s {
+			if !slices.Contains(train, x) {
+				t.Fatalf("sample %v holds %d, which is not in train", s, x)
+			}
+			counts[x]++
+		}
+	}
+	p := float64(n) / float64(len(train))
+	se := math.Sqrt(draws * p * (1 - p))
+	for _, x := range train {
+		if z := (float64(counts[x]) - draws*p) / se; !(math.Abs(z) <= 5) {
+			t.Errorf("position %d is in %d of %d samples, want about %.0f (%.1f standard errors off)", x, counts[x], draws, draws*p, z)
+		}
+	}
+}
+
+// TestBatchGradientIsUnbiased (derivation 6): the mean of the gradients of
+// many batches drawn as Train draws them approaches the gradient of the mean
+// loss over train, within 5 standard errors in every entry (plus 10⁻⁶ for the
+// float32 rounding, where an entry hardly varies). The check has the power to
+// see a bias: batches that never draw the last of the 12 positions fail it.
+func TestBatchGradientIsUnbiased(t *testing.T) {
+	const batches, b = 10000, 4
+	m, ids, _ := newSmall(3, "tanh")
+	train := span(m.Config.Context, 15)
+	m.LossGrad(ids, train)
+	full := gradients(m)
+
+	// worst returns the largest |mean − full|/SE over the entries, for batches
+	// drawn from from.
+	worst := func(from []int) float64 {
+		rng := tensor.NewRNG(4)
+		sum, sumSq := make([][]float64, len(full)), make([][]float64, len(full))
+		for i := range full {
+			sum[i], sumSq[i] = make([]float64, len(full[i])), make([]float64, len(full[i]))
+		}
+		batch := make([]int, b)
+		for range batches {
+			draw(rng, from, batch)
+			m.ZeroGrad()
+			m.LossGrad(ids, batch)
+			for i, p := range m.Params() {
+				for j, g := range p.Grad.Data {
+					sum[i][j] += float64(g)
+					sumSq[i][j] += float64(g) * float64(g)
+				}
+			}
+		}
+		var worst float64
+		for i := range full {
+			for j, want := range full[i] {
+				mean := sum[i][j] / batches
+				se := math.Sqrt(max(0, sumSq[i][j]/batches-mean*mean) / batches)
+				worst = max(worst, math.Abs(mean-float64(want))/(se+1e-6/5))
+			}
+		}
+		return worst
+	}
+	if z := worst(train); !(z <= 5) {
+		t.Errorf("the mean batch gradient is %.1f standard errors from the full gradient, want ≤ 5", z)
+	} else {
+		t.Logf("the mean of %d batch gradients is within %.2f standard errors of the full gradient", batches, z)
+	}
+	if z := worst(train[:len(train)-1]); !(z > 5) {
+		t.Errorf("batches without the last position are %.1f standard errors off, want > 5", z)
+	} else {
+		t.Logf("without the last position: %.1f standard errors", z)
+	}
+}
+
+// TestTrainPanics: a bad TrainConfig, or an empty split, panics in Train's
+// own check, before anything changes: not later, in LossGrad or in an index
+// out of range.
+func TestTrainPanics(t *testing.T) {
+	good := TrainConfig{Batch: 4, Steps: 5, Every: 1, LR: 0.3}
+	inf := float32(math.Inf(1))
+	bad := []struct {
+		name   string
+		change func(tc *TrainConfig)
+	}{
+		{"Batch 0", func(tc *TrainConfig) { tc.Batch = 0 }},
+		{"Steps −1", func(tc *TrainConfig) { tc.Steps = -1 }},
+		{"Every 0", func(tc *TrainConfig) { tc.Every = 0 }},
+		{"DropAt −1", func(tc *TrainConfig) { tc.DropAt = -1 }},
+		{"LR 0", func(tc *TrainConfig) { tc.LR = 0 }},
+		{"LR NaN", func(tc *TrainConfig) { tc.LR = float32(math.NaN()) }},
+		{"LR +Inf", func(tc *TrainConfig) { tc.LR = inf }},
+		{"L2 −0.01", func(tc *TrainConfig) { tc.L2 = -0.01 }},
+		{"L2 NaN", func(tc *TrainConfig) { tc.L2 = float32(math.NaN()) }},
+		{"L2 +Inf", func(tc *TrainConfig) { tc.L2 = inf }},
+	}
+	rng := tensor.NewRNG(1)
+	m := New(small("tanh"), rng)
+	ids := randomText(rng, 50, m.Config.V)
+	train, val := span(3, 40), span(40, 50)
+	start := New(m.Config, tensor.NewRNG(1))
+	mustPanic := func(what string, tc TrainConfig, train, val []int) {
+		t.Helper()
+		defer func() {
+			if r := recover(); !strings.HasPrefix(fmt.Sprint(r), "mlp: Train: ") {
+				t.Errorf("Train %s: panic %v, want Train's own", what, r)
+			}
+		}()
+		m.Train(ids, train, val, tc)
+	}
+	for _, tt := range bad {
+		tc := good
+		tt.change(&tc)
+		mustPanic("with "+tt.name, tc, train, val)
+	}
+	mustPanic("without train positions", good, nil, val)
+	mustPanic("without val positions", good, train, nil)
+	if !sameParams(m, start) {
+		t.Error("a Train that panicked changed the model")
+	}
+}
+
+// TestWriteCSV: the header step,batch,train,val, then the points, which
+// plot.ReadCSV (and so cmd/plot) reads back to the bit, NaN and ±Inf
+// included. A failed write is the error.
+func TestWriteCSV(t *testing.T) {
+	log := []Point{
+		{0, math.NaN(), 4.174387269895637, 4.174387269895637},
+		{2500, 2.0123456789012345, 1.9876543210987654, 2.000000000000001},
+		{2501, math.Inf(1), math.NaN(), math.Inf(-1)},
+	}
+	var b strings.Builder
+	if err := WriteCSV(&b, log); err != nil {
+		t.Fatal(err)
+	}
+	header, cols, err := plot.ReadCSV(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"step", "batch", "train", "val"}; !slices.Equal(header, want) {
+		t.Errorf("header %v, want %v", header, want)
+	}
+	var got []Point
+	for k := range cols[0] {
+		got = append(got, Point{int(cols[0][k]), cols[1][k], cols[2][k], cols[3][k]})
+	}
+	if !sameLog(got, log) {
+		t.Errorf("read back %v, want %v:\n%s", got, log, b.String())
+	}
+	if err := WriteCSV(failingWriter{}, log); !errors.Is(err, errBoom) {
+		t.Errorf("WriteCSV = %v, want the write error", err)
+	}
+}
+
+var errBoom = errors.New("boom")
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errBoom }
