@@ -20,6 +20,20 @@ func probe(r, y *tensor.Tensor) float64 {
 	return f
 }
 
+// ones returns a new tensor of the shape filled with 1.
+func ones(shape ...int) *tensor.Tensor {
+	t := tensor.New(shape...)
+	for i := range t.Data {
+		t.Data[i] = 1
+	}
+	return t
+}
+
+// isZero reports whether every number of xs is 0.
+func isZero(xs []float32) bool {
+	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })
+}
+
 // checked is one tensor that a gradient check moves, x, and the analytic
 // gradient that the check compares with, g.
 type checked struct {
@@ -38,7 +52,7 @@ func TestNewParam(t *testing.T) {
 			t.Errorf("shape %v: W is not the tensor given", shape)
 		}
 		if !slices.Equal(p.Grad.Shape, shape) || !p.Grad.IsContiguous() ||
-			slices.ContainsFunc(p.Grad.Data, func(g float32) bool { return g != 0 }) {
+			!isZero(p.Grad.Data) {
 			t.Errorf("shape %v: Grad is %v, want contiguous zeros of the shape of W", shape, p.Grad)
 		}
 		for i := range p.Grad.Data {
@@ -65,7 +79,7 @@ func TestZeroGrad(t *testing.T) {
 		grad[i] = float32(i) - 2.5
 	}
 	p.ZeroGrad()
-	if slices.ContainsFunc(grad, func(g float32) bool { return g != 0 }) {
+	if !isZero(grad) {
 		t.Errorf("after ZeroGrad the gradient is %v", grad)
 	}
 	if !slices.Equal(p.W.Data, saved) {

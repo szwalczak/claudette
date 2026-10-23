@@ -1,0 +1,88 @@
+package nn
+
+import (
+	"fmt"
+
+	"llm/internal/tensor"
+)
+
+// Embedding is the lookup table of derivation 3 of tasks/04-mlp.md: a V×d
+// table C whose row v is the vector of id v. A batch of B contexts of n ids
+// each, given as B·n ids with context r at ids[r·n : (r+1)·n], becomes the
+// B×(n·d) matrix E that holds the n vectors of each context side by side:
+//
+//	E[r, q·d + j] = C[ids[r·n+q], j]
+//
+// Given dE = ∂L/∂E, each block of dE is added into the row of C it was read
+// from, a scatter-add:
+//
+//	dC[v, j] = Σ_{(r,q): ids[r·n+q] = v} dE[r, q·d + j]
+//
+// Block q of E is X_q·C, with X_q (B×V) the one-hot matrix of the ids at
+// position q of every context, so dC = Σ_q X_qᵀ·dE_q: the lookup is the
+// product without its zeros (phase 3, derivation 7). The ids are not
+// differentiable, so Backward returns nothing. Forward keeps the ids for
+// Backward (D3).
+type Embedding struct {
+	Table *Param
+	ids   []int // the ids of the last Forward
+	n     int   // its context length; 0 before the first Forward
+}
+
+// NewEmbedding returns a table of v rows of d numbers drawn from N(0, 1)
+// with rng (D5).
+//
+// Panics unless v ≥ 1 and d ≥ 1.
+func NewEmbedding(v, d int, rng *tensor.RNG) *Embedding {
+	if v < 1 || d < 1 {
+		panic(fmt.Sprintf("nn: NewEmbedding: v = %d, d = %d, want both ≥ 1", v, d))
+	}
+	return &Embedding{Table: NewParam(tensor.Randn(rng, v, d))}
+}
+
+// Forward returns E (B×(n·d)) for the B·n ids of B contexts of n ids, a new
+// tensor. Row by row, E is the rows of C for the ids in order, so its data is
+// the B·n looked-up rows one after the other. It keeps ids, not a copy, for
+// Backward: ids must not change until then.
+//
+// Panics unless n ≥ 1, len(ids) is a multiple of n and every id is in [0, V).
+func (e *Embedding) Forward(ids []int, n int) *tensor.Tensor {
+	v, d := e.Table.W.Shape[0], e.Table.W.Shape[1]
+	if n < 1 || len(ids)%n != 0 {
+		panic(fmt.Sprintf("nn: Embedding.Forward: %d ids in contexts of n = %d, want n ≥ 1 and a multiple of n", len(ids), n))
+	}
+	out := tensor.New(len(ids)/n, n*d)
+	for k, id := range ids {
+		if id < 0 || id >= v {
+			panic(fmt.Sprintf("nn: Embedding.Forward: id %d at index %d is outside [0, %d)", id, k, v))
+		}
+		copy(out.Data[k*d:(k+1)*d], e.Table.W.Data[id*d:(id+1)*d])
+	}
+	e.ids, e.n = ids, n
+	return out
+}
+
+// Backward takes dy = ∂L/∂E (B×(n·d)) for the ids of the last Forward and adds
+// block q of row r into row ids[r·n+q] of Table.Grad. The adds run in float32,
+// straight into Table.Grad, in the order of the ids: an id that occurs m times
+// gets m blocks, and rows of ids that did not occur are left as they were.
+// Gradients accumulate (D3). A view is read through Contiguous.
+//
+// Panics if no Forward came before, or unless dy is B×(n·d) for the B and n of
+// that Forward; both are checked before anything is added.
+func (e *Embedding) Backward(dy *tensor.Tensor) {
+	if e.n == 0 {
+		panic("nn: Embedding.Backward: no Forward before it")
+	}
+	d := e.Table.W.Shape[1]
+	if b := len(e.ids) / e.n; len(dy.Shape) != 2 || dy.Shape[0] != b || dy.Shape[1] != e.n*d {
+		panic(fmt.Sprintf("nn: Embedding.Backward: dy has shape %v, want %d×%d", dy.Shape, b, e.n*d))
+	}
+	g := dy.Contiguous().Data
+	for k, id := range e.ids {
+		row := e.Table.Grad.Data[id*d : (id+1)*d]
+		for j, x := range g[k*d : (k+1)*d] {
+			row[j] += x
+		}
+	}
+}

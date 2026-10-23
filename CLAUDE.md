@@ -80,7 +80,7 @@ internal/         # library code, importable only from inside this module
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, batching (phases 3, 8)
-  testutil/       # helpers shared by tests: real corpora, the experiment gate, the gradient check (phases 3–4)
+  testutil/       # helpers shared by tests: real corpora, the experiment gate, one-hot matrices, the gradient check (phases 3–4)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

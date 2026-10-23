@@ -102,14 +102,13 @@ func TestNewLinear(t *testing.T) {
 	if std := math.Sqrt(sq/n - mean*mean); !(math.Abs(mean) <= 0.01 && math.Abs(std/0.25-1) <= 0.015) {
 		t.Errorf("W has mean %.4f and standard deviation %.4f, want 0 and 0.25", mean, std)
 	}
-	nonZero := func(x float32) bool { return x != 0 }
 	for name, data := range map[string][]float32{"b": l.B.W.Data, "W.Grad": l.W.Grad.Data, "B.Grad": l.B.Grad.Data} {
-		if slices.ContainsFunc(data, nonZero) {
+		if !isZero(data) {
 			t.Errorf("%s is not all zeros", name)
 		}
 	}
 
-	if zero := NewLinear(3, 2, 0, nil); slices.ContainsFunc(zero.W.W.Data, nonZero) {
+	if zero := NewLinear(3, 2, 0, nil); !isZero(zero.W.W.Data) {
 		t.Errorf("std = 0 gives W = %v, want zeros", zero.W.W.Data)
 	}
 }
@@ -212,14 +211,23 @@ func TestLinearReadsViews(t *testing.T) {
 	}
 }
 
+// TestLinearBadInputPanics: bad shapes and a Backward before any Forward
+// panic, and a dY of the wrong shape panics before any gradient is written
+// (without the check, a dY one column too wide or too narrow adds part of its
+// product into W.Grad first).
 func TestLinearBadInputPanics(t *testing.T) {
 	l := NewLinear(3, 2, 1, tensor.NewRNG(1))
 	testutil.MustPanic(t, "Backward before Forward", func() { l.Backward(tensor.New(4, 2)) })
 	for _, shape := range [][]int{{3}, {4, 2}, {4, 3, 1}} {
 		testutil.MustPanic(t, fmt.Sprintf("Forward of x %v", shape), func() { l.Forward(tensor.New(shape...)) })
 	}
-	l.Forward(tensor.New(4, 3))
-	for _, shape := range [][]int{{2}, {5, 2}, {4, 3}, {4, 2, 1}} {
-		testutil.MustPanic(t, fmt.Sprintf("Backward of dy %v after a batch of 4", shape), func() { l.Backward(tensor.New(shape...)) })
+	l.Forward(ones(4, 3))
+	for _, shape := range [][]int{{2}, {5, 2}, {4, 1}, {4, 3}, {4, 2, 1}} {
+		testutil.MustPanic(t, fmt.Sprintf("Backward of dy %v after a batch of 4", shape), func() { l.Backward(ones(shape...)) })
+		if !isZero(l.W.Grad.Data) || !isZero(l.B.Grad.Data) {
+			t.Errorf("Backward of dy %v wrote gradients before it panicked: %v, %v", shape, l.W.Grad.Data, l.B.Grad.Data)
+			l.W.ZeroGrad()
+			l.B.ZeroGrad()
+		}
 	}
 }

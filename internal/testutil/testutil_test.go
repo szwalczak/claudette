@@ -1,7 +1,9 @@
 package testutil
 
 import (
+	"fmt"
 	"maps"
+	"slices"
 	"testing"
 )
 
@@ -28,6 +30,19 @@ func TestRuneCounts(t *testing.T) {
 func TestCorpus(t *testing.T) {
 	if text := Corpus(t, "shakespeare"); len(text) != 1115394 {
 		t.Errorf("Tiny Shakespeare has %d bytes, want 1115394", len(text))
+	}
+}
+
+// TestOneHot: row k has a single 1, in column x[k]; an id outside [0, v)
+// panics.
+func TestOneHot(t *testing.T) {
+	got := OneHot([]int{2, 0, 2}, 3)
+	want := []float32{0, 0, 1, 1, 0, 0, 0, 0, 1}
+	if !slices.Equal(got.Shape, []int{3, 3}) || !slices.Equal(got.Data, want) {
+		t.Errorf("OneHot([2 0 2], 3) = %v, want [3 3] %v", got, want)
+	}
+	for _, id := range []int{-1, 3} {
+		MustPanic(t, fmt.Sprintf("OneHot of id %d over 3", id), func() { OneHot([]int{0, id}, 3) })
 	}
 }
 

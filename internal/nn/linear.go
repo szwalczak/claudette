@@ -71,7 +71,7 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 // with the same dy add twice, exactly. A view is read through Contiguous.
 //
 // Panics if no Forward came before, or unless dy is B×O for the B of that
-// Forward.
+// Forward; both are checked before anything is added.
 func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	if l.x == nil {
 		panic("nn: Linear.Backward: no Forward before it")

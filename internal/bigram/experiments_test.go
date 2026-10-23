@@ -326,7 +326,7 @@ func BenchmarkOneHot(b *testing.B) {
 		x[k] = int(rng.Float64() * v)
 	}
 	dz := tensor.Randn(rng, batch, v)
-	onehot := oneHot(x, v)
+	onehot := testutil.OneHot(x, v)
 	onehotT := onehot.Transpose(0, 1).Contiguous()
 	b.Run("forward/gather", func(b *testing.B) {
 		for b.Loop() {

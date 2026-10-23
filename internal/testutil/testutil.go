@@ -1,8 +1,8 @@
 // Package testutil holds the helpers that the tests of several packages share:
-// the gate for experiments, the loader of the real corpora, and the gradient
-// check of float32 parameters (gradcheck.go). Only tests import it. The plans
-// are in tasks/03-bigram.md, and tasks/04-mlp.md for the gradient check's move
-// here.
+// the gate for experiments, the loader of the real corpora, one-hot matrices,
+// and the gradient check of float32 parameters (gradcheck.go). Only tests
+// import it. The plans are in tasks/03-bigram.md, and in tasks/04-mlp.md for
+// the gradient check and OneHot, which moved here from the tests of bigram.
 package testutil
 
 import (
@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"llm/internal/dataset"
+	"llm/internal/tensor"
 )
 
 // DataDir is the data directory, seen from a test in internal/<pkg> or
@@ -49,6 +50,19 @@ func RuneCounts(s string) map[rune]int {
 		counts[r]++
 	}
 	return counts
+}
+
+// OneHot returns the len(x)×v matrix X whose row k is e_{x[k]}, the one-hot
+// vector of x[k] (derivation 7 of tasks/03-bigram.md). X·W picks the rows
+// x[k] of W, and Xᵀ·D adds row k of D into row x[k]: the products that a
+// lookup and its scatter-add compute without the zeros. Only tests build it;
+// the models gather rows instead. Panics if an id of x is outside [0, v).
+func OneHot(x []int, v int) *tensor.Tensor {
+	o := tensor.New(len(x), v)
+	for k, i := range x {
+		o.Set(1, k, i)
+	}
+	return o
 }
 
 // MustPanic fails t unless f panics. what names the call in the message.

@@ -10,16 +10,6 @@ import (
 	"llm/internal/testutil"
 )
 
-// oneHot returns the len(x)×v matrix X whose row k is e_{x[k]} (derivation 7).
-// Only tests build it (D6): the model gathers rows instead.
-func oneHot(x []int, v int) *tensor.Tensor {
-	o := tensor.New(len(x), v)
-	for k, i := range x {
-		o.Data[k*v+i] = 1
-	}
-	return o
-}
-
 // pairSets is the text ids as both kinds of pairs of D7, by name.
 func pairSets(ids []int, v int) map[string]Pairs {
 	return map[string]Pairs{"AllPairs": AllPairs(ids), "Counts.Pairs": Count(ids, v).Pairs()}
@@ -103,7 +93,7 @@ func TestOneHotMatMulIsGather(t *testing.T) {
 	v := a.tok.Size()
 	m := randomModel(1, v)
 	p := AllPairs(a.ids)
-	x := oneHot(p.X, v)
+	x := testutil.OneHot(p.X, v)
 
 	z := m.gather(p.X)
 	if zx := tensor.MatMul(x, m.W); !slices.Equal(zx.Data, z.Data) {
