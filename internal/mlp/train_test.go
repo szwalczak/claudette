@@ -236,6 +236,29 @@ func TestTrainStopsAtInf(t *testing.T) {
 	}
 }
 
+// TestPointDiverged: a stop, or a val loss that is not finite, whatever the
+// step; the NaN Batch of step 0 is neither.
+func TestPointDiverged(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	tests := []struct {
+		p    Point
+		want bool
+	}{
+		{Point{Step: 0, Batch: nan, Train: 1, Val: 1}, false},
+		{Point{Step: 5, Batch: 2, Train: 1, Val: 1}, false},
+		{Point{Step: 5, Batch: nan, Train: nan, Val: nan}, true},
+		{Point{Step: 5, Batch: inf, Train: 1, Val: 1}, true},
+		{Point{Step: 5, Batch: 2, Train: 1, Val: nan}, true},
+		{Point{Step: 5, Batch: 2, Train: 1, Val: inf}, true},
+		{Point{Step: 0, Batch: nan, Train: 1, Val: inf}, true},
+	}
+	for _, tt := range tests {
+		if got := tt.p.Diverged(); got != tt.want {
+			t.Errorf("%+v: Diverged = %v, want %v", tt.p, got, tt.want)
+		}
+	}
+}
+
 // TestTrainLog: the points are at steps 0, Every, 2·Every, … and the last
 // step; the first is the model of D5, before any batch, whose losses are ln V
 // on both splits, up to the float64 rounding of a mean of 50 equal terms; and

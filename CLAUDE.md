@@ -68,7 +68,7 @@ go run ./cmd/micrograd                         # train a small MLP, draw its dec
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
 go run ./cmd/plot -y 'loss (nats)' loss.csv    # CSV → loss.svg: the first column is x, one line per other column
-LLM_LONG=1 go test ./internal/mlp              # also the experiments that run for minutes
+LLM_LONG=1 go test -timeout 0 ./internal/mlp   # also the experiments that run for minutes (about 10 in all)
 LLM_CHARTS=tasks/04-mlp go test ./internal/mlp # experiments also draw their charts into that directory
 go tool pprof cpu.prof
 ```

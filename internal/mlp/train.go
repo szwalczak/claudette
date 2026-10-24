@@ -69,6 +69,12 @@ type Point struct {
 // loss not being finite: a step was taken and Batch is NaN or ±Inf.
 func (p Point) Stopped() bool { return p.Step > 0 && !finite(p.Batch) }
 
+// Diverged reports whether the model at p has diverged: training stopped at p,
+// or its val loss is not finite, which the last step can leave with no later
+// minibatch loss to stop on. Its logits may then be NaN, on which Sample
+// panics.
+func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
+
 // Train trains m by minibatch SGD (D7, derivation 6) on the train positions of
 // the text ids, and returns the log. Step s = 0, 1, …, Steps−1 is
 //

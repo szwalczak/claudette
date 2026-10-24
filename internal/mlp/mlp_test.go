@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"llm/internal/dataset"
@@ -413,8 +414,10 @@ func sgd(m *Model, lr float32) {
 
 // TestBadInputPanics: a bad configuration; a position without a full context
 // or without a target, no positions, an id outside [0, V); Backward before any
-// Forward or of the wrong shape. Every input is checked before anything is
-// added, so the gradients stay 0.
+// Forward or of the wrong shape; Sample after a prompt shorter than the
+// context or of n < 0, by its own check (the short prompt would panic later,
+// on an index, anyway), and from a model with a logit of NaN or +Inf. Every
+// input is checked before anything is added, so the gradients stay 0.
 func TestBadInputPanics(t *testing.T) {
 	good := small("tanh")
 	configs := []struct {
@@ -450,13 +453,104 @@ func TestBadInputPanics(t *testing.T) {
 		{"Loss of no positions", func() { m.Loss(ids, nil) }},
 		{"Loss of a position with no target", func() { m.Loss(ids, []int{3, 5}) }},
 		{"Backward of the wrong shape", func() { m.Forward(ids, []int{3, 4}); m.Backward(tensor.New(3, good.V)) }},
+		{"Sample after an id outside [0, V)", func() { m.Sample(tensor.NewRNG(1), []int{1, 7, 2}, 5) }},
 	}
 	for _, c := range calls {
 		testutil.MustPanic(t, c.name, c.call)
 	}
+	for _, c := range []struct {
+		name string
+		call func()
+	}{
+		{"a prompt shorter than the context", func() { m.Sample(tensor.NewRNG(1), []int{1, 2}, 5) }},
+		{"n < 0", func() { m.Sample(tensor.NewRNG(1), ids, -1) }},
+	} {
+		func() {
+			defer func() {
+				if r := recover(); !strings.HasPrefix(fmt.Sprint(r), "mlp: Sample: ") {
+					t.Errorf("Sample of %s: panic %v, want Sample's own", c.name, r)
+				}
+			}()
+			c.call()
+		}()
+	}
 	for i, p := range m.Params() {
 		if !testutil.IsZero(p.Grad.Data) {
 			t.Errorf("a call that panicked added %v into the gradient of %s", p.Grad.Data, paramNames[i])
+		}
+	}
+	for _, x := range []float32{float32(math.NaN()), float32(math.Inf(1))} {
+		diverged := New(good, tensor.NewRNG(1))
+		diverged.Out.B.W.Data[2] = x
+		testutil.MustPanic(t, fmt.Sprintf("Sample from a model with a logit of %v", x),
+			func() { diverged.Sample(tensor.NewRNG(1), ids, 5) })
+	}
+}
+
+// TestSampleFollowsTheContext: two models built by hand, whose next id is
+// certain, show which ids of the context Sample reads. With V = 3, n = 2 and
+// d = H = 3, C is the identity, so E is the one-hot vectors of the two ids
+// side by side; W₁ = 10 from block q of E into unit j of the id j, so h_j =
+// tanh(10) ≈ 1 if x_{t−n+q} = j and 0 otherwise; and W₂ = 50 from unit j to
+// the id f(j), so f(j) has the logit 50, every other id 0, and a
+// probability below e⁻⁵⁰. "Last + 1" reads the last id (q = 1, f(j) =
+// j + 1 mod 3); "two back" reads the first id of the context (q = 0, f(j) =
+// j). A prompt longer than the context gives the same sample, and so does
+// every seed.
+func TestSampleFollowsTheContext(t *testing.T) {
+	tests := []struct {
+		name   string
+		block  int // the q whose id the hidden layer reads
+		shift  int // f(j) = j + shift mod 3
+		prompt []int
+		want   []int
+	}{
+		{"last + 1", 1, 1, []int{0, 2}, []int{0, 1, 2, 0, 1, 2, 0}},
+		{"last + 1, a longer prompt", 1, 1, []int{1, 1, 1, 0, 2}, []int{0, 1, 2, 0, 1, 2, 0}},
+		{"two back", 0, 0, []int{0, 2}, []int{0, 2, 0, 2, 0, 2, 0}},
+		{"two back, a longer prompt", 0, 0, []int{2, 2, 1, 0}, []int{1, 0, 1, 0, 1, 0, 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := New(Config{V: 3, Context: 2, Emb: 3, Hidden: 3, Act: "tanh"}, tensor.NewRNG(1))
+			clear(m.Emb.Table.W.Data)
+			clear(m.Hidden.W.W.Data)
+			for j := range 3 {
+				m.Emb.Table.W.Data[j*3+j] = 1
+				m.Hidden.W.W.Data[(tt.block*3+j)*3+j] = 10
+				m.Out.W.W.Data[j*3+(j+tt.shift)%3] = 50
+			}
+			for seed := range uint64(5) {
+				if got := m.Sample(tensor.NewRNG(seed), tt.prompt, len(tt.want)); !slices.Equal(got, tt.want) {
+					t.Errorf("seed %d: Sample = %v, want %v", seed, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestSampleDraws: at D5's initialization W₂ = 0 and b₂ = 0, so every logit
+// is 0 and every probability 1/V, and the k-th id drawn is ⌊u_k·V⌋ for the
+// k-th u of the RNG (up to the rounding of 1/V to float32, which moves a
+// boundary by about 10⁻⁸). Sample draws one u per id and no more, in order:
+// the same seed gives the same sample, the RNG then continues where the n
+// draws left it, and n = 0 draws nothing.
+func TestSampleDraws(t *testing.T) {
+	cfg := small("gelu")
+	m := New(cfg, tensor.NewRNG(1))
+	prompt := randomText(tensor.NewRNG(2), cfg.Context, cfg.V)
+	for _, n := range []int{0, 1, 1000} {
+		rng, us := tensor.NewRNG(3), tensor.NewRNG(3)
+		got := m.Sample(rng, prompt, n)
+		want := make([]int, n)
+		for k := range want {
+			want[k] = int(us.Float64() * float64(cfg.V))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("n = %d: Sample = %v, want ⌊u·V⌋ = %v", n, got, want)
+		}
+		if rng.Float64() != us.Float64() {
+			t.Errorf("n = %d: the RNG has not moved by exactly n draws", n)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -26,15 +27,22 @@ import (
 // MaxContext on, or skips t if the corpus has not been fetched.
 func shakespeare(t *testing.T) (ids []int, v int, s dataset.Positions) {
 	t.Helper()
-	ids, v = corpusIDs(t, "shakespeare")
-	return ids, v, dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(MaxContext)
+	c := loadCorpus(t, "shakespeare", 0)
+	return c.ids, c.tok.Size(), c.split
 }
 
 // chart draws an experiment's curves with plot.Lines into $LLM_CHARTS/name.svg
-// when the environment variable LLM_CHARTS names a directory, relative to the
-// root of the repository unless it is absolute (the charts of the phase are
-// kept in tasks/04-mlp/, D10), and does nothing otherwise.
+// (drawChart).
 func chart(t *testing.T, name, title, xLabel, yLabel string, x []float64, series []plot.Series) {
+	t.Helper()
+	drawChart(t, name, func(w io.Writer) error { return plot.Lines(w, title, xLabel, yLabel, x, series) })
+}
+
+// drawChart writes the chart that draw draws into $LLM_CHARTS/name.svg when
+// the environment variable LLM_CHARTS names a directory, relative to the root
+// of the repository unless it is absolute (the charts of the phase are kept
+// in tasks/04-mlp/, D10), and does nothing otherwise.
+func drawChart(t *testing.T, name string, draw func(io.Writer) error) {
 	t.Helper()
 	dir := os.Getenv("LLM_CHARTS")
 	if dir == "" {
@@ -44,7 +52,7 @@ func chart(t *testing.T, name, title, xLabel, yLabel string, x []float64, series
 		dir = filepath.Join("..", "..", dir) // a test runs in its package's directory
 	}
 	var b bytes.Buffer
-	if err := plot.Lines(&b, title, xLabel, yLabel, x, series); err != nil {
+	if err := draw(&b); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, name+".svg")

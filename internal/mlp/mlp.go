@@ -1,8 +1,9 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
 // numbers, put side by side, through a hidden layer of H tanh (or GELU) units
-// and a linear layer to V logits. The plan and derivations are in
-// tasks/04-mlp.md; the layers are internal/nn's.
+// and a linear layer to V logits; its training by minibatch SGD, and sampling
+// from it. The plan and derivations are in tasks/04-mlp.md; the layers are
+// internal/nn's.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of
@@ -202,6 +203,43 @@ func (m *Model) Loss(ids, pos []int) float64 {
 		sum += float64(len(batch)) * loss
 	}
 	return sum / float64(len(pos))
+}
+
+// Sample continues the text prompt by n ids drawn from the model (D9), and
+// returns them without the prompt. Each id is drawn by nn.Draw from the
+// softmax, computed in float64 (nn.Softmax), of the logits of the c = Context
+// ids before it, and then joins them (n here is the length of the sample,
+// not of the context):
+//
+//	x_t ~ softmax(Z(x_{t−c}, …, x_{t−1})),   t = len(prompt), …, len(prompt) + n − 1
+//
+// The context starts as the last Context ids of prompt. Padding a shorter
+// prompt is the caller's: D9 pads with the id of "\n", which only the
+// tokenizer knows.
+//
+// Contract:
+//   - only the last Context ids of prompt matter
+//   - the same model, prompt, seed and n give the same sample; the draws
+//     consume n values of rng.Float64, one per id
+//   - n = 0 gives an empty sample
+//   - like Loss, it runs Forward, so the layers keep its last context (D3)
+//
+// Panics unless len(prompt) ≥ Context and n ≥ 0, as Forward does for an id
+// outside [0, V), or if the logits of a context are NaN or +Inf, as a model
+// that diverged (Point.Diverged) may give: their softmax has no positive
+// probability to draw.
+func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
+	ctx := m.Config.Context
+	if len(prompt) < ctx || n < 0 {
+		panic(fmt.Sprintf("mlp: Sample: a prompt of %d ids and n = %d, want at least Context = %d ids and n ≥ 0",
+			len(prompt), n, ctx))
+	}
+	text := append(make([]int, 0, ctx+n), prompt[len(prompt)-ctx:]...)
+	for range n {
+		p := nn.Softmax(m.Forward(text, []int{len(text)}))
+		text = append(text, nn.Draw(p.Data, rng.Float64()))
+	}
+	return text[ctx:]
 }
 
 // targets returns ids[t] for every t of pos. Panics unless t < len(ids):

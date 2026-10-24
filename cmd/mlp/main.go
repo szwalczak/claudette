@@ -6,12 +6,13 @@
 //	go run ./cmd/mlp [flags]
 //
 // The corpus (-corpus shakespeare or pan-tadeusz) is read from -data, which
-// cmd/fetch fills, cleaned and cut into characters. Its positions are split by
-// chunks of 1,000 characters into train, val and test, 80/10/10 (D1), and the
-// first 16 positions are nobody's target. The model reads -context characters,
-// each as an embedding of -emb numbers, through -hidden units of -act (tanh or
-// gelu) to the logits of the next character (derivation 1), initialized by D5
-// with -seed. It trains by -steps steps of minibatch SGD (D7): -batch train
+// cmd/fetch fills, cleaned, cut to its first -cut characters if -cut > 0
+// (D12), and cut into characters. Its positions are split by chunks of 1,000
+// characters into train, val and test, 80/10/10 (D1), and the first 16
+// positions are nobody's target. The model reads -context characters, each as
+// an embedding of -emb numbers, through -hidden units of -act (tanh or gelu)
+// to the logits of the next character (derivation 1), initialized by D5 with
+// -seed. It trains by -steps steps of minibatch SGD (D7): -batch train
 // positions drawn per step with the seed -seed + 1, the rate -lr for the first
 // -drop of the steps and -lr/10 after them, and the L2 regularization -l2 on
 // the weights and embeddings.
@@ -21,13 +22,17 @@
 // of parameters, and every -every steps a line with the mean minibatch loss
 // since the last line, the loss on a sample of train as large as val, and the
 // val loss. At the end it prints the train (sample) and val loss in nats, bits
-// per character and bits per byte of UTF-8. A minibatch loss that is not
-// finite stops training, and is reported. -csv writes the log as
-// step,batch,train,val, and -svg draws it. The test split is never read. For
-// example:
+// per character and bits per byte of UTF-8, and -n characters sampled from the
+// model with the seed -seed + 2 after -prompt (D9), in which \n stands for a
+// newline; a prompt shorter than the context is padded with newlines in front.
+// A minibatch loss that is not finite stops training, and is reported; a model
+// that stopped, or whose val loss is not finite, gives no sample. -csv writes
+// the log as step,batch,train,val, and -svg draws it. The test split is never
+// read. For example:
 //
 //	go run ./cmd/mlp
 //	go run ./cmd/mlp -corpus pan-tadeusz -act gelu -csv loss.csv -svg loss.svg
+//	go run ./cmd/mlp -steps 0 -n 100 -prompt 'ROMEO:\n'
 package main
 
 import (
@@ -38,6 +43,8 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
+	"strings"
 
 	"llm/internal/bigram"
 	"llm/internal/dataset"
@@ -58,11 +65,14 @@ const (
 // config holds the flag values.
 type config struct {
 	data, corpus         string
+	cut                  int // the characters kept from the start of the text; 0: all (D12)
 	context, emb, hidden int
 	act                  string
 	batch, steps, every  int
 	lr, drop, l2         float64
-	seed                 uint64 // seeds the initialization, and seed + 1 the batches
+	seed                 uint64 // seeds the initialization, seed + 1 the batches and seed + 2 the sample
+	n                    int    // the length of the sample
+	prompt               string // the text the sample continues, with \n for a newline
 	csv, svg             string // files for the log and its chart; "" for none
 }
 
@@ -70,6 +80,7 @@ func main() {
 	var cfg config
 	flag.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
 	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "corpus: shakespeare or pan-tadeusz")
+	flag.IntVar(&cfg.cut, "cut", 0, "keep only the first cut characters of the corpus; 0: all")
 	flag.IntVar(&cfg.context, "context", 8, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
 	flag.IntVar(&cfg.emb, "emb", 16, "numbers per embedding d")
 	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H")
@@ -80,7 +91,9 @@ func main() {
 	flag.Float64Var(&cfg.l2, "l2", 0, "L2 regularization λ of the weights and embeddings")
 	flag.IntVar(&cfg.steps, "steps", 50000, "number of training steps")
 	flag.IntVar(&cfg.every, "every", 2500, "steps between two lines of the log")
-	flag.Uint64Var(&cfg.seed, "seed", 1, "random seed of the initialization; seed + 1 draws the batches")
+	flag.Uint64Var(&cfg.seed, "seed", 1, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
+	flag.IntVar(&cfg.n, "n", 500, "number of characters to sample")
+	flag.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
 	flag.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
 	flag.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
 	flag.Parse()
@@ -102,6 +115,8 @@ func validate(cfg config) error {
 		return fmt.Errorf("emb = %d, hidden = %d, batch = %d, every = %d: want each ≥ 1", cfg.emb, cfg.hidden, cfg.batch, cfg.every)
 	case cfg.steps < 0:
 		return fmt.Errorf("negative number of steps %d", cfg.steps)
+	case cfg.cut < 0 || cfg.n < 0:
+		return fmt.Errorf("cut = %d, n = %d: want each ≥ 0", cfg.cut, cfg.n)
 	case !(cfg.lr > 0 && cfg.lr <= math.MaxFloat32):
 		return fmt.Errorf("lr = %v, want a positive number up to %g", cfg.lr, math.MaxFloat32)
 	case !(cfg.drop > 0 && cfg.drop <= 1):
@@ -114,22 +129,33 @@ func validate(cfg config) error {
 
 // corpus is a cleaned text cut into character ids, with the split of D1.
 type corpus struct {
+	name  string // the corpus, and its cut if any
 	tok   *tokenizer.Char
 	ids   []int
 	bytes int // the length of the text in UTF-8 bytes
 	split dataset.Positions
 }
 
-// load reads, cleans, tokenizes and splits the corpus name in dir. A missing
-// file gets a hint to run cmd/fetch; a text too short for a val split is an
-// error.
-func load(dir, name string) (*corpus, error) {
+// load reads and cleans the corpus name in dir, keeps its first cut
+// characters if cut > 0 (D12), and tokenizes and splits what is left; the
+// vocabulary is that of the text kept. A missing file gets a hint to run
+// cmd/fetch; a cut longer than the text and a text too short for a val split
+// are errors.
+func load(dir, name string, cut int) (*corpus, error) {
 	text, err := dataset.Load(dir, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = fmt.Errorf("%w (run go run ./cmd/fetch)", err)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if cut > 0 {
+		runes := []rune(text)
+		if cut > len(runes) {
+			return nil, fmt.Errorf("cut = %d, but %s has %d characters", cut, name, len(runes))
+		}
+		text = string(runes[:cut])
+		name = fmt.Sprintf("%s, its first %d characters", name, cut)
 	}
 	tok := tokenizer.NewChar(text)
 	ids, err := tok.Encode(text)
@@ -141,19 +167,44 @@ func load(dir, name string) (*corpus, error) {
 		return nil, fmt.Errorf("%s has %d characters, too few for a val split: D1 puts a tenth of its chunks of %d characters there",
 			name, len(ids), chunk)
 	}
-	return &corpus{tok: tok, ids: ids, bytes: len(text), split: split}, nil
+	return &corpus{name: name, tok: tok, ids: ids, bytes: len(text), split: split}, nil
+}
+
+// promptIDs returns the ids that a sample continues (D9): the prompt as ids of
+// tok, padded in front with the id of "\n" to n ids if it is shorter. It
+// returns an error for a character of the prompt outside the vocabulary, or
+// for a prompt that needs padding in a vocabulary without "\n".
+func promptIDs(tok *tokenizer.Char, prompt string, n int) ([]int, error) {
+	ids, err := tok.Encode(prompt)
+	if err != nil {
+		return nil, fmt.Errorf("prompt %q: %w", prompt, err)
+	}
+	if len(ids) >= n {
+		return ids, nil
+	}
+	newline, err := tok.Encode("\n")
+	if err != nil {
+		return nil, fmt.Errorf("prompt %q is shorter than the context of %d, and padding it needs \"\\n\": %w", prompt, n, err)
+	}
+	return append(slices.Repeat(newline, n-len(ids)), ids...), nil
 }
 
 // run trains the model that cfg describes on its corpus and writes the report
-// to w, the progress lines as training goes; with -csv and -svg it also writes
-// the log and its chart to those files. It returns an error for an invalid
-// cfg, a corpus that cannot be loaded or is too short to split, or the first
+// to w, the progress lines as training goes, and a sample at the end; with
+// -csv and -svg it also writes the log and its chart to those files. It
+// returns an error for an invalid cfg, a corpus that cannot be loaded or is
+// too short to split, a prompt that the vocabulary cannot encode, or the first
 // failed write.
 func run(w io.Writer, cfg config) error {
 	if err := validate(cfg); err != nil {
 		return err
 	}
-	c, err := load(cfg.data, cfg.corpus)
+	c, err := load(cfg.data, cfg.corpus, cfg.cut)
+	if err != nil {
+		return err
+	}
+	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
+	start, err := promptIDs(c.tok, prompt, cfg.context)
 	if err != nil {
 		return err
 	}
@@ -165,7 +216,7 @@ func run(w io.Writer, cfg config) error {
 
 	out := &printer{w: w}
 	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
-		cfg.corpus, len(c.ids), c.bytes, v, math.Log(float64(v)))
+		c.name, len(c.ids), c.bytes, v, math.Log(float64(v)))
 	out.printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
 		chunk, firstTarget, len(s.Train), len(s.Val), len(s.Test))
 	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
@@ -202,6 +253,15 @@ func run(w io.Writer, cfg config) error {
 		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
 			part.name, part.nats, bits, bits*float64(len(c.ids))/float64(c.bytes), part.note)
 	}
+	if last.Diverged() {
+		out.printf("\nno sample from a model that diverged\n")
+	} else {
+		sample, err := c.tok.Decode(m.Sample(tensor.NewRNG(cfg.seed+2), start, cfg.n))
+		if err != nil {
+			return err
+		}
+		out.printf("\nsample of %d characters after %q, seed %d:\n%s\n", cfg.n, prompt, cfg.seed+2, sample)
+	}
 	if out.err != nil {
 		return out.err
 	}
@@ -211,7 +271,7 @@ func run(w io.Writer, cfg config) error {
 		}
 	}
 	if cfg.svg != "" {
-		title := fmt.Sprintf("MLP on %s: n = %d, d = %d, H = %d, %s, lr %v", cfg.corpus, cfg.context, cfg.emb, cfg.hidden, cfg.act, cfg.lr)
+		title := fmt.Sprintf("MLP on %s: n = %d, d = %d, H = %d, %s, lr %v", c.name, cfg.context, cfg.emb, cfg.hidden, cfg.act, cfg.lr)
 		return writeSVG(cfg.svg, title, log)
 	}
 	return nil

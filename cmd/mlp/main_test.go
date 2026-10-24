@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,10 +38,11 @@ func corpusDir(t *testing.T, text string) string {
 }
 
 // smallConfig is a small model on the corpus in dir, trained for 30 steps
-// with the drop of D7 at step 24.
+// with the drop of D7 at step 24, and a sample of 20 characters after the
+// default prompt.
 func smallConfig(dir string) config {
 	return config{data: dir, corpus: "shakespeare", context: 2, emb: 2, hidden: 4, act: "tanh",
-		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, seed: 1}
+		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, seed: 1, n: 20, prompt: `\n`}
 }
 
 func output(t *testing.T, cfg config) string {
@@ -52,24 +54,44 @@ func output(t *testing.T, cfg config) string {
 	return b.String()
 }
 
-// abSplit returns abText as ids and its split, as run makes them.
-func abSplit(t *testing.T) ([]int, dataset.Positions) {
+// abTok is the vocabulary of abText, and of every cut of it that run takes.
+var abTok = tokenizer.NewChar(abText)
+
+// abSplit returns abText, cut to its first cut characters if cut > 0, as ids
+// and its split, as run makes them.
+func abSplit(t *testing.T, cut int) ([]int, dataset.Positions) {
 	t.Helper()
-	ids, err := tokenizer.NewChar(abText).Encode(abText)
+	text := abText
+	if cut > 0 {
+		text = string([]rune(abText)[:cut])
+	}
+	ids, err := abTok.Encode(text)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return ids, dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(mlp.MaxContext)
 }
 
-// trainByHand trains the model of cfg on abText as run should: mlp.New with
-// the seed, Train with seed + 1 and DropAt = drop·steps rounded.
-func trainByHand(t *testing.T, cfg config) []mlp.Point {
+// trainByHand trains the model of cfg on abText, cut as cfg says, as run
+// should: mlp.New with the seed, Train with seed + 1 and DropAt = drop·steps
+// rounded. It returns the model and the log.
+func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	t.Helper()
-	ids, s := abSplit(t)
+	ids, s := abSplit(t, cfg.cut)
 	m := mlp.New(mlp.Config{V: 3, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Act: cfg.act}, tensor.NewRNG(cfg.seed))
-	return m.Train(ids, s.Train, s.Val, mlp.TrainConfig{Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
+	return m, m.Train(ids, s.Train, s.Val, mlp.TrainConfig{Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
 		DropAt: int(math.Round(cfg.drop * float64(cfg.steps))), LR: float32(cfg.lr), L2: float32(cfg.l2), Seed: cfg.seed + 1})
+}
+
+// sampleByHand returns the sample of m after the ids prompt that run should
+// print: n characters drawn with the seed + 2 of cfg, decoded.
+func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []int) string {
+	t.Helper()
+	sample, err := abTok.Decode(m.Sample(tensor.NewRNG(cfg.seed+2), prompt, cfg.n))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sample
 }
 
 // TestRun: the report of a small model on abText. The split and the baseline
@@ -77,14 +99,16 @@ func trainByHand(t *testing.T, cfg config) []mlp.Point {
 // 6 + 16 + 4 + 12 + 3 = 41; the progress lines are the log of Train, with the
 // seeds and the drop that run passes, to the 4 decimals printed; the final
 // losses are the last point's, a bit per character being 12,000/16,000 bits
-// per byte. The same flags give the same output, and another seed another.
+// per byte; the sample is the trained model's after the prompt "\n" padded to
+// the context of 2, two newlines, with the seed + 2. The same flags give the
+// same output, and another seed another.
 func TestRun(t *testing.T) {
 	cfg := smallConfig(corpusDir(t, abText))
 	out := output(t, cfg)
 
-	ids, s := abSplit(t)
+	ids, s := abSplit(t, 0)
 	baseline, alpha := bigram.Baseline(ids, s.Train, s.Val, 3)
-	log := trainByHand(t, cfg)
+	m, log := trainByHand(t, cfg)
 	want := []string{
 		"shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
 		fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", len(s.Train), len(s.Val), len(s.Test)),
@@ -104,6 +128,7 @@ func TestRun(t *testing.T) {
 		want = append(want, fmt.Sprintf("%s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
 			part.name, part.nats, part.nats/math.Ln2, part.nats/math.Ln2*12000/16000, part.note))
 	}
+	want = append(want, "\nsample of 20 characters after \"\\n\", seed 3:\n"+sampleByHand(t, cfg, m, []int{0, 0})+"\n")
 	if got := strings.Join(want, ""); out != got {
 		t.Errorf("output:\n%s\nwant:\n%s", out, got)
 	}
@@ -147,7 +172,7 @@ func TestRunVariants(t *testing.T) {
 			if !strings.Contains(out, tt.training) {
 				t.Errorf("output lacks %q:\n%s", tt.training, out)
 			}
-			log := trainByHand(t, cfg)
+			_, log := trainByHand(t, cfg)
 			digits := len(fmt.Sprint(cfg.steps))
 			for _, p := range log {
 				if line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f\n", digits, p.Step, p.Batch, p.Train, p.Val); !strings.Contains(out, line) {
@@ -166,12 +191,15 @@ func TestRunVariants(t *testing.T) {
 
 // TestRunDiverging: a rate so large that the minibatch loss stops being finite
 // stops training with a line that says so, and is not an error; the CSV holds
-// the log up to the stop.
+// the log up to the stop. A model that diverged gives no sample, whether
+// training stopped or its last step left a val loss that is not finite,
+// which no later minibatch loss was there to catch (2 steps at the same rate).
 func TestRunDiverging(t *testing.T) {
+	const noSample = "\nno sample from a model that diverged\n"
 	cfg := smallConfig(corpusDir(t, abText))
 	cfg.lr, cfg.steps, cfg.csv = 1e30, 50, filepath.Join(t.TempDir(), "loss.csv")
 	out := output(t, cfg)
-	log := trainByHand(t, cfg)
+	_, log := trainByHand(t, cfg)
 	end := log[len(log)-1]
 	if !(end.Step < 50) {
 		t.Fatalf("the log ends at step %d of 50: the rate does not make the loss diverge", end.Step)
@@ -179,7 +207,123 @@ func TestRunDiverging(t *testing.T) {
 	if line := fmt.Sprintf("training stopped at step %d: the minibatch loss is not finite\n", end.Step); !strings.Contains(out, line) {
 		t.Errorf("output lacks %q:\n%s", line, out)
 	}
+	if !strings.HasSuffix(out, noSample) {
+		t.Errorf("output does not end with %q:\n%s", noSample, out)
+	}
 	checkCSV(t, cfg.csv, log)
+
+	cfg.steps, cfg.csv = 2, ""
+	out = output(t, cfg)
+	_, log = trainByHand(t, cfg)
+	if end := log[len(log)-1]; end.Stopped() || !end.Diverged() {
+		t.Fatalf("2 steps at lr 1e30 end with %+v, want no stop and a val loss that is not finite", end)
+	}
+	if !strings.HasSuffix(out, noSample) || strings.Contains(out, "training stopped") {
+		t.Errorf("output does not end with %q, or says that training stopped:\n%s", noSample, out)
+	}
+}
+
+// TestRunSample: the sample continues the prompt, in which \n is a newline,
+// padded in front with newlines to the context; a prompt as long as the
+// context or longer is not padded, and only its last n characters matter; an
+// empty prompt is all padding; -n 0 prints an empty sample. The header quotes
+// the prompt as it is read. Each sample is Sample of the trained model with
+// the seed + 2, so another seed draws another one.
+func TestRunSample(t *testing.T) {
+	dir := corpusDir(t, abText)
+	tests := []struct {
+		prompt string
+		n      int
+		quoted string // the prompt in the header
+		ids    []int  // the context: "\n" = 0, b = 1, ą = 2
+	}{
+		{`\n`, 20, `"\n"`, []int{0, 0}},
+		{"b", 20, `"b"`, []int{0, 1}},
+		{"", 20, `""`, []int{0, 0}},
+		{"ąb", 20, `"ąb"`, []int{2, 1}},
+		{`bb\nąb\n`, 50, `"bb\nąb\n"`, []int{1, 0}},
+		{`\n`, 0, `"\n"`, []int{0, 0}},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%q, n = %d", tt.prompt, tt.n), func(t *testing.T) {
+			for _, seed := range []uint64{1, 2} {
+				cfg := smallConfig(dir)
+				cfg.prompt, cfg.n, cfg.seed = tt.prompt, tt.n, seed
+				out := output(t, cfg)
+				m, _ := trainByHand(t, cfg)
+				want := fmt.Sprintf("\nsample of %d characters after %s, seed %d:\n%s\n", tt.n, tt.quoted, seed+2, sampleByHand(t, cfg, m, tt.ids))
+				if !strings.HasSuffix(out, want) {
+					t.Errorf("seed %d: output does not end with %q:\n%s", seed, want, out)
+				}
+			}
+		})
+	}
+}
+
+// TestPromptIDs: a prompt shorter than n is padded in front with "\n" to n
+// ids; one as long or longer is kept whole (Sample reads its last n). The
+// sample of TestRunSample barely tells front from back: 30 steps leave the
+// small model's next character nearly independent of the order of its context.
+func TestPromptIDs(t *testing.T) {
+	tests := []struct {
+		prompt string
+		want   []int
+	}{
+		{"", []int{0, 0, 0}},
+		{"b", []int{0, 0, 1}},
+		{"ąb", []int{0, 2, 1}},
+		{"bąb", []int{1, 2, 1}},
+		{"b\nąb", []int{1, 0, 2, 1}},
+	}
+	for _, tt := range tests {
+		if got, err := promptIDs(abTok, tt.prompt, 3); err != nil || !slices.Equal(got, tt.want) {
+			t.Errorf("promptIDs(%q, 3) = %v, %v; want %v", tt.prompt, got, err, tt.want)
+		}
+	}
+}
+
+// TestRunCut: -cut keeps the first characters of the text. 10,003 characters
+// of abText are 3,334 lines "ąb" and an ą, 13,338 bytes, and 11 chunks, one of
+// them in val; the report is that of the cut text, and the chart's title
+// names the cut. abText cut to all its 12,000 characters is abText, and so is
+// abText followed by "xyz" cut to 12,000 (V = 3, not 6): the same report but
+// for the name.
+func TestRunCut(t *testing.T) {
+	cfg := smallConfig(corpusDir(t, abText))
+	cfg.cut, cfg.svg = 10003, filepath.Join(t.TempDir(), "loss.svg")
+	out := output(t, cfg)
+	m, log := trainByHand(t, cfg)
+	_, s := abSplit(t, cfg.cut)
+	want := []string{
+		"shakespeare, its first 10003 characters: 10003 characters in 13338 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
+		fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", len(s.Train), len(s.Val), len(s.Test)),
+		fmt.Sprintf("step %2d  batch %6.4f  train %.4f  val %.4f\n", log[len(log)-1].Step, log[len(log)-1].Batch, log[len(log)-1].Train, log[len(log)-1].Val),
+		"\nsample of 20 characters after \"\\n\", seed 3:\n" + sampleByHand(t, cfg, m, []int{0, 0}) + "\n",
+	}
+	for _, line := range want {
+		if !strings.Contains(out, line) {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
+	}
+	if len(s.Val) != 1000 {
+		t.Errorf("the cut text has %d val positions, want one chunk", len(s.Val))
+	}
+	if svg, err := os.ReadFile(cfg.svg); err != nil || !strings.Contains(string(svg), "MLP on shakespeare, its first 10003 characters: n = 2") {
+		t.Errorf("the chart's title does not name the cut (%v):\n%s", err, svg)
+	}
+
+	_, whole, _ := strings.Cut(output(t, smallConfig(corpusDir(t, abText))), "\n")
+	for _, text := range []string{abText, abText + "xyz"} {
+		cfg = smallConfig(corpusDir(t, text))
+		cfg.cut = 12000
+		first, rest, _ := strings.Cut(output(t, cfg), "\n")
+		if want := "shakespeare, its first 12000 characters: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)"; first != want {
+			t.Errorf("%d characters cut to 12000: first line %q, want %q", len([]rune(text)), first, want)
+		}
+		if rest != whole {
+			t.Errorf("%d characters cut to 12000 report\n%s\nwant, as abText:\n%s", len([]rune(text)), rest, whole)
+		}
+	}
 }
 
 // checkCSV fails t unless the CSV file path reads back, with plot.ReadCSV, as
@@ -215,7 +359,7 @@ func TestRunFiles(t *testing.T) {
 	dir := t.TempDir()
 	cfg.csv, cfg.svg = filepath.Join(dir, "loss.csv"), filepath.Join(dir, "loss.svg")
 	output(t, cfg)
-	log := trainByHand(t, cfg)
+	_, log := trainByHand(t, cfg)
 	checkCSV(t, cfg.csv, log)
 
 	x := make([]float64, len(log))
@@ -257,6 +401,12 @@ func TestRunErrors(t *testing.T) {
 		{"batch 0", func(c *config) { c.batch = 0 }, "batch = 0"},
 		{"every 0", func(c *config) { c.every = 0 }, "every = 0"},
 		{"negative steps", func(c *config) { c.steps = -1 }, "negative number of steps"},
+		{"negative cut", func(c *config) { c.cut = -1 }, "cut = -1"},
+		{"negative n", func(c *config) { c.n = -1 }, "n = -1"},
+		{"cut beyond the text", func(c *config) { c.cut = 12001 }, "cut = 12001, but shakespeare has 12000 characters"},
+		{"cut to one character", func(c *config) { c.cut = 1 }, "its first 1 characters has 1 characters, too few"},
+		{"cut too short for val", func(c *config) { c.cut = 9000 }, "its first 9000 characters has 9000 characters, too few"},
+		{"prompt outside the vocabulary", func(c *config) { c.prompt = "bx" }, `prompt "bx"`},
 		{"lr 0", func(c *config) { c.lr = 0 }, "lr = 0"},
 		{"NaN lr", func(c *config) { c.lr = math.NaN() }, "lr = NaN"},
 		{"lr beyond float32", func(c *config) { c.lr = 1e39 }, "lr = 1e+39"},
@@ -299,6 +449,18 @@ func TestRunErrors(t *testing.T) {
 	}
 	if err := run(io.Discard, smallConfig(corpusDir(t, strings.Repeat("ąb\n", 3001)))); err != nil {
 		t.Errorf("ten chunks: run = %v, want a val split of one chunk", err)
+	}
+
+	// A text without "\n" cannot pad a prompt shorter than the context of 2,
+	// and needs no padding for one as long.
+	cfg := smallConfig(corpusDir(t, strings.Repeat("ab", 6000)))
+	cfg.prompt = "a"
+	if err := run(io.Discard, cfg); err == nil || !strings.Contains(err.Error(), `padding it needs "\n"`) {
+		t.Errorf("a prompt to pad without a newline: run = %v, want an error about the padding", err)
+	}
+	cfg.prompt = "ba"
+	if err := run(io.Discard, cfg); err != nil {
+		t.Errorf("a prompt as long as the context without a newline: run = %v, want no error", err)
 	}
 }
 
@@ -344,20 +506,30 @@ func TestRunWriteErrors(t *testing.T) {
 // TestRunRealCorpora: the real files (skipped if they were not fetched) give
 // the split and the bigram baseline of step 1 of tasks/04-mlp.md, the
 // parameters of the main model (derivation 1), and at step 0 the loss ln V on
-// both splits (D5).
+// both splits (D5). Shakespeare cut to Pan Tadeusz's 445,642 characters (D12)
+// has Pan Tadeusz's split, which depends only on the number of chunks and the
+// seed, and 63 of the 65 characters.
 func TestRunRealCorpora(t *testing.T) {
 	tests := []struct {
 		corpus string
+		cut    int
 		want   []string
 	}{
-		{"shakespeare", []string{
+		{"shakespeare", 445642, []string{
+			"shakespeare, its first 445642 characters: 445642 characters in 445642 bytes, V = 63 distinct (ln V = 4.1431 nats)",
+			"split by chunks of 1000 from position 16: train 357626, val 44000, test 44000 positions",
+			"baseline: the counted bigram, alpha = 0.1: val 2.4640",
+			"model: n = 8, d = 16, H = 256, tanh: 50223 parameters",
+			"step 0  batch    NaN  train 4.1431  val 4.1431",
+		}},
+		{"shakespeare", 0, []string{
 			"shakespeare: 1115394 characters in 1115394 bytes, V = 65 distinct (ln V = 4.1744 nats)",
 			"split by chunks of 1000 from position 16: train 893394, val 111000, test 110984 positions",
 			"baseline: the counted bigram, alpha = 0.01: val 2.4604",
 			"model: n = 8, d = 16, H = 256, tanh: 50769 parameters",
 			"step 0  batch    NaN  train 4.1744  val 4.1744",
 		}},
-		{"pan-tadeusz", []string{
+		{"pan-tadeusz", 0, []string{
 			"pan-tadeusz: 445642 characters in 481182 bytes, V = 87 distinct (ln V = 4.4659 nats)",
 			"split by chunks of 1000 from position 16: train 357626, val 44000, test 44000 positions",
 			"baseline: the counted bigram, alpha = 0.03: val 2.5531",
@@ -366,9 +538,9 @@ func TestRunRealCorpora(t *testing.T) {
 		}},
 	}
 	for _, tt := range tests {
-		t.Run(tt.corpus, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s, cut %d", tt.corpus, tt.cut), func(t *testing.T) {
 			testutil.Corpus(t, tt.corpus) // skips if the file is missing
-			cfg := config{data: testutil.DataDir, corpus: tt.corpus, context: 8, emb: 16, hidden: 256, act: "tanh",
+			cfg := config{data: testutil.DataDir, corpus: tt.corpus, cut: tt.cut, context: 8, emb: 16, hidden: 256, act: "tanh",
 				batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8, seed: 1}
 			out := output(t, cfg)
 			for _, want := range tt.want {

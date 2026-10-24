@@ -1,6 +1,7 @@
 package mlp
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -11,19 +12,35 @@ import (
 	"llm/internal/tokenizer"
 )
 
-// The experiments of step 6 of tasks/04-mlp.md.
+// The experiments of step 6 of tasks/04-mlp.md, and the corpus that every
+// experiment of the phase reads.
 
-// corpusIDs returns the cleaned corpus name as character ids, and the size of
-// its vocabulary, or skips t if the corpus has not been fetched.
-func corpusIDs(t *testing.T, name string) (ids []int, v int) {
+// corpus is a cleaned text as the experiments train on it: its characters as
+// ids of tok, its length in UTF-8 bytes, and the split of D1 from MaxContext.
+type corpus struct {
+	name  string // the corpus, and its cut if any
+	tok   *tokenizer.Char
+	ids   []int
+	bytes int
+	split dataset.Positions
+}
+
+// loadCorpus returns the corpus name, cut to its first cut characters if
+// cut > 0 (D12), as cmd/mlp loads it, or skips t if it has not been fetched.
+func loadCorpus(t *testing.T, name string, cut int) *corpus {
 	t.Helper()
 	text := testutil.Corpus(t, name)
+	if cut > 0 {
+		text = string([]rune(text)[:cut])
+		name = fmt.Sprintf("%s cut to %d", name, cut)
+	}
 	tok := tokenizer.NewChar(text)
 	ids, err := tok.Encode(text)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ids, tok.Size()
+	return &corpus{name: name, tok: tok, ids: ids, bytes: len(text),
+		split: dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(MaxContext)}
 }
 
 // TestInitialization measures derivation 10 on the main model (n = 8, d = 16,
@@ -40,8 +57,8 @@ func TestInitialization(t *testing.T) {
 	edge := math.Atanh(0.99)
 	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
 		t.Run(name, func(t *testing.T) {
-			ids, v := corpusIDs(t, name)
-			pos := dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(MaxContext).Val
+			c := loadCorpus(t, name, 0)
+			ids, v, pos := c.ids, c.tok.Size(), c.split.Val
 			m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
 			n, in, units := m.Config.Context, m.Config.Context*m.Config.Emb, m.Config.Hidden
 			var count, saturated int
