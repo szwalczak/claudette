@@ -83,6 +83,34 @@ func below(ys []float64, top float64) []float64 {
 	return out
 }
 
+// valAt returns the val loss of log at each step of x, and NaN where log has
+// no point, which a chart leaves out: runs logged at other steps, or stopped
+// early, on one x axis.
+func valAt(log []Point, x []float64) []float64 {
+	val := map[int]float64{}
+	for _, p := range log {
+		val[p.Step] = p.Val
+	}
+	y := make([]float64, len(x))
+	for k, step := range x {
+		y[k] = math.NaN()
+		if v, ok := val[int(step)]; ok {
+			y[k] = v
+		}
+	}
+	return y
+}
+
+// TestValAt: a log at steps 0, 100, 200, 250 read at 0, 100, 150, 250, 300.
+func TestValAt(t *testing.T) {
+	log := []Point{{Step: 0, Val: 4}, {Step: 100, Val: 3}, {Step: 200, Val: 2}, {Step: 250, Val: 1}}
+	got := valAt(log, []float64{0, 100, 150, 250, 300})
+	want := []float64{4, 3, math.NaN(), 1, math.NaN()}
+	if !slices.EqualFunc(got, want, func(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) }) {
+		t.Errorf("valAt = %v, want %v", got, want)
+	}
+}
+
 // TestLearningRateRange is experiment (a) of step 8, derivation 9's range
 // test: the main model from D5's start, one step per rate, the rate growing
 // exponentially from 10⁻³ to 10 over 2,000 steps, η_t = 10⁻³·10^(4t/1999),
@@ -189,14 +217,7 @@ func TestLearningRateSweep(t *testing.T) {
 		if !(last.Val < math.Log(float64(v))) {
 			continue // diverged: left out of the chart, whose axis it would stretch
 		}
-		y := make([]float64, len(x))
-		for k := range y {
-			y[k] = math.NaN()
-			if k < len(logs[i]) && logs[i][k].Step == int(x[k]) {
-				y[k] = logs[i][k].Val
-			}
-		}
-		series = append(series, plot.Series{Name: fmt.Sprintf("η = %v", lr), Y: y})
+		series = append(series, plot.Series{Name: fmt.Sprintf("η = %v", lr), Y: valAt(logs[i], x)})
 	}
 	chart(t, "lr-sweep", "Fixed learning rates: val loss of the main model, B = 64 (η = 3 diverged)",
 		"step", "val loss (nats)", x, series)
@@ -395,10 +416,13 @@ func TestStepTime(t *testing.T) {
 	}
 }
 
-// rowLosses returns the loss −ln p(ids[t]) of every position t of pos, in
-// batches of lossBatch: what Loss averages.
-func rowLosses(m *Model, ids, pos []int) []float64 {
-	var losses []float64
+// perCharacter returns, for every position t of pos, the loss −ln p(ids[t]),
+// what Loss averages, and the entropy −Σᵢ pᵢ ln pᵢ of the predicted
+// distribution p, in batches of lossBatch. With the logits z and
+// LSE = ln Σᵢ e^zᵢ, the loss is LSE − z_{ids[t]} and the entropy LSE − Σᵢ pᵢzᵢ.
+// The loss says how wrong the model is, the entropy how unsure: if p were
+// the true distribution of the next character, their means would agree.
+func perCharacter(m *Model, ids, pos []int) (loss, entropy []float64) {
 	for batch := range slices.Chunk(pos, lossBatch) {
 		z := m.Forward(ids, batch)
 		v := m.Config.V
@@ -409,10 +433,57 @@ func rowLosses(m *Model, ids, pos []int) []float64 {
 			for _, x := range row {
 				sum += math.Exp(float64(x) - top)
 			}
-			losses = append(losses, top+math.Log(sum)-float64(row[ids[t]]))
+			lse := top + math.Log(sum)
+			var pz float64 // Σᵢ pᵢzᵢ
+			for _, x := range row {
+				pz += math.Exp(float64(x)-lse) * float64(x)
+			}
+			loss, entropy = append(loss, lse-float64(row[ids[t]])), append(entropy, lse-pz)
 		}
 	}
-	return losses
+	return loss, entropy
+}
+
+// meanSD returns the mean of xs and their standard deviation about it,
+// √(Σ (x − mean)²/len(xs)).
+func meanSD(xs []float64) (mean, sd float64) {
+	for _, x := range xs {
+		mean += x
+	}
+	mean /= float64(len(xs))
+	for _, x := range xs {
+		sd += (x - mean) * (x - mean)
+	}
+	return mean, math.Sqrt(sd / float64(len(xs)))
+}
+
+// TestPerCharacter: logits b₂ = (0, ln 2, ln 3) for every context (W₂ = 0 at
+// D5's start) are p = (1/6, 2/6, 3/6), so the loss of the targets 2, 1, 0 is
+// ln 2, ln 3, ln 6, and the entropy of each (1/6)·ln 6 + (1/3)·ln 3 + (1/2)·ln 2.
+// At D5's start, b₂ = 0, both are ln V.
+func TestPerCharacter(t *testing.T) {
+	m := New(Config{V: 3, Context: 1, Emb: 1, Hidden: 1, Act: "tanh"}, tensor.NewRNG(1))
+	ids, pos := []int{0, 2, 1, 0}, []int{1, 2, 3}
+	check := func(name string, wantLoss []float64, wantEntropy float64) {
+		loss, entropy := perCharacter(m, ids, pos)
+		for k := range pos {
+			if !(math.Abs(loss[k]-wantLoss[k]) <= 1e-7) || !(math.Abs(entropy[k]-wantEntropy) <= 1e-7) {
+				t.Errorf("%s: loss %v and entropy %v, want %v and %v each", name, loss, entropy, wantLoss, wantEntropy)
+				return
+			}
+		}
+	}
+	ln3 := math.Log(3)
+	check("uniform", []float64{ln3, ln3, ln3}, ln3)
+	copy(m.Out.B.W.Data, []float32{0, float32(math.Ln2), float32(ln3)})
+	check("biased", []float64{math.Ln2, ln3, math.Log(6)}, math.Log(6)/6+ln3/3+math.Ln2/2)
+}
+
+// TestMeanSD: 1, 2, 3, 4 have the mean 2.5 and the deviations ±1.5, ±0.5.
+func TestMeanSD(t *testing.T) {
+	if m, sd := meanSD([]float64{1, 2, 3, 4}); m != 2.5 || !(math.Abs(sd-math.Sqrt(1.25)) <= 1e-15) {
+		t.Errorf("meanSD = %v, %v; want 2.5, √1.25", m, sd)
+	}
 }
 
 // TestTrainedModel is experiment (e) of step 8: the main model trained as
@@ -431,15 +502,10 @@ func TestTrainedModel(t *testing.T) {
 		t.Logf("step %5d  batch %6.4f  train %.4f  val %.4f", p.Step, p.Batch, p.Train, p.Val)
 	}
 
-	losses := rowLosses(m, ids, s.Val)
-	var sum, sumSq float64
-	for _, l := range losses {
-		sum, sumSq = sum+l, sumSq+l*l
-	}
-	n := float64(len(losses))
-	mean := sum / n
-	sd := math.Sqrt(sumSq/n - mean*mean)
-	t.Logf("val: %d characters, mean loss %.4f, standard deviation %.3f, standard error %.4f", len(losses), mean, sd, sd/math.Sqrt(n))
+	losses, _ := perCharacter(m, ids, s.Val)
+	mean, sd := meanSD(losses)
+	t.Logf("val: %d characters, mean loss %.4f, standard deviation %.3f, standard error %.4f",
+		len(losses), mean, sd, sd/math.Sqrt(float64(len(losses))))
 
 	var saturated, units int
 	var slope float64

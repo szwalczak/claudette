@@ -9,7 +9,9 @@
 // cmd/fetch fills, cleaned, cut to its first -cut characters if -cut > 0
 // (D12), and cut into characters. Its positions are split by chunks of 1,000
 // characters into train, val and test, 80/10/10 (D1), and the first 16
-// positions are nobody's target. The model reads -context characters, each as
+// positions are nobody's target. With -train-frac f < 1 the model trains on a
+// random ⌊f·K⌋ of the K train chunks, whole (step 10), and the baseline is
+// counted on them too. The model reads -context characters, each as
 // an embedding of -emb numbers, through -hidden units of -act (tanh or gelu)
 // to the logits of the next character (derivation 1), initialized by D5 with
 // -seed. It trains by -steps steps of minibatch SGD (D7): -batch train
@@ -20,19 +22,22 @@
 // The program prints the size of the vocabulary V, the split, the baseline
 // (the counted bigram at the α that suits val best), the model and its number
 // of parameters, and every -every steps a line with the mean minibatch loss
-// since the last line, the loss on a sample of train as large as val, and the
-// val loss. At the end it prints the train (sample) and val loss in nats, bits
-// per character and bits per byte of UTF-8, and -n characters sampled from the
-// model with the seed -seed + 2 after -prompt (D9), in which \n stands for a
-// newline; a prompt shorter than the context is padded with newlines in front.
-// A minibatch loss that is not finite stops training, and is reported; a model
-// that stopped, or whose val loss is not finite, gives no sample. -csv writes
-// the log as step,batch,train,val, and -svg draws it. The test split is never
-// read. For example:
+// since the last line, the loss on a sample of train as large as val (all of
+// train if it is not larger), and the val loss. At the end it prints the train
+// (sample) and val loss in nats, bits per character and bits per byte of
+// UTF-8, and -n characters sampled from the model with the seed -seed + 2
+// after -prompt (D9), in which \n stands for a newline; a prompt shorter than
+// the context is padded with newlines in front. A minibatch loss that is not
+// finite stops training, and is reported; a model that stopped, or whose val
+// loss is not finite, gives no sample. -csv writes the log as
+// step,batch,train,val, and -svg draws it. The test split is read only with
+// -test, which also prints the test loss: once, for a model chosen without it
+// (D1). For example:
 //
 //	go run ./cmd/mlp
 //	go run ./cmd/mlp -corpus pan-tadeusz -act gelu -csv loss.csv -svg loss.svg
 //	go run ./cmd/mlp -steps 0 -n 100 -prompt 'ROMEO:\n'
+//	go run ./cmd/mlp -train-frac 0.03 -emb 24 -hidden 512 -drop 1 -steps 30000
 package main
 
 import (
@@ -58,14 +63,16 @@ import (
 const (
 	chunk             = 1000
 	valFrac, testFrac = 0.1, 0.1
-	splitSeed         = 1
+	splitSeed         = 1              // also of the train chunks that -train-frac keeps
 	firstTarget       = mlp.MaxContext // the positions below it are nobody's target
 )
 
 // config holds the flag values.
 type config struct {
 	data, corpus         string
-	cut                  int // the characters kept from the start of the text; 0: all (D12)
+	cut                  int     // the characters kept from the start of the text; 0: all (D12)
+	trainFrac            float64 // the share of the train chunks trained on
+	test                 bool    // whether to read the test split
 	context, emb, hidden int
 	act                  string
 	batch, steps, every  int
@@ -81,6 +88,8 @@ func main() {
 	flag.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
 	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "corpus: shakespeare or pan-tadeusz")
 	flag.IntVar(&cfg.cut, "cut", 0, "keep only the first cut characters of the corpus; 0: all")
+	flag.Float64Var(&cfg.trainFrac, "train-frac", 1, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
+	flag.BoolVar(&cfg.test, "test", false, "also print the test loss: read the test split once, for the model chosen on val")
 	flag.IntVar(&cfg.context, "context", 8, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
 	flag.IntVar(&cfg.emb, "emb", 16, "numbers per embedding d")
 	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H")
@@ -121,6 +130,8 @@ func validate(cfg config) error {
 		return fmt.Errorf("lr = %v, want a positive number up to %g", cfg.lr, math.MaxFloat32)
 	case !(cfg.drop > 0 && cfg.drop <= 1):
 		return fmt.Errorf("drop = %v, want a share of the steps in (0, 1]", cfg.drop)
+	case !(cfg.trainFrac > 0 && cfg.trainFrac <= 1):
+		return fmt.Errorf("train-frac = %v, want a share of the train chunks in (0, 1]", cfg.trainFrac)
 	case !(cfg.l2 >= 0 && cfg.l2 <= math.MaxFloat32):
 		return fmt.Errorf("l2 = %v, want a number from 0 to %g", cfg.l2, math.MaxFloat32)
 	}
@@ -193,8 +204,8 @@ func promptIDs(tok *tokenizer.Char, prompt string, n int) ([]int, error) {
 // to w, the progress lines as training goes, and a sample at the end; with
 // -csv and -svg it also writes the log and its chart to those files. It
 // returns an error for an invalid cfg, a corpus that cannot be loaded or is
-// too short to split, a prompt that the vocabulary cannot encode, or the first
-// failed write.
+// too short to split, a -train-frac that keeps no train chunk, a prompt that
+// the vocabulary cannot encode, or the first failed write.
 func run(w io.Writer, cfg config) error {
 	if err := validate(cfg); err != nil {
 		return err
@@ -203,13 +214,17 @@ func run(w io.Writer, cfg config) error {
 	if err != nil {
 		return err
 	}
+	v, s := c.tok.Size(), c.split
+	train := dataset.KeepChunks(s.Train, chunk, cfg.trainFrac, splitSeed)
+	if len(train) == 0 {
+		return fmt.Errorf("train-frac = %v keeps none of the train chunks of %s", cfg.trainFrac, c.name)
+	}
 	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
 	start, err := promptIDs(c.tok, prompt, cfg.context)
 	if err != nil {
 		return err
 	}
-	v, s := c.tok.Size(), c.split
-	baseline, alpha := bigram.Baseline(c.ids, s.Train, s.Val, v)
+	baseline, alpha := bigram.Baseline(c.ids, train, s.Val, v)
 	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Act: cfg.act},
 		tensor.NewRNG(cfg.seed))
 	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
@@ -219,18 +234,21 @@ func run(w io.Writer, cfg config) error {
 		c.name, len(c.ids), c.bytes, v, math.Log(float64(v)))
 	out.printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
 		chunk, firstTarget, len(s.Train), len(s.Val), len(s.Test))
+	if cfg.trainFrac < 1 {
+		out.printf("train-frac %v: %d of the %d train positions, in whole chunks\n", cfg.trainFrac, len(train), len(s.Train))
+	}
 	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
 	out.printf("model: n = %d, d = %d, H = %d, %s: %d parameters\n",
 		cfg.context, cfg.emb, cfg.hidden, cfg.act, m.NumParams())
 	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v", cfg.steps, cfg.batch,
-		float64(cfg.steps)*float64(cfg.batch)/float64(len(s.Train)), cfg.lr)
+		float64(cfg.steps)*float64(cfg.batch)/float64(len(train)), cfg.lr)
 	if dropAt > 0 && dropAt < cfg.steps { // DropAt = 0: never
 		out.printf(", lr/10 from step %d", dropAt)
 	}
 	out.printf(", l2 %v, seed %d\n", cfg.l2, cfg.seed)
 
 	digits := len(fmt.Sprint(cfg.steps))
-	log := m.Train(c.ids, s.Train, s.Val, mlp.TrainConfig{
+	log := m.Train(c.ids, train, s.Val, mlp.TrainConfig{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, DropAt: dropAt,
 		LR: float32(cfg.lr), L2: float32(cfg.l2), Seed: cfg.seed + 1,
 		Report: func(p mlp.Point) {
@@ -241,14 +259,19 @@ func run(w io.Writer, cfg config) error {
 	if last.Stopped() {
 		out.printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
 	}
-	for _, part := range []struct {
+	type part struct {
 		name string
 		nats float64
 		note string
-	}{
-		{"train", last.Train, fmt.Sprintf(" (a sample of %d positions)", min(len(s.Val), len(s.Train)))},
-		{"val", last.Val, ""},
-	} {
+	}
+	parts := []part{{"train", last.Train, fmt.Sprintf(" (a sample of %d positions)", len(s.Val))}, {"val", last.Val, ""}}
+	if len(train) <= len(s.Val) { // the sample is all of train (D7)
+		parts[0].note = fmt.Sprintf(" (all %d positions)", len(train))
+	}
+	if cfg.test {
+		parts = append(parts, part{"test", m.Loss(c.ids, s.Test), ""})
+	}
+	for _, part := range parts {
 		bits := part.nats / math.Ln2
 		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
 			part.name, part.nats, bits, bits*float64(len(c.ids))/float64(c.bytes), part.note)

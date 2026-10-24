@@ -22,7 +22,7 @@ import (
 // shrinks by the factor 1 − lr·l2 per step: weight decay. Grad is left as it
 // is, so the next step calls ZeroGrad first.
 func (m *Model) Step(lr, l2 float32) {
-	for _, p := range []*nn.Param{m.Emb.Table, m.Hidden.W, m.Out.W} {
+	for _, p := range m.weights() {
 		for i, g := range p.Grad.Data {
 			p.W.Data[i] -= lr * (g + l2*p.W.Data[i])
 		}
@@ -33,6 +33,10 @@ func (m *Model) Step(lr, l2 float32) {
 		}
 	}
 }
+
+// weights returns the parameters that L2 decays (derivation 8): C, W₁ and
+// W₂, and not the biases.
+func (m *Model) weights() []*nn.Param { return []*nn.Param{m.Emb.Table, m.Hidden.W, m.Out.W} }
 
 // TrainConfig is how Train trains (D7): Steps steps on minibatches of Batch
 // positions, at the rate LR before step DropAt and LR/10 from it on (DropAt

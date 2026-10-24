@@ -261,6 +261,17 @@ func TestKeepChunks(t *testing.T) {
 	if a, b := dataset.KeepChunks(pos, 1000, 0.5, 5), dataset.KeepChunks(pos, 1000, 0.5, 6); slices.Equal(a, b) {
 		t.Error("seeds 5 and 6 keep the same chunks")
 	}
+	// One seed: each share holds the one before it.
+	var smaller []int
+	for _, tt := range tests {
+		kept := dataset.KeepChunks(pos, 1000, tt.frac, 5)
+		for _, x := range smaller {
+			if _, found := slices.BinarySearch(kept, x); !found {
+				t.Fatalf("frac %v drops position %d, which a smaller frac keeps", tt.frac, x)
+			}
+		}
+		smaller = kept
+	}
 }
 
 func TestKeepChunksBadArgumentsPanic(t *testing.T) {

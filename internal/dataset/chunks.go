@@ -92,6 +92,8 @@ func (s Positions) From(t0 int) Positions {
 //     and no other
 //   - frac = 1 keeps every position, frac = 0 none
 //   - the same arguments give the same result
+//   - with one seed, a larger frac keeps every chunk that a smaller one keeps:
+//     more data adds text and replaces none
 //
 // Panics unless pos is strictly ascending and non-negative (as every part of a
 // Positions is), chunk > 0 and 0 ≤ frac ≤ 1 (NaN included).
