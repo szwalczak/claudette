@@ -57,7 +57,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ## Commands
 
 ```sh
-go test ./...                          # all tests, with the experiments (seconds)
+go test ./...                          # all tests, with the experiments (under a minute)
 go test -short ./...                   # skips the experiments
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
@@ -84,12 +84,12 @@ internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
   micrograd/      # scalar autograd (phase 2)
-  bigram/         # the bigram model, counted and learned (phase 3)
+  bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phases 4–5)
   mlp/            # the MLP language model of Bengio 2003 (phase 4)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
-  dataset/        # corpus loading, cleaning, batching (phases 3, 8)
+  dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4), batching (phases 3–4, 8)
   testutil/       # helpers shared by tests: real corpora, the experiment gate, one-hot matrices, the gradient check (phases 3–4)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)

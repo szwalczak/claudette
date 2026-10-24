@@ -271,10 +271,10 @@ func run(w io.Writer, cfg config) error {
 	if cfg.test {
 		parts = append(parts, part{"test", m.Loss(c.ids, s.Test), ""})
 	}
-	for _, part := range parts {
-		bits := part.nats / math.Ln2
+	for _, p := range parts {
+		bits := p.nats / math.Ln2
 		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-			part.name, part.nats, bits, bits*float64(len(c.ids))/float64(c.bytes), part.note)
+			p.name, p.nats, bits, bits*float64(len(c.ids))/float64(c.bytes), p.note)
 	}
 	if last.Diverged() {
 		out.printf("\nno sample from a model that diverged\n")

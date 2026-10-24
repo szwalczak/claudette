@@ -153,16 +153,16 @@ func (m *Model) Train(ids, train, val []int, tc TrainConfig) []Point {
 func finite(x float64) bool { return !math.IsInf(x, 0) && !math.IsNaN(x) }
 
 // draw fills batch with positions of train drawn uniformly and with
-// replacement (D7): train[⌊u·len(train)⌋] for the next u of rng each.
+// replacement (D7): train[rng.IntN(len(train))] each, train[⌊u·len(train)⌋].
 func draw(rng *tensor.RNG, train, batch []int) {
 	for k := range batch {
-		batch[k] = train[int(rng.Float64()*float64(len(train)))]
+		batch[k] = train[rng.IntN(len(train))]
 	}
 }
 
 // trainSample returns n positions of train drawn without replacement with
 // rng, in ascending order: the first n of a partial Fisher–Yates shuffle of a
-// copy, j = i + ⌊u·(len(train)−i)⌋ for i = 0 … n−1. If n ≥ len(train) it
+// copy, j = i + rng.IntN(len(train)−i) for i = 0 … n−1. If n ≥ len(train) it
 // returns train itself and draws nothing.
 func trainSample(rng *tensor.RNG, train []int, n int) []int {
 	if n >= len(train) {
@@ -170,7 +170,7 @@ func trainSample(rng *tensor.RNG, train []int, n int) []int {
 	}
 	s := slices.Clone(train)
 	for i := range n {
-		j := i + int(rng.Float64()*float64(len(s)-i))
+		j := i + rng.IntN(len(s)-i)
 		s[i], s[j] = s[j], s[i]
 	}
 	s = s[:n]

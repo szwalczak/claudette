@@ -117,6 +117,41 @@ func TestFloat64Moments(t *testing.T) {
 	})
 }
 
+// TestIntN checks that IntN is ⌊u·n⌋ of the next Float64 of the same stream,
+// for n from 1 to far above any length of the project, that every sample is
+// in [0, n), and that each of a few values comes up about 1/n of the time.
+func TestIntN(t *testing.T) {
+	const samples = 70_000
+	for _, n := range []int{1, 2, 7, 65, 1000, 1 << 40} {
+		r, want := NewRNG(3), NewRNG(3)
+		counts := make([]int, min(n, 7))
+		for range samples {
+			k := r.IntN(n)
+			if w := int(want.Float64() * float64(n)); k != w {
+				t.Fatalf("n = %d: IntN = %d, want ⌊u·n⌋ = %d", n, k, w)
+			}
+			if !(0 <= k && k < n) {
+				t.Fatalf("n = %d: IntN = %d, outside [0, n)", n, k)
+			}
+			if k < len(counts) {
+				counts[k]++
+			}
+		}
+		// A count is binomial: mean samples/n, standard deviation below its root.
+		for k, c := range counts {
+			mean := float64(samples) / float64(n)
+			if !(math.Abs(float64(c)-mean) <= 5*math.Sqrt(mean)) {
+				t.Errorf("n = %d: %d came up %d times in %d, want about %.0f", n, k, c, samples, mean)
+			}
+		}
+	}
+
+	testPanics(t, []panicCase{
+		{"n = 0", func() { NewRNG(1).IntN(0) }},
+		{"n = -1", func() { NewRNG(1).IntN(-1) }},
+	})
+}
+
 // TestRandn checks that Randn fills Data in row-major order with the next
 // Size() samples of r, rounded to float32. The calls share one RNG, so they
 // must read one continuous sequence, including the Box–Muller sample cached

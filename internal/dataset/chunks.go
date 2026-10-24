@@ -125,12 +125,12 @@ func KeepChunks(pos []int, chunk int, frac float64, seed uint64) []int {
 }
 
 // shuffle permutes xs in place by Fisher–Yates: for i = n−1 down to 1 it swaps
-// xs[i] with xs[j], j = ⌊u·(i+1)⌋ for the next u = rng.Float64(), a uniform
-// choice from [0, i]. Every one of the n! orders is equally likely (up to the 53
-// bits of u), and the shuffle consumes n−1 values of rng.
+// xs[i] with xs[j], j = rng.IntN(i+1) = ⌊u·(i+1)⌋, a uniform choice from
+// [0, i]. Every one of the n! orders is equally likely (up to the 53 bits of
+// u), and the shuffle consumes n−1 values of rng.
 func shuffle(xs []int, rng *tensor.RNG) {
 	for i := len(xs) - 1; i > 0; i-- {
-		j := int(rng.Float64() * float64(i+1))
+		j := rng.IntN(i + 1)
 		xs[i], xs[j] = xs[j], xs[i]
 	}
 }

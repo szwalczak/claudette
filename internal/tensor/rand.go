@@ -1,6 +1,7 @@
 package tensor
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 )
@@ -48,6 +49,20 @@ func (r *RNG) Normal() float64 {
 // the same stream as Normal, so the samples depend on the seed and on the
 // order of the calls to both.
 func (r *RNG) Float64() float64 { return r.src.Float64() }
+
+// IntN returns a sample from the integers 0, …, n−1, each with probability
+// 1/n (up to the 53 bits of u): ⌊u·n⌋ for the next u = Float64(), so it reads
+// one value of the same stream. u ≤ 1 − 2⁻⁵³ keeps the rounded u·n below n
+// for every n up to 2⁵³. A shuffle, a draw of positions and a sample of a
+// split all pick an index this way (phase 4).
+//
+// Panics unless n ≥ 1.
+func (r *RNG) IntN(n int) int {
+	if n < 1 {
+		panic(fmt.Sprintf("tensor: IntN: n = %d, want n ≥ 1", n))
+	}
+	return int(r.Float64() * float64(n))
+}
 
 // Randn returns a new contiguous tensor of shape (d₀, …, dₙ₋₁) whose elements
 // are the next d₀·…·dₙ₋₁ samples of r.Normal() in row-major order, rounded to
