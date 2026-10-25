@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -46,7 +47,7 @@ func corpusDir(t *testing.T, text string) string {
 // default prompt.
 func smallConfig(dir string) config {
 	return config{data: dir, corpus: "shakespeare", trainFrac: 1, context: 2, emb: 2, hidden: 4, layers: 1, act: "tanh", norm: "none",
-		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, seed: 1, n: 20, prompt: `\n`}
+		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, opt: "sgd", beta2: optim.AdamBeta2, seed: 1, n: 20, prompt: `\n`}
 }
 
 func output(t *testing.T, cfg config) string {
@@ -92,9 +93,10 @@ func randomLines(n int, seed uint64) string {
 // trainByHand trains the model of cfg on the corpus file in cfg.data, a text
 // of ą, b and newlines, cut as cfg says, as run should: mlp.New with the
 // layers, the norm, the skips, the gain and the seed, Train on the train
-// chunks that KeepChunks keeps with the split's seed, with seed + 1, SGD with
-// the L2 of cfg and the rate dropping at drop·steps rounded. It returns the
-// model and the log.
+// chunks that KeepChunks keeps with the split's seed, with seed + 1, the rate
+// dropping at drop·steps rounded, and the optimizer of cfg: SGD with its
+// momentum and L2, Adam with its β₂ and L2, or AdamW with its β₂ and decay,
+// both at β₁ = 0.9. It returns the model and the log.
 func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	t.Helper()
 	text, err := os.ReadFile(filepath.Join(cfg.data, corpusFile))
@@ -105,7 +107,16 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	train := dataset.KeepChunks(s.Train, 1000, cfg.trainFrac, 1)
 	m := mlp.New(mlp.Config{V: 3, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
 		Act: cfg.act, Norm: cfg.norm, Residual: cfg.residual, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
-	return m, m.Train(ids, train, s.Val, optim.NewSGD(m.Params(), 0, float32(cfg.l2)), mlp.TrainConfig{
+	var opt optim.Optimizer
+	switch cfg.opt {
+	case "adam":
+		opt = optim.NewAdam(m.Params(), 0.9, cfg.beta2, cfg.l2)
+	case "adamw":
+		opt = optim.NewAdamW(m.Params(), 0.9, cfg.beta2, cfg.wd)
+	default:
+		opt = optim.NewSGD(m.Params(), float32(cfg.momentum), float32(cfg.l2))
+	}
+	return m, m.Train(ids, train, s.Val, opt, mlp.TrainConfig{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
 		LR: optim.Drop(float32(cfg.lr), int(math.Round(cfg.drop*float64(cfg.steps)))), Seed: cfg.seed + 1})
 }
@@ -180,8 +191,10 @@ func TestRun(t *testing.T) {
 // model line: 41 + 2·(H² + H) = 81 parameters; a LayerNorm in one layer and
 // in three, and a BatchNorm in three, which name it, with 2H more parameters
 // per layer, 49 and 105; and the skips of three layers, without a norm and
-// with LayerNorm, which are named and add no parameter. Each is the log of
-// Train with what run passes, and none stops early.
+// with LayerNorm, which are named and add no parameter; and the optimizers:
+// SGD with momentum, Adam with and without L2 and with another β₂, and AdamW,
+// which the training line names after the rate, with their λ. Each is the log
+// of Train with what run passes, and none stops early.
 func TestRunVariants(t *testing.T) {
 	dir := corpusDir(t, abText)
 	tests := []struct {
@@ -203,6 +216,13 @@ func TestRunVariants(t *testing.T) {
 		{"three layers, residual", func(c *config) { c.layers, c.residual = 3, true }, "model: n = 2, d = 2, H = 4, L = 3, residual, tanh: 81 parameters\n"},
 		{"three layers, residual, LayerNorm", func(c *config) { c.layers, c.residual, c.norm = 3, true, "layer" },
 			"model: n = 2, d = 2, H = 4, L = 3, residual, LayerNorm, tanh: 105 parameters\n"},
+		{"momentum", func(c *config) { c.momentum, c.lr = 0.9, 0.03 }, ", lr 0.03, lr/10 from step 24, momentum 0.9, l2 0, seed 1\n"},
+		{"momentum, l2", func(c *config) { c.momentum, c.lr, c.l2 = 0.5, 0.1, 0.01 }, ", lr 0.1, lr/10 from step 24, momentum 0.5, l2 0.01, seed 1\n"},
+		{"adam", func(c *config) { c.opt, c.lr, c.lrGiven = "adam", 0.01, true }, ", lr 0.01, lr/10 from step 24, Adam, β₂ 0.999, l2 0, seed 1\n"},
+		{"adam, l2, β₂ 0.95", func(c *config) { c.opt, c.lr, c.lrGiven, c.l2, c.beta2 = "adam", 0.01, true, 0.01, 0.95 },
+			", lr 0.01, lr/10 from step 24, Adam, β₂ 0.95, l2 0.01, seed 1\n"},
+		{"adamw", func(c *config) { c.opt, c.lr, c.lrGiven, c.wd = "adamw", 0.01, true, 0.1 },
+			", lr 0.01, lr/10 from step 24, AdamW, β₂ 0.999, weight decay 0.1, seed 1\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -499,10 +519,37 @@ func TestRunFiles(t *testing.T) {
 	}
 
 	cfg.layers, cfg.residual, cfg.gain, cfg.norm = 3, true, 1, "layer"
+	cfg.opt, cfg.lr, cfg.lrGiven = "adamw", 0.01, true
 	output(t, cfg)
-	const title = "MLP on shakespeare: n = 2, d = 2, H = 4, L = 3, residual, gain 1, LayerNorm, tanh, lr 0.3"
+	const title = "MLP on shakespeare: n = 2, d = 2, H = 4, L = 3, residual, gain 1, LayerNorm, tanh, AdamW, β₂ 0.999, lr 0.01"
 	if svg, err := os.ReadFile(cfg.svg); err != nil || !strings.Contains(string(svg), title) {
 		t.Errorf("the chart of a deep model lacks the title %q (%v):\n%s", title, err, svg)
+	}
+}
+
+// TestGiven: -lr is given when it is set, even to its default, and not when
+// only other flags are, or none. Visit goes through the flags in the order of
+// their names, so -l2 comes before -lr and -steps after it.
+func TestGiven(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"-lr", "0.3"}, true},
+		{[]string{"-steps", "10", "-lr=1e-3", "-l2", "0.1"}, true},
+		{[]string{"-l2", "0.1", "-steps", "10"}, false},
+		{nil, false},
+	} {
+		fs := flag.NewFlagSet("mlp", flag.ContinueOnError)
+		fs.Float64("lr", sgdRate, "")
+		fs.Float64("l2", 0, "")
+		fs.Int("steps", 0, "")
+		if err := fs.Parse(tt.args); err != nil {
+			t.Fatalf("Parse(%q): %v", tt.args, err)
+		}
+		if got := given(fs, "lr"); got != tt.want {
+			t.Errorf("given(%q, lr) = %v, want %v", tt.args, got, tt.want)
+		}
 	}
 }
 
@@ -551,6 +598,25 @@ func TestRunErrors(t *testing.T) {
 		{"negative l2", func(c *config) { c.l2 = -0.1 }, "l2 = -0.1"},
 		{"NaN l2", func(c *config) { c.l2 = math.NaN() }, "l2 = NaN"},
 		{"l2 beyond float32", func(c *config) { c.l2 = 1e39 }, "l2 = 1e+39"},
+		{"unknown optimizer", func(c *config) { c.opt = "lion" }, `unknown optimizer "lion"`},
+		{"momentum 1", func(c *config) { c.momentum = 1 }, "momentum = 1, want"},
+		{"momentum 1 in float32", func(c *config) { c.momentum = 0.99999999 }, "momentum = 0.99999999, want"},
+		{"negative momentum", func(c *config) { c.momentum = -0.5 }, "momentum = -0.5, want"},
+		{"NaN momentum", func(c *config) { c.momentum = math.NaN() }, "momentum = NaN, want"},
+		{"beta2 1", func(c *config) { c.opt, c.lrGiven, c.beta2 = "adam", true, 1 }, "beta2 = 1, want"},
+		{"negative beta2", func(c *config) { c.opt, c.lrGiven, c.beta2 = "adam", true, -0.5 }, "beta2 = -0.5, want"},
+		{"NaN beta2", func(c *config) { c.opt, c.lrGiven, c.beta2 = "adam", true, math.NaN() }, "beta2 = NaN, want"},
+		{"negative wd", func(c *config) { c.opt, c.lrGiven, c.wd = "adamw", true, -0.1 }, "wd = -0.1, want"},
+		{"NaN wd", func(c *config) { c.opt, c.lrGiven, c.wd = "adamw", true, math.NaN() }, "wd = NaN, want"},
+		{"wd beyond float32", func(c *config) { c.opt, c.lrGiven, c.wd = "adamw", true, 1e39 }, "wd = 1e+39, want"},
+		{"momentum with adam", func(c *config) { c.opt, c.lrGiven, c.momentum = "adam", true, 0.9 }, "momentum = 0.9 with -opt adam"},
+		{"momentum with adamw", func(c *config) { c.opt, c.lrGiven, c.momentum = "adamw", true, 0.9 }, "momentum = 0.9 with -opt adamw"},
+		{"beta2 with sgd", func(c *config) { c.beta2 = 0.95 }, "beta2 = 0.95 with -opt sgd"},
+		{"l2 with adamw", func(c *config) { c.opt, c.lrGiven, c.l2 = "adamw", true, 0.01 }, "l2 = 0.01 with -opt adamw"},
+		{"wd with sgd", func(c *config) { c.wd = 0.01 }, "wd = 0.01 with -opt sgd"},
+		{"wd with adam", func(c *config) { c.opt, c.lrGiven, c.wd = "adam", true, 0.01 }, "wd = 0.01 with -opt adam"},
+		{"adam without lr", func(c *config) { c.opt = "adam" }, "-opt adam without -lr"},
+		{"adamw without lr", func(c *config) { c.opt = "adamw" }, "-opt adamw without -lr"},
 		{"unknown corpus", func(c *config) { c.corpus = "hamlet" }, `"hamlet" is not a fetch source`},
 		{"no data directory", func(c *config) { c.data = filepath.Join(dir, "missing") }, fetchHint},
 		{"corpus not fetched", func(c *config) { c.corpus = "pan-tadeusz" }, fetchHint},
@@ -686,7 +752,8 @@ func TestRunRealCorpora(t *testing.T) {
 		t.Run(fmt.Sprintf("%s, cut %d, train-frac %v", tt.corpus, tt.cut, tt.trainFrac), func(t *testing.T) {
 			testutil.Corpus(t, tt.corpus) // skips if the file is missing
 			cfg := config{data: testutil.DataDir, corpus: tt.corpus, cut: tt.cut, trainFrac: tt.trainFrac, test: true,
-				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", norm: "none", batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8, seed: 1}
+				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", norm: "none", batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8,
+				opt: "sgd", beta2: optim.AdamBeta2, seed: 1}
 			out := output(t, cfg)
 			for _, want := range tt.want {
 				if !strings.Contains(out, want) {

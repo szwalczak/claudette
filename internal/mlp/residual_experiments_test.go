@@ -326,8 +326,8 @@ func TestResidualDepth(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%s/L=%d", vr.form.name, vr.in.key, vr.layers), func(t *testing.T) {
 				t.Parallel()
 				cfg := vr.form.config(v, vr.layers)
-				first := runInit(ids, s, vr.in, cfg, lr, 100, 100, 100)
-				r := runInit(ids, s, vr.in, cfg, lr, steps, steps/4, 100)
+				first := runInit(ids, s, vr.in, cfg, newSGD, lr, 100, 100, 100)
+				r := runInit(ids, s, vr.in, cfg, newSGD, lr, steps, steps/4, 100)
 				grads := stds(first.atEnd, gradOf)
 				runs[i] = depthRun{
 					end:       last(r.log),

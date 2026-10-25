@@ -23,10 +23,15 @@
 // tasks/04-mlp.md and D3 of tasks/05-deep.md: the weights of layers 2 … L
 // from N(0, g²/H) with the gain g = -gain, or the activation's own for
 // -gain 0; with one layer there are no such weights, and -gain is an error.
-// It trains by -steps steps of minibatch SGD (D7): -batch train positions
-// drawn per step with the seed -seed + 1, the rate -lr for the first -drop of
-// the steps and -lr/10 after them, and the L2 regularization -l2 on the
-// weights and embeddings.
+// It trains by -steps steps on minibatches (D7): -batch train positions drawn
+// per step with the seed -seed + 1, the rate -lr for the first -drop of the
+// steps and -lr/10 after them, and the optimizer -opt (D8 of tasks/05-deep.md):
+// sgd, with the momentum -momentum (derivation 8 there), or adam or adamw
+// (derivations 9 and 10), with β₁ = 0.9 and β₂ = -beta2. sgd and adam take the
+// L2 regularization -l2, adamw the decoupled weight decay -wd, each on the
+// weights and embeddings only. A flag set for another optimizer than -opt is
+// an error, not ignored, and so is adam or adamw without -lr, whose default
+// is SGD's rate of phase 4.
 //
 // The program prints the size of the vocabulary V, the split, the baseline
 // (the counted bigram at the α that suits val best), the model and its number
@@ -51,6 +56,8 @@
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -lr 0.1
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm batch -lr 0.1
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -lr 0.1
+//	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -momentum 0.9 -lr 0.01
+//	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -opt adamw -lr 3e-3 -wd 0.01
 package main
 
 import (
@@ -82,6 +89,9 @@ const (
 	firstTarget       = mlp.MaxContext // the positions below it are nobody's target
 )
 
+// sgdRate is -lr's default, phase 4's rate for SGD; Adam takes no default.
+const sgdRate = 0.3
+
 // config holds the flag values.
 type config struct {
 	data, corpus         string
@@ -94,11 +104,15 @@ type config struct {
 	gain                 float64 // the g of W₂ … W_L; 0: the activation's own
 	act, norm            string
 	batch, steps, every  int
-	lr, drop, l2         float64
-	seed                 uint64 // seeds the initialization, seed + 1 the batches and seed + 2 the sample
-	n                    int    // the length of the sample
-	prompt               string // the text the sample continues, with \n for a newline
-	csv, svg             string // files for the log and its chart; "" for none
+	lr, drop             float64
+	lrGiven              bool   // whether -lr was given: Adam has no default rate
+	opt                  string // the optimizer: sgd, adam or adamw
+	momentum, beta2      float64
+	l2, wd               float64 // the L2 of sgd and adam, the decoupled decay of adamw
+	seed                 uint64  // seeds the initialization, seed + 1 the batches and seed + 2 the sample
+	n                    int     // the length of the sample
+	prompt               string  // the text the sample continues, with \n for a newline
+	csv, svg             string  // files for the log and its chart; "" for none
 }
 
 func main() {
@@ -118,9 +132,13 @@ func main() {
 	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layers: tanh or gelu")
 	flag.StringVar(&cfg.norm, "norm", "none", "normalization of the input of every activation: none, layer (LayerNorm) or batch (BatchNorm)")
 	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
-	flag.Float64Var(&cfg.lr, "lr", 0.3, "learning rate η")
+	flag.Float64Var(&cfg.lr, "lr", sgdRate, "learning rate η; required with -opt adam or adamw")
 	flag.Float64Var(&cfg.drop, "drop", 0.8, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop")
-	flag.Float64Var(&cfg.l2, "l2", 0, "L2 regularization λ of the weights and embeddings")
+	flag.StringVar(&cfg.opt, "opt", "sgd", "optimizer: sgd, adam or adamw")
+	flag.Float64Var(&cfg.momentum, "momentum", 0, "momentum μ of sgd, in [0, 1)")
+	flag.Float64Var(&cfg.beta2, "beta2", optim.AdamBeta2, fmt.Sprintf("β₂ of adam and adamw, in [0, 1); their β₁ is %v", optim.AdamBeta1))
+	flag.Float64Var(&cfg.l2, "l2", 0, "L2 regularization λ of sgd and adam, on the weights and embeddings")
+	flag.Float64Var(&cfg.wd, "wd", 0, "decoupled weight decay λ of adamw, on the weights and embeddings")
 	flag.IntVar(&cfg.steps, "steps", 50000, "number of training steps")
 	flag.IntVar(&cfg.every, "every", 2500, "steps between two lines of the log")
 	flag.Uint64Var(&cfg.seed, "seed", 1, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
@@ -129,10 +147,19 @@ func main() {
 	flag.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
 	flag.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
 	flag.Parse()
+	cfg.lrGiven = given(flag.CommandLine, "lr")
 	if err := run(os.Stdout, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "mlp:", err)
 		os.Exit(2)
 	}
+}
+
+// given reports whether the flag name was set when fs was parsed, even to
+// its default.
+func given(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
 
 // validate returns an error for flag values that the model or the training
@@ -143,6 +170,8 @@ func validate(cfg config) error {
 		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.act)
 	case cfg.norm != "none" && cfg.norm != "layer" && cfg.norm != "batch":
 		return fmt.Errorf("unknown normalization %q: want none, layer or batch", cfg.norm)
+	case cfg.opt != "sgd" && cfg.opt != "adam" && cfg.opt != "adamw":
+		return fmt.Errorf("unknown optimizer %q: want sgd, adam or adamw", cfg.opt)
 	case cfg.context < 1 || cfg.context > mlp.MaxContext:
 		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
 	case cfg.emb < 1 || cfg.hidden < 1 || cfg.layers < 1 || cfg.batch < 1 || cfg.every < 1:
@@ -168,8 +197,42 @@ func validate(cfg config) error {
 		return fmt.Errorf("train-frac = %v, want a share of the train chunks in (0, 1]", cfg.trainFrac)
 	case !(cfg.l2 >= 0 && cfg.l2 <= math.MaxFloat32):
 		return fmt.Errorf("l2 = %v, want a number from 0 to %g", cfg.l2, math.MaxFloat32)
+	case !(cfg.wd >= 0 && cfg.wd <= math.MaxFloat32):
+		return fmt.Errorf("wd = %v, want a number from 0 to %g", cfg.wd, math.MaxFloat32)
+	case !(cfg.momentum >= 0 && float32(cfg.momentum) < 1): // SGD's μ is a float32
+		return fmt.Errorf("momentum = %v, want 0 ≤ μ < 1 in float32", cfg.momentum)
+	case !(cfg.beta2 >= 0 && cfg.beta2 < 1):
+		return fmt.Errorf("beta2 = %v, want 0 ≤ β₂ < 1", cfg.beta2)
+	case cfg.momentum != 0 && cfg.opt != "sgd":
+		return fmt.Errorf("momentum = %v with -opt %s: momentum is sgd's (Adam's β₁ is %v)", cfg.momentum, cfg.opt, optim.AdamBeta1)
+	case cfg.beta2 != optim.AdamBeta2 && cfg.opt == "sgd":
+		return fmt.Errorf("beta2 = %v with -opt sgd: β₂ is adam's and adamw's", cfg.beta2)
+	case cfg.l2 != 0 && cfg.opt == "adamw":
+		return fmt.Errorf("l2 = %v with -opt adamw: adamw decays by -wd", cfg.l2)
+	case cfg.wd != 0 && cfg.opt != "adamw":
+		return fmt.Errorf("wd = %v with -opt %s: decoupled weight decay is adamw's; %s takes -l2", cfg.wd, cfg.opt, cfg.opt)
+	case cfg.opt != "sgd" && !cfg.lrGiven:
+		return fmt.Errorf("-opt %s without -lr: its default, %v, is sgd's, and would blow Adam up", cfg.opt, sgdRate)
 	}
 	return nil
+}
+
+// optimizer returns the optimizer of cfg over params (D8 of tasks/05-deep.md),
+// with its name and its regularization as the report gives them: the name
+// "momentum 0.9", "Adam, β₂ 0.999" or "AdamW, β₂ 0.999", and "" for SGD without
+// momentum, so that phase 4's report and chart stay as they were; and "l2 0.01"
+// or, for AdamW, "weight decay 0.01".
+func optimizer(cfg config, params []*nn.Param) (opt optim.Optimizer, name, decay string) {
+	switch cfg.opt {
+	case "adam":
+		return optim.NewAdam(params, optim.AdamBeta1, cfg.beta2, cfg.l2), fmt.Sprintf("Adam, β₂ %v", cfg.beta2), fmt.Sprintf("l2 %v", cfg.l2)
+	case "adamw":
+		return optim.NewAdamW(params, optim.AdamBeta1, cfg.beta2, cfg.wd), fmt.Sprintf("AdamW, β₂ %v", cfg.beta2), fmt.Sprintf("weight decay %v", cfg.wd)
+	}
+	if cfg.momentum != 0 {
+		name = fmt.Sprintf("momentum %v", cfg.momentum)
+	}
+	return optim.NewSGD(params, float32(cfg.momentum), float32(cfg.l2)), name, fmt.Sprintf("l2 %v", cfg.l2)
 }
 
 // corpus is a cleaned text cut into character ids, with the split of D1.
@@ -262,6 +325,7 @@ func run(w io.Writer, cfg config) error {
 	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
 		Act: cfg.act, Norm: cfg.norm, Residual: cfg.residual, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
 	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
+	opt, name, decay := optimizer(cfg, m.Params())
 
 	out := &printer{w: w}
 	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
@@ -278,10 +342,13 @@ func run(w io.Writer, cfg config) error {
 	if dropAt > 0 && dropAt < cfg.steps { // a drop at 0: never
 		out.printf(", lr/10 from step %d", dropAt)
 	}
-	out.printf(", l2 %v, seed %d\n", cfg.l2, cfg.seed)
+	if name != "" {
+		name = ", " + name // as the training line and the chart's title name it
+	}
+	out.printf("%s, %s, seed %d\n", name, decay, cfg.seed)
 
 	digits := len(fmt.Sprint(cfg.steps))
-	log := m.Train(c.ids, train, s.Val, optim.NewSGD(m.Params(), 0, float32(cfg.l2)), mlp.TrainConfig{
+	log := m.Train(c.ids, train, s.Val, opt, mlp.TrainConfig{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
 		LR: optim.Drop(float32(cfg.lr), dropAt), Seed: cfg.seed + 1,
 		Report: func(p mlp.Point) {
@@ -327,7 +394,7 @@ func run(w io.Writer, cfg config) error {
 		}
 	}
 	if cfg.svg != "" {
-		title := fmt.Sprintf("MLP on %s: %s, lr %v", c.name, shape(cfg), cfg.lr)
+		title := fmt.Sprintf("MLP on %s: %s%s, lr %v", c.name, shape(cfg), name, cfg.lr)
 		return writeSVG(cfg.svg, title, log)
 	}
 	return nil

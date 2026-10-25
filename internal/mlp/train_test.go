@@ -494,3 +494,34 @@ func points(cols [][]float64) []Point {
 	}
 	return log
 }
+
+// BenchmarkTrainStep: one step of Train's loop, ZeroGrad, LossGrad on a batch
+// of 64 positions and the optimizer's step, of the main deep network (D13 of
+// tasks/05-deep.md: L = 8, H = 128, here residual with LayerNorm) over V = 65,
+// on a random text; with SGD and with AdamW, whose difference is the
+// optimizer's share (BenchmarkStep of internal/optim times the steps alone).
+func BenchmarkTrainStep(b *testing.B) {
+	rng := tensor.NewRNG(1)
+	ids := randomText(rng, 10000, 65)
+	batch := make([]int, 64)
+	for k := range batch {
+		batch[k] = MaxContext + rng.IntN(len(ids)-MaxContext)
+	}
+	for _, bb := range []struct {
+		name string
+		opt  newOptimizer
+	}{
+		{"SGD", newSGD},
+		{"AdamW", adamW(0.01)},
+	} {
+		b.Run(bb.name, func(b *testing.B) {
+			m := New(withResidual(withNorm(deepModel(65, "tanh"), "layer")), tensor.NewRNG(1))
+			opt := bb.opt(m.Params())
+			for b.Loop() {
+				m.ZeroGrad()
+				m.LossGrad(ids, batch)
+				opt.Step(1e-3)
+			}
+		})
+	}
+}
