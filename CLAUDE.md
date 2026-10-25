@@ -67,6 +67,7 @@ go run ./cmd/fetch                             # download datasets into data/
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
+go run ./cmd/mlp -layers 8 -hidden 128 -lr 0.1  # the deep MLP of phase 5
 go run ./cmd/plot -y 'loss (nats)' loss.csv    # CSV → loss.svg: the first column is x, one line per other column
 LLM_LONG=1 go test -timeout 0 ./internal/mlp   # also the experiments that run for minutes (about 18 in all)
 LLM_CHARTS=tasks/04-mlp go test ./internal/mlp # experiments also draw their charts into that directory
@@ -86,7 +87,7 @@ internal/         # library code, importable only from inside this module
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phases 4–5)
-  mlp/            # the MLP language model of Bengio 2003 (phase 4)
+  mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4), batching (phases 3–4, 8)

@@ -25,6 +25,21 @@ const (
 	GradTol32  = 1e-3
 )
 
+// GradStepDeep and GradTolDeep are the step and the tolerance of GradCheck for
+// a deep float32 network: the MLP of tasks/05-deep.md with L ≥ 2 hidden layers
+// (D12 and derivation 14). A deeper chain is more curved, so the truncation
+// error c₃·h² grows with depth, and the best step moves below GradStep32:
+// TestDeepGradCheckStep in internal/mlp measures the error against the step
+// at L = 2, 4 and 8. At h = 10⁻³, the step whose worst error over those
+// models is the least, it is up to 2.1·10⁻⁴ (GELU, L = 4, rounding), and the
+// tolerance is ten times that, rounded up, as GradTol32's is. A bug that
+// leaves a term of the gradient out fails by the size of that term: 0.35 to
+// 0.86 for the planted bugs of TestModelGradCheckCatchesBugs at L = 3.
+const (
+	GradStepDeep = 1e-3
+	GradTolDeep  = 3e-3
+)
+
 // CentralDiff32 is the central difference of f in the float32 parameter x[i]
 // (derivation 9 of tasks/03-bigram.md). x[i] is set to float32(x[i] ± h), so
 // the steps taken are h₊ = float32(xᵢ+h) − xᵢ and h₋ = xᵢ − float32(xᵢ−h),

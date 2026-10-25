@@ -1,10 +1,10 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
-// numbers, put side by side, through a hidden layer of H tanh (or GELU) units
+// numbers, put side by side, through L hidden layers of H tanh (or GELU) units
 // and a linear layer to V logits; its training on minibatches, and sampling
-// from it. The plan and derivations are in tasks/04-mlp.md, and phase 5's
-// changes in tasks/05-deep.md; the layers are internal/nn's, the optimizers
-// and the schedules of the rate internal/optim's.
+// from it. The plan and derivations are in tasks/04-mlp.md, which has one
+// hidden layer, and phase 5's deep model in tasks/05-deep.md; the layers are
+// internal/nn's, the optimizers and the schedules of the rate internal/optim's.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of
@@ -33,83 +33,122 @@ import (
 // scored on the same characters.
 const MaxContext = 16
 
-// Config is the shape of a model (derivation 1): a vocabulary of V ids, a
-// context of n = Context ids, embeddings of d = Emb numbers, a hidden layer of
-// H = Hidden units, and their activation Act, "tanh" (the main model, D6) or
-// "gelu".
+// Config is the shape of a model (derivation 1 of tasks/04-mlp.md and of
+// tasks/05-deep.md): a vocabulary of V ids, a context of n = Context ids,
+// embeddings of d = Emb numbers, L = Layers hidden layers of H = Hidden units
+// each, and their activation Act, "tanh" (the main model, D6 of
+// tasks/04-mlp.md) or "gelu". Gain is the g of the weights W₂ … W_L, drawn
+// from N(0, g²/H) (D3 of tasks/05-deep.md); 0 means the activation's own
+// gain, nn.TanhGain or nn.GELUGain. Phase 4's model is Layers: 1, where Gain
+// changes nothing.
 type Config struct {
-	V, Context, Emb, Hidden int
-	Act                     string
+	V, Context, Emb, Hidden, Layers int
+	Act                             string
+	Gain                            float64
 }
 
-// Model is the MLP of derivation 1. The B positions of a batch go through
+// Model is the deep MLP of derivation 1 of tasks/05-deep.md, a plain network.
+// The B positions of a batch go through
 //
-//	E = [C[x_{t−n}], …, C[x_{t−1}]]   B×nd   Emb: the n rows of each context side by side
-//	A = E·W₁ + b₁                     B×H    Hidden
-//	H = tanh(A) or GELU(A)            B×H
-//	Z = H·W₂ + b₂                     B×V    Out: the logits
+//	E       = [C[x_{t−n}], …, C[x_{t−1}]]   B×nd   Emb: the n rows of each context side by side
+//	Z₁      = E·W₁ + b₁                     B×H    Hidden[0]
+//	h_l     = φ(Z_l)                        B×H    l = 1 … L; φ is tanh or GELU
+//	Z_{l+1} = h_l·W_{l+1} + b_{l+1}         B×H    Hidden[l], l = 1 … L − 1
+//	Z       = h_L·W_out + b_out             B×V    Out: the logits
 //
-// and Backward runs the layers' Backward in reverse order (derivation 5). Each
-// layer keeps what its Backward needs (D3); the model keeps nothing of its
-// own. Config is a field, not embedded: embedded, m.Hidden would name both the
-// number of units and the layer, and Go would pick the layer without a word.
+// With L = 1 it is phase 4's model (its derivation 1, where W_out is W₂),
+// operation for operation. Backward runs the layers' Backward in reverse
+// order. Each layer keeps what its Backward needs (D3 of tasks/04-mlp.md);
+// the model keeps nothing of its own. Config is a field, not embedded:
+// embedded, m.Hidden would name both the number of units and the layers, and
+// Go would pick the layers without a word.
 type Model struct {
-	Config      Config
-	Emb         *nn.Embedding // C: V×d
-	Hidden, Out *nn.Linear    // W₁: nd×H and b₁: H; W₂: H×V and b₂: V
-	act         activation    // *nn.Tanh or *nn.GELU, by Act
+	Config Config
+	Emb    *nn.Embedding // C: V×d
+	Hidden []*nn.Linear  // W₁: nd×H, then W₂ … W_L: H×H, each with its bias b_l: H
+	Out    *nn.Linear    // W_out: H×V and b_out: V
+	acts   []activation  // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
 }
 
-// activation is what the model calls of nn.Tanh and nn.GELU, the one layer
-// that Config chooses. The other layers are called by name (D3).
+// activation is what the model calls of nn.Tanh and nn.GELU, the one kind of
+// layer that Config chooses, one of them per hidden layer. The other layers
+// are called by name (D3 of tasks/04-mlp.md).
 type activation interface {
 	Forward(x *tensor.Tensor) *tensor.Tensor
 	Backward(dy *tensor.Tensor) *tensor.Tensor
 }
 
-// New returns a model of the shape cfg, initialized by D5 (derivation 10)
-// from rng:
-//
-//	C  ~ N(0, 1)          drawn first
-//	W₁ ~ N(0, 1/(n·d))    drawn second, so that a pre-activation starts with variance about 1
-//	b₁ = 0,  W₂ = 0,  b₂ = 0   so every logit is 0, and the first loss is ln V
-//
-// The draws are tensor.Randn's, so a seed fixes the model.
-//
-// Panics unless V, Emb and Hidden are ≥ 1, 1 ≤ Context ≤ MaxContext, and Act
-// is "tanh" or "gelu".
-func New(cfg Config, rng *tensor.RNG) *Model {
-	if cfg.V < 1 || cfg.Context < 1 || cfg.Context > MaxContext || cfg.Emb < 1 || cfg.Hidden < 1 {
-		panic(fmt.Sprintf("mlp: New: %+v, want V, Emb, Hidden ≥ 1 and 1 ≤ Context ≤ %d", cfg, MaxContext))
-	}
-	var act activation
-	switch cfg.Act {
+// newActivation returns a new layer of the activation name and its gain
+// (D3 of tasks/05-deep.md). Panics unless name is "tanh" or "gelu".
+func newActivation(name string) (activation, float64) {
+	switch name {
 	case "tanh":
-		act = &nn.Tanh{}
+		return &nn.Tanh{}, nn.TanhGain
 	case "gelu":
-		act = &nn.GELU{}
-	default:
-		panic(fmt.Sprintf("mlp: New: activation %q, want \"tanh\" or \"gelu\"", cfg.Act))
+		return &nn.GELU{}, nn.GELUGain
 	}
-	in := cfg.Context * cfg.Emb
-	emb := nn.NewEmbedding(cfg.V, cfg.Emb, rng)
-	hidden := nn.NewLinear(in, cfg.Hidden, float32(1/math.Sqrt(float64(in))), rng)
-	return &Model{Config: cfg, Emb: emb, Hidden: hidden, Out: nn.NewLinear(cfg.Hidden, cfg.V, 0, nil), act: act}
+	panic(fmt.Sprintf("mlp: New: activation %q, want \"tanh\" or \"gelu\"", name))
 }
 
-// Params returns the five parameters in the order of derivation 1: C, W₁,
-// b₁, W₂, b₂. They are the model's own, not copies: an update through them
-// changes the model.
+// New returns a model of the shape cfg, initialized from rng by D5 of
+// tasks/04-mlp.md and D3 of tasks/05-deep.md (derivation 2 there):
+//
+//	C   ~ N(0, 1)          drawn first
+//	W₁  ~ N(0, 1/(n·d))    drawn second: it reads embeddings, of second moment 1, so its gain is 1
+//	W_l ~ N(0, g²/H)       drawn next, l = 2 … L, in order: g = 1/√E[φ(u)²] keeps a unit variance
+//	every b_l = 0,  W_out = 0,  b_out = 0   so every logit is 0, and the first loss is ln V at any depth
+//
+// with g the activation's gain, or cfg.Gain if it is above 0. The draws are
+// tensor.Randn's, so a seed fixes the model; with Layers: 1 they are phase
+// 4's, number for number.
+//
+// Panics unless V, Emb, Hidden and Layers are ≥ 1, 1 ≤ Context ≤ MaxContext,
+// Act is "tanh" or "gelu", and Gain is finite and ≥ 0; all of it is checked
+// before anything is drawn.
+func New(cfg Config, rng *tensor.RNG) *Model {
+	if cfg.V < 1 || cfg.Context < 1 || cfg.Context > MaxContext || cfg.Emb < 1 || cfg.Hidden < 1 || cfg.Layers < 1 {
+		panic(fmt.Sprintf("mlp: New: %+v, want V, Emb, Hidden, Layers ≥ 1 and 1 ≤ Context ≤ %d", cfg, MaxContext))
+	}
+	if !(cfg.Gain >= 0 && cfg.Gain <= math.MaxFloat32) { // NaN is neither
+		panic(fmt.Sprintf("mlp: New: gain %v, want a finite number ≥ 0", cfg.Gain))
+	}
+	// One activation per layer, since each keeps its last output for its
+	// Backward; the first call also checks Act, before anything is drawn.
+	acts := make([]activation, cfg.Layers)
+	var gain float64
+	for l := range acts {
+		acts[l], gain = newActivation(cfg.Act)
+	}
+	if cfg.Gain > 0 {
+		gain = cfg.Gain
+	}
+	m := &Model{Config: cfg, Emb: nn.NewEmbedding(cfg.V, cfg.Emb, rng), acts: acts}
+	in := cfg.Context * cfg.Emb
+	m.Hidden = []*nn.Linear{nn.NewLinear(in, cfg.Hidden, float32(1/math.Sqrt(float64(in))), rng)}
+	for range cfg.Layers - 1 {
+		m.Hidden = append(m.Hidden, nn.NewLinear(cfg.Hidden, cfg.Hidden, float32(gain/math.Sqrt(float64(cfg.Hidden))), rng))
+	}
+	m.Out = nn.NewLinear(cfg.Hidden, cfg.V, 0, nil)
+	return m
+}
+
+// Params returns the parameters in the order of derivation 1: C, then W_l and
+// b_l layer by layer, then W_out and b_out; with L = 1, phase 4's five. They
+// are the model's own, not copies: an update through them changes the model.
 func (m *Model) Params() []*nn.Param {
-	return []*nn.Param{m.Emb.Table, m.Hidden.W, m.Hidden.B, m.Out.W, m.Out.B}
+	ps := []*nn.Param{m.Emb.Table}
+	for _, layer := range m.Hidden {
+		ps = append(ps, layer.W, layer.B)
+	}
+	return append(ps, m.Out.W, m.Out.B)
 }
 
 // NumParams returns the number of trained numbers (derivation 1):
 //
-//	N = V·d + n·d·H + H + H·V + V
+//	N = V·d + (n·d·H + H) + (L − 1)·(H² + H) + (H·V + V)
 func (m *Model) NumParams() int {
 	c := m.Config
-	return c.V*c.Emb + c.Context*c.Emb*c.Hidden + c.Hidden + c.Hidden*c.V + c.V
+	return c.V*c.Emb + (c.Context*c.Emb*c.Hidden + c.Hidden) + (c.Layers-1)*(c.Hidden*c.Hidden+c.Hidden) + (c.Hidden*c.V + c.V)
 }
 
 // ZeroGrad sets the gradient of every parameter to 0 (D3).
@@ -128,8 +167,11 @@ func (m *Model) ZeroGrad() {
 // Panics unless n ≤ t ≤ len(ids) for every t of pos, or if a context holds an
 // id outside [0, V).
 func (m *Model) Forward(ids, pos []int) *tensor.Tensor {
-	e := m.Emb.Forward(m.contexts(ids, pos), m.Config.Context)
-	return m.Out.Forward(m.act.Forward(m.Hidden.Forward(e)))
+	h := m.Emb.Forward(m.contexts(ids, pos), m.Config.Context)
+	for l, layer := range m.Hidden {
+		h = m.acts[l].Forward(layer.Forward(h))
+	}
+	return m.Out.Forward(h)
 }
 
 // contexts returns the contexts of the positions pos one after the other, the
@@ -150,17 +192,22 @@ func (m *Model) contexts(ids, pos []int) []int {
 
 // Backward takes dZ = ∂L/∂Z (B×V) for the last Forward and adds the gradient
 // of the loss into the Grad of every parameter, through the layers in reverse
-// order (derivation 5):
+// order (derivation 5 of tasks/04-mlp.md, layer by layer):
 //
-//	Out:        dW₂ += Hᵀ·dZ,  db₂ += 1ᵀ·dZ,  dH = dZ·W₂ᵀ
-//	activation: dA = dH ⊙ tanh′(A) or GELU′(A)
-//	Hidden:     dW₁ += Eᵀ·dA,  db₁ += 1ᵀ·dA,  dE = dA·W₁ᵀ
-//	Emb:        dC += the scatter-add of dE
+//	Out:         dW_out += h_Lᵀ·dZ,  db_out += 1ᵀ·dZ,  dh_L = dZ·W_outᵀ
+//	then for l = L … 1:
+//	  φ:         dZ_l = dh_l ⊙ φ′(Z_l)
+//	  Hidden:    dW_l += h_{l−1}ᵀ·dZ_l,  db_l += 1ᵀ·dZ_l,  dh_{l−1} = dZ_l·W_lᵀ   (h₀ = E)
+//	Emb:         dC += the scatter-add of dh₀ = dE
 //
 // Panics if no Forward came before, or unless dz is B×V for the B of that
 // Forward; both are checked before anything is added.
 func (m *Model) Backward(dz *tensor.Tensor) {
-	m.Emb.Backward(m.Hidden.Backward(m.act.Backward(m.Out.Backward(dz))))
+	dh := m.Out.Backward(dz)
+	for l := len(m.Hidden) - 1; l >= 0; l-- {
+		dh = m.Hidden[l].Backward(m.acts[l].Backward(dh))
+	}
+	m.Emb.Backward(dh)
 }
 
 // LossGrad returns the mean cross-entropy of the targets ids[t] of the

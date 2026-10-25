@@ -366,9 +366,9 @@ func TestStepTime(t *testing.T) {
 			lap(-1)
 			e := m.Emb.Forward(m.contexts(ids, batch), m.Config.Context)
 			lap(0)
-			a := m.Hidden.Forward(e)
+			a := m.Hidden[0].Forward(e)
 			lap(1)
-			h := m.act.Forward(a)
+			h := m.acts[0].Forward(a)
 			lap(2)
 			z := m.Out.Forward(h)
 			lap(3)
@@ -377,9 +377,9 @@ func TestStepTime(t *testing.T) {
 			lap(4)
 			dh := m.Out.Backward(dz)
 			lap(5)
-			da := m.act.Backward(dh)
+			da := m.acts[0].Backward(dh)
 			lap(6)
-			de := m.Hidden.Backward(da)
+			de := m.Hidden[0].Backward(da)
 			lap(7)
 			m.Emb.Backward(de)
 			lap(8)
@@ -387,7 +387,7 @@ func TestStepTime(t *testing.T) {
 			opt.Step(0.3)
 			lap(9)
 			e.Transpose(0, 1).Contiguous()
-			m.Hidden.W.W.Transpose(0, 1).Contiguous()
+			m.Hidden[0].W.W.Transpose(0, 1).Contiguous()
 			h.Transpose(0, 1).Contiguous()
 			m.Out.W.W.Transpose(0, 1).Contiguous()
 			lap(10)
@@ -466,7 +466,7 @@ func meanSD(xs []float64) (mean, sd float64) {
 // ln 2, ln 3, ln 6, and the entropy of each (1/6)·ln 6 + (1/3)·ln 3 + (1/2)·ln 2.
 // At D5's start, b₂ = 0, both are ln V.
 func TestPerCharacter(t *testing.T) {
-	m := New(Config{V: 3, Context: 1, Emb: 1, Hidden: 1, Act: "tanh"}, tensor.NewRNG(1))
+	m := New(Config{V: 3, Context: 1, Emb: 1, Hidden: 1, Layers: 1, Act: "tanh"}, tensor.NewRNG(1))
 	ids, pos := []int{0, 2, 1, 0}, []int{1, 2, 3}
 	check := func(name string, wantLoss []float64, wantEntropy float64) {
 		loss, entropy := perCharacter(m, ids, pos)
@@ -515,7 +515,7 @@ func TestTrainedModel(t *testing.T) {
 	var saturated, units int
 	var slope float64
 	for batch := range slices.Chunk(s.Val, lossBatch) {
-		h := m.act.Forward(m.Hidden.Forward(m.Emb.Forward(m.contexts(ids, batch), m.Config.Context)))
+		h := m.acts[0].Forward(m.Hidden[0].Forward(m.Emb.Forward(m.contexts(ids, batch), m.Config.Context)))
 		for _, y := range h.Data {
 			slope += 1 - float64(y)*float64(y)
 			if math.Abs(float64(y)) > 0.99 {

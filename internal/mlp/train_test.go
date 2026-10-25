@@ -291,7 +291,7 @@ func TestTrainSample(t *testing.T) {
 // see a bias: batches that never draw the last of the 12 positions fail it.
 func TestBatchGradientIsUnbiased(t *testing.T) {
 	const batches, b = 10000, 4
-	m, ids, _ := newSmall(3, "tanh")
+	m, ids, _ := newSmall(3, "tanh", 1)
 	train := span(m.Config.Context, 15)
 	m.LossGrad(ids, train)
 	full := gradients(m)

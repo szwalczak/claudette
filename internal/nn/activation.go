@@ -107,6 +107,18 @@ func (a *GELU) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	return dx
 }
 
+// TanhGain and GELUGain are the gains of the two activations, D3 and
+// derivation 2 of tasks/05-deep.md: g = 1/√E[φ(u)²] for u ~ N(0, 1). A layer
+// of I inputs φ(z) with z ~ N(0, 1), drawn from W ~ N(0, g²/I), gives
+// pre-activations of variance I·(g²/I)·E[φ(z)²] = 1 again, so a deep stack of
+// such layers keeps unit variance from layer to layer. E[tanh(u)²] = 0.3943
+// and E[GELU(u)²] = 0.4252, by quadrature (TestGains). PyTorch's 5/3 for tanh
+// is the same rule rounded up; its fixed point is a standard deviation of 1.09.
+const (
+	TanhGain = 1.5925
+	GELUGain = 1.5336
+)
+
 // checkedDY returns the data of dy, contiguous, for the Backward of the
 // elementwise layer named layer, whose last Forward kept the tensor kept (nil
 // if none came). Panics, naming the layer, if kept is nil or unless dy has the

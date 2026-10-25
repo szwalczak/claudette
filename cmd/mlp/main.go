@@ -1,5 +1,6 @@
 // Command mlp trains the character language model of Bengio et al. (2003) on a
-// corpus and reports how well it predicts held-out text (tasks/04-mlp.md).
+// corpus and reports how well it predicts held-out text (tasks/04-mlp.md; the
+// deep model of tasks/05-deep.md).
 //
 // Usage:
 //
@@ -11,13 +12,16 @@
 // characters into train, val and test, 80/10/10 (D1), and the first 16
 // positions are nobody's target. With -train-frac f < 1 the model trains on a
 // random ⌊f·K⌋ of the K train chunks, whole (step 10), and the baseline is
-// counted on them too. The model reads -context characters, each as
-// an embedding of -emb numbers, through -hidden units of -act (tanh or gelu)
-// to the logits of the next character (derivation 1), initialized by D5 with
-// -seed. It trains by -steps steps of minibatch SGD (D7): -batch train
-// positions drawn per step with the seed -seed + 1, the rate -lr for the first
-// -drop of the steps and -lr/10 after them, and the L2 regularization -l2 on
-// the weights and embeddings.
+// counted on them too. The model reads -context characters, each as an
+// embedding of -emb numbers, through -layers hidden layers of -hidden units of
+// -act (tanh or gelu) to the logits of the next character (derivation 1 of
+// both plans). It is initialized with -seed by D5 of tasks/04-mlp.md and D3 of
+// tasks/05-deep.md: the weights of layers 2 … L from N(0, g²/H) with the gain
+// g = -gain, or the activation's own for -gain 0; with one layer there are no
+// such weights, and -gain is an error. It trains by -steps steps of minibatch
+// SGD (D7): -batch train positions drawn per step with the seed -seed + 1, the
+// rate -lr for the first -drop of the steps and -lr/10 after them, and the L2
+// regularization -l2 on the weights and embeddings.
 //
 // The program prints the size of the vocabulary V, the split, the baseline
 // (the counted bigram at the α that suits val best), the model and its number
@@ -38,6 +42,7 @@
 //	go run ./cmd/mlp -corpus pan-tadeusz -act gelu -csv loss.csv -svg loss.svg
 //	go run ./cmd/mlp -steps 0 -n 100 -prompt 'ROMEO:\n'
 //	go run ./cmd/mlp -train-frac 0.03 -emb 24 -hidden 512 -drop 1 -steps 30000
+//	go run ./cmd/mlp -layers 8 -hidden 128
 package main
 
 import (
@@ -54,6 +59,7 @@ import (
 	"llm/internal/bigram"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
+	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
@@ -75,6 +81,8 @@ type config struct {
 	trainFrac            float64 // the share of the train chunks trained on
 	test                 bool    // whether to read the test split
 	context, emb, hidden int
+	layers               int     // the hidden layers L
+	gain                 float64 // the g of W₂ … W_L; 0: the activation's own
 	act                  string
 	batch, steps, every  int
 	lr, drop, l2         float64
@@ -93,8 +101,11 @@ func main() {
 	flag.BoolVar(&cfg.test, "test", false, "also print the test loss: read the test split once, for the model chosen on val")
 	flag.IntVar(&cfg.context, "context", 8, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
 	flag.IntVar(&cfg.emb, "emb", 16, "numbers per embedding d")
-	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H")
-	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layer: tanh or gelu")
+	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H per layer")
+	flag.IntVar(&cfg.layers, "layers", 1, "hidden layers L")
+	flag.Float64Var(&cfg.gain, "gain", 0, fmt.Sprintf("gain g of the weights of layers 2 … L, drawn from N(0, g²/H); 0: the activation's own (%v for tanh, %v for gelu)",
+		nn.TanhGain, nn.GELUGain))
+	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layers: tanh or gelu")
 	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
 	flag.Float64Var(&cfg.lr, "lr", 0.3, "learning rate η")
 	flag.Float64Var(&cfg.drop, "drop", 0.8, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop")
@@ -121,8 +132,13 @@ func validate(cfg config) error {
 		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.act)
 	case cfg.context < 1 || cfg.context > mlp.MaxContext:
 		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
-	case cfg.emb < 1 || cfg.hidden < 1 || cfg.batch < 1 || cfg.every < 1:
-		return fmt.Errorf("emb = %d, hidden = %d, batch = %d, every = %d: want each ≥ 1", cfg.emb, cfg.hidden, cfg.batch, cfg.every)
+	case cfg.emb < 1 || cfg.hidden < 1 || cfg.layers < 1 || cfg.batch < 1 || cfg.every < 1:
+		return fmt.Errorf("emb = %d, hidden = %d, layers = %d, batch = %d, every = %d: want each ≥ 1",
+			cfg.emb, cfg.hidden, cfg.layers, cfg.batch, cfg.every)
+	case !(cfg.gain >= 0 && cfg.gain <= math.MaxFloat32):
+		return fmt.Errorf("gain = %v, want a number from 0 to %g", cfg.gain, math.MaxFloat32)
+	case cfg.gain > 0 && cfg.layers == 1:
+		return fmt.Errorf("gain = %v with layers = 1: the gain is that of layers 2 … L, and there are none", cfg.gain)
 	case cfg.steps < 0:
 		return fmt.Errorf("negative number of steps %d", cfg.steps)
 	case cfg.cut < 0 || cfg.n < 0:
@@ -226,7 +242,7 @@ func run(w io.Writer, cfg config) error {
 		return err
 	}
 	baseline, alpha := bigram.Baseline(c.ids, train, s.Val, v)
-	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Act: cfg.act},
+	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers, Act: cfg.act, Gain: cfg.gain},
 		tensor.NewRNG(cfg.seed))
 	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
 
@@ -239,8 +255,7 @@ func run(w io.Writer, cfg config) error {
 		out.printf("train-frac %v: %d of the %d train positions, in whole chunks\n", cfg.trainFrac, len(train), len(s.Train))
 	}
 	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
-	out.printf("model: n = %d, d = %d, H = %d, %s: %d parameters\n",
-		cfg.context, cfg.emb, cfg.hidden, cfg.act, m.NumParams())
+	out.printf("model: %s: %d parameters\n", shape(cfg), m.NumParams())
 	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v", cfg.steps, cfg.batch,
 		float64(cfg.steps)*float64(cfg.batch)/float64(len(train)), cfg.lr)
 	if dropAt > 0 && dropAt < cfg.steps { // a drop at 0: never
@@ -295,10 +310,25 @@ func run(w io.Writer, cfg config) error {
 		}
 	}
 	if cfg.svg != "" {
-		title := fmt.Sprintf("MLP on %s: n = %d, d = %d, H = %d, %s, lr %v", c.name, cfg.context, cfg.emb, cfg.hidden, cfg.act, cfg.lr)
+		title := fmt.Sprintf("MLP on %s: %s, lr %v", c.name, shape(cfg), cfg.lr)
 		return writeSVG(cfg.svg, title, log)
 	}
 	return nil
+}
+
+// shape describes the model of cfg as the report and the chart's title name
+// it: n, d and H; L and the gain only where they are not phase 4's (one
+// layer, the activation's own gain), so that phase 4's report stays as it
+// was; and the activation. For example "n = 8, d = 16, H = 128, L = 8, tanh".
+func shape(cfg config) string {
+	s := fmt.Sprintf("n = %d, d = %d, H = %d", cfg.context, cfg.emb, cfg.hidden)
+	if cfg.layers > 1 {
+		s += fmt.Sprintf(", L = %d", cfg.layers)
+	}
+	if cfg.gain > 0 {
+		s += fmt.Sprintf(", gain %v", cfg.gain)
+	}
+	return s + ", " + cfg.act
 }
 
 // writeCSV writes log to the file path with mlp.WriteCSV, creating or

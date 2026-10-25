@@ -23,7 +23,9 @@ import (
 // overfitModel is the model of step 10 for a vocabulary of v: n = 8, d = 24,
 // H = 512, tanh. On Shakespeare it has 133,721 parameters, about 5 per
 // character of 3% of the train chunks.
-func overfitModel(v int) Config { return Config{V: v, Context: 8, Emb: 24, Hidden: 512, Act: "tanh"} }
+func overfitModel(v int) Config {
+	return Config{V: v, Context: 8, Emb: 24, Hidden: 512, Layers: 1, Act: "tanh"}
+}
 
 // TestOverfitting is the experiment of step 10 (derivation 8). The model of
 // overfitModel trains on 3% of Shakespeare's train chunks (26 of 894, whole,
@@ -315,13 +317,13 @@ func TestChunkSE(t *testing.T) {
 
 // TestWeightNorm: the length of C, W₁ and W₂, and not of the biases.
 func TestWeightNorm(t *testing.T) {
-	m := New(Config{V: 3, Context: 2, Emb: 2, Hidden: 4, Act: "tanh"}, tensor.NewRNG(1))
+	m := New(Config{V: 3, Context: 2, Emb: 2, Hidden: 4, Layers: 1, Act: "tanh"}, tensor.NewRNG(1))
 	for _, p := range m.Params() {
 		for i := range p.W.Data {
 			p.W.Data[i] = 7
 		}
 	}
-	for _, p := range []*nn.Param{m.Emb.Table, m.Hidden.W, m.Out.W} {
+	for _, p := range []*nn.Param{m.Emb.Table, m.Hidden[0].W, m.Out.W} {
 		for i := range p.W.Data {
 			p.W.Data[i] = 0.5
 		}
