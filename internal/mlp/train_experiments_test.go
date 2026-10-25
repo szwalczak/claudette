@@ -107,7 +107,7 @@ func TestValAt(t *testing.T) {
 	log := []Point{{Step: 0, Val: 4}, {Step: 100, Val: 3}, {Step: 200, Val: 2}, {Step: 250, Val: 1}}
 	got := valAt(log, []float64{0, 100, 150, 250, 300})
 	want := []float64{4, 3, math.NaN(), 1, math.NaN()}
-	if !slices.EqualFunc(got, want, func(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) }) {
+	if !slices.EqualFunc(got, want, testutil.Same) {
 		t.Errorf("valAt = %v, want %v", got, want)
 	}
 }

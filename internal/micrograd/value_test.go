@@ -4,6 +4,8 @@ import (
 	"math"
 	"slices"
 	"testing"
+
+	"llm/internal/testutil"
 )
 
 // TestOps checks what New and each primitive op record (decision D2): the
@@ -79,14 +81,11 @@ func TestDomainEdges(t *testing.T) {
 		{"relu NaN", (*Value).ReLU, nan, nan, 0},
 	}
 	for _, tt := range tests {
-		if data, grad := valueAndGrad(tt.f, tt.a); !same(data, tt.data) || !same(grad, tt.grad) {
+		if data, grad := valueAndGrad(tt.f, tt.a); !testutil.Same(data, tt.data) || !testutil.Same(grad, tt.grad) {
 			t.Errorf("%s: value %v, gradient %v; want %v, %v", tt.name, data, grad, tt.data, tt.grad)
 		}
 	}
 }
-
-// same reports whether x and y are equal or both NaN.
-func same(x, y float64) bool { return x == y || math.IsNaN(x) && math.IsNaN(y) }
 
 // TestComposedOps checks the values of Neg, Sub and Div, which are built from
 // the primitives (D4). Gradcheck cannot catch a wrong formula here, such as

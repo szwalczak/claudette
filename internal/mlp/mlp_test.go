@@ -334,7 +334,9 @@ func TestForwardIsDerivation1(t *testing.T) {
 // up to the float64 sum of B equal terms. dh_L = dZ·W_outᵀ = 0, and so is
 // every gradient below it: only W_out and b_out get a gradient, and b_out's
 // is the column sum of dZ = (P − Y)/B, 1/V minus the share of the batch whose
-// target is j, up to float32 rounding.
+// target is j, up to float32 rounding. Inspect sees the same: every ∂L/∂h_l
+// is 0, which is why D4 of tasks/05-deep.md reads gradients only after 100
+// steps.
 func TestFirstStep(t *testing.T) {
 	for _, act := range acts {
 		for _, layers := range []int{1, 3, 8} {
@@ -358,6 +360,75 @@ func TestFirstStep(t *testing.T) {
 			for j, g := range m.Out.B.Grad.Data {
 				if want := 1/float64(m.Config.V) - share[j]; !(math.Abs(float64(g)-want) <= 0x1p-23) {
 					t.Errorf("%s, L = %d: the gradient of b_out[%d] is %v, want 1/V − %v = %v", act, layers, j, g, share[j], want)
+				}
+			}
+			_, traces := m.Inspect(ids, pos)
+			for l, tr := range traces {
+				if !testutil.IsZero(tr.Grad.Data) {
+					t.Errorf("%s, L = %d: Inspect sees a nonzero ∂L/∂h_%d at step 0", act, layers, l+1)
+				}
+			}
+		}
+	}
+}
+
+// TestInspect (D4 of tasks/05-deep.md): on the small model at L = 3 and 4,
+// tanh and GELU, randomized so that no gradient is zero, Inspect gives the
+// loss and the gradients of ZeroGrad and LossGrad, to the bit, whatever Grad
+// held before; and L traces of B×H tensors, from the first layer up, with
+// Out = φ(In) to the bit and Grad, taken back through φ′ and summed over the
+// rows, equal to the gradient of the bias below it,
+//
+//	Σ_r Grad_rj·φ′(In_rj) = ∂L/∂b_l,j
+//
+// (the column sums of dZ_l, derivation 2 of tasks/04-mlp.md), to float32
+// rounding. φ and φ′ are a new layer's of nn, which their own gradient checks
+// cover; so a trace taken at the wrong place fails: the input of the linear
+// layer, the gradient after φ′, a layer off by one. The gradient check covers
+// ∂L/∂b_l itself.
+func TestInspect(t *testing.T) {
+	for _, act := range acts {
+		for _, layers := range []int{3, 4} {
+			name := fmt.Sprintf("%s, L = %d", act, layers)
+			m, ids, pos := newSmall(5, act, layers)
+			byHand := clone(m)
+			byHand.ZeroGrad()
+			want := byHand.LossGrad(ids, pos)
+			m.LossGrad(ids, span(m.Config.Context, len(ids))) // another batch's gradient, which Inspect must clear
+
+			loss, traces := m.Inspect(ids, pos)
+			if loss != want {
+				t.Errorf("%s: Inspect's loss %v, LossGrad's %v", name, loss, want)
+			}
+			wantGrads := gradients(byHand)
+			for i, g := range gradients(m) {
+				if !slices.Equal(g, wantGrads[i]) {
+					t.Errorf("%s: Inspect leaves another gradient of %s than LossGrad", name, paramNames(layers)[i])
+				}
+			}
+			if len(traces) != layers {
+				t.Fatalf("%s: %d traces, want %d", name, len(traces), layers)
+			}
+			b, h := len(pos), m.Config.Hidden
+			for l, tr := range traces {
+				for _, x := range []*tensor.Tensor{tr.In, tr.Out, tr.Grad} {
+					if !slices.Equal(x.Shape, []int{b, h}) {
+						t.Fatalf("%s, layer %d: a trace of shape %v, want %d×%d", name, l+1, x.Shape, b, h)
+					}
+				}
+				a, _ := newActivation(act)
+				if !slices.Equal(a.Forward(tr.In).Data, tr.Out.Data) {
+					t.Errorf("%s, layer %d: Out is not φ(In)", name, l+1)
+				}
+				dz := a.Backward(tr.Grad)
+				for j, g := range m.Hidden[l].B.Grad.Data {
+					var sum float64
+					for r := range b {
+						sum += float64(dz.Data[r*h+j])
+					}
+					if !(math.Abs(sum-float64(g)) <= 1e-6*math.Abs(sum)) {
+						t.Errorf("%s, layer %d: Σ_r Grad_r%d·φ′(In_r%d) = %v, ∂L/∂b_%d = %v", name, l+1, j, j, sum, j, g)
+					}
 				}
 			}
 		}

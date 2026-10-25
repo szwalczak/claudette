@@ -1,8 +1,9 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
 // numbers, put side by side, through L hidden layers of H tanh (or GELU) units
-// and a linear layer to V logits; its training on minibatches, and sampling
-// from it. The plan and derivations are in tasks/04-mlp.md, which has one
+// and a linear layer to V logits; its training on minibatches, sampling from
+// it, and the traces of its hidden layers, which internal/diag measures
+// (Inspect). The plan and derivations are in tasks/04-mlp.md, which has one
 // hidden layer, and phase 5's deep model in tasks/05-deep.md; the layers are
 // internal/nn's, the optimizers and the schedules of the rate internal/optim's.
 //
@@ -166,10 +167,18 @@ func (m *Model) ZeroGrad() {
 //
 // Panics unless n ≤ t ≤ len(ids) for every t of pos, or if a context holds an
 // id outside [0, V).
-func (m *Model) Forward(ids, pos []int) *tensor.Tensor {
+func (m *Model) Forward(ids, pos []int) *tensor.Tensor { return m.forward(ids, pos, nil) }
+
+// forward is Forward, and when trace is not nil, one Trace per hidden layer,
+// it also puts the input and the output of every activation into it.
+func (m *Model) forward(ids, pos []int, trace []Trace) *tensor.Tensor {
 	h := m.Emb.Forward(m.contexts(ids, pos), m.Config.Context)
 	for l, layer := range m.Hidden {
-		h = m.acts[l].Forward(layer.Forward(h))
+		z := layer.Forward(h)
+		h = m.acts[l].Forward(z)
+		if trace != nil {
+			trace[l].In, trace[l].Out = z, h
+		}
 	}
 	return m.Out.Forward(h)
 }
@@ -202,9 +211,17 @@ func (m *Model) contexts(ids, pos []int) []int {
 //
 // Panics if no Forward came before, or unless dz is B×V for the B of that
 // Forward; both are checked before anything is added.
-func (m *Model) Backward(dz *tensor.Tensor) {
+func (m *Model) Backward(dz *tensor.Tensor) { m.backward(dz, nil) }
+
+// backward is Backward, and when trace is not nil, one Trace per hidden
+// layer, it also puts the gradient that reaches every activation's output
+// into it.
+func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 	dh := m.Out.Backward(dz)
 	for l := len(m.Hidden) - 1; l >= 0; l-- {
+		if trace != nil {
+			trace[l].Grad = dh
+		}
 		dh = m.Hidden[l].Backward(m.acts[l].Backward(dh))
 	}
 	m.Emb.Backward(dh)
@@ -221,12 +238,42 @@ func (m *Model) Backward(dz *tensor.Tensor) {
 //
 // Panics as Forward does, if pos is empty, or unless every t < len(ids) and
 // ids[t] is in [0, V); the targets are checked before anything is added.
-func (m *Model) LossGrad(ids, pos []int) float64 {
-	z := m.Forward(ids, pos)
+func (m *Model) LossGrad(ids, pos []int) float64 { return m.lossGrad(ids, pos, nil) }
+
+// lossGrad is LossGrad, and when trace is not nil it fills it, through
+// forward and backward.
+func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
+	z := m.forward(ids, pos, trace)
 	dz := tensor.New(z.Shape...)
 	loss := nn.SoftmaxCrossEntropy(z, targets(ids, pos), nil, dz)
-	m.Backward(dz)
+	m.backward(dz, trace)
 	return loss
+}
+
+// Trace is what Inspect sees of one hidden layer l (D4 of tasks/05-deep.md),
+// for the B positions of its batch, each B×H:
+//
+//	In   = Z_l          the input of the activation
+//	Out  = h_l = φ(In)  its output
+//	Grad = ∂L/∂h_l      the gradient of the batch's mean loss at that output
+//
+// They are the tensors of the pass, not copies; nothing changes them
+// afterwards, since every pass makes new ones.
+type Trace struct{ In, Out, Grad *tensor.Tensor }
+
+// Inspect returns the loss of the positions pos and the Trace of every hidden
+// layer, from the first up (D4): what each activation took in and gave out,
+// and the gradient that came back to it. It sets every Grad to 0 first and
+// leaves the gradient of this batch in it, as LossGrad would leave it, so
+// that the gradient of every weight can be read too. Inside a training run
+// it would replace the gradient of a step, so it is called between runs: a
+// run of 100 steps is the start of a longer run with the same seeds (D4).
+//
+// Panics as LossGrad does.
+func (m *Model) Inspect(ids, pos []int) (loss float64, layers []Trace) {
+	layers = make([]Trace, len(m.Hidden))
+	m.ZeroGrad()
+	return m.lossGrad(ids, pos, layers), layers
 }
 
 // lossBatch is the number of positions in one forward pass of Loss: the

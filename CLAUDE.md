@@ -89,6 +89,7 @@ internal/         # library code, importable only from inside this module
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phases 4–5)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
+  diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4), batching (phases 3–4, 8)
   testutil/       # helpers shared by tests: real corpora, the experiment gate, one-hot matrices, the gradient check (phases 3–4)

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"llm/internal/tensor"
+	"llm/internal/testutil"
 )
 
 // TestNewMLP checks the shape of a new MLP: one layer per entry of nouts, each
@@ -238,7 +239,7 @@ func TestMSE(t *testing.T) {
 		s := Leaves(tt.s)
 		loss := MSE(s, tt.y)
 		loss.Backward()
-		if !same(loss.Data, tt.want) {
+		if !testutil.Same(loss.Data, tt.want) {
 			t.Errorf("MSE(%v, %v) = %v, want %v", tt.s, tt.y, loss.Data, tt.want)
 		}
 		for i, v := range s {
@@ -267,7 +268,7 @@ func TestHinge(t *testing.T) {
 		s := Leaves(tt.s)
 		loss := Hinge(s, tt.y)
 		loss.Backward()
-		if !same(loss.Data, tt.want) {
+		if !testutil.Same(loss.Data, tt.want) {
 			t.Errorf("Hinge(%v, %v) = %v, want %v", tt.s, tt.y, loss.Data, tt.want)
 		}
 		for i, v := range s {
@@ -292,7 +293,7 @@ func TestAccuracy(t *testing.T) {
 		{nil, nil, math.NaN()},
 	}
 	for _, tt := range tests {
-		if got := Accuracy(Leaves(tt.s), tt.y); !same(got, tt.want) {
+		if got := Accuracy(Leaves(tt.s), tt.y); !testutil.Same(got, tt.want) {
 			t.Errorf("Accuracy(%v, %v) = %v, want %v", tt.s, tt.y, got, tt.want)
 		}
 	}

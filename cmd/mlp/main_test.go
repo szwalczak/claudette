@@ -449,9 +449,8 @@ func checkCSV(t *testing.T, path string, log []mlp.Point) {
 	if strings.Join(header, ",") != "step,batch,train,val" || len(cols[0]) != len(log) {
 		t.Fatalf("CSV with header %v and %d rows, want step,batch,train,val and %d", header, len(cols[0]), len(log))
 	}
-	same := func(x, y float64) bool { return x == y || math.IsNaN(x) && math.IsNaN(y) }
 	for k, p := range log {
-		if int(cols[0][k]) != p.Step || !same(cols[1][k], p.Batch) || !same(cols[2][k], p.Train) || !same(cols[3][k], p.Val) {
+		if int(cols[0][k]) != p.Step || !testutil.Same(cols[1][k], p.Batch) || !testutil.Same(cols[2][k], p.Train) || !testutil.Same(cols[3][k], p.Val) {
 			t.Errorf("CSV row %d = %v %v %v %v, want %+v", k, cols[0][k], cols[1][k], cols[2][k], cols[3][k], p)
 		}
 	}

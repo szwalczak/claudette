@@ -68,6 +68,30 @@ func TestIsZero(t *testing.T) {
 	}
 }
 
+// TestSame: equal numbers, infinities and zeros of either sign are the same,
+// and so are two NaN; a NaN and a number are not, nor are two numbers apart.
+func TestSame(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	tests := []struct {
+		a, b float64
+		want bool
+	}{
+		{1.5, 1.5, true},
+		{inf, inf, true},
+		{0, math.Copysign(0, -1), true},
+		{nan, nan, true},
+		{nan, 1, false},
+		{1, nan, false},
+		{1, 1 + 1e-15, false},
+		{inf, -inf, false},
+	}
+	for _, tt := range tests {
+		if got := Same(tt.a, tt.b); got != tt.want {
+			t.Errorf("Same(%v, %v) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
+
 // recorder is a testing.TB that records failures instead of failing the test.
 type recorder struct {
 	testing.TB

@@ -1,14 +1,16 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora, one-hot matrices, and the gradient check of float32 parameters
-// (gradcheck.go). Only tests import it. The plans are in tasks/03-bigram.md,
-// and in tasks/04-mlp.md for the gradient check and OneHot, which moved here
-// from the tests of bigram, and for LongExperiment.
+// corpora, one-hot matrices, comparisons of numbers, and the gradient check of
+// float32 parameters (gradcheck.go). Only tests import it. The plans are in
+// tasks/03-bigram.md, in tasks/04-mlp.md for the gradient check and OneHot,
+// which moved here from the tests of bigram, and for LongExperiment, and in
+// tasks/05-deep.md for Same.
 package testutil
 
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -85,6 +87,11 @@ func OneHot(x []int, v int) *tensor.Tensor {
 func IsZero(xs []float32) bool {
 	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })
 }
+
+// Same reports whether a and b are equal, or both NaN: the equality of
+// numbers that may be NaN on purpose, a log's missing values or a statistic of
+// a diverged layer.
+func Same(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) }
 
 // MustPanic fails t unless f panics. what names the call in the message.
 func MustPanic(t testing.TB, what string, f func()) {
