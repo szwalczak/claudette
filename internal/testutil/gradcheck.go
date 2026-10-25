@@ -15,26 +15,30 @@ const (
 
 // GradStep32 and GradTol32 are the step and the tolerance of GradCheck for a
 // smooth, nonlinear f whose forward pass rounds to float32: Tanh, GELU and
-// the MLP of tasks/04-mlp.md (D8 and derivation 11). TestActivationGradCheckStep
-// in internal/nn measures the error against the step, which has its floor near
-// h = 5·10⁻³: up to 2·10⁻⁵ for an activation alone and up to 10⁻⁴ for a chain
-// through two matrix products that sum in float32; the tolerance is ten times
-// that. A real bug is of the order of the gradient, 10⁻¹–1.
+// the MLP of tasks/04-mlp.md (D8 and derivation 11), and LayerNorm (step 5 of
+// tasks/05-deep.md). TestActivationGradCheckStep in internal/nn measures the
+// error against the step, which has its floor near h = 5·10⁻³: up to 2·10⁻⁵
+// for an activation alone and up to 10⁻⁴ for a chain through two matrix
+// products that sum in float32; the tolerance is ten times that.
+// TestLayerNormGradCheckStep finds LayerNorm alone below 6·10⁻⁵ there. A real
+// bug is of the order of the gradient, 10⁻¹–1.
 const (
 	GradStep32 = 5e-3
 	GradTol32  = 1e-3
 )
 
 // GradStepDeep and GradTolDeep are the step and the tolerance of GradCheck for
-// a deep float32 network: the MLP of tasks/05-deep.md with L ≥ 2 hidden layers
-// (D12 and derivation 14). A deeper chain is more curved, so the truncation
-// error c₃·h² grows with depth, and the best step moves below GradStep32:
-// TestDeepGradCheckStep in internal/mlp measures the error against the step
-// at L = 2, 4 and 8. At h = 10⁻³, the step whose worst error over those
-// models is the least, it is up to 2.1·10⁻⁴ (GELU, L = 4, rounding), and the
-// tolerance is ten times that, rounded up, as GradTol32's is. A bug that
-// leaves a term of the gradient out fails by the size of that term: 0.35 to
-// 0.86 for the planted bugs of TestModelGradCheckCatchesBugs at L = 3.
+// a deep float32 network: the MLP of tasks/05-deep.md with L ≥ 2 hidden
+// layers, with or without LayerNorm (D12 and derivation 14). A deeper chain
+// is more curved, so the truncation error c₃·h² grows with depth, and the best
+// step moves below GradStep32: TestDeepGradCheckStep in internal/mlp measures
+// the error against the step at L = 2, 4 and 8. At h = 10⁻³, the step whose
+// worst error over those models is the least, it is up to 2.1·10⁻⁴ (GELU,
+// L = 4, rounding), and the tolerance is ten times that, rounded up, as
+// GradTol32's is. With LayerNorm it is up to 1.9·10⁻⁴ at L = 2 and 4, and
+// 6.2·10⁻⁴ at L = 8, where no check runs. A bug that leaves a term of the
+// gradient out fails by the size of that term: 0.35 to 1.14 for the planted
+// bugs of TestModelGradCheckCatchesBugs at L = 3.
 const (
 	GradStepDeep = 1e-3
 	GradTolDeep  = 3e-3

@@ -68,7 +68,7 @@ func logLayers(t *testing.T, what string, stats []layerStats) {
 // matrices returns the weight matrices of m, the parameters that
 // optim.Decayed picks (C, W₁ … W_L, W_out), and their names.
 func matrices(m *Model) (names []string, ws []*nn.Param) {
-	all := paramNames(m.Config.Layers)
+	all := paramNames(m.Config)
 	for i, p := range m.Params() {
 		if optim.Decayed(p) {
 			names, ws = append(names, all[i]), append(ws, p)

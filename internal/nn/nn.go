@@ -1,7 +1,8 @@
 // Package nn is the machinery of the neural models from phase 4 on: trainable
 // parameters, layers with a Forward and a hand-derived Backward, softmax with
 // cross-entropy, and the draw of a sample from a distribution. The plan and
-// derivations are in tasks/04-mlp.md. Softmax, cross-entropy and the draw were
+// derivations are in tasks/04-mlp.md, and those of the gains and LayerNorm
+// (phase 5) in tasks/05-deep.md. Softmax, cross-entropy and the draw were
 // written and derived for the bigram model of phase 3 (tasks/03-bigram.md,
 // derivations 4–6), and moved here when the MLP became their second user.
 //
@@ -16,6 +17,7 @@ package nn
 
 import (
 	"fmt"
+	"slices"
 
 	"llm/internal/tensor"
 )
@@ -39,4 +41,24 @@ func NewParam(w *tensor.Tensor) *Param {
 // ZeroGrad sets every entry of Grad to 0 and leaves W alone.
 func (p *Param) ZeroGrad() {
 	clear(p.Grad.Data)
+}
+
+// checkedDY returns the data of dy, contiguous, for the Backward of the layer
+// named layer, whose last Forward kept the tensor kept (nil if none came) of
+// the shape of its output: Tanh, GELU and LayerNorm. Panics, naming the layer,
+// if kept is nil or unless dy has the shape of kept.
+//
+// Only the check is shared; each pass writes out its own loop, with the
+// formula in it. In the review of step 5 of tasks/04-mlp.md, a loop shared
+// through a function value, and GELU's formulas as functions of their own,
+// made the layers 20–25% slower: the compiler inlined neither. Tanh alone
+// costs a quarter of the time of the main model's two Linear layers.
+func checkedDY(layer string, kept, dy *tensor.Tensor) []float32 {
+	if kept == nil {
+		panic(fmt.Sprintf("nn: %s.Backward: no Forward before it", layer))
+	}
+	if !slices.Equal(dy.Shape, kept.Shape) {
+		panic(fmt.Sprintf("nn: %s.Backward: dy has shape %v, want %v", layer, dy.Shape, kept.Shape))
+	}
+	return dy.Contiguous().Data
 }

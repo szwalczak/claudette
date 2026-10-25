@@ -466,7 +466,7 @@ func meanSD(xs []float64) (mean, sd float64) {
 // ln 2, ln 3, ln 6, and the entropy of each (1/6)·ln 6 + (1/3)·ln 3 + (1/2)·ln 2.
 // At D5's start, b₂ = 0, both are ln V.
 func TestPerCharacter(t *testing.T) {
-	m := New(Config{V: 3, Context: 1, Emb: 1, Hidden: 1, Layers: 1, Act: "tanh"}, tensor.NewRNG(1))
+	m := New(Config{V: 3, Context: 1, Emb: 1, Hidden: 1, Layers: 1, Act: "tanh", Norm: "none"}, tensor.NewRNG(1))
 	ids, pos := []int{0, 2, 1, 0}, []int{1, 2, 3}
 	check := func(name string, wantLoss []float64, wantEntropy float64) {
 		loss, entropy := perCharacter(m, ids, pos)

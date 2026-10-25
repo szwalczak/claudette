@@ -14,28 +14,42 @@ import (
 	"llm/internal/testutil"
 )
 
-// paramNames names the parameters of a model of the given number of hidden
-// layers in the order of Params: C, W₁, b₁, …, W_L, b_L, W_out, b_out.
-func paramNames(layers int) []string {
+// paramNames names the parameters of a model of the shape c in the order of
+// Params: C, W₁, b₁, …, W_L, b_L, W_out, b_out, with γ_l and β_l after b_l if
+// c has a LayerNorm.
+func paramNames(c Config) []string {
 	names := []string{"C"}
-	for l := 1; l <= layers; l++ {
-		var sub strings.Builder // l in subscript digits
+	for l := 1; l <= c.Layers; l++ {
+		var b strings.Builder // l in subscript digits
 		for _, d := range strconv.Itoa(l) {
-			sub.WriteRune('₀' + d - '0')
+			b.WriteRune('₀' + d - '0')
 		}
-		names = append(names, "W"+sub.String(), "b"+sub.String())
+		sub := b.String()
+		names = append(names, "W"+sub, "b"+sub)
+		if c.Norm == "layer" {
+			names = append(names, "γ"+sub, "β"+sub)
+		}
 	}
 	return append(names, "W_out", "b_out")
 }
 
-// acts are the two activations of Config.
-var acts = []string{"tanh", "gelu"}
+// acts are the two activations of Config, and norms its two normalizations.
+var (
+	acts  = []string{"tanh", "gelu"}
+	norms = []string{"none", "layer"}
+)
+
+// withNorm returns c with the normalization norm.
+func withNorm(c Config, norm string) Config {
+	c.Norm = norm
+	return c
+}
 
 // small returns the configuration of the gradient check (step 6 of
 // tasks/04-mlp.md, and the planning simulation's): V = 7, n = 3, d = 4, H = 6,
 // with one hidden layer.
 func small(act string) Config {
-	return Config{V: 7, Context: 3, Emb: 4, Hidden: 6, Layers: 1, Act: act}
+	return Config{V: 7, Context: 3, Emb: 4, Hidden: 6, Layers: 1, Act: act, Norm: "none"}
 }
 
 // smallDeep is small with the given number of hidden layers (D12 of
@@ -49,13 +63,13 @@ func smallDeep(act string, layers int) Config {
 // mainModel returns the configuration of phase 4's main model (n = 8, d = 16,
 // H = 256, one hidden layer) over v ids.
 func mainModel(v int, act string) Config {
-	return Config{V: v, Context: 8, Emb: 16, Hidden: 256, Layers: 1, Act: act}
+	return Config{V: v, Context: 8, Emb: 16, Hidden: 256, Layers: 1, Act: act, Norm: "none"}
 }
 
 // deepModel returns the configuration of phase 5's main deep network over v
 // ids: n = 8, d = 16, H = 128, L = 8 (D13 of tasks/05-deep.md).
 func deepModel(v int, act string) Config {
-	return Config{V: v, Context: 8, Emb: 16, Hidden: 128, Layers: 8, Act: act}
+	return Config{V: v, Context: 8, Emb: 16, Hidden: 128, Layers: 8, Act: act, Norm: "none"}
 }
 
 // randomText returns l ids drawn uniformly from [0, v) with rng.
@@ -81,13 +95,24 @@ func randomPositions(rng *tensor.RNG, b, lo, hi int) []int {
 // N(0, 0.3²), drawn with rng in that order (W_out, b₁ … b_L, b_out), as the
 // planning simulations of both phases did: at D5's initialization W_out = 0,
 // so only W_out and b_out have a gradient, and a gradient check of the others
-// would compare zeros.
+// would compare zeros. Then, with a LayerNorm, every γ_l from N(1, 0.3²) and
+// β_l from N(0, 0.3²), layer by layer (D12): a γ of 1 and a β of 0 would hide
+// a backward that leaves them out.
 func randomize(m *Model, rng *tensor.RNG) {
-	copy(m.Out.W.W.Data, tensor.Randn(rng, m.Config.Hidden, m.Config.V).Scale(0.5).Data)
+	h := m.Config.Hidden
+	copy(m.Out.W.W.Data, tensor.Randn(rng, h, m.Config.V).Scale(0.5).Data)
 	for _, layer := range m.Hidden {
-		copy(layer.B.W.Data, tensor.Randn(rng, m.Config.Hidden).Scale(0.3).Data)
+		copy(layer.B.W.Data, tensor.Randn(rng, h).Scale(0.3).Data)
 	}
 	copy(m.Out.B.W.Data, tensor.Randn(rng, m.Config.V).Scale(0.3).Data)
+	for _, n := range m.norms {
+		if ps := normParams(n); ps != nil {
+			for j, g := range tensor.Randn(rng, h).Scale(0.3).Data {
+				ps[0].W.Data[j] = 1 + g
+			}
+			copy(ps[1].W.Data, tensor.Randn(rng, h).Scale(0.3).Data)
+		}
+	}
 }
 
 // span returns the positions lo, lo+1, …, hi−1.
@@ -109,25 +134,26 @@ func gradients(m *Model) [][]float32 {
 	return g
 }
 
-// newSmall returns a small model through act with the given number of hidden
-// layers, randomized, with a text of 20 ids and a batch of B = 5 positions in
-// it, all from seed.
-func newSmall(seed uint64, act string, layers int) (m *Model, ids, pos []int) {
+// newSmall returns a model of the shape cfg, small or smallDeep, randomized,
+// with a text of 20 ids and a batch of B = 5 positions in it, all from seed.
+func newSmall(seed uint64, cfg Config) (m *Model, ids, pos []int) {
 	rng := tensor.NewRNG(seed)
-	m = New(smallDeep(act, layers), rng)
+	m = New(cfg, rng)
 	randomize(m, rng)
 	ids = randomText(rng, 20, m.Config.V)
 	return m, ids, randomPositions(rng, 5, m.Config.Context, len(ids))
 }
 
 // TestNumParams (derivation 1 of both phases): NumParams is
-// V·d + (nd·H + H) + (L − 1)·(H² + H) + (H·V + V), the sum of the sizes of the
-// parameters, whose shapes are C: V×d, W₁: nd×H, b₁: H, then W_l: H×H and
-// b_l: H for l = 2 … L, W_out: H×V and b_out: V. The counts are those of the
-// plans: phase 4's main model of each corpus, n = 1 and n = MaxContext = 16,
-// and the model of its step 10; phase 5's main deep network at L = 1, 2, 8 and
-// 16 (D13, and the depth table of its Reference values); and the small model
-// at L = 3.
+// V·d + (nd·H + H) + (L − 1)·(H² + H) + (H·V + V), plus 2H·L with a
+// LayerNorm, the sum of the sizes of the parameters, whose shapes are C: V×d,
+// W₁: nd×H, b₁: H, then W_l: H×H and b_l: H for l = 2 … L, each layer's γ_l
+// and β_l: H with a LayerNorm, W_out: H×V and b_out: V. The counts are those
+// of the plans: phase 4's main model of each corpus, n = 1 and
+// n = MaxContext = 16, and the model of its step 10; phase 5's main deep
+// network at L = 1, 2, 8 and 16 (D13, and the depth table of its Reference
+// values), and at L = 8 with LayerNorm (143,569, derivation 1); and the small
+// model at L = 3, also with LayerNorm.
 func TestNumParams(t *testing.T) {
 	deep := func(layers int) Config {
 		c := deepModel(65, "tanh")
@@ -140,15 +166,17 @@ func TestNumParams(t *testing.T) {
 	}{
 		{small("tanh"), 155},
 		{smallDeep("gelu", 3), 239},
+		{withNorm(smallDeep("gelu", 3), "layer"), 275},
 		{mainModel(65, "tanh"), 50769},
 		{mainModel(87, "gelu"), 56775},
-		{Config{V: 65, Context: 1, Emb: 16, Hidden: 256, Layers: 1, Act: "tanh"}, 22097},
-		{Config{V: 65, Context: MaxContext, Emb: 16, Hidden: 256, Layers: 1, Act: "tanh"}, 83537},
-		{Config{V: 65, Context: 8, Emb: 24, Hidden: 512, Layers: 1, Act: "tanh"}, 133721},
+		{Config{V: 65, Context: 1, Emb: 16, Hidden: 256, Layers: 1, Act: "tanh", Norm: "none"}, 22097},
+		{Config{V: 65, Context: MaxContext, Emb: 16, Hidden: 256, Layers: 1, Act: "tanh", Norm: "none"}, 83537},
+		{Config{V: 65, Context: 8, Emb: 24, Hidden: 512, Layers: 1, Act: "tanh", Norm: "none"}, 133721},
 		{deep(1), 25937},
 		{deep(2), 42449},
 		{deep(8), 141521},
 		{deep(16), 273617},
+		{withNorm(deep(8), "layer"), 143569},
 	}
 	for _, tt := range tests {
 		c := tt.cfg
@@ -156,12 +184,19 @@ func TestNumParams(t *testing.T) {
 		if got := m.NumParams(); got != tt.want {
 			t.Errorf("%+v: NumParams = %d, want %d", c, got, tt.want)
 		}
-		shapes := [][]int{{c.V, c.Emb}, {c.Context * c.Emb, c.Hidden}, {c.Hidden}}
-		for range c.Layers - 1 {
-			shapes = append(shapes, []int{c.Hidden, c.Hidden}, []int{c.Hidden})
+		shapes := [][]int{{c.V, c.Emb}}
+		for l := range c.Layers {
+			in := c.Hidden
+			if l == 0 {
+				in = c.Context * c.Emb
+			}
+			shapes = append(shapes, []int{in, c.Hidden}, []int{c.Hidden})
+			if c.Norm == "layer" {
+				shapes = append(shapes, []int{c.Hidden}, []int{c.Hidden})
+			}
 		}
 		shapes = append(shapes, []int{c.Hidden, c.V}, []int{c.V})
-		params, names := m.Params(), paramNames(c.Layers)
+		params, names := m.Params(), paramNames(c)
 		if len(params) != len(shapes) {
 			t.Errorf("%+v: %d parameters, want %d", c, len(params), len(shapes))
 			continue
@@ -183,8 +218,9 @@ func TestNumParams(t *testing.T) {
 // the first V·d numbers of tensor.Randn from the seed, W₁ the next n·d·H
 // scaled by 1/√(n·d), and W₂ … W_L the next H² each, in order, scaled by g/√H,
 // bit for bit: g is the activation's gain, nn.TanhGain or nn.GELUGain, unless
-// Config.Gain is above 0. Every bias and W_out are 0, and every Grad starts at
-// 0. With L = 1 these are phase 4's draws.
+// Config.Gain is above 0. A LayerNorm draws nothing, so the draws are the same
+// with one. Every bias and W_out are 0, every γ_l is 1 and every β_l 0, and
+// every Grad starts at 0. With L = 1 these are phase 4's draws.
 func TestNewInitialization(t *testing.T) {
 	withGain := func(c Config, g float64) Config {
 		c.Gain = g
@@ -201,6 +237,9 @@ func TestNewInitialization(t *testing.T) {
 		{smallDeep("gelu", 3), nn.GELUGain},
 		{withGain(smallDeep("tanh", 3), 1), 1},
 		{withGain(smallDeep("gelu", 4), 0.5), 0.5},
+		{withNorm(small("gelu"), "layer"), nn.GELUGain},
+		{withNorm(smallDeep("tanh", 3), "layer"), nn.TanhGain},
+		{withNorm(withGain(smallDeep("gelu", 4), 3), "layer"), 3},
 	}
 	for _, tt := range tests {
 		c := tt.cfg
@@ -222,15 +261,21 @@ func TestNewInitialization(t *testing.T) {
 			t.Errorf("%+v: C, W₁ … W_L are not the draws of the seed in order, scaled by 1, 1/√(nd) and %v/√H", c, tt.gain)
 		}
 		zeros := []*nn.Param{m.Out.W, m.Out.B}
-		for _, layer := range m.Hidden {
+		for l, layer := range m.Hidden {
 			zeros = append(zeros, layer.B)
+			if ps := normParams(m.norms[l]); ps != nil {
+				zeros = append(zeros, ps[1])
+				if slices.ContainsFunc(ps[0].W.Data, func(g float32) bool { return g != 1 }) {
+					t.Errorf("%+v: γ_%d is %v, want 1", c, l+1, ps[0].W.Data)
+				}
+			}
 		}
 		for _, p := range zeros {
 			if !testutil.IsZero(p.W.Data) {
-				t.Errorf("%+v: W_out, b_out or a bias b_l is %v, want 0", c, p.W.Data)
+				t.Errorf("%+v: W_out, b_out, a bias b_l or β_l is %v, want 0", c, p.W.Data)
 			}
 		}
-		names := paramNames(c.Layers)
+		names := paramNames(c)
 		for i, p := range m.Params() {
 			if !testutil.IsZero(p.Grad.Data) {
 				t.Errorf("%+v: the gradient of %s starts at %v, want 0", c, names[i], p.Grad.Data)
@@ -275,12 +320,13 @@ func TestInitialStd(t *testing.T) {
 
 // TestForwardIsDerivation1: the logits of Forward are derivation 1, computed
 // here in float64 straight from the parameters: e is the rows of C of the ids
-// ids[t−n : t] side by side, h₀ = e, and layer by layer h_l = φ(h_{l−1}·W_l +
-// b_l), with tanh or GELU's tanh form ½·a·(1 + tanh(√(2/π)·(a + 0.044715·a³)));
+// ids[t−n : t] side by side, h₀ = e, and layer by layer h_l = φ(N_l(h_{l−1}·W_l +
+// b_l)), with tanh or GELU's tanh form ½·a·(1 + tanh(√(2/π)·(a + 0.044715·a³)))
+// and N_l the identity or derivation 5's LayerNorm, γ·(a − μ)/√(σ² + ε) + β;
 // then z = h_L·W_out + b_out. They agree to the float32 rounding of the
-// layers, at L = 1 and 3. The gradient check cannot see this: a Forward with
-// the wrong activation, the wrong context or a layer left out has a Backward
-// that matches it.
+// layers, at L = 1 and 3, without and with LayerNorm. The gradient check
+// cannot see this: a Forward with the wrong activation, the wrong context, a
+// layer left out or a norm in the wrong place has a Backward that matches it.
 func TestForwardIsDerivation1(t *testing.T) {
 	gelu := func(a float64) float64 {
 		return 0.5 * a * (1 + math.Tanh(math.Sqrt(2/math.Pi)*(a+0.044715*a*a*a)))
@@ -289,8 +335,8 @@ func TestForwardIsDerivation1(t *testing.T) {
 		name string
 		f    func(float64) float64
 	}{{"tanh", math.Tanh}, {"gelu", gelu}} {
-		for _, layers := range []int{1, 3} {
-			m, ids, pos := newSmall(3, act.name, layers)
+		for _, cfg := range []Config{small(act.name), smallDeep(act.name, 3), withNorm(small(act.name), "layer"), withNorm(smallDeep(act.name, 3), "layer")} {
+			m, ids, pos := newSmall(3, cfg)
 			c := m.Config
 			w := func(p *nn.Param, i int) float64 { return float64(p.W.Data[i]) }
 			z := m.Forward(ids, pos)
@@ -302,16 +348,30 @@ func TestForwardIsDerivation1(t *testing.T) {
 						h = append(h, w(m.Emb.Table, id*c.Emb+j))
 					}
 				}
-				for _, layer := range m.Hidden {
-					next := make([]float64, c.Hidden)
-					for u := range next {
-						a := w(layer.B, u)
+				for l, layer := range m.Hidden {
+					a := make([]float64, c.Hidden)
+					for u := range a {
+						a[u] = w(layer.B, u)
 						for i, x := range h {
-							a += x * w(layer.W, i*c.Hidden+u)
+							a[u] += x * w(layer.W, i*c.Hidden+u)
 						}
-						next[u] = act.f(a)
 					}
-					h = next
+					if ps := normParams(m.norms[l]); ps != nil {
+						var mean, variance float64
+						for _, x := range a {
+							mean += x / float64(c.Hidden)
+						}
+						for _, x := range a {
+							variance += (x - mean) * (x - mean) / float64(c.Hidden)
+						}
+						for u := range a {
+							a[u] = w(ps[0], u)*(a[u]-mean)/math.Sqrt(variance+nn.NormEps) + w(ps[1], u)
+						}
+					}
+					h = make([]float64, c.Hidden)
+					for u, x := range a {
+						h[u] = act.f(x)
+					}
 				}
 				for v := range c.V {
 					want := w(m.Out.B, v)
@@ -321,9 +381,9 @@ func TestForwardIsDerivation1(t *testing.T) {
 					worst = max(worst, math.Abs(float64(z.At(k, v))-want))
 				}
 			}
-			t.Logf("%s, L = %d: largest difference %.1e", act.name, layers, worst)
+			t.Logf("%s, L = %d, norm %s: largest difference %.1e", act.name, c.Layers, c.Norm, worst)
 			if !(worst <= 1e-6) {
-				t.Errorf("%s, L = %d: the logits differ from derivation 1 by up to %v, want ≤ 10⁻⁶", act.name, layers, worst)
+				t.Errorf("%s, L = %d, norm %s: the logits differ from derivation 1 by up to %v, want ≤ 10⁻⁶", act.name, c.Layers, c.Norm, worst)
 			}
 		}
 	}
@@ -336,18 +396,19 @@ func TestForwardIsDerivation1(t *testing.T) {
 // is the column sum of dZ = (P − Y)/B, 1/V minus the share of the batch whose
 // target is j, up to float32 rounding. Inspect sees the same: every ∂L/∂h_l
 // is 0, which is why D4 of tasks/05-deep.md reads gradients only after 100
-// steps.
+// steps. With a LayerNorm too: its γ and β get no gradient either.
 func TestFirstStep(t *testing.T) {
 	for _, act := range acts {
-		for _, layers := range []int{1, 3, 8} {
+		for _, cfg := range []Config{smallDeep(act, 1), smallDeep(act, 3), smallDeep(act, 8), withNorm(smallDeep(act, 3), "layer")} {
+			layers := cfg.Layers
 			rng := tensor.NewRNG(4)
-			m := New(smallDeep(act, layers), rng)
+			m := New(cfg, rng)
 			ids := randomText(rng, 30, m.Config.V)
 			pos := randomPositions(rng, 8, m.Config.Context, len(ids))
 			if got, want := m.LossGrad(ids, pos), math.Log(float64(m.Config.V)); !(math.Abs(got-want) <= 1e-15) {
 				t.Errorf("%s, L = %d: first loss %v, want ln %d = %v", act, layers, got, m.Config.V, want)
 			}
-			params, names := m.Params(), paramNames(layers)
+			params, names := m.Params(), paramNames(cfg)
 			for i, p := range params {
 				if zero, below := testutil.IsZero(p.Grad.Data), i < len(params)-2; zero != below {
 					t.Errorf("%s, L = %d: the gradient of %s is zero: %v, want %v", act, layers, names[i], zero, below)
@@ -373,24 +434,25 @@ func TestFirstStep(t *testing.T) {
 }
 
 // TestInspect (D4 of tasks/05-deep.md): on the small model at L = 3 and 4,
-// tanh and GELU, randomized so that no gradient is zero, Inspect gives the
-// loss and the gradients of ZeroGrad and LossGrad, to the bit, whatever Grad
-// held before; and L traces of B×H tensors, from the first layer up, with
-// Out = φ(In) to the bit and Grad, taken back through φ′ and summed over the
-// rows, equal to the gradient of the bias below it,
+// tanh and GELU, and at L = 3 with LayerNorm, randomized so that no gradient
+// is zero, Inspect gives the loss and the gradients of ZeroGrad and LossGrad,
+// to the bit, whatever Grad held before; and L traces of B×H tensors, from the
+// first layer up, with Out = φ(In) to the bit and Grad, taken back through φ′
+// and summed over the rows, equal to the gradient of the bias below it,
 //
-//	Σ_r Grad_rj·φ′(In_rj) = ∂L/∂b_l,j
+//	Σ_r Grad_rj·φ′(In_rj) = ∂L/∂b_l,j, or ∂L/∂β_l,j with a LayerNorm
 //
-// (the column sums of dZ_l, derivation 2 of tasks/04-mlp.md), to float32
-// rounding. φ and φ′ are a new layer's of nn, which their own gradient checks
-// cover; so a trace taken at the wrong place fails: the input of the linear
-// layer, the gradient after φ′, a layer off by one. The gradient check covers
-// ∂L/∂b_l itself.
+// (the column sums of dZ_l, derivation 2 of tasks/04-mlp.md, or of dN_l), to
+// float32 rounding. φ and φ′ are a new layer's of nn, which their own gradient
+// checks cover; so a trace taken at the wrong place fails: the input of the
+// linear layer or of the norm, the gradient after φ′, a layer off by one. The
+// gradient check covers ∂L/∂b_l and ∂L/∂β_l themselves.
 func TestInspect(t *testing.T) {
 	for _, act := range acts {
-		for _, layers := range []int{3, 4} {
-			name := fmt.Sprintf("%s, L = %d", act, layers)
-			m, ids, pos := newSmall(5, act, layers)
+		for _, cfg := range []Config{smallDeep(act, 3), smallDeep(act, 4), withNorm(smallDeep(act, 3), "layer")} {
+			layers := cfg.Layers
+			name := fmt.Sprintf("%s, L = %d, norm %s", act, layers, cfg.Norm)
+			m, ids, pos := newSmall(5, cfg)
 			byHand := clone(m)
 			byHand.ZeroGrad()
 			want := byHand.LossGrad(ids, pos)
@@ -403,7 +465,7 @@ func TestInspect(t *testing.T) {
 			wantGrads := gradients(byHand)
 			for i, g := range gradients(m) {
 				if !slices.Equal(g, wantGrads[i]) {
-					t.Errorf("%s: Inspect leaves another gradient of %s than LossGrad", name, paramNames(layers)[i])
+					t.Errorf("%s: Inspect leaves another gradient of %s than LossGrad", name, paramNames(cfg)[i])
 				}
 			}
 			if len(traces) != layers {
@@ -421,7 +483,11 @@ func TestInspect(t *testing.T) {
 					t.Errorf("%s, layer %d: Out is not φ(In)", name, l+1)
 				}
 				dz := a.Backward(tr.Grad)
-				for j, g := range m.Hidden[l].B.Grad.Data {
+				bias := m.Hidden[l].B
+				if ps := normParams(m.norms[l]); ps != nil {
+					bias = ps[1]
+				}
+				for j, g := range bias.Grad.Data {
 					var sum float64
 					for r := range b {
 						sum += float64(dz.Data[r*h+j])
@@ -449,24 +515,28 @@ func gradPair(layers int) (step, tol float64) {
 // TestModelGradCheck (D8 of tasks/04-mlp.md, D12 of tasks/05-deep.md): every
 // parameter of the small model (V = 7, n = 3, d = 4, H = 6) on a batch of
 // B = 5 against the central difference of Loss, at L = 1 with phase 4's step
-// and tolerance, and at L = 3 and 4 with the deep pair (gradPair). The model
-// is randomized, so that no gradient is zero.
+// and tolerance, and at L = 3 and 4 with the deep pair (gradPair), without
+// and with LayerNorm. The model is randomized, so that no gradient is zero.
 func TestModelGradCheck(t *testing.T) {
 	for _, act := range acts {
-		for _, layers := range []int{1, 3, 4} {
-			step, tol := gradPair(layers)
-			m, ids, pos := newSmall(1, act, layers)
-			m.LossGrad(ids, pos)
-			f := func() float64 { return m.Loss(ids, pos) }
-			names := paramNames(layers)
-			for i, p := range m.Params() {
-				if testutil.IsZero(p.Grad.Data) {
-					t.Errorf("%s, L = %d: the gradient of %s is zero, so the check proves nothing", act, layers, names[i])
-				}
-				err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, step)
-				t.Logf("%s, L = %d, %s: largest error %.1e", act, layers, names[i], err)
-				if !(err <= tol) {
-					t.Errorf("%s, L = %d, %s: gradient check error %v, want ≤ %v", act, layers, names[i], err, tol)
+		for _, norm := range norms {
+			for _, layers := range []int{1, 3, 4} {
+				step, tol := gradPair(layers)
+				cfg := withNorm(smallDeep(act, layers), norm)
+				name := fmt.Sprintf("%s, L = %d, norm %s", act, layers, norm)
+				m, ids, pos := newSmall(1, cfg)
+				m.LossGrad(ids, pos)
+				f := func() float64 { return m.Loss(ids, pos) }
+				names := paramNames(cfg)
+				for i, p := range m.Params() {
+					if testutil.IsZero(p.Grad.Data) {
+						t.Errorf("%s: the gradient of %s is zero, so the check proves nothing", name, names[i])
+					}
+					err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, step)
+					t.Logf("%s, %s: largest error %.1e", name, names[i], err)
+					if !(err <= tol) {
+						t.Errorf("%s, %s: gradient check error %v, want ≤ %v", name, names[i], err, tol)
+					}
 				}
 			}
 		}
@@ -480,7 +550,9 @@ func TestModelGradCheck(t *testing.T) {
 // out. Phase 5's, at L = 3, the smallest depth with a middle layer: the
 // hidden layers' Backward in the wrong order (2, …, L upwards, then 1); the
 // activation of layer 2 skipped; W₁'s Backward left out, and with it C's,
-// which needs its dE.
+// which needs its dE. And step 5's, at L = 3 with LayerNorm: the norm of
+// layer 2 skipped; and the backward of every norm and activation swapped,
+// LayerNorm's first.
 //
 // A bug that leaves a gradient out fails the check by the size of that
 // gradient, which in a network this small varies a hundredfold from seed to
@@ -495,22 +567,23 @@ func TestModelGradCheckCatchesBugs(t *testing.T) {
 	bugs := []struct {
 		name     string
 		layers   int
+		norm     string
 		backward func(m *Model, dz *tensor.Tensor)
 	}{
-		{"no activation backward", 1, func(m *Model, dz *tensor.Tensor) {
+		{"no activation backward", 1, "none", func(m *Model, dz *tensor.Tensor) {
 			m.Emb.Backward(m.Hidden[0].Backward(m.Out.Backward(dz)))
 		}},
-		{"no embedding backward", 1, func(m *Model, dz *tensor.Tensor) {
+		{"no embedding backward", 1, "none", func(m *Model, dz *tensor.Tensor) {
 			m.Hidden[0].Backward(m.acts[0].Backward(m.Out.Backward(dz)))
 		}},
-		{"layers 2 … L upwards, then 1", 3, func(m *Model, dz *tensor.Tensor) {
+		{"layers 2 … L upwards, then 1", 3, "none", func(m *Model, dz *tensor.Tensor) {
 			dh := m.Out.Backward(dz)
 			for l := 1; l < len(m.Hidden); l++ {
 				dh = m.Hidden[l].Backward(m.acts[l].Backward(dh))
 			}
 			m.Emb.Backward(m.Hidden[0].Backward(m.acts[0].Backward(dh)))
 		}},
-		{"no activation backward in layer 2", 3, func(m *Model, dz *tensor.Tensor) {
+		{"no activation backward in layer 2", 3, "none", func(m *Model, dz *tensor.Tensor) {
 			dh := m.Out.Backward(dz)
 			for l := len(m.Hidden) - 1; l >= 0; l-- {
 				if l != 1 {
@@ -520,18 +593,36 @@ func TestModelGradCheckCatchesBugs(t *testing.T) {
 			}
 			m.Emb.Backward(dh)
 		}},
-		{"no backward of W₁, nor of C", 3, func(m *Model, dz *tensor.Tensor) {
+		{"no backward of W₁, nor of C", 3, "none", func(m *Model, dz *tensor.Tensor) {
 			dh := m.Out.Backward(dz)
 			for l := len(m.Hidden) - 1; l >= 1; l-- {
 				dh = m.Hidden[l].Backward(m.acts[l].Backward(dh))
 			}
 			m.acts[0].Backward(dh)
 		}},
+		{"no norm backward in layer 2", 3, "layer", func(m *Model, dz *tensor.Tensor) {
+			dh := m.Out.Backward(dz)
+			for l := len(m.Hidden) - 1; l >= 0; l-- {
+				dh = m.acts[l].Backward(dh)
+				if l != 1 {
+					dh = m.norms[l].Backward(dh)
+				}
+				dh = m.Hidden[l].Backward(dh)
+			}
+			m.Emb.Backward(dh)
+		}},
+		{"norm backward before the activation's", 3, "layer", func(m *Model, dz *tensor.Tensor) {
+			dh := m.Out.Backward(dz)
+			for l := len(m.Hidden) - 1; l >= 0; l-- {
+				dh = m.Hidden[l].Backward(m.acts[l].Backward(m.norms[l].Backward(dh)))
+			}
+			m.Emb.Backward(dh)
+		}},
 	}
 	for _, act := range acts {
 		for _, bug := range bugs {
 			step, tol := gradPair(bug.layers)
-			m, ids, pos := newSmall(1, act, bug.layers)
+			m, ids, pos := newSmall(1, withNorm(smallDeep(act, bug.layers), bug.norm))
 			z := m.Forward(ids, pos)
 			dz := tensor.New(z.Shape...)
 			nn.SoftmaxCrossEntropy(z, targets(ids, pos), nil, dz)
@@ -550,14 +641,16 @@ func TestModelGradCheckCatchesBugs(t *testing.T) {
 }
 
 // TestBatchIsMeanOfExamples: the loss of a batch is the mean of the losses of
-// its examples, and its gradient the mean of theirs, at L = 1 and 3. The
-// gradients of the examples are added up by LossGrad itself, one example at a
-// time without ZeroGrad (D3), and divided by B; they agree up to float32
-// rounding.
+// its examples, and its gradient the mean of theirs, at L = 1 and 3, and at
+// L = 3 with LayerNorm, which normalizes each example by its own numbers
+// (derivation 5). The gradients of the examples are added up by LossGrad
+// itself, one example at a time without ZeroGrad (D3), and divided by B; they
+// agree up to float32 rounding.
 func TestBatchIsMeanOfExamples(t *testing.T) {
 	for _, act := range acts {
-		for _, layers := range []int{1, 3} {
-			m, ids, pos := newSmall(2, act, layers)
+		for _, cfg := range []Config{small(act), smallDeep(act, 3), withNorm(smallDeep(act, 3), "layer")} {
+			layers := cfg.Layers
+			m, ids, pos := newSmall(2, cfg)
 			batch := m.LossGrad(ids, pos)
 			want := gradients(m)
 
@@ -567,14 +660,14 @@ func TestBatchIsMeanOfExamples(t *testing.T) {
 				mean += m.LossGrad(ids, pos[k:k+1]) / float64(len(pos))
 			}
 			if !(math.Abs(batch-mean) <= 1e-14) {
-				t.Errorf("%s, L = %d: batch loss %v, mean of the examples' %v", act, layers, batch, mean)
+				t.Errorf("%s, L = %d, norm %s: batch loss %v, mean of the examples' %v", act, layers, cfg.Norm, batch, mean)
 			}
-			names := paramNames(layers)
+			names := paramNames(cfg)
 			for i, p := range m.Params() {
 				for j, g := range p.Grad.Data {
 					if got := float64(g) / float64(len(pos)); !(math.Abs(got-float64(want[i][j])) <= 1e-6) {
-						t.Errorf("%s, L = %d: %s[%d]: the examples' gradients sum to %v·B, the batch's is %v",
-							act, layers, names[i], j, got, want[i][j])
+						t.Errorf("%s, L = %d, norm %s: %s[%d]: the examples' gradients sum to %v·B, the batch's is %v",
+							act, layers, cfg.Norm, names[i], j, got, want[i][j])
 					}
 				}
 			}
@@ -586,21 +679,24 @@ func TestBatchIsMeanOfExamples(t *testing.T) {
 // and 1,805) and gives the loss of one batch of all of them, up to the
 // float64 rounding of the combination: a row's logits do not depend on the
 // other rows of its batch, since MatMul adds the terms of every product in the
-// same order (phase 1, derivation 6). Loss leaves every Grad as it is.
+// same order (phase 1, derivation 6), and a LayerNorm normalizes each row by
+// its own numbers. Loss leaves every Grad as it is.
 func TestLossInBatches(t *testing.T) {
-	rng := tensor.NewRNG(5)
-	m := New(small("tanh"), rng)
-	randomize(m, rng)
-	ids := randomText(rng, 10000, m.Config.V)
-	pos := span(m.Config.Context, len(ids))
-	one := m.LossGrad(ids, pos)
-	grads := gradients(m)
-	if got := m.Loss(ids, pos); !(math.Abs(got-one) <= 1e-12) {
-		t.Errorf("Loss in batches %v, one batch %v", got, one)
-	}
-	for i, p := range m.Params() {
-		if !slices.Equal(p.Grad.Data, grads[i]) {
-			t.Errorf("Loss changed the gradient of %s", paramNames(1)[i])
+	for _, norm := range norms {
+		rng := tensor.NewRNG(5)
+		m := New(withNorm(small("tanh"), norm), rng)
+		randomize(m, rng)
+		ids := randomText(rng, 10000, m.Config.V)
+		pos := span(m.Config.Context, len(ids))
+		one := m.LossGrad(ids, pos)
+		grads := gradients(m)
+		if got := m.Loss(ids, pos); !(math.Abs(got-one) <= 1e-12) {
+			t.Errorf("norm %s: Loss in batches %v, one batch %v", norm, got, one)
+		}
+		for i, p := range m.Params() {
+			if !slices.Equal(p.Grad.Data, grads[i]) {
+				t.Errorf("norm %s: Loss changed the gradient of %s", norm, paramNames(m.Config)[i])
+			}
 		}
 	}
 }
@@ -643,11 +739,12 @@ func TestContextAcrossSplits(t *testing.T) {
 // positions in a random text, the model drives its loss from ln 65 = 4.17
 // under 0.05 within 500 steps. Phase 4's main model (V = 65, n = 8, d = 16,
 // H = 256, tanh) does, and so does phase 5's main deep network (H = 128,
-// L = 8, tanh), whose backward runs through eight layers. The 32 contexts
-// are all different, so a loss near 0 is possible without a corpus.
+// L = 8, tanh), whose backward runs through eight layers, without and with
+// LayerNorm. The 32 contexts are all different, so a loss near 0 is possible
+// without a corpus.
 func TestOverfitOneBatch(t *testing.T) {
 	const steps, lr, goal = 500, 0.3, 0.05
-	for _, cfg := range []Config{mainModel(65, "tanh"), deepModel(65, "tanh")} {
+	for _, cfg := range []Config{mainModel(65, "tanh"), deepModel(65, "tanh"), withNorm(deepModel(65, "tanh"), "layer")} {
 		rng := tensor.NewRNG(7)
 		m := New(cfg, rng)
 		ids := randomText(rng, 40, m.Config.V)
@@ -668,9 +765,9 @@ func TestOverfitOneBatch(t *testing.T) {
 			}
 			sgd(m, lr)
 		}
-		t.Logf("L = %d: loss %.4f at step %d", cfg.Layers, loss, step)
+		t.Logf("L = %d, norm %s: loss %.4f at step %d", cfg.Layers, cfg.Norm, loss, step)
 		if !(loss < goal) {
-			t.Errorf("L = %d: loss %v after %d steps, want below %v", cfg.Layers, loss, steps, goal)
+			t.Errorf("L = %d, norm %s: loss %v after %d steps, want below %v", cfg.Layers, cfg.Norm, loss, steps, goal)
 		}
 	}
 }
@@ -706,6 +803,8 @@ func TestBadInputPanics(t *testing.T) {
 		{"Hidden = 0", func(c *Config) { c.Hidden = 0 }},
 		{"Layers = 0", func(c *Config) { c.Layers = 0 }},
 		{"Act = relu", func(c *Config) { c.Act = "relu" }},
+		{"no Norm", func(c *Config) { c.Norm = "" }},
+		{"Norm = batch", func(c *Config) { c.Norm = "batch" }},
 		{"Gain = -1", func(c *Config) { c.Gain = -1 }},
 		{"Gain = NaN", func(c *Config) { c.Gain = math.NaN() }},
 		{"Gain = +Inf", func(c *Config) { c.Gain = math.Inf(1) }},
@@ -759,7 +858,7 @@ func TestBadInputPanics(t *testing.T) {
 	}
 	for i, p := range m.Params() {
 		if !testutil.IsZero(p.Grad.Data) {
-			t.Errorf("a call that panicked added %v into the gradient of %s", p.Grad.Data, paramNames(1)[i])
+			t.Errorf("a call that panicked added %v into the gradient of %s", p.Grad.Data, paramNames(good)[i])
 		}
 	}
 	for _, x := range []float32{float32(math.NaN()), float32(math.Inf(1))} {
@@ -795,7 +894,7 @@ func TestSampleFollowsTheContext(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := New(Config{V: 3, Context: 2, Emb: 3, Hidden: 3, Layers: 1, Act: "tanh"}, tensor.NewRNG(1))
+			m := New(Config{V: 3, Context: 2, Emb: 3, Hidden: 3, Layers: 1, Act: "tanh", Norm: "none"}, tensor.NewRNG(1))
 			clear(m.Emb.Table.W.Data)
 			clear(m.Hidden[0].W.W.Data)
 			for j := range 3 {

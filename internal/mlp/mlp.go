@@ -1,7 +1,8 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
-// numbers, put side by side, through L hidden layers of H tanh (or GELU) units
-// and a linear layer to V logits; its training on minibatches, sampling from
+// numbers, put side by side, through L hidden layers of H tanh (or GELU) units,
+// each with or without a LayerNorm before its activation, and a linear layer
+// to V logits; its training on minibatches, sampling from
 // it, and the traces of its hidden layers, which internal/diag measures
 // (Inspect). The plan and derivations are in tasks/04-mlp.md, which has one
 // hidden layer, and phase 5's deep model in tasks/05-deep.md; the layers are
@@ -38,13 +39,15 @@ const MaxContext = 16
 // tasks/05-deep.md): a vocabulary of V ids, a context of n = Context ids,
 // embeddings of d = Emb numbers, L = Layers hidden layers of H = Hidden units
 // each, and their activation Act, "tanh" (the main model, D6 of
-// tasks/04-mlp.md) or "gelu". Gain is the g of the weights W₂ … W_L, drawn
-// from N(0, g²/H) (D3 of tasks/05-deep.md); 0 means the activation's own
-// gain, nn.TanhGain or nn.GELUGain. Phase 4's model is Layers: 1, where Gain
-// changes nothing.
+// tasks/04-mlp.md) or "gelu". Norm is the normalization N_l of every hidden
+// layer, "none" or "layer" (nn.LayerNorm; D1 and D2 of tasks/05-deep.md),
+// required as Act is. Gain is the g of the weights W₂ … W_L, drawn from
+// N(0, g²/H) (D3 of tasks/05-deep.md); 0 means the activation's own gain,
+// nn.TanhGain or nn.GELUGain. Phase 4's model is Layers: 1 and Norm: "none",
+// where Gain changes nothing.
 type Config struct {
 	V, Context, Emb, Hidden, Layers int
-	Act                             string
+	Act, Norm                       string
 	Gain                            float64
 }
 
@@ -53,21 +56,24 @@ type Config struct {
 //
 //	E       = [C[x_{t−n}], …, C[x_{t−1}]]   B×nd   Emb: the n rows of each context side by side
 //	Z₁      = E·W₁ + b₁                     B×H    Hidden[0]
-//	h_l     = φ(Z_l)                        B×H    l = 1 … L; φ is tanh or GELU
+//	h_l     = φ(N_l(Z_l))                   B×H    l = 1 … L; N_l is the identity or a LayerNorm, φ tanh or GELU
 //	Z_{l+1} = h_l·W_{l+1} + b_{l+1}         B×H    Hidden[l], l = 1 … L − 1
 //	Z       = h_L·W_out + b_out             B×V    Out: the logits
 //
-// With L = 1 it is phase 4's model (its derivation 1, where W_out is W₂),
-// operation for operation. Backward runs the layers' Backward in reverse
-// order. Each layer keeps what its Backward needs (D3 of tasks/04-mlp.md);
-// the model keeps nothing of its own. Config is a field, not embedded:
-// embedded, m.Hidden would name both the number of units and the layers, and
-// Go would pick the layers without a word.
+// Every hidden layer normalizes the input of its activation, the last one's
+// included, which the head reads (D2). With L = 1 and no norm it is phase 4's
+// model (its derivation 1, where W_out is W₂), operation for operation.
+// Backward runs the layers' Backward in reverse order. Each layer keeps what
+// its Backward needs (D3 of tasks/04-mlp.md); the model keeps nothing of its
+// own. Config is a field, not embedded: embedded, m.Hidden would name both
+// the number of units and the layers, and Go would pick the layers without a
+// word.
 type Model struct {
 	Config Config
 	Emb    *nn.Embedding // C: V×d
 	Hidden []*nn.Linear  // W₁: nd×H, then W₂ … W_L: H×H, each with its bias b_l: H
 	Out    *nn.Linear    // W_out: H×V and b_out: V
+	norms  []norm        // N_l of each hidden layer: identity, or *nn.LayerNorm with γ_l and β_l: H, by Norm
 	acts   []activation  // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
 }
 
@@ -77,6 +83,44 @@ type Model struct {
 type activation interface {
 	Forward(x *tensor.Tensor) *tensor.Tensor
 	Backward(dy *tensor.Tensor) *tensor.Tensor
+}
+
+// norm is what the model calls of a normalization, one per hidden layer
+// (D5): the identity, or *nn.LayerNorm. Forward takes the mode, training or
+// evaluation, which a LayerNorm ignores.
+type norm interface {
+	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
+	Backward(dy *tensor.Tensor) *tensor.Tensor
+}
+
+// identity is the norm of Norm: "none", N(Z) = Z: it returns the tensor it is
+// given, forward and backward, so a model without a norm performs phase 4's
+// operations and no others.
+type identity struct{}
+
+func (identity) Forward(x *tensor.Tensor, _ bool) *tensor.Tensor { return x }
+func (identity) Backward(dy *tensor.Tensor) *tensor.Tensor       { return dy }
+
+// newNorm returns a new norm of the name for rows of h units: the identity
+// for "none", and a LayerNorm with γ = 1 and β = 0 for "layer" (D3). Panics
+// for any other name.
+func newNorm(name string, h int) norm {
+	switch name {
+	case "none":
+		return identity{}
+	case "layer":
+		return nn.NewLayerNorm(h)
+	}
+	panic(fmt.Sprintf("mlp: New: norm %q, want \"none\" or \"layer\"", name))
+}
+
+// normParams returns the parameters of n: γ and β of a LayerNorm, none of
+// the identity.
+func normParams(n norm) []*nn.Param {
+	if ln, ok := n.(*nn.LayerNorm); ok {
+		return []*nn.Param{ln.Gain, ln.Bias}
+	}
+	return nil
 }
 
 // newActivation returns a new layer of the activation name and its gain
@@ -98,14 +142,15 @@ func newActivation(name string) (activation, float64) {
 //	W₁  ~ N(0, 1/(n·d))    drawn second: it reads embeddings, of second moment 1, so its gain is 1
 //	W_l ~ N(0, g²/H)       drawn next, l = 2 … L, in order: g = 1/√E[φ(u)²] keeps a unit variance
 //	every b_l = 0,  W_out = 0,  b_out = 0   so every logit is 0, and the first loss is ln V at any depth
+//	every γ_l = 1,  β_l = 0                 drawn from nothing
 //
 // with g the activation's gain, or cfg.Gain if it is above 0. The draws are
-// tensor.Randn's, so a seed fixes the model; with Layers: 1 they are phase
-// 4's, number for number.
+// tensor.Randn's, so a seed fixes the model, whatever its norm; with
+// Layers: 1 they are phase 4's, number for number.
 //
 // Panics unless V, Emb, Hidden and Layers are ≥ 1, 1 ≤ Context ≤ MaxContext,
-// Act is "tanh" or "gelu", and Gain is finite and ≥ 0; all of it is checked
-// before anything is drawn.
+// Act is "tanh" or "gelu", Norm is "none" or "layer", and Gain is finite and
+// ≥ 0; all of it is checked before anything is drawn.
 func New(cfg Config, rng *tensor.RNG) *Model {
 	if cfg.V < 1 || cfg.Context < 1 || cfg.Context > MaxContext || cfg.Emb < 1 || cfg.Hidden < 1 || cfg.Layers < 1 {
 		panic(fmt.Sprintf("mlp: New: %+v, want V, Emb, Hidden, Layers ≥ 1 and 1 ≤ Context ≤ %d", cfg, MaxContext))
@@ -113,17 +158,19 @@ func New(cfg Config, rng *tensor.RNG) *Model {
 	if !(cfg.Gain >= 0 && cfg.Gain <= math.MaxFloat32) { // NaN is neither
 		panic(fmt.Sprintf("mlp: New: gain %v, want a finite number ≥ 0", cfg.Gain))
 	}
-	// One activation per layer, since each keeps its last output for its
-	// Backward; the first call also checks Act, before anything is drawn.
-	acts := make([]activation, cfg.Layers)
+	// One norm and one activation per layer, since each keeps what its
+	// Backward needs; the first calls also check Norm and Act, before anything
+	// is drawn.
+	norms, acts := make([]norm, cfg.Layers), make([]activation, cfg.Layers)
 	var gain float64
 	for l := range acts {
+		norms[l] = newNorm(cfg.Norm, cfg.Hidden)
 		acts[l], gain = newActivation(cfg.Act)
 	}
 	if cfg.Gain > 0 {
 		gain = cfg.Gain
 	}
-	m := &Model{Config: cfg, Emb: nn.NewEmbedding(cfg.V, cfg.Emb, rng), acts: acts}
+	m := &Model{Config: cfg, Emb: nn.NewEmbedding(cfg.V, cfg.Emb, rng), norms: norms, acts: acts}
 	in := cfg.Context * cfg.Emb
 	m.Hidden = []*nn.Linear{nn.NewLinear(in, cfg.Hidden, float32(1/math.Sqrt(float64(in))), rng)}
 	for range cfg.Layers - 1 {
@@ -134,22 +181,31 @@ func New(cfg Config, rng *tensor.RNG) *Model {
 }
 
 // Params returns the parameters in the order of derivation 1: C, then W_l and
-// b_l layer by layer, then W_out and b_out; with L = 1, phase 4's five. They
-// are the model's own, not copies: an update through them changes the model.
+// b_l layer by layer, each followed by γ_l and β_l if the layer has a
+// LayerNorm, then W_out and b_out; with L = 1 and no norm, phase 4's five.
+// They are the model's own, not copies: an update through them changes the
+// model.
 func (m *Model) Params() []*nn.Param {
 	ps := []*nn.Param{m.Emb.Table}
-	for _, layer := range m.Hidden {
+	for l, layer := range m.Hidden {
 		ps = append(ps, layer.W, layer.B)
+		ps = append(ps, normParams(m.norms[l])...)
 	}
 	return append(ps, m.Out.W, m.Out.B)
 }
 
 // NumParams returns the number of trained numbers (derivation 1):
 //
-//	N = V·d + (n·d·H + H) + (L − 1)·(H² + H) + (H·V + V)
+//	N = V·d + (n·d·H + H) + (L − 1)·(H² + H) + (H·V + V) + 2H·L
+//
+// with the last term, γ_l and β_l of every layer, only with a LayerNorm.
 func (m *Model) NumParams() int {
 	c := m.Config
-	return c.V*c.Emb + (c.Context*c.Emb*c.Hidden + c.Hidden) + (c.Layers-1)*(c.Hidden*c.Hidden+c.Hidden) + (c.Hidden*c.V + c.V)
+	n := c.V*c.Emb + (c.Context*c.Emb*c.Hidden + c.Hidden) + (c.Layers-1)*(c.Hidden*c.Hidden+c.Hidden) + (c.Hidden*c.V + c.V)
+	if c.Norm != "none" {
+		n += 2 * c.Hidden * c.Layers
+	}
+	return n
 }
 
 // ZeroGrad sets the gradient of every parameter to 0 (D3).
@@ -163,21 +219,24 @@ func (m *Model) ZeroGrad() {
 // new tensor: row k comes from the context ids[t−n : t] of t = pos[k]. The
 // position after the text, t = len(ids), is allowed: its logits predict the
 // next id, as sampling needs (D9). The layers keep what Backward needs, so a
-// Backward goes with the last Forward, also one that Loss ran.
+// Backward goes with the last Forward, also one that Loss ran. It runs the
+// norms in training mode, as LossGrad does; Loss and Sample evaluate (D6 of
+// tasks/05-deep.md), which a LayerNorm does not tell apart.
 //
 // Panics unless n ≤ t ≤ len(ids) for every t of pos, or if a context holds an
 // id outside [0, V).
-func (m *Model) Forward(ids, pos []int) *tensor.Tensor { return m.forward(ids, pos, nil) }
+func (m *Model) Forward(ids, pos []int) *tensor.Tensor { return m.forward(ids, pos, true, nil) }
 
-// forward is Forward, and when trace is not nil, one Trace per hidden layer,
-// it also puts the input and the output of every activation into it.
-func (m *Model) forward(ids, pos []int, trace []Trace) *tensor.Tensor {
+// forward is Forward in the mode train, and when trace is not nil, one Trace
+// per hidden layer, it also puts the input and the output of every
+// activation into it.
+func (m *Model) forward(ids, pos []int, train bool, trace []Trace) *tensor.Tensor {
 	h := m.Emb.Forward(m.contexts(ids, pos), m.Config.Context)
 	for l, layer := range m.Hidden {
-		z := layer.Forward(h)
-		h = m.acts[l].Forward(z)
+		in := m.norms[l].Forward(layer.Forward(h), train)
+		h = m.acts[l].Forward(in)
 		if trace != nil {
-			trace[l].In, trace[l].Out = z, h
+			trace[l].In, trace[l].Out = in, h
 		}
 	}
 	return m.Out.Forward(h)
@@ -205,7 +264,8 @@ func (m *Model) contexts(ids, pos []int) []int {
 //
 //	Out:         dW_out += h_Lᵀ·dZ,  db_out += 1ᵀ·dZ,  dh_L = dZ·W_outᵀ
 //	then for l = L … 1:
-//	  φ:         dZ_l = dh_l ⊙ φ′(Z_l)
+//	  φ:         dN_l = dh_l ⊙ φ′(N_l(Z_l))
+//	  N_l:       dZ_l = dN_l, or LayerNorm's backward (derivation 5 of tasks/05-deep.md), adding dγ_l and dβ_l
 //	  Hidden:    dW_l += h_{l−1}ᵀ·dZ_l,  db_l += 1ᵀ·dZ_l,  dh_{l−1} = dZ_l·W_lᵀ   (h₀ = E)
 //	Emb:         dC += the scatter-add of dh₀ = dE
 //
@@ -222,7 +282,7 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 		if trace != nil {
 			trace[l].Grad = dh
 		}
-		dh = m.Hidden[l].Backward(m.acts[l].Backward(dh))
+		dh = m.Hidden[l].Backward(m.norms[l].Backward(m.acts[l].Backward(dh)))
 	}
 	m.Emb.Backward(dh)
 }
@@ -243,7 +303,7 @@ func (m *Model) LossGrad(ids, pos []int) float64 { return m.lossGrad(ids, pos, n
 // lossGrad is LossGrad, and when trace is not nil it fills it, through
 // forward and backward.
 func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
-	z := m.forward(ids, pos, trace)
+	z := m.forward(ids, pos, true, trace)
 	dz := tensor.New(z.Shape...)
 	loss := nn.SoftmaxCrossEntropy(z, targets(ids, pos), nil, dz)
 	m.backward(dz, trace)
@@ -253,7 +313,7 @@ func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
 // Trace is what Inspect sees of one hidden layer l (D4 of tasks/05-deep.md),
 // for the B positions of its batch, each B×H:
 //
-//	In   = Z_l          the input of the activation
+//	In   = N_l(Z_l)     the input of the activation, Z_l itself without a norm
 //	Out  = h_l = φ(In)  its output
 //	Grad = ∂L/∂h_l      the gradient of the batch's mean loss at that output
 //
@@ -282,10 +342,11 @@ func (m *Model) Inspect(ids, pos []int) (loss float64, layers []Trace) {
 const lossBatch = 4096
 
 // Loss returns the mean cross-entropy of the targets of pos, as LossGrad does,
-// forward only and in batches of lossBatch positions: the batch means are
-// combined as Σ (batch size · batch mean) / len(pos), in float64. Every Grad
-// is left as it is. The layers keep the last batch, so a Backward after Loss
-// would give that batch's gradient: evaluate only after the update (D3).
+// forward only, in evaluation mode, and in batches of lossBatch positions:
+// the batch means are combined as Σ (batch size · batch mean) / len(pos), in
+// float64. Every Grad is left as it is. The layers keep the last batch, so a
+// Backward after Loss would give that batch's gradient: evaluate only after
+// the update (D3).
 //
 // Panics as LossGrad does.
 func (m *Model) Loss(ids, pos []int) float64 {
@@ -294,7 +355,7 @@ func (m *Model) Loss(ids, pos []int) float64 {
 	}
 	var sum float64
 	for batch := range slices.Chunk(pos, lossBatch) {
-		loss := nn.SoftmaxCrossEntropy(m.Forward(ids, batch), targets(ids, batch), nil, nil)
+		loss := nn.SoftmaxCrossEntropy(m.forward(ids, batch, false, nil), targets(ids, batch), nil, nil)
 		sum += float64(len(batch)) * loss
 	}
 	return sum / float64(len(pos))
@@ -303,8 +364,8 @@ func (m *Model) Loss(ids, pos []int) float64 {
 // Sample continues the text prompt by n ids drawn from the model (D9), and
 // returns them without the prompt. Each id is drawn by nn.Draw from the
 // softmax, computed in float64 (nn.Softmax), of the logits of the c = Context
-// ids before it, and then joins them (n here is the length of the sample,
-// not of the context):
+// ids before it in evaluation mode, and then joins them (n here is the length
+// of the sample, not of the context):
 //
 //	x_t ~ softmax(Z(x_{t−c}, …, x_{t−1})),   t = len(prompt), …, len(prompt) + n − 1
 //
@@ -331,7 +392,7 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
 	}
 	text := append(make([]int, 0, ctx+n), prompt[len(prompt)-ctx:]...)
 	for range n {
-		p := nn.Softmax(m.Forward(text, []int{len(text)}))
+		p := nn.Softmax(m.forward(text, []int{len(text)}, false, nil))
 		text = append(text, nn.Draw(p.Data, rng.Float64()))
 	}
 	return text[ctx:]

@@ -309,9 +309,10 @@ func TestInitializationWeights(t *testing.T) {
 	}
 }
 
-// initRun is one run of step 4: the main deep network of Shakespeare (D13),
-// tanh, initialized by an initialization and trained by SGD at η = 0.1 from
-// the seed 2, through diag.Updates; the loss of D4's batch at step 0, and the
+// initRun is one run of step 4: a network of Shakespeare, the main deep one
+// (D13) with tanh, without a norm in step 4 and with LayerNorm in step 5,
+// initialized by an initialization and trained by SGD at η = 0.1 from the
+// seed 2, through diag.Updates; the loss of D4's batch at step 0, and the
 // traces of Inspect on it at step 0 and after the run. A shorter run is the
 // start of a longer one (D4).
 type initRun struct {
@@ -322,10 +323,11 @@ type initRun struct {
 	at0, atEnd []Trace
 }
 
-// runInit trains in's model for steps steps, logging every every steps and
-// recording the update ratios of its matrices every record steps.
-func runInit(ids []int, v int, s dataset.Positions, in initialization, steps, every, record int) initRun {
-	r := initRun{m: in.model(deepModel(v, "tanh"))}
+// runInit trains in's model of the shape cfg for steps steps, logging every
+// every steps and recording the update ratios of its matrices every record
+// steps.
+func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, steps, every, record int) initRun {
+	r := initRun{m: in.model(cfg)}
 	batch := inspectBatch(s.Train)
 	r.firstLoss, r.at0 = r.m.Inspect(ids, batch)
 	names, ws := matrices(r.m)
@@ -473,7 +475,7 @@ func TestInitializations(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, v, s, in, steps, steps, steps)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), steps, steps, steps)
 			})
 		}
 	})
@@ -550,7 +552,7 @@ func TestInitializationsTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, v, s, in, steps, every, record)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), steps, every, record)
 			})
 		}
 	})

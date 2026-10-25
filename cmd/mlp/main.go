@@ -14,7 +14,8 @@
 // random ⌊f·K⌋ of the K train chunks, whole (step 10), and the baseline is
 // counted on them too. The model reads -context characters, each as an
 // embedding of -emb numbers, through -layers hidden layers of -hidden units of
-// -act (tanh or gelu) to the logits of the next character (derivation 1 of
+// -act (tanh or gelu), each normalized before its activation by -norm (none or
+// layer, a LayerNorm), to the logits of the next character (derivation 1 of
 // both plans). It is initialized with -seed by D5 of tasks/04-mlp.md and D3 of
 // tasks/05-deep.md: the weights of layers 2 … L from N(0, g²/H) with the gain
 // g = -gain, or the activation's own for -gain 0; with one layer there are no
@@ -43,6 +44,7 @@
 //	go run ./cmd/mlp -steps 0 -n 100 -prompt 'ROMEO:\n'
 //	go run ./cmd/mlp -train-frac 0.03 -emb 24 -hidden 512 -drop 1 -steps 30000
 //	go run ./cmd/mlp -layers 8 -hidden 128
+//	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -lr 0.1
 package main
 
 import (
@@ -83,7 +85,7 @@ type config struct {
 	context, emb, hidden int
 	layers               int     // the hidden layers L
 	gain                 float64 // the g of W₂ … W_L; 0: the activation's own
-	act                  string
+	act, norm            string
 	batch, steps, every  int
 	lr, drop, l2         float64
 	seed                 uint64 // seeds the initialization, seed + 1 the batches and seed + 2 the sample
@@ -106,6 +108,7 @@ func main() {
 	flag.Float64Var(&cfg.gain, "gain", 0, fmt.Sprintf("gain g of the weights of layers 2 … L, drawn from N(0, g²/H); 0: the activation's own (%v for tanh, %v for gelu)",
 		nn.TanhGain, nn.GELUGain))
 	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layers: tanh or gelu")
+	flag.StringVar(&cfg.norm, "norm", "none", "normalization of the input of every activation: none or layer (LayerNorm)")
 	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
 	flag.Float64Var(&cfg.lr, "lr", 0.3, "learning rate η")
 	flag.Float64Var(&cfg.drop, "drop", 0.8, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop")
@@ -130,6 +133,8 @@ func validate(cfg config) error {
 	switch {
 	case cfg.act != "tanh" && cfg.act != "gelu":
 		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.act)
+	case cfg.norm != "none" && cfg.norm != "layer":
+		return fmt.Errorf("unknown normalization %q: want none or layer", cfg.norm)
 	case cfg.context < 1 || cfg.context > mlp.MaxContext:
 		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
 	case cfg.emb < 1 || cfg.hidden < 1 || cfg.layers < 1 || cfg.batch < 1 || cfg.every < 1:
@@ -242,8 +247,8 @@ func run(w io.Writer, cfg config) error {
 		return err
 	}
 	baseline, alpha := bigram.Baseline(c.ids, train, s.Val, v)
-	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers, Act: cfg.act, Gain: cfg.gain},
-		tensor.NewRNG(cfg.seed))
+	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
+		Act: cfg.act, Norm: cfg.norm, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
 	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
 
 	out := &printer{w: w}
@@ -317,9 +322,10 @@ func run(w io.Writer, cfg config) error {
 }
 
 // shape describes the model of cfg as the report and the chart's title name
-// it: n, d and H; L and the gain only where they are not phase 4's (one
-// layer, the activation's own gain), so that phase 4's report stays as it
-// was; and the activation. For example "n = 8, d = 16, H = 128, L = 8, tanh".
+// it: n, d and H; L, the gain and the norm only where they are not phase 4's
+// (one layer, the activation's own gain, no norm), so that phase 4's report
+// stays as it was; and the activation. For example "n = 8, d = 16, H = 128,
+// L = 8, LayerNorm, tanh".
 func shape(cfg config) string {
 	s := fmt.Sprintf("n = %d, d = %d, H = %d", cfg.context, cfg.emb, cfg.hidden)
 	if cfg.layers > 1 {
@@ -327,6 +333,9 @@ func shape(cfg config) string {
 	}
 	if cfg.gain > 0 {
 		s += fmt.Sprintf(", gain %v", cfg.gain)
+	}
+	if cfg.norm == "layer" {
+		s += ", LayerNorm"
 	}
 	return s + ", " + cfg.act
 }

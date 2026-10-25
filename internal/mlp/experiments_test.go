@@ -123,7 +123,7 @@ func TestModelGradCheckStep(t *testing.T) {
 		realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
 		var largest float64 // the largest |g|
 		for seed := range uint64(seeds) {
-			m, ids, pos := newSmall(seed+1, act, 1)
+			m, ids, pos := newSmall(seed+1, small(act))
 			m.LossGrad(ids, pos)
 			f := func() float64 { return m.Loss(ids, pos) }
 			for _, p := range m.Params() {
@@ -164,46 +164,64 @@ func TestModelGradCheckStep(t *testing.T) {
 // alone; the best step moves down. The pair GradStepDeep and GradTolDeep
 // holds, as phase 4's did, if every model's error at GradStepDeep is ten
 // times below GradTolDeep.
+//
+// Step 5 measures the same models with LayerNorm. A LayerNorm divides by the
+// σ of a row of H = 6 numbers, which can be small, so a deep chain of them is
+// more curved still: from h = 3·10⁻² to 10⁻² the error falls faster than h²
+// at L = 8 (higher orders still count there), and one model of the eight at
+// L = 8 with tanh has a gradient of 9.8 and an error at GradStepDeep a fifth
+// of the tolerance, with no better step. The checks run at L = 3 and 4, where
+// every model is ten times below it; at L = 8 with LayerNorm the experiment
+// asks for the tolerance itself, and from 3·10⁻² to 10⁻² only for a fall of
+// at least 5 times.
 func TestDeepGradCheckStep(t *testing.T) {
 	testutil.Experiment(t)
 	const seeds = 8
 	steps := []float64{3e-2, 1e-2, 5e-3, 3e-3, 2e-3, 1e-3, 3e-4, 1e-4}
 	at := func(h float64) int { return slices.Index(steps, h) }
-	for _, act := range acts {
-		for _, layers := range []int{2, 4, 8} {
-			name := fmt.Sprintf("%s, L = %d", act, layers)
-			realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
-			var largest float64 // the largest |g|
-			for seed := range uint64(seeds) {
-				m, ids, pos := newSmall(seed+1, act, layers)
-				m.LossGrad(ids, pos)
-				f := func() float64 { return m.Loss(ids, pos) }
-				for _, p := range m.Params() {
-					for _, g := range p.Grad.Data {
-						largest = max(largest, math.Abs(float64(g)))
-					}
-					for k, h := range steps {
-						r, n := testutil.GradCheckSteps(f, p.W.Data, p.Grad.Data, h)
-						realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
+	for _, norm := range norms {
+		for _, act := range acts {
+			for _, layers := range []int{2, 4, 8} {
+				cfg := withNorm(smallDeep(act, layers), norm)
+				name := fmt.Sprintf("%s, L = %d, norm %s", act, layers, norm)
+				realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
+				var largest float64 // the largest |g|
+				for seed := range uint64(seeds) {
+					m, ids, pos := newSmall(seed+1, cfg)
+					m.LossGrad(ids, pos)
+					f := func() float64 { return m.Loss(ids, pos) }
+					for _, p := range m.Params() {
+						for _, g := range p.Grad.Data {
+							largest = max(largest, math.Abs(float64(g)))
+						}
+						for k, h := range steps {
+							r, n := testutil.GradCheckSteps(f, p.W.Data, p.Grad.Data, h)
+							realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
+						}
 					}
 				}
-			}
-			t.Logf("%s: the largest |g| %.2f", name, largest)
-			for k, h := range steps {
-				t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", name, h, realized[k], nominal[k])
-			}
+				t.Logf("%s: the largest |g| %.2f", name, largest)
+				for k, h := range steps {
+					t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", name, h, realized[k], nominal[k])
+				}
 
-			if ratio := realized[at(3e-2)] / realized[at(1e-2)]; !(ratio >= 5 && ratio <= 15) {
-				t.Errorf("%s: from h = 3·10⁻² to 10⁻² the error falls %.1f times, want about 9 (h²)", name, ratio)
-			}
-			if ratio := realized[at(1e-4)] / realized[at(1e-3)]; !(ratio >= 3) {
-				t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", name, ratio)
-			}
-			if e := realized[at(testutil.GradStep32)]; layers == 8 && !(e > testutil.GradTol32) {
-				t.Errorf("%s: error %v at phase 4's h = %v, want above its tolerance %v", name, e, testutil.GradStep32, testutil.GradTol32)
-			}
-			if e := realized[at(testutil.GradStepDeep)]; !(e <= testutil.GradTolDeep/10) {
-				t.Errorf("%s: error %v at h = %v, want ten times below the tolerance %v", name, e, testutil.GradStepDeep, testutil.GradTolDeep)
+				curved := norm == "layer" && layers == 8 // see above
+				if ratio := realized[at(3e-2)] / realized[at(1e-2)]; !(ratio >= 5 && (curved || ratio <= 15)) {
+					t.Errorf("%s: from h = 3·10⁻² to 10⁻² the error falls %.1f times, want about 9 (h²)", name, ratio)
+				}
+				if ratio := realized[at(1e-4)] / realized[at(1e-3)]; !(ratio >= 3) {
+					t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", name, ratio)
+				}
+				if e := realized[at(testutil.GradStep32)]; layers == 8 && !(e > testutil.GradTol32) {
+					t.Errorf("%s: error %v at phase 4's h = %v, want above its tolerance %v", name, e, testutil.GradStep32, testutil.GradTol32)
+				}
+				limit := testutil.GradTolDeep / 10
+				if curved {
+					limit = testutil.GradTolDeep
+				}
+				if e := realized[at(testutil.GradStepDeep)]; !(e <= limit) {
+					t.Errorf("%s: error %v at h = %v, want below %v (the tolerance is %v)", name, e, testutil.GradStepDeep, limit, testutil.GradTolDeep)
+				}
 			}
 		}
 	}

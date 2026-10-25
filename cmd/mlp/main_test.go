@@ -45,7 +45,7 @@ func corpusDir(t *testing.T, text string) string {
 // with the drop of D7 at step 24, and a sample of 20 characters after the
 // default prompt.
 func smallConfig(dir string) config {
-	return config{data: dir, corpus: "shakespeare", trainFrac: 1, context: 2, emb: 2, hidden: 4, layers: 1, act: "tanh",
+	return config{data: dir, corpus: "shakespeare", trainFrac: 1, context: 2, emb: 2, hidden: 4, layers: 1, act: "tanh", norm: "none",
 		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, seed: 1, n: 20, prompt: `\n`}
 }
 
@@ -91,9 +91,10 @@ func randomLines(n int, seed uint64) string {
 
 // trainByHand trains the model of cfg on the corpus file in cfg.data, a text
 // of ą, b and newlines, cut as cfg says, as run should: mlp.New with the
-// layers, the gain and the seed, Train on the train chunks that KeepChunks
-// keeps with the split's seed, with seed + 1, SGD with the L2 of cfg and the
-// rate dropping at drop·steps rounded. It returns the model and the log.
+// layers, the norm, the gain and the seed, Train on the train chunks that
+// KeepChunks keeps with the split's seed, with seed + 1, SGD with the L2 of
+// cfg and the rate dropping at drop·steps rounded. It returns the model and
+// the log.
 func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	t.Helper()
 	text, err := os.ReadFile(filepath.Join(cfg.data, corpusFile))
@@ -102,8 +103,8 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	}
 	ids, s := abSplit(t, string(text), cfg.cut)
 	train := dataset.KeepChunks(s.Train, 1000, cfg.trainFrac, 1)
-	m := mlp.New(mlp.Config{V: 3, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers, Act: cfg.act, Gain: cfg.gain},
-		tensor.NewRNG(cfg.seed))
+	m := mlp.New(mlp.Config{V: 3, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
+		Act: cfg.act, Norm: cfg.norm, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
 	return m, m.Train(ids, train, s.Val, optim.NewSGD(m.Params(), 0, float32(cfg.l2)), mlp.TrainConfig{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
 		LR: optim.Drop(float32(cfg.lr), int(math.Round(cfg.drop*float64(cfg.steps)))), Seed: cfg.seed + 1})
@@ -176,8 +177,9 @@ func TestRun(t *testing.T) {
 // drop at 0.29·100 = 28.999…, which rounds to step 29; L2, GELU and the
 // longest context, which change the training line and the numbers; three
 // layers, with the activation's gain and with a gain of 1, which change the
-// model line: 41 + 2·(H² + H) = 81 parameters. Each is the log of Train with
-// what run passes, and none stops early.
+// model line: 41 + 2·(H² + H) = 81 parameters; a LayerNorm in one layer and
+// in three, which name it, with 2H more parameters per layer, 49 and 105.
+// Each is the log of Train with what run passes, and none stops early.
 func TestRunVariants(t *testing.T) {
 	dir := corpusDir(t, abText)
 	tests := []struct {
@@ -193,6 +195,8 @@ func TestRunVariants(t *testing.T) {
 		{"gelu, the longest context", func(c *config) { c.act, c.context = "gelu", mlp.MaxContext }, ", lr/10 from step 24, l2 0, seed 1\n"},
 		{"three layers", func(c *config) { c.layers = 3 }, "model: n = 2, d = 2, H = 4, L = 3, tanh: 81 parameters\n"},
 		{"three layers, gain 1", func(c *config) { c.layers, c.gain = 3, 1 }, "model: n = 2, d = 2, H = 4, L = 3, gain 1, tanh: 81 parameters\n"},
+		{"LayerNorm", func(c *config) { c.norm = "layer" }, "model: n = 2, d = 2, H = 4, LayerNorm, tanh: 49 parameters\n"},
+		{"three layers, LayerNorm", func(c *config) { c.layers, c.norm = 3, "layer" }, "model: n = 2, d = 2, H = 4, L = 3, LayerNorm, tanh: 105 parameters\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -458,8 +462,8 @@ func checkCSV(t *testing.T, path string, log []mlp.Point) {
 
 // TestRunFiles: -csv writes the log, which reads back to the bit, and -svg
 // draws it: the chart is, byte for byte, plot.Lines of the three losses
-// against the step, under the title of the run, which names the layers and
-// the gain of a deep model as the report does.
+// against the step, under the title of the run, which names the layers, the
+// gain and the norm of a deep model as the report does.
 func TestRunFiles(t *testing.T) {
 	cfg := smallConfig(corpusDir(t, abText))
 	dir := t.TempDir()
@@ -488,9 +492,9 @@ func TestRunFiles(t *testing.T) {
 		t.Errorf("the chart is not plot.Lines of the log:\n%s", got)
 	}
 
-	cfg.layers, cfg.gain = 3, 1
+	cfg.layers, cfg.gain, cfg.norm = 3, 1, "layer"
 	output(t, cfg)
-	const title = "MLP on shakespeare: n = 2, d = 2, H = 4, L = 3, gain 1, tanh, lr 0.3"
+	const title = "MLP on shakespeare: n = 2, d = 2, H = 4, L = 3, gain 1, LayerNorm, tanh, lr 0.3"
 	if svg, err := os.ReadFile(cfg.svg); err != nil || !strings.Contains(string(svg), title) {
 		t.Errorf("the chart of a deep model lacks the title %q (%v):\n%s", title, err, svg)
 	}
@@ -507,6 +511,7 @@ func TestRunErrors(t *testing.T) {
 		want   string // a substring of the error
 	}{
 		{"unknown activation", func(c *config) { c.act = "relu" }, `unknown activation "relu"`},
+		{"unknown normalization", func(c *config) { c.norm = "batch" }, `unknown normalization "batch"`},
 		{"context 0", func(c *config) { c.context = 0 }, "context = 0"},
 		{"context above the longest", func(c *config) { c.context = mlp.MaxContext + 1 }, "context = 17"},
 		{"emb 0", func(c *config) { c.emb = 0 }, "emb = 0"},
@@ -673,7 +678,7 @@ func TestRunRealCorpora(t *testing.T) {
 		t.Run(fmt.Sprintf("%s, cut %d, train-frac %v", tt.corpus, tt.cut, tt.trainFrac), func(t *testing.T) {
 			testutil.Corpus(t, tt.corpus) // skips if the file is missing
 			cfg := config{data: testutil.DataDir, corpus: tt.corpus, cut: tt.cut, trainFrac: tt.trainFrac, test: true,
-				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8, seed: 1}
+				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", norm: "none", batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8, seed: 1}
 			out := output(t, cfg)
 			for _, want := range tt.want {
 				if !strings.Contains(out, want) {

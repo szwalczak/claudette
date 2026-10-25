@@ -1,9 +1,7 @@
 package nn
 
 import (
-	"fmt"
 	"math"
-	"slices"
 
 	"llm/internal/tensor"
 )
@@ -118,23 +116,3 @@ const (
 	TanhGain = 1.5925
 	GELUGain = 1.5336
 )
-
-// checkedDY returns the data of dy, contiguous, for the Backward of the
-// elementwise layer named layer, whose last Forward kept the tensor kept (nil
-// if none came). Panics, naming the layer, if kept is nil or unless dy has the
-// shape of kept.
-//
-// Only the check is shared; each pass writes out its own loop, with the
-// formula in it. In step 5's review, a loop shared through a function value,
-// and GELU's formulas as functions of their own, made the layers 20–25%
-// slower: the compiler inlined neither. Tanh alone costs a quarter of the time
-// of the main model's two Linear layers.
-func checkedDY(layer string, kept, dy *tensor.Tensor) []float32 {
-	if kept == nil {
-		panic(fmt.Sprintf("nn: %s.Backward: no Forward before it", layer))
-	}
-	if !slices.Equal(dy.Shape, kept.Shape) {
-		panic(fmt.Sprintf("nn: %s.Backward: dy has shape %v, want %v", layer, dy.Shape, kept.Shape))
-	}
-	return dy.Contiguous().Data
-}

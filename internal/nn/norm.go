@@ -1,0 +1,130 @@
+package nn
+
+import (
+	"fmt"
+	"math"
+
+	"llm/internal/tensor"
+)
+
+// NormEps is the ε of a normalization, GPT-2's (D5 of tasks/05-deep.md). It
+// keeps r = 1/√(σ² + ε) finite for a row whose numbers are all equal, and
+// below it a row is not scaled up all the way to unit variance.
+const NormEps = 1e-5
+
+// LayerNorm normalizes each row of a batch, derivation 5 of tasks/05-deep.md.
+// A row x of H numbers, the pre-activations of one example, gives
+//
+//	μ = (1/H) Σⱼ xⱼ,   σ² = (1/H) Σⱼ (xⱼ − μ)²,   r = 1/√(σ² + ε)
+//	x̂ⱼ = (xⱼ − μ)·r,   yⱼ = γⱼ·x̂ⱼ + βⱼ
+//
+// with ε = NormEps and the gain γ and the bias β learned, one per column.
+// Given dY = ∂L/∂Y, with dx̂ = dY ⊙ γ in each row,
+//
+//	dγⱼ = Σ_rows dyⱼ·x̂ⱼ,   dβⱼ = Σ_rows dyⱼ
+//	dxⱼ = r·(dx̂ⱼ − mean(dx̂) − x̂ⱼ·mean(dx̂ ⊙ x̂))
+//
+// The three terms of dx are the gradient as if μ and r were constants, minus
+// the part that would move the mean of the row, and minus the part that would
+// change its scale: the normalization undoes both. So every row of dx sums to
+// 0, and is orthogonal to x̂ up to ε, Σⱼ x̂ⱼ·dxⱼ = r·(Σⱼ x̂ⱼ·dx̂ⱼ)·ε/(σ² + ε).
+//
+// Both passes compute each row in float64 and round once to float32, as Tanh
+// does: σ² is a sum of squares about the mean, whose cancellation float32
+// would feel. An example is normalized by its own numbers, so a LayerNorm is
+// the same in training and in evaluation, at any B.
+type LayerNorm struct {
+	Gain, Bias *Param         // γ and β, H each
+	xhat       *tensor.Tensor // x̂ of the last Forward, B×H, for Backward
+	r          []float64      // r of every row of the last Forward
+}
+
+// NewLayerNorm returns a LayerNorm of rows of h numbers with γ = 1 and β = 0,
+// so that it starts as the plain normalization (D3).
+//
+// Panics unless h ≥ 1.
+func NewLayerNorm(h int) *LayerNorm {
+	if h < 1 {
+		panic(fmt.Sprintf("nn: NewLayerNorm: h = %d, want ≥ 1", h))
+	}
+	gain := tensor.New(h)
+	for j := range gain.Data {
+		gain.Data[j] = 1
+	}
+	return &LayerNorm{Gain: NewParam(gain), Bias: NewParam(tensor.New(h))}
+}
+
+// Forward returns Y (B×H) for x (B×H), each row normalized, a new tensor, and
+// keeps x̂ and r for Backward. train is the mode that BatchNorm needs; a
+// LayerNorm ignores it (D5), so that the model calls both alike. A view is read
+// through Contiguous. A row of equal numbers gives β, and a row with a NaN or
+// an infinity gives NaN in every entry.
+//
+// Panics unless x is a B×H matrix.
+func (l *LayerNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
+	h := l.Gain.W.Size()
+	if len(x.Shape) != 2 || x.Shape[1] != h {
+		panic(fmt.Sprintf("nn: LayerNorm.Forward: x has shape %v, want B×%d", x.Shape, h))
+	}
+	b := x.Shape[0]
+	xs := x.Contiguous().Data
+	y, xhat, r := tensor.New(b, h), tensor.New(b, h), make([]float64, b)
+	gamma, beta := l.Gain.W.Data, l.Bias.W.Data
+	for i := range b {
+		row := xs[i*h : (i+1)*h]
+		var mean, variance float64
+		for _, v := range row {
+			mean += float64(v)
+		}
+		mean /= float64(h)
+		for _, v := range row {
+			d := float64(v) - mean
+			variance += d * d
+		}
+		r[i] = 1 / math.Sqrt(variance/float64(h)+NormEps)
+		for j, v := range row {
+			n := (float64(v) - mean) * r[i]
+			xhat.Data[i*h+j] = float32(n)
+			y.Data[i*h+j] = float32(float64(gamma[j])*n + float64(beta[j]))
+		}
+	}
+	l.xhat, l.r = xhat, r
+	return y
+}
+
+// Backward takes dy = ∂L/∂Y (B×H) for the input of the last Forward, adds
+// Σ_rows dY ⊙ x̂ into Gain.Grad and the column sums of dY into Bias.Grad, and
+// returns dX (B×H), a new tensor. The sums run in float64 and are rounded once
+// before they are added; gradients accumulate (D3). A view is read through
+// Contiguous.
+//
+// Panics if no Forward came before, or unless dy has the shape of that
+// Forward's x; both are checked before anything is added.
+func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	g := checkedDY("LayerNorm", l.xhat, dy)
+	b, h := l.xhat.Shape[0], l.xhat.Shape[1]
+	gamma := l.Gain.W.Data
+	dx := tensor.New(b, h)
+	dgamma, dbeta, dxhat := make([]float64, h), make([]float64, h), make([]float64, h)
+	for i := range b {
+		var meanD, meanDX float64 // mean(dx̂) and mean(dx̂ ⊙ x̂)
+		for j := range h {
+			gy, xh := float64(g[i*h+j]), float64(l.xhat.Data[i*h+j])
+			dgamma[j] += gy * xh
+			dbeta[j] += gy
+			dxhat[j] = gy * float64(gamma[j])
+			meanD += dxhat[j]
+			meanDX += dxhat[j] * xh
+		}
+		meanD /= float64(h)
+		meanDX /= float64(h)
+		for j := range h {
+			dx.Data[i*h+j] = float32(l.r[i] * (dxhat[j] - meanD - float64(l.xhat.Data[i*h+j])*meanDX))
+		}
+	}
+	for j := range h {
+		l.Gain.Grad.Data[j] += float32(dgamma[j])
+		l.Bias.Grad.Data[j] += float32(dbeta[j])
+	}
+	return dx
+}
