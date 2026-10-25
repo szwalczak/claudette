@@ -66,7 +66,9 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 //     the batches, and every sum runs in a fixed order: one seed gives the
 //     same log to the bit
 //   - the gradient of a batch is an unbiased estimate of the gradient of the
-//     mean loss over train, with covariance Σ/Batch (derivation 6)
+//     mean loss over train, with covariance Σ/Batch (derivation 6); not with
+//     BatchNorm, whose loss of an example depends on its batch (D6 of
+//     tasks/05-deep.md)
 //   - evaluation runs after the update, never between LossGrad and Step (D3)
 //
 // Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, opt and LR are not nil and

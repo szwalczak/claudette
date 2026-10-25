@@ -250,8 +250,9 @@ func TestSaturationLayerNorm(t *testing.T) {
 		act, norm string
 		hidden    int
 	}
+	noneOrLayer := []string{"none", "layer"} // the question is LayerNorm's
 	var variants []variant
-	for _, norm := range norms {
+	for _, norm := range noneOrLayer {
 		for _, act := range acts {
 			for _, hidden := range []int{256, 512} {
 				variants = append(variants, variant{act, norm, hidden})
@@ -293,7 +294,7 @@ func TestSaturationLayerNorm(t *testing.T) {
 	histogramChart(t, "ln-saturation-h", "Phase 4's tanh layer after training, with and without LayerNorm", "h", -1, 1, 50, names, hs)
 
 	gain := func(act, norm string) float64 { return val[variant{act, norm, 256}] - val[variant{act, norm, 512}] }
-	for _, norm := range norms {
+	for _, norm := range noneOrLayer {
 		t.Logf("norm %s: from H = 256 to 512, tanh gains %.4f and GELU %.4f", norm, gain("tanh", norm), gain("gelu", norm))
 	}
 	if none, ln := saturated[variant{"tanh", "none", 256}], saturated[variant{"tanh", "layer", 256}]; !(ln <= none/2) {

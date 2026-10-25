@@ -63,7 +63,10 @@ func drawChart(t *testing.T, name string, draw func(io.Writer) error) {
 	t.Logf("drew %s", path)
 }
 
-// clone returns a model of m's shape with a copy of its parameters.
+// clone returns a model of m's shape with a copy of its parameters. A
+// BatchNorm's running averages are not parameters, and are New's: the clones
+// of models with BatchNorm (TestInspect, TestBatchNormCoupling) run in
+// training mode only, which does not read them.
 func clone(m *Model) *Model {
 	c := New(m.Config, tensor.NewRNG(0))
 	for i, p := range c.Params() {

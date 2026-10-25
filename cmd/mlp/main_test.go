@@ -178,8 +178,9 @@ func TestRun(t *testing.T) {
 // longest context, which change the training line and the numbers; three
 // layers, with the activation's gain and with a gain of 1, which change the
 // model line: 41 + 2·(H² + H) = 81 parameters; a LayerNorm in one layer and
-// in three, which name it, with 2H more parameters per layer, 49 and 105.
-// Each is the log of Train with what run passes, and none stops early.
+// in three, and a BatchNorm in three, which name it, with 2H more parameters
+// per layer, 49 and 105. Each is the log of Train with what run passes, and
+// none stops early.
 func TestRunVariants(t *testing.T) {
 	dir := corpusDir(t, abText)
 	tests := []struct {
@@ -197,6 +198,7 @@ func TestRunVariants(t *testing.T) {
 		{"three layers, gain 1", func(c *config) { c.layers, c.gain = 3, 1 }, "model: n = 2, d = 2, H = 4, L = 3, gain 1, tanh: 81 parameters\n"},
 		{"LayerNorm", func(c *config) { c.norm = "layer" }, "model: n = 2, d = 2, H = 4, LayerNorm, tanh: 49 parameters\n"},
 		{"three layers, LayerNorm", func(c *config) { c.layers, c.norm = 3, "layer" }, "model: n = 2, d = 2, H = 4, L = 3, LayerNorm, tanh: 105 parameters\n"},
+		{"three layers, BatchNorm", func(c *config) { c.layers, c.norm = 3, "batch" }, "model: n = 2, d = 2, H = 4, L = 3, BatchNorm, tanh: 105 parameters\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -511,7 +513,8 @@ func TestRunErrors(t *testing.T) {
 		want   string // a substring of the error
 	}{
 		{"unknown activation", func(c *config) { c.act = "relu" }, `unknown activation "relu"`},
-		{"unknown normalization", func(c *config) { c.norm = "batch" }, `unknown normalization "batch"`},
+		{"unknown normalization", func(c *config) { c.norm = "group" }, `unknown normalization "group"`},
+		{"BatchNorm on batches of one", func(c *config) { c.norm, c.batch = "batch", 1 }, "batch = 1 with BatchNorm, want ≥ 2"},
 		{"context 0", func(c *config) { c.context = 0 }, "context = 0"},
 		{"context above the longest", func(c *config) { c.context = mlp.MaxContext + 1 }, "context = 17"},
 		{"emb 0", func(c *config) { c.emb = 0 }, "emb = 0"},

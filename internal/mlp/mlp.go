@@ -1,12 +1,12 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
 // numbers, put side by side, through L hidden layers of H tanh (or GELU) units,
-// each with or without a LayerNorm before its activation, and a linear layer
-// to V logits; its training on minibatches, sampling from
-// it, and the traces of its hidden layers, which internal/diag measures
-// (Inspect). The plan and derivations are in tasks/04-mlp.md, which has one
-// hidden layer, and phase 5's deep model in tasks/05-deep.md; the layers are
-// internal/nn's, the optimizers and the schedules of the rate internal/optim's.
+// each with or without a LayerNorm or a BatchNorm before its activation, and a
+// linear layer to V logits; its training on minibatches, sampling from it, and
+// the traces of its hidden layers, which internal/diag measures (Inspect). The
+// plan and derivations are in tasks/04-mlp.md, which has one hidden layer, and
+// phase 5's deep model in tasks/05-deep.md; the layers are internal/nn's, the
+// optimizers and the schedules of the rate internal/optim's.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of
@@ -40,7 +40,8 @@ const MaxContext = 16
 // embeddings of d = Emb numbers, L = Layers hidden layers of H = Hidden units
 // each, and their activation Act, "tanh" (the main model, D6 of
 // tasks/04-mlp.md) or "gelu". Norm is the normalization N_l of every hidden
-// layer, "none" or "layer" (nn.LayerNorm; D1 and D2 of tasks/05-deep.md),
+// layer, "none", "layer" (nn.LayerNorm) or "batch" (nn.BatchNorm, which
+// trains only on batches of B ≥ 2; D1, D2 and D6 of tasks/05-deep.md),
 // required as Act is. Gain is the g of the weights W₂ … W_L, drawn from
 // N(0, g²/H) (D3 of tasks/05-deep.md); 0 means the activation's own gain,
 // nn.TanhGain or nn.GELUGain. Phase 4's model is Layers: 1 and Norm: "none",
@@ -56,7 +57,7 @@ type Config struct {
 //
 //	E       = [C[x_{t−n}], …, C[x_{t−1}]]   B×nd   Emb: the n rows of each context side by side
 //	Z₁      = E·W₁ + b₁                     B×H    Hidden[0]
-//	h_l     = φ(N_l(Z_l))                   B×H    l = 1 … L; N_l is the identity or a LayerNorm, φ tanh or GELU
+//	h_l     = φ(N_l(Z_l))                   B×H    l = 1 … L; N_l the identity, a LayerNorm or a BatchNorm, φ tanh or GELU
 //	Z_{l+1} = h_l·W_{l+1} + b_{l+1}         B×H    Hidden[l], l = 1 … L − 1
 //	Z       = h_L·W_out + b_out             B×V    Out: the logits
 //
@@ -73,7 +74,7 @@ type Model struct {
 	Emb    *nn.Embedding // C: V×d
 	Hidden []*nn.Linear  // W₁: nd×H, then W₂ … W_L: H×H, each with its bias b_l: H
 	Out    *nn.Linear    // W_out: H×V and b_out: V
-	norms  []norm        // N_l of each hidden layer: identity, or *nn.LayerNorm with γ_l and β_l: H, by Norm
+	norms  []norm        // N_l of each hidden layer: identity, or *nn.LayerNorm or *nn.BatchNorm with γ_l and β_l: H, by Norm
 	acts   []activation  // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
 }
 
@@ -86,8 +87,8 @@ type activation interface {
 }
 
 // norm is what the model calls of a normalization, one per hidden layer
-// (D5): the identity, or *nn.LayerNorm. Forward takes the mode, training or
-// evaluation, which a LayerNorm ignores.
+// (D5, D6): the identity, *nn.LayerNorm or *nn.BatchNorm. Forward takes the
+// mode, training or evaluation, which only a BatchNorm tells apart.
 type norm interface {
 	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
 	Backward(dy *tensor.Tensor) *tensor.Tensor
@@ -102,23 +103,29 @@ func (identity) Forward(x *tensor.Tensor, _ bool) *tensor.Tensor { return x }
 func (identity) Backward(dy *tensor.Tensor) *tensor.Tensor       { return dy }
 
 // newNorm returns a new norm of the name for rows of h units: the identity
-// for "none", and a LayerNorm with γ = 1 and β = 0 for "layer" (D3). Panics
-// for any other name.
+// for "none", a LayerNorm for "layer" and a BatchNorm for "batch", with γ = 1
+// and β = 0 (D3). Panics for any other name.
 func newNorm(name string, h int) norm {
 	switch name {
 	case "none":
 		return identity{}
 	case "layer":
 		return nn.NewLayerNorm(h)
+	case "batch":
+		return nn.NewBatchNorm(h)
 	}
-	panic(fmt.Sprintf("mlp: New: norm %q, want \"none\" or \"layer\"", name))
+	panic(fmt.Sprintf("mlp: New: norm %q, want \"none\", \"layer\" or \"batch\"", name))
 }
 
-// normParams returns the parameters of n: γ and β of a LayerNorm, none of
-// the identity.
+// normParams returns the parameters of n: γ and β of a LayerNorm or a
+// BatchNorm, none of the identity. A BatchNorm's running averages are not
+// parameters: no gradient moves them.
 func normParams(n norm) []*nn.Param {
-	if ln, ok := n.(*nn.LayerNorm); ok {
-		return []*nn.Param{ln.Gain, ln.Bias}
+	switch n := n.(type) {
+	case *nn.LayerNorm:
+		return []*nn.Param{n.Gain, n.Bias}
+	case *nn.BatchNorm:
+		return []*nn.Param{n.Gain, n.Bias}
 	}
 	return nil
 }
@@ -142,15 +149,15 @@ func newActivation(name string) (activation, float64) {
 //	W₁  ~ N(0, 1/(n·d))    drawn second: it reads embeddings, of second moment 1, so its gain is 1
 //	W_l ~ N(0, g²/H)       drawn next, l = 2 … L, in order: g = 1/√E[φ(u)²] keeps a unit variance
 //	every b_l = 0,  W_out = 0,  b_out = 0   so every logit is 0, and the first loss is ln V at any depth
-//	every γ_l = 1,  β_l = 0                 drawn from nothing
+//	every γ_l = 1,  β_l = 0                 drawn from nothing; a BatchNorm's running mean 0 and variance 1
 //
 // with g the activation's gain, or cfg.Gain if it is above 0. The draws are
 // tensor.Randn's, so a seed fixes the model, whatever its norm; with
 // Layers: 1 they are phase 4's, number for number.
 //
 // Panics unless V, Emb, Hidden and Layers are ≥ 1, 1 ≤ Context ≤ MaxContext,
-// Act is "tanh" or "gelu", Norm is "none" or "layer", and Gain is finite and
-// ≥ 0; all of it is checked before anything is drawn.
+// Act is "tanh" or "gelu", Norm is "none", "layer" or "batch", and Gain is
+// finite and ≥ 0; all of it is checked before anything is drawn.
 func New(cfg Config, rng *tensor.RNG) *Model {
 	if cfg.V < 1 || cfg.Context < 1 || cfg.Context > MaxContext || cfg.Emb < 1 || cfg.Hidden < 1 || cfg.Layers < 1 {
 		panic(fmt.Sprintf("mlp: New: %+v, want V, Emb, Hidden, Layers ≥ 1 and 1 ≤ Context ≤ %d", cfg, MaxContext))
@@ -181,8 +188,8 @@ func New(cfg Config, rng *tensor.RNG) *Model {
 }
 
 // Params returns the parameters in the order of derivation 1: C, then W_l and
-// b_l layer by layer, each followed by γ_l and β_l if the layer has a
-// LayerNorm, then W_out and b_out; with L = 1 and no norm, phase 4's five.
+// b_l layer by layer, each followed by γ_l and β_l if the layer has a norm,
+// then W_out and b_out; with L = 1 and no norm, phase 4's five.
 // They are the model's own, not copies: an update through them changes the
 // model.
 func (m *Model) Params() []*nn.Param {
@@ -198,7 +205,7 @@ func (m *Model) Params() []*nn.Param {
 //
 //	N = V·d + (n·d·H + H) + (L − 1)·(H² + H) + (H·V + V) + 2H·L
 //
-// with the last term, γ_l and β_l of every layer, only with a LayerNorm.
+// with the last term, γ_l and β_l of every layer, only with a norm.
 func (m *Model) NumParams() int {
 	c := m.Config
 	n := c.V*c.Emb + (c.Context*c.Emb*c.Hidden + c.Hidden) + (c.Layers-1)*(c.Hidden*c.Hidden+c.Hidden) + (c.Hidden*c.V + c.V)
@@ -220,11 +227,13 @@ func (m *Model) ZeroGrad() {
 // position after the text, t = len(ids), is allowed: its logits predict the
 // next id, as sampling needs (D9). The layers keep what Backward needs, so a
 // Backward goes with the last Forward, also one that Loss ran. It runs the
-// norms in training mode, as LossGrad does; Loss and Sample evaluate (D6 of
-// tasks/05-deep.md), which a LayerNorm does not tell apart.
+// norms in training mode, as LossGrad does: a BatchNorm normalizes with the
+// statistics of the batch, and moves its running averages. Loss and Sample
+// evaluate (D6 of tasks/05-deep.md).
 //
-// Panics unless n ≤ t ≤ len(ids) for every t of pos, or if a context holds an
-// id outside [0, V).
+// Panics unless n ≤ t ≤ len(ids) for every t of pos, if a context holds an id
+// outside [0, V), or with BatchNorm if pos holds a single position, whose
+// batch has no variance (D6).
 func (m *Model) Forward(ids, pos []int) *tensor.Tensor { return m.forward(ids, pos, true, nil) }
 
 // forward is Forward in the mode train, and when trace is not nil, one Trace
@@ -265,7 +274,7 @@ func (m *Model) contexts(ids, pos []int) []int {
 //	Out:         dW_out += h_Lᵀ·dZ,  db_out += 1ᵀ·dZ,  dh_L = dZ·W_outᵀ
 //	then for l = L … 1:
 //	  φ:         dN_l = dh_l ⊙ φ′(N_l(Z_l))
-//	  N_l:       dZ_l = dN_l, or LayerNorm's backward (derivation 5 of tasks/05-deep.md), adding dγ_l and dβ_l
+//	  N_l:       dZ_l = dN_l, or the norm's backward (derivations 5 and 6 of tasks/05-deep.md), adding dγ_l and dβ_l
 //	  Hidden:    dW_l += h_{l−1}ᵀ·dZ_l,  db_l += 1ᵀ·dZ_l,  dh_{l−1} = dZ_l·W_lᵀ   (h₀ = E)
 //	Emb:         dC += the scatter-add of dh₀ = dE
 //
@@ -328,6 +337,8 @@ type Trace struct{ In, Out, Grad *tensor.Tensor }
 // that the gradient of every weight can be read too. Inside a training run
 // it would replace the gradient of a step, so it is called between runs: a
 // run of 100 steps is the start of a longer run with the same seeds (D4).
+// With BatchNorm it moves the running averages, as LossGrad does: an
+// inspection is a training step without the update (D6).
 //
 // Panics as LossGrad does.
 func (m *Model) Inspect(ids, pos []int) (loss float64, layers []Trace) {
@@ -344,9 +355,12 @@ const lossBatch = 4096
 // Loss returns the mean cross-entropy of the targets of pos, as LossGrad does,
 // forward only, in evaluation mode, and in batches of lossBatch positions:
 // the batch means are combined as Σ (batch size · batch mean) / len(pos), in
-// float64. Every Grad is left as it is. The layers keep the last batch, so a
-// Backward after Loss would give that batch's gradient: evaluate only after
-// the update (D3).
+// float64. A BatchNorm normalizes with its running averages and leaves them
+// as they are, so the loss of a position does not depend on the batch it is
+// in (D6). Every Grad is left as it is. The layers keep the last batch, so a
+// Backward after Loss would give that batch's gradient, or panic in a
+// BatchNorm, which keeps nothing in evaluation: evaluate only after the
+// update (D3).
 //
 // Panics as LossGrad does.
 func (m *Model) Loss(ids, pos []int) float64 {

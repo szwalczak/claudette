@@ -14,12 +14,13 @@
 // random ⌊f·K⌋ of the K train chunks, whole (step 10), and the baseline is
 // counted on them too. The model reads -context characters, each as an
 // embedding of -emb numbers, through -layers hidden layers of -hidden units of
-// -act (tanh or gelu), each normalized before its activation by -norm (none or
-// layer, a LayerNorm), to the logits of the next character (derivation 1 of
-// both plans). It is initialized with -seed by D5 of tasks/04-mlp.md and D3 of
-// tasks/05-deep.md: the weights of layers 2 … L from N(0, g²/H) with the gain
-// g = -gain, or the activation's own for -gain 0; with one layer there are no
-// such weights, and -gain is an error. It trains by -steps steps of minibatch
+// -act (tanh or gelu), each normalized before its activation by -norm (none,
+// layer, a LayerNorm, or batch, a BatchNorm, which needs -batch ≥ 2), to the
+// logits of the next character (derivation 1 of both plans). It is
+// initialized with -seed by D5 of tasks/04-mlp.md and D3 of tasks/05-deep.md:
+// the weights of layers 2 … L from N(0, g²/H) with the gain g = -gain, or the
+// activation's own for -gain 0; with one layer there are no such weights, and
+// -gain is an error. It trains by -steps steps of minibatch
 // SGD (D7): -batch train positions drawn per step with the seed -seed + 1, the
 // rate -lr for the first -drop of the steps and -lr/10 after them, and the L2
 // regularization -l2 on the weights and embeddings.
@@ -45,6 +46,7 @@
 //	go run ./cmd/mlp -train-frac 0.03 -emb 24 -hidden 512 -drop 1 -steps 30000
 //	go run ./cmd/mlp -layers 8 -hidden 128
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -lr 0.1
+//	go run ./cmd/mlp -layers 8 -hidden 128 -norm batch -lr 0.1
 package main
 
 import (
@@ -108,7 +110,7 @@ func main() {
 	flag.Float64Var(&cfg.gain, "gain", 0, fmt.Sprintf("gain g of the weights of layers 2 … L, drawn from N(0, g²/H); 0: the activation's own (%v for tanh, %v for gelu)",
 		nn.TanhGain, nn.GELUGain))
 	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layers: tanh or gelu")
-	flag.StringVar(&cfg.norm, "norm", "none", "normalization of the input of every activation: none or layer (LayerNorm)")
+	flag.StringVar(&cfg.norm, "norm", "none", "normalization of the input of every activation: none, layer (LayerNorm) or batch (BatchNorm)")
 	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
 	flag.Float64Var(&cfg.lr, "lr", 0.3, "learning rate η")
 	flag.Float64Var(&cfg.drop, "drop", 0.8, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop")
@@ -133,8 +135,8 @@ func validate(cfg config) error {
 	switch {
 	case cfg.act != "tanh" && cfg.act != "gelu":
 		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.act)
-	case cfg.norm != "none" && cfg.norm != "layer":
-		return fmt.Errorf("unknown normalization %q: want none or layer", cfg.norm)
+	case cfg.norm != "none" && cfg.norm != "layer" && cfg.norm != "batch":
+		return fmt.Errorf("unknown normalization %q: want none, layer or batch", cfg.norm)
 	case cfg.context < 1 || cfg.context > mlp.MaxContext:
 		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
 	case cfg.emb < 1 || cfg.hidden < 1 || cfg.layers < 1 || cfg.batch < 1 || cfg.every < 1:
@@ -142,6 +144,8 @@ func validate(cfg config) error {
 			cfg.emb, cfg.hidden, cfg.layers, cfg.batch, cfg.every)
 	case !(cfg.gain >= 0 && cfg.gain <= math.MaxFloat32):
 		return fmt.Errorf("gain = %v, want a number from 0 to %g", cfg.gain, math.MaxFloat32)
+	case cfg.norm == "batch" && cfg.batch < 2:
+		return fmt.Errorf("batch = %d with BatchNorm, want ≥ 2: a batch of one has no variance", cfg.batch)
 	case cfg.gain > 0 && cfg.layers == 1:
 		return fmt.Errorf("gain = %v with layers = 1: the gain is that of layers 2 … L, and there are none", cfg.gain)
 	case cfg.steps < 0:
@@ -325,7 +329,7 @@ func run(w io.Writer, cfg config) error {
 // it: n, d and H; L, the gain and the norm only where they are not phase 4's
 // (one layer, the activation's own gain, no norm), so that phase 4's report
 // stays as it was; and the activation. For example "n = 8, d = 16, H = 128,
-// L = 8, LayerNorm, tanh".
+// L = 8, LayerNorm, tanh" or "…, BatchNorm, tanh".
 func shape(cfg config) string {
 	s := fmt.Sprintf("n = %d, d = %d, H = %d", cfg.context, cfg.emb, cfg.hidden)
 	if cfg.layers > 1 {
@@ -334,8 +338,11 @@ func shape(cfg config) string {
 	if cfg.gain > 0 {
 		s += fmt.Sprintf(", gain %v", cfg.gain)
 	}
-	if cfg.norm == "layer" {
+	switch cfg.norm {
+	case "layer":
 		s += ", LayerNorm"
+	case "batch":
+		s += ", BatchNorm"
 	}
 	return s + ", " + cfg.act
 }

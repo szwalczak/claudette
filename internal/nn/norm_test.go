@@ -33,19 +33,27 @@ func newTestLayerNorm(seed uint64, b, h int) (l *LayerNorm, x, r *tensor.Tensor)
 	return l, x, tensor.Randn(rng, b, h)
 }
 
-// layerNormGrads runs a forward and a backward pass of l on x with dY = r,
-// from zero gradients, and returns dX.
-func layerNormGrads(l *LayerNorm, x, r *tensor.Tensor) *tensor.Tensor {
-	l.Gain.ZeroGrad()
-	l.Bias.ZeroGrad()
-	l.Forward(x, true)
-	return l.Backward(r)
+// normLayer is LayerNorm or BatchNorm, for the helpers and the tests that
+// treat both alike.
+type normLayer interface {
+	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
+	Backward(dy *tensor.Tensor) *tensor.Tensor
 }
 
-// layerNormChecks are the tensors of a gradient check of l on x: x with dx,
-// and γ and β with the gradients that Backward added.
-func layerNormChecks(l *LayerNorm, x, dx *tensor.Tensor) []checked {
-	return []checked{{"x", x.Data, dx.Data}, {"γ", l.Gain.W.Data, l.Gain.Grad.Data}, {"β", l.Bias.W.Data, l.Bias.Grad.Data}}
+// normGrads runs a training forward pass and a backward pass of n, whose γ
+// and β are gain and bias, on x with dY = r, from zero gradients, and returns
+// dX.
+func normGrads(n normLayer, gain, bias *Param, x, r *tensor.Tensor) *tensor.Tensor {
+	gain.ZeroGrad()
+	bias.ZeroGrad()
+	n.Forward(x, true)
+	return n.Backward(r)
+}
+
+// normChecks are the tensors of a gradient check of a norm on x: x with dx,
+// and its γ and β, gain and bias, with the gradients that Backward added.
+func normChecks(gain, bias *Param, x, dx *tensor.Tensor) []checked {
+	return []checked{{"x", x.Data, dx.Data}, {"γ", gain.W.Data, gain.Grad.Data}, {"β", bias.W.Data, bias.Grad.Data}}
 }
 
 // layerNorm64 is derivation 5 for one row x, in float64: μ, σ² and r of x
@@ -190,12 +198,12 @@ func TestLayerNormNonFinite(t *testing.T) {
 
 // TestLayerNormGradCheck checks dX, dγ and dβ through the probe loss with
 // phase 4's step and tolerance for a forward pass that rounds to float32,
-// which TestLayerNormGradCheckStep measured to fit LayerNorm (D12).
+// which TestNormGradCheckStep measured to fit LayerNorm (D12).
 func TestLayerNormGradCheck(t *testing.T) {
 	l, x, r := newTestLayerNorm(7, 5, 6)
-	dx := layerNormGrads(l, x, r)
+	dx := normGrads(l, l.Gain, l.Bias, x, r)
 	f := func() float64 { return probe(r, l.Forward(x, true)) }
-	for _, p := range layerNormChecks(l, x, dx) {
+	for _, p := range normChecks(l.Gain, l.Bias, x, dx) {
 		err := testutil.GradCheck(f, p.x, p.g, testutil.GradStep32)
 		t.Logf("d%s: largest error %.1e", p.name, err)
 		if !(err <= testutil.GradTol32) {
@@ -215,7 +223,7 @@ func TestLayerNormGradientIsProjected(t *testing.T) {
 	stds := []float64{1, math.Sqrt(NormEps)}
 	x := scaledRows(8, b, h, stds)
 	l, _, r := newTestLayerNorm(9, b, h)
-	dx := layerNormGrads(l, x, r)
+	dx := normGrads(l, l.Gain, l.Bias, x, r)
 	for i := range b {
 		var sum, abs, dot, xx, dd, dotHat float64
 		_, variance, ri := layerNorm64(x.Data[i*h:(i+1)*h], l.Gain.W.Data, l.Bias.W.Data, NormEps)
@@ -247,7 +255,7 @@ func TestLayerNormGradientIsProjected(t *testing.T) {
 func TestLayerNormGradCheckCatchesBugs(t *testing.T) {
 	const b, h = 5, 6
 	l, x, r := newTestLayerNorm(10, b, h)
-	dx := layerNormGrads(l, x, r)
+	dx := normGrads(l, l.Gain, l.Bias, x, r)
 	noMean, noProjection, noR := tensor.New(b, h), tensor.New(b, h), tensor.New(b, h)
 	for i := range b {
 		var meanD, meanDX float64
@@ -295,53 +303,6 @@ func TestLayerNormModes(t *testing.T) {
 	}
 }
 
-// TestLayerNormGradientsAccumulate (D3): a second Backward adds the same
-// gradients again, so Gain.Grad and Bias.Grad double, exactly, and dX is the
-// same both times. Backward uses the last Forward: after Forward(x₁) and
-// Forward(x₂) it is the gradient of x₂.
-func TestLayerNormGradientsAccumulate(t *testing.T) {
-	l, x, r := newTestLayerNorm(12, 5, 6)
-	dx := layerNormGrads(l, x, r)
-	once := slices.Concat(l.Gain.Grad.Data, l.Bias.Grad.Data)
-	again := l.Backward(r)
-	for i, g := range slices.Concat(l.Gain.Grad.Data, l.Bias.Grad.Data) {
-		if g != 2*once[i] {
-			t.Errorf("gradient %d is %v after two Backward calls, want 2·%v", i, g, once[i])
-		}
-	}
-	if !slices.Equal(again.Data, dx.Data) {
-		t.Errorf("the second Backward returns dX = %v, the first %v", again.Data, dx.Data)
-	}
-
-	_, other, _ := newTestLayerNorm(13, 5, 6)
-	l.Gain.ZeroGrad()
-	l.Bias.ZeroGrad()
-	l.Forward(other, true)
-	l.Forward(x, true)
-	got := l.Backward(r)
-	if !slices.Equal(got.Data, dx.Data) || !slices.Equal(slices.Concat(l.Gain.Grad.Data, l.Bias.Grad.Data), once) {
-		t.Error("after Forward(other), Forward(x), Backward gives other gradients than those of x")
-	}
-}
-
-// TestLayerNormReadsViews: an x or a dY that is a view gives the Y, dX and
-// gradients of its contiguous copy, bit for bit.
-func TestLayerNormReadsViews(t *testing.T) {
-	l, x, r := newTestLayerNorm(14, 5, 6)
-	run := func(x, r *tensor.Tensor) []float32 {
-		y := l.Forward(x, true).Data
-		dx := layerNormGrads(l, x, r).Data
-		return slices.Concat(y, dx, l.Gain.Grad.Data, l.Bias.Grad.Data)
-	}
-	want := run(x, r)
-	if got := run(asView(x), r); !slices.Equal(got, want) {
-		t.Error("a view of x gives other results than its contiguous copy")
-	}
-	if got := run(x, asView(r)); !slices.Equal(got, want) {
-		t.Error("a view of dY gives other results than its contiguous copy")
-	}
-}
-
 // TestLayerNormBadInputPanics: NewLayerNorm of no columns; Forward of an x
 // that is not a matrix with H columns; Backward before any Forward, and of a
 // dY whose shape is not that of the last Forward's x, before any gradient is
@@ -359,5 +320,430 @@ func TestLayerNormBadInputPanics(t *testing.T) {
 	}
 	if !testutil.IsZero(l.Gain.Grad.Data) || !testutil.IsZero(l.Bias.Grad.Data) {
 		t.Errorf("a Backward that panicked wrote gradients: %v, %v", l.Gain.Grad.Data, l.Bias.Grad.Data)
+	}
+}
+
+// testNorms make a LayerNorm or a BatchNorm with newTestLayerNorm or
+// newTestBatchNorm, for the tests that treat both alike, and return it with
+// its γ and β, a batch x and a probe r.
+var testNorms = []struct {
+	name string
+	new  func(seed uint64, b, h int) (n normLayer, gain, bias *Param, x, r *tensor.Tensor)
+}{
+	{"LayerNorm", func(seed uint64, b, h int) (normLayer, *Param, *Param, *tensor.Tensor, *tensor.Tensor) {
+		l, x, r := newTestLayerNorm(seed, b, h)
+		return l, l.Gain, l.Bias, x, r
+	}},
+	{"BatchNorm", func(seed uint64, b, h int) (normLayer, *Param, *Param, *tensor.Tensor, *tensor.Tensor) {
+		bn, x, r := newTestBatchNorm(seed, b, h)
+		return bn, bn.Gain, bn.Bias, x, r
+	}},
+}
+
+// TestNormGradientsAccumulate (D3), for LayerNorm and BatchNorm: a second
+// Backward adds the same gradients again, so Gain.Grad and Bias.Grad double,
+// exactly, and dX is the same both times. Backward uses the last Forward:
+// after Forward(x₁) and Forward(x₂) it is the gradient of x₂.
+func TestNormGradientsAccumulate(t *testing.T) {
+	for _, tn := range testNorms {
+		n, gain, bias, x, r := tn.new(12, 5, 6)
+		dx := normGrads(n, gain, bias, x, r)
+		once := slices.Concat(gain.Grad.Data, bias.Grad.Data)
+		again := n.Backward(r)
+		for i, g := range slices.Concat(gain.Grad.Data, bias.Grad.Data) {
+			if g != 2*once[i] {
+				t.Errorf("%s: gradient %d is %v after two Backward calls, want 2·%v", tn.name, i, g, once[i])
+			}
+		}
+		if !slices.Equal(again.Data, dx.Data) {
+			t.Errorf("%s: the second Backward returns dX = %v, the first %v", tn.name, again.Data, dx.Data)
+		}
+
+		_, _, _, other, _ := tn.new(13, 5, 6)
+		gain.ZeroGrad()
+		bias.ZeroGrad()
+		n.Forward(other, true)
+		n.Forward(x, true)
+		got := n.Backward(r)
+		if !slices.Equal(got.Data, dx.Data) || !slices.Equal(slices.Concat(gain.Grad.Data, bias.Grad.Data), once) {
+			t.Errorf("%s: after Forward(other), Forward(x), Backward gives other gradients than those of x", tn.name)
+		}
+	}
+}
+
+// TestNormReadsViews, for LayerNorm and BatchNorm: an x or a dY that is a
+// view gives the Y, dX and gradients of its contiguous copy, bit for bit.
+func TestNormReadsViews(t *testing.T) {
+	for _, tn := range testNorms {
+		n, gain, bias, x, r := tn.new(14, 5, 6)
+		run := func(x, r *tensor.Tensor) []float32 {
+			y := n.Forward(x, true).Data
+			dx := normGrads(n, gain, bias, x, r).Data
+			return slices.Concat(y, dx, gain.Grad.Data, bias.Grad.Data)
+		}
+		want := run(x, r)
+		if got := run(asView(x), r); !slices.Equal(got, want) {
+			t.Errorf("%s: a view of x gives other results than its contiguous copy", tn.name)
+		}
+		if got := run(x, asView(r)); !slices.Equal(got, want) {
+			t.Errorf("%s: a view of dY gives other results than its contiguous copy", tn.name)
+		}
+	}
+}
+
+// newTestBatchNorm is newTestLayerNorm along the columns: a BatchNorm of h
+// columns whose γ is drawn from N(1, 0.3²) and β from N(0, 0.3²), a batch x
+// of b rows from N(0, 2²), each column shifted by an offset of its own from
+// N(0, 1), the running mean from N(0, 1) and the running variance from
+// [2, 6), and a probe r from N(0, 1) of x's shape, all from seed. The running
+// averages are not NewBatchNorm's 0 and 1, which an evaluation that ignored
+// them would also give.
+func newTestBatchNorm(seed uint64, b, h int) (bn *BatchNorm, x, r *tensor.Tensor) {
+	rng := tensor.NewRNG(seed)
+	bn = NewBatchNorm(h)
+	for j := range h {
+		bn.Gain.W.Data[j] = float32(1 + 0.3*rng.Normal())
+	}
+	copy(bn.Bias.W.Data, tensor.Randn(rng, h).Scale(0.3).Data)
+	x = tensor.Randn(rng, b, h).Scale(2)
+	for j := range h {
+		offset := float32(rng.Normal())
+		for i := range b {
+			x.Data[i*h+j] += offset
+		}
+	}
+	for j := range h {
+		bn.Mean[j], bn.Var[j] = rng.Normal(), 2+4*rng.Float64()
+	}
+	return bn, x, tensor.Randn(rng, b, h)
+}
+
+// column returns column j of the matrix x.
+func column(x *tensor.Tensor, j int) []float32 {
+	b, h := x.Shape[0], x.Shape[1]
+	c := make([]float32, b)
+	for i := range b {
+		c[i] = x.Data[i*h+j]
+	}
+	return c
+}
+
+// fill returns n copies of v.
+func fill(v float32, n int) []float32 {
+	return slices.Repeat([]float32{v}, n)
+}
+
+// batchNorm64 is derivation 6 for column j of x in training, in float64: it
+// is derivation 5, layerNorm64, down the column, with that column's γ and β
+// in every row. It returns γx̂ + β of every row, and σ² and r of the column.
+func batchNorm64(bn *BatchNorm, x *tensor.Tensor, j int, eps float64) (y []float64, variance, r float64) {
+	b := x.Shape[0]
+	return layerNorm64(column(x, j), fill(bn.Gain.W.Data[j], b), fill(bn.Bias.W.Data[j], b), eps)
+}
+
+// scaledColumns returns b rows of h numbers whose columns are scaledRows':
+// column j from N(0, 1), scaled by stds[j%len(stds)] and shifted by an offset
+// from N(0, 1) times that scale.
+func scaledColumns(seed uint64, b, h int, stds []float64) *tensor.Tensor {
+	return scaledRows(seed, h, b, stds).Transpose(0, 1).Contiguous()
+}
+
+// TestBatchNormForward: in training, Y is derivation 6 computed in float64
+// from the columns, to the float32 rounding of Y and of x̂, on columns of
+// standard deviations 1, 10⁻², 10⁻³ (where ε is felt) and 10², with a random
+// γ and β; and so is the Y of a·x for a = 10⁻² and 10², with ε/a² in place of
+// ε (scale invariance up to ε, derivation 5). With γ = 1 and β = 0 every
+// column of Y has mean 0 and variance σ²/(σ² + ε), with σ² that of the
+// column.
+func TestBatchNormForward(t *testing.T) {
+	const b, h = 16, 8
+	stds := []float64{1, 1e-2, 1e-3, 1e2}
+	x := scaledColumns(1, b, h, stds)
+	bn, _, _ := newTestBatchNorm(2, b, h)
+	for _, a := range []float64{1, 1e-2, 1e2} {
+		y := bn.Forward(x.Scale(float32(a)), true)
+		for j := range h {
+			want, _, _ := batchNorm64(bn, x, j, NormEps/(a*a))
+			for i, w := range want {
+				if got := float64(y.Data[i*h+j]); !(math.Abs(got-w) <= 0x1p-21*max(1, math.Abs(w))) {
+					t.Errorf("a = %v, column %d (std %v), row %d: y = %v, derivation 6 gives %v", a, j, stds[j%len(stds)], i, got, w)
+				}
+			}
+		}
+	}
+	plain := NewBatchNorm(h)
+	y := plain.Forward(x, true)
+	for j := range h {
+		_, variance, _ := batchNorm64(plain, x, j, NormEps)
+		var mean, second float64
+		for _, v := range column(y, j) {
+			mean, second = mean+float64(v), second+float64(v)*float64(v)
+		}
+		mean /= b
+		got, wantVar := second/b-mean*mean, variance/(variance+NormEps)
+		t.Logf("column %d: σ² = %.3g, the variance of the normalized column %.7f, σ²/(σ² + ε) = %.7f", j, variance, got, wantVar)
+		if !(math.Abs(mean) <= 0x1p-22) || !(math.Abs(got-wantVar) <= 0x1p-21*wantVar) {
+			t.Errorf("column %d (σ² = %v), γ = 1, β = 0: mean %v and variance %v, want 0 and σ²/(σ² + ε) = %v", j, variance, mean, got, wantVar)
+		}
+	}
+}
+
+// TestBatchNormRunningStatistics (D6): NewBatchNorm starts the running mean at
+// 0, the running variance at 1 and the momentum at 0.1, and after each of
+// three training batches, of 5, 2 and 8 rows, they are what the formulas
+// give, computed here one batch at a time in float64, to 10⁻¹² relative:
+// μ̄ ← 0.9·μ̄ + 0.1·μ and σ̄² ← 0.9·σ̄² + 0.1·s², with s² = Σᵣ(xᵣ − μ)²/(B − 1)
+// the unbiased variance of the column. Then with the momentum 1 they are the
+// statistics of the last batch alone. An evaluation and a Backward leave them
+// as they are, to the bit.
+func TestBatchNormRunningStatistics(t *testing.T) {
+	const h = 4
+	bn := NewBatchNorm(h)
+	mean, variance := make([]float64, h), slices.Repeat([]float64{1}, h)
+	if bn.Momentum != 0.1 || !slices.Equal(bn.Mean, mean) || !slices.Equal(bn.Var, variance) {
+		t.Fatalf("NewBatchNorm: momentum %v, mean %v, variance %v; want 0.1, 0 and 1", bn.Momentum, bn.Mean, bn.Var)
+	}
+	for k, rows := range []int{5, 2, 8, 3} {
+		if k == 3 {
+			bn.Momentum = 1
+		}
+		m := bn.Momentum
+		x := scaledColumns(uint64(20+k), rows, h, []float64{1, 3, 0.1})
+		y := bn.Forward(x, true)
+		for j := range h {
+			c := column(x, j)
+			var mu, s2 float64
+			for _, v := range c {
+				mu += float64(v) / float64(rows)
+			}
+			for _, v := range c {
+				s2 += (float64(v) - mu) * (float64(v) - mu) / float64(rows-1)
+			}
+			mean[j], variance[j] = (1-m)*mean[j]+m*mu, (1-m)*variance[j]+m*s2
+			if !(math.Abs(bn.Mean[j]-mean[j]) <= 1e-12*max(1, math.Abs(mean[j]))) || !(math.Abs(bn.Var[j]-variance[j]) <= 1e-12*variance[j]) {
+				t.Errorf("after batch %d (%d rows, m = %v), column %d: running mean %v and variance %v, want %v and %v",
+					k+1, rows, m, j, bn.Mean[j], bn.Var[j], mean[j], variance[j])
+			}
+		}
+		saved := slices.Concat(bn.Mean, bn.Var)
+		bn.Backward(y)
+		bn.Forward(x, false)
+		if !slices.Equal(slices.Concat(bn.Mean, bn.Var), saved) {
+			t.Errorf("after batch %d: a Backward and an evaluation moved the running averages", k+1)
+		}
+	}
+}
+
+// TestBatchNormEvaluation (D6): in evaluation, Y is γ·(x − μ̄)/√(σ̄² + ε) + β
+// with the running averages, computed in float64, to the float32 rounding of
+// Y; so a row's output does not depend on the other rows: changing row 2
+// leaves row 0's output as it was, to the bit, and row 0 alone, a batch of
+// one row, gives it too. In training it does depend on them: changing row 2
+// changes every entry of row 0's output, through the statistics of every
+// column.
+func TestBatchNormEvaluation(t *testing.T) {
+	const b, h = 5, 6
+	bn, x, _ := newTestBatchNorm(15, b, h)
+	y := bn.Forward(x, false)
+	for i := range b {
+		for j := range h {
+			w := float64(bn.Gain.W.Data[j])*(float64(x.Data[i*h+j])-bn.Mean[j])/math.Sqrt(bn.Var[j]+NormEps) + float64(bn.Bias.W.Data[j])
+			if got := float64(y.Data[i*h+j]); !(math.Abs(got-w) <= 0x1p-22*max(1, math.Abs(w))) {
+				t.Errorf("row %d, column %d: y = %v in evaluation, want %v", i, j, got, w)
+			}
+		}
+	}
+
+	changed := tensor.FromSlice(slices.Clone(x.Data), b, h)
+	for j := range h {
+		changed.Data[2*h+j] += 1
+	}
+	if got := bn.Forward(changed, false).Data[:h]; !slices.Equal(got, y.Data[:h]) {
+		t.Errorf("in evaluation, changing row 2 changes row 0's output from %v to %v", y.Data[:h], got)
+	}
+	if got := bn.Forward(tensor.FromSlice(slices.Clone(x.Data[:h]), 1, h), false).Data; !slices.Equal(got, y.Data[:h]) {
+		t.Errorf("in evaluation, row 0 alone gives %v, in its batch %v", got, y.Data[:h])
+	}
+	trained, again := bn.Forward(x, true).Data[:h], bn.Forward(changed, true).Data[:h]
+	for j := range h {
+		if trained[j] == again[j] {
+			t.Errorf("in training, changing row 2 leaves row 0's output in column %d at %v", j, trained[j])
+		}
+	}
+}
+
+// TestBatchNormConstantColumn: in training, a column of equal numbers has
+// x − μ = 0 exactly in float64 and σ² = 0, so its x̂ is 0 and its Y is β in
+// every row, exactly; a column of zeros too. The other columns are normalized
+// as usual.
+func TestBatchNormConstantColumn(t *testing.T) {
+	const b, h = 5, 3
+	bn, x, _ := newTestBatchNorm(16, b, h)
+	for i := range b {
+		x.Data[i*h], x.Data[i*h+1] = 3.7, 0
+	}
+	y := bn.Forward(x, true)
+	for j := range 2 {
+		if got := column(y, j); !slices.Equal(got, fill(bn.Bias.W.Data[j], b)) {
+			t.Errorf("column %d of equal numbers gives %v, want β = %v", j, got, bn.Bias.W.Data[j])
+		}
+	}
+	if slices.Equal(column(y, 2), fill(bn.Bias.W.Data[2], b)) {
+		t.Error("a column of different numbers gives β too")
+	}
+}
+
+// TestBatchNormNonFinite: in training, a column with a NaN, or with an
+// infinity, gives NaN in every entry of that column, and its running averages
+// stop being finite (an infinity makes the mean infinite and the variance
+// NaN); the other columns, and their running averages, are what they are
+// without it. In evaluation a NaN gives NaN in its own entry alone.
+func TestBatchNormNonFinite(t *testing.T) {
+	const b, h = 4, 3
+	bn, x, _ := newTestBatchNorm(17, b, h)
+	start := slices.Concat(bn.Mean, bn.Var)
+	want := bn.Forward(x, true)
+	wantStats := slices.Concat(bn.Mean, bn.Var)
+	isNaN := func(v float32) bool { return math.IsNaN(float64(v)) }
+	isFinite := func(v float64) bool { return !math.IsInf(v, 0) && !math.IsNaN(v) }
+	for _, bad := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		copy(bn.Mean, start[:h])
+		copy(bn.Var, start[h:])
+		xb := tensor.FromSlice(slices.Clone(x.Data), b, h)
+		xb.Data[1*h+1] = bad
+		y := bn.Forward(xb, true)
+		for j := range h {
+			if got := column(y, j); j == 1 && slices.ContainsFunc(got, func(v float32) bool { return !isNaN(v) }) ||
+				j != 1 && !slices.Equal(got, column(want, j)) {
+				t.Errorf("%v in column 1: column %d gives %v", bad, j, got)
+			}
+			if j == 1 && (isFinite(bn.Mean[j]) || isFinite(bn.Var[j])) || j != 1 && (bn.Mean[j] != wantStats[j] || bn.Var[j] != wantStats[h+j]) {
+				t.Errorf("%v in column 1: the running averages of column %d are %v and %v", bad, j, bn.Mean[j], bn.Var[j])
+			}
+		}
+	}
+
+	bn, x, _ = newTestBatchNorm(17, b, h)
+	want = bn.Forward(x, false)
+	x.Data[1*h+1] = float32(math.NaN())
+	y := bn.Forward(x, false)
+	for k, v := range y.Data {
+		if k == 1*h+1 && !isNaN(v) || k != 1*h+1 && v != want.Data[k] {
+			t.Errorf("in evaluation, a NaN at entry %d gives %v at entry %d", 1*h+1, v, k)
+		}
+	}
+}
+
+// TestBatchNormGradCheck checks dX, dγ and dβ through the probe loss, in
+// training, with phase 4's step and tolerance for a forward pass that rounds
+// to float32, which TestNormGradCheckStep measured to fit BatchNorm (D12).
+func TestBatchNormGradCheck(t *testing.T) {
+	bn, x, r := newTestBatchNorm(18, 5, 6)
+	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
+	f := func() float64 { return probe(r, bn.Forward(x, true)) }
+	for _, p := range normChecks(bn.Gain, bn.Bias, x, dx) {
+		err := testutil.GradCheck(f, p.x, p.g, testutil.GradStep32)
+		t.Logf("d%s: largest error %.1e", p.name, err)
+		if !(err <= testutil.GradTol32) {
+			t.Errorf("d%s: largest error %v, want ≤ %v", p.name, err, testutil.GradTol32)
+		}
+	}
+}
+
+// TestBatchNormGradientIsProjected (derivation 6): every column of dX sums to
+// 0, to the float32 rounding of its entries, and is orthogonal to the column
+// of x̂ up to ε, Σᵣ x̂ᵣ·dxᵣ = r·(Σᵣ x̂ᵣ·dx̂ᵣ)·ε/(σ² + ε), with dx̂ = γ·dY: on
+// columns of variance about 1 that is under 10⁻⁴ of |x̂|·|dx|; on columns of
+// variance ε, Backward gives the formula's number to 10⁻⁴.
+func TestBatchNormGradientIsProjected(t *testing.T) {
+	const b, h = 16, 8
+	stds := []float64{1, math.Sqrt(NormEps)}
+	x := scaledColumns(19, b, h, stds)
+	bn, _, r := newTestBatchNorm(20, b, h)
+	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
+	for j := range h {
+		var sum, abs, dot, xx, dd, dotHat float64
+		_, variance, rj := batchNorm64(bn, x, j, NormEps)
+		for i := range b {
+			k := i*h + j
+			xh, d := float64(bn.xhat.Data[k]), float64(dx.Data[k])
+			sum, abs = sum+d, abs+math.Abs(d)
+			dot, xx, dd = dot+xh*d, xx+xh*xh, dd+d*d
+			dotHat += xh * float64(r.Data[k]) * float64(bn.Gain.W.Data[j])
+		}
+		if !(math.Abs(sum) <= 0x1p-22*abs) {
+			t.Errorf("column %d: dX sums to %v, against Σ|dx| = %v", j, sum, abs)
+		}
+		want := rj * dotHat * NormEps / (variance + NormEps)
+		cos := dot / math.Sqrt(xx*dd)
+		t.Logf("column %d: σ² = %.2g, x̂·dx = %.3e, the formula %.3e, cos = %.1e", j, variance, dot, want, cos)
+		if std := stds[j%len(stds)]; std == 1 && !(math.Abs(cos) <= 1e-4) || std < 1 && !(math.Abs(dot-want) <= 1e-4*math.Abs(want)) {
+			t.Errorf("column %d (σ² = %v): x̂·dx = %v, cos %v; want the formula's %v", j, variance, dot, cos, want)
+		}
+	}
+}
+
+// TestBatchNormGradCheckCatchesBugs: LayerNorm's planted bugs along the
+// columns, each written as the right gradient with one term put back or taken
+// out: dX without the mean term (+ r·γ·dβ/B), without the projection term
+// (+ r·γ·x̂·dγ/B), or without the factor r (÷ r); and dγ without x̂, the
+// column sums of dY, which is dβ. Each fails the check by far more than its
+// tolerance.
+func TestBatchNormGradCheckCatchesBugs(t *testing.T) {
+	const b, h = 5, 6
+	bn, x, r := newTestBatchNorm(21, b, h)
+	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
+	noMean, noProjection, noR := tensor.New(b, h), tensor.New(b, h), tensor.New(b, h)
+	for i := range b {
+		for j := range h {
+			k := i*h + j
+			rg := bn.r[j] * float64(bn.Gain.W.Data[j]) / b
+			noMean.Data[k] = dx.Data[k] + float32(rg*float64(bn.Bias.Grad.Data[j]))
+			noProjection.Data[k] = dx.Data[k] + float32(rg*float64(bn.xhat.Data[k])*float64(bn.Gain.Grad.Data[j]))
+			noR.Data[k] = float32(float64(dx.Data[k]) / bn.r[j])
+		}
+	}
+	f := func() float64 { return probe(r, bn.Forward(x, true)) }
+	for _, bug := range []checked{
+		{"no mean term", x.Data, noMean.Data},
+		{"no projection term", x.Data, noProjection.Data},
+		{"no factor r", x.Data, noR.Data},
+		{"dγ without x̂", bn.Gain.W.Data, bn.Bias.Grad.Data},
+	} {
+		err := testutil.GradCheck(f, bug.x, bug.g, testutil.GradStep32)
+		t.Logf("%s: error %.2f", bug.name, err)
+		if !(err > 100*testutil.GradTol32) {
+			t.Errorf("%s: error %v, want far above the tolerance %v", bug.name, err, testutil.GradTol32)
+		}
+	}
+}
+
+// TestBatchNormBadInputPanics: NewBatchNorm of no columns; Forward of an x
+// that is not a matrix with H columns; a training Forward of one row, before
+// the running averages move; Backward before any Forward, after an evaluation
+// (which keeps nothing, D6), and of a dY whose shape is not that of the last
+// Forward's x, before any gradient is written.
+func TestBatchNormBadInputPanics(t *testing.T) {
+	testutil.MustPanic(t, "NewBatchNorm(0)", func() { NewBatchNorm(0) })
+	bn := NewBatchNorm(3)
+	testutil.MustPanic(t, "Backward before Forward", func() { bn.Backward(tensor.New(4, 3)) })
+	for _, shape := range [][]int{{3}, {4, 2}, {4, 4}, {4, 3, 1}} {
+		for _, train := range []bool{true, false} {
+			testutil.MustPanic(t, fmt.Sprintf("Forward of x %v, train %v", shape, train), func() { bn.Forward(tensor.New(shape...), train) })
+		}
+	}
+	testutil.MustPanic(t, "a training Forward of one row", func() { bn.Forward(ones(1, 3), true) })
+	if !slices.Equal(bn.Mean, []float64{0, 0, 0}) || !slices.Equal(bn.Var, []float64{1, 1, 1}) {
+		t.Errorf("a Forward that panicked moved the running averages to %v and %v", bn.Mean, bn.Var)
+	}
+	bn.Forward(ones(4, 3), true)
+	bn.Forward(ones(4, 3), false)
+	testutil.MustPanic(t, "Backward after an evaluation", func() { bn.Backward(ones(4, 3)) })
+	bn.Forward(ones(4, 3), true)
+	for _, shape := range [][]int{{3}, {5, 3}, {4, 2}, {3, 4}, {4, 3, 1}} {
+		testutil.MustPanic(t, fmt.Sprintf("Backward of dy %v after a batch of 4", shape), func() { bn.Backward(ones(shape...)) })
+	}
+	if !testutil.IsZero(bn.Gain.Grad.Data) || !testutil.IsZero(bn.Bias.Grad.Data) {
+		t.Errorf("a Backward that panicked wrote gradients: %v, %v", bn.Gain.Grad.Data, bn.Bias.Grad.Data)
 	}
 }

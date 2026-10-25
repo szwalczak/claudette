@@ -106,6 +106,39 @@ func TestInitialization(t *testing.T) {
 	}
 }
 
+// stepErrors returns the largest error of the gradient check of the small
+// model of the shape cfg (newSmall) at each step h of steps, over every
+// parameter and the seeds 1 … seeds, dividing by the realized and by the
+// nominal step, and the largest |g|. f is the loss in training mode
+// (trainingLoss), whose gradient LossGrad adds.
+func stepErrors(cfg Config, steps []float64, seeds int) (realized, nominal []float64, largest float64) {
+	realized, nominal = make([]float64, len(steps)), make([]float64, len(steps))
+	for seed := range uint64(seeds) {
+		m, ids, pos := newSmall(seed+1, cfg)
+		m.LossGrad(ids, pos)
+		f := func() float64 { return trainingLoss(m, ids, pos) }
+		for _, p := range m.Params() {
+			for _, g := range p.Grad.Data {
+				largest = max(largest, math.Abs(float64(g)))
+			}
+			for k, h := range steps {
+				r, n := testutil.GradCheckSteps(f, p.W.Data, p.Grad.Data, h)
+				realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
+			}
+		}
+	}
+	return realized, nominal, largest
+}
+
+// logStepErrors logs what stepErrors returned for the model named name.
+func logStepErrors(t *testing.T, name string, steps, realized, nominal []float64, largest float64) {
+	t.Helper()
+	t.Logf("%s: the largest |g| %.2f", name, largest)
+	for k, h := range steps {
+		t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", name, h, realized[k], nominal[k])
+	}
+}
+
 // TestModelGradCheckStep measures the error of the gradient check of the
 // whole model (derivation 11) against the step h, as step 5 measured it for a
 // chain through the probe loss: the small model of TestModelGradCheck, all
@@ -116,30 +149,11 @@ func TestInitialization(t *testing.T) {
 // chain's 8.3·10⁻⁵ (step 5's Results).
 func TestModelGradCheckStep(t *testing.T) {
 	testutil.Experiment(t)
-	const seeds = 8
 	steps := []float64{1e-1, 3e-2, 1e-2, 5e-3, 3e-3, 1e-3, 3e-4, 1e-4}
 	at := func(h float64) int { return slices.Index(steps, h) }
 	for _, act := range acts {
-		realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
-		var largest float64 // the largest |g|
-		for seed := range uint64(seeds) {
-			m, ids, pos := newSmall(seed+1, small(act))
-			m.LossGrad(ids, pos)
-			f := func() float64 { return m.Loss(ids, pos) }
-			for _, p := range m.Params() {
-				for _, g := range p.Grad.Data {
-					largest = max(largest, math.Abs(float64(g)))
-				}
-				for k, h := range steps {
-					r, n := testutil.GradCheckSteps(f, p.W.Data, p.Grad.Data, h)
-					realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
-				}
-			}
-		}
-		t.Logf("%s: the largest |g| %.2f", act, largest)
-		for k, h := range steps {
-			t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", act, h, realized[k], nominal[k])
-		}
+		realized, nominal, largest := stepErrors(small(act), steps, 8)
+		logStepErrors(t, act, steps, realized, nominal, largest)
 
 		if ratio := realized[at(1e-1)] / realized[at(1e-2)]; !(ratio >= 50 && ratio <= 200) {
 			t.Errorf("%s: from h = 0.1 to 0.01 the error falls %.0f times, want about 100 (h²)", act, ratio)
@@ -173,37 +187,18 @@ func TestModelGradCheckStep(t *testing.T) {
 // of the tolerance, with no better step. The checks run at L = 3 and 4, where
 // every model is ten times below it; at L = 8 with LayerNorm the experiment
 // asks for the tolerance itself, and from 3·10⁻² to 10⁻² only for a fall of
-// at least 5 times.
+// at least 5 times. BatchNorm has an experiment of its own,
+// TestBatchNormGradCheckStep.
 func TestDeepGradCheckStep(t *testing.T) {
 	testutil.Experiment(t)
-	const seeds = 8
 	steps := []float64{3e-2, 1e-2, 5e-3, 3e-3, 2e-3, 1e-3, 3e-4, 1e-4}
 	at := func(h float64) int { return slices.Index(steps, h) }
-	for _, norm := range norms {
+	for _, norm := range []string{"none", "layer"} {
 		for _, act := range acts {
 			for _, layers := range []int{2, 4, 8} {
-				cfg := withNorm(smallDeep(act, layers), norm)
 				name := fmt.Sprintf("%s, L = %d, norm %s", act, layers, norm)
-				realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
-				var largest float64 // the largest |g|
-				for seed := range uint64(seeds) {
-					m, ids, pos := newSmall(seed+1, cfg)
-					m.LossGrad(ids, pos)
-					f := func() float64 { return m.Loss(ids, pos) }
-					for _, p := range m.Params() {
-						for _, g := range p.Grad.Data {
-							largest = max(largest, math.Abs(float64(g)))
-						}
-						for k, h := range steps {
-							r, n := testutil.GradCheckSteps(f, p.W.Data, p.Grad.Data, h)
-							realized[k], nominal[k] = max(realized[k], r), max(nominal[k], n)
-						}
-					}
-				}
-				t.Logf("%s: the largest |g| %.2f", name, largest)
-				for k, h := range steps {
-					t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", name, h, realized[k], nominal[k])
-				}
+				realized, nominal, largest := stepErrors(withNorm(smallDeep(act, layers), norm), steps, 8)
+				logStepErrors(t, name, steps, realized, nominal, largest)
 
 				curved := norm == "layer" && layers == 8 // see above
 				if ratio := realized[at(3e-2)] / realized[at(1e-2)]; !(ratio >= 5 && (curved || ratio <= 15)) {
@@ -224,5 +219,59 @@ func TestDeepGradCheckStep(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestBatchNormGradCheckStep is the experiment of step 6 of tasks/05-deep.md
+// (derivation 14, D12): TestDeepGradCheckStep for the model with BatchNorm in
+// training, at L = 1 to 4, where its checks run, and at 8. A BatchNorm
+// divides by the σ of a column of B = 5 numbers, which moves with every entry
+// of the column, so the model is more curved than with LayerNorm (the
+// planning simulation found 3.8·10⁻⁴ at 10⁻³ for one model at L = 4, against
+// 6.7·10⁻⁵ without a norm), and the best step moves below GradStepDeep. The
+// steps are finer than TestDeepGradCheckStep's, around that best step.
+//
+// Measured on 16 seeds before the experiment was written: at GradStepDeep
+// the worst model at L = 3 and 4 has a truncation error of 2.7·10⁻³, nearly
+// the tolerance, and at L = 1, at phase 4's step, 3·10⁻³, three times phase
+// 4's; at h = 4·10⁻⁴ to 5·10⁻⁴ the worst error over L ≤ 4 is the least, below
+// 7·10⁻⁴. So the checks with BatchNorm use GradStepBatch = 5·10⁻⁴ with
+// GradTolDeep at every depth, and the experiment asks: from 2·10⁻³ to 10⁻³
+// the error falls 2.5 to 6 times (h²: 4); from 3·10⁻⁴ to 10⁻⁴ it grows at
+// least twice (1/h: 3, less where the truncation still counts at 3·10⁻⁴);
+// at L = 1 phase 4's pair fails; at L ≤ 4, every model is four times below
+// the tolerance at GradStepBatch, not ten, and some model is above a third of
+// it at GradStepDeep.
+func TestBatchNormGradCheckStep(t *testing.T) {
+	testutil.Experiment(t)
+	steps := []float64{1e-2, 5e-3, 3e-3, 2e-3, 1e-3, 7e-4, 5e-4, 4e-4, 3e-4, 2e-4, 1e-4}
+	at := func(h float64) int { return slices.Index(steps, h) }
+	var atDeep float64 // the largest error at GradStepDeep over L ≤ 4
+	for _, act := range acts {
+		for _, layers := range []int{1, 2, 3, 4, 8} {
+			name := fmt.Sprintf("%s, L = %d, norm batch", act, layers)
+			realized, nominal, largest := stepErrors(withNorm(smallDeep(act, layers), "batch"), steps, 8)
+			logStepErrors(t, name, steps, realized, nominal, largest)
+			if layers == 8 {
+				continue // no check runs there
+			}
+			atDeep = max(atDeep, realized[at(testutil.GradStepDeep)])
+
+			if ratio := realized[at(2e-3)] / realized[at(1e-3)]; !(ratio >= 2.5 && ratio <= 6) {
+				t.Errorf("%s: from h = 2·10⁻³ to 10⁻³ the error falls %.1f times, want about 4 (h²)", name, ratio)
+			}
+			if ratio := realized[at(1e-4)] / realized[at(3e-4)]; !(ratio >= 2) {
+				t.Errorf("%s: from h = 3·10⁻⁴ to 10⁻⁴ the error grows %.1f times, want at least 2 (1/h)", name, ratio)
+			}
+			if e := realized[at(testutil.GradStep32)]; layers == 1 && !(e > testutil.GradTol32) {
+				t.Errorf("%s: error %v at phase 4's h = %v, want above its tolerance %v", name, e, testutil.GradStep32, testutil.GradTol32)
+			}
+			if e := realized[at(testutil.GradStepBatch)]; !(e <= testutil.GradTolDeep/4) {
+				t.Errorf("%s: error %v at h = %v, want four times below the tolerance %v", name, e, testutil.GradStepBatch, testutil.GradTolDeep)
+			}
+		}
+	}
+	if !(atDeep > testutil.GradTolDeep/3) {
+		t.Errorf("the largest error at GradStepDeep over L ≤ 4 is %v, want above a third of the tolerance %v", atDeep, testutil.GradTolDeep)
 	}
 }

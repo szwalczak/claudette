@@ -320,51 +320,58 @@ func TestGELUTanhForm(t *testing.T) {
 
 // The experiments of phase 5 (tasks/05-deep.md).
 
-// TestLayerNormGradCheckStep is the experiment of step 5 of tasks/05-deep.md
-// (D12): the error of the gradient check of LayerNorm alone through the probe
-// loss against the step h, as TestActivationGradCheckStep measured it for an
-// activation: the largest error over x, γ and β and 8 seeds, dividing by the
-// realized and by the nominal step, on a batch of the small model's shape
-// (B = 5 rows of H = 6) and on a larger one (16 rows of 32). LayerNorm is
-// linear in γ and β but not in x, so h = 1 does not apply, and E(h) has both
-// of derivation 11's terms: truncation h²·|f‴|/6 at large steps and the float32
-// rounding of Y, δ/h, at small ones. Predicted before the run: the best step
-// near 5·10⁻³ and a floor near 10⁻⁵. The rows have a standard deviation of
-// about 2, so r ≈ ½ and the curvature is small: the truncation shows only
-// above 3·10⁻², and the h² law is asserted from 0.3 to 0.1. If the error at
-// testutil.GradStep32 is ten times below GradTol32, the check of LayerNorm
-// uses phase 4's pair.
-func TestLayerNormGradCheckStep(t *testing.T) {
+// TestNormGradCheckStep is the experiment of steps 5 and 6 of
+// tasks/05-deep.md (D12): the error of the gradient check of LayerNorm, and of
+// BatchNorm in training, alone through the probe loss against the step h, as
+// TestActivationGradCheckStep measured it for an activation: the largest
+// error over x, γ and β and 8 seeds, dividing by the realized and by the
+// nominal step, on a batch of the small model's shape (B = 5 rows of H = 6)
+// and on a larger one (16 rows of 32). A norm is linear in γ and β but not in
+// x, so h = 1 does not apply, and E(h) has both of derivation 11's terms:
+// truncation h²·|f‴|/6 at large steps and the float32 rounding of Y, δ/h, at
+// small ones. Predicted before the run, for LayerNorm: the best step near
+// 5·10⁻³ and a floor near 10⁻⁵; for BatchNorm, whose columns of 5 numbers
+// have a σ that varies more than that of rows of 6, a floor 10 times
+// LayerNorm's. The batches have a standard deviation of about 2, so r ≈ ½ and
+// the curvature is small: the truncation shows only above 3·10⁻², and the h²
+// law is asserted from 0.3 to 0.1. If the error at testutil.GradStep32 is ten
+// times below GradTol32, the check of the norm uses phase 4's pair.
+//
+// The prediction for BatchNorm failed: its floor is 1.8 to 2.1 times
+// LayerNorm's (step 6's Results), so it uses phase 4's pair too.
+func TestNormGradCheckStep(t *testing.T) {
 	testutil.Experiment(t)
 	const seeds = 8
 	steps := []float64{3e-1, 1e-1, 3e-2, 1e-2, 5e-3, 3e-3, 1e-3, 3e-4, 1e-4}
 	at := func(h float64) int { return slices.Index(steps, h) }
-	for _, size := range []struct{ b, h int }{{5, 6}, {16, 32}} {
-		name := fmt.Sprintf("LayerNorm, %d rows of %d", size.b, size.h)
-		realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
-		for seed := range uint64(seeds) {
-			l, x, r := newTestLayerNorm(seed+1, size.b, size.h)
-			dx := layerNormGrads(l, x, r)
-			f := func() float64 { return probe(r, l.Forward(x, true)) }
-			for k, h := range steps {
-				for _, p := range layerNormChecks(l, x, dx) {
-					re, no := testutil.GradCheckSteps(f, p.x, p.g, h)
-					realized[k], nominal[k] = max(realized[k], re), max(nominal[k], no)
+	for _, tn := range testNorms {
+		for _, size := range []struct{ b, h int }{{5, 6}, {16, 32}} {
+			name := fmt.Sprintf("%s, %d rows of %d", tn.name, size.b, size.h)
+			realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
+			for seed := range uint64(seeds) {
+				l, gain, bias, x, r := tn.new(seed+1, size.b, size.h)
+				dx := normGrads(l, gain, bias, x, r)
+				f := func() float64 { return probe(r, l.Forward(x, true)) }
+				for k, h := range steps {
+					for _, p := range normChecks(gain, bias, x, dx) {
+						re, no := testutil.GradCheckSteps(f, p.x, p.g, h)
+						realized[k], nominal[k] = max(realized[k], re), max(nominal[k], no)
+					}
 				}
 			}
-		}
-		for k, h := range steps {
-			t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", name, h, realized[k], nominal[k])
-		}
+			for k, h := range steps {
+				t.Logf("%s, h = %.0e: largest error %.1e (realized step), %.1e (nominal step)", name, h, realized[k], nominal[k])
+			}
 
-		if ratio := realized[at(3e-1)] / realized[at(1e-1)]; !(ratio >= 5 && ratio <= 15) {
-			t.Errorf("%s: from h = 0.3 to 0.1 the error falls %.1f times, want about 9 (h²)", name, ratio)
-		}
-		if ratio := realized[at(1e-4)] / realized[at(1e-3)]; !(ratio >= 3) {
-			t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", name, ratio)
-		}
-		if e := realized[at(testutil.GradStep32)]; !(e <= testutil.GradTol32/10) {
-			t.Errorf("%s: error %v at h = %v, want ten times below the tolerance %v", name, e, testutil.GradStep32, testutil.GradTol32)
+			if ratio := realized[at(3e-1)] / realized[at(1e-1)]; !(ratio >= 5 && ratio <= 15) {
+				t.Errorf("%s: from h = 0.3 to 0.1 the error falls %.1f times, want about 9 (h²)", name, ratio)
+			}
+			if ratio := realized[at(1e-4)] / realized[at(1e-3)]; !(ratio >= 3) {
+				t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", name, ratio)
+			}
+			if e := realized[at(testutil.GradStep32)]; !(e <= testutil.GradTol32/10) {
+				t.Errorf("%s: error %v at h = %v, want ten times below the tolerance %v", name, e, testutil.GradStep32, testutil.GradTol32)
+			}
 		}
 	}
 }

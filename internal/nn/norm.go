@@ -128,3 +128,162 @@ func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	}
 	return dx
 }
+
+// BatchNorm normalizes each column of a batch, derivation 6 of
+// tasks/05-deep.md: LayerNorm's computation along the other axis. In
+// training, a column x of the B rows of a batch, one unit over the examples of
+// the batch, gives
+//
+//	μ = (1/B) Σᵣ xᵣ,   σ² = (1/B) Σᵣ (xᵣ − μ)²,   r = 1/√(σ² + ε)
+//	x̂ᵣ = (xᵣ − μ)·r,   yᵣ = γ·x̂ᵣ + β
+//
+// with ε = NormEps and the gain γ and the bias β of the column learned. The
+// backward is derivation 5's with B in place of H and a column in place of a
+// row. γ is the same down a column, so there dx̂ = γ·dY, and the two means of
+// dx are γ times the sums of the parameters' own gradients, over B:
+//
+//	dγ = Σᵣ dyᵣ·x̂ᵣ,   dβ = Σᵣ dyᵣ
+//	dxᵣ = r·(dx̂ᵣ − mean(dx̂) − x̂ᵣ·mean(dx̂ ⊙ x̂)) = r·γ·(dyᵣ − dβ/B − x̂ᵣ·dγ/B)
+//
+// So every column of dx sums to 0, and is orthogonal to x̂ up to ε.
+//
+// The statistics are the batch's, so an example's output depends on the other
+// examples of its batch, and evaluation needs statistics of its own, at any B
+// and at B = 1 too. Training keeps running averages of them, with the
+// momentum m (D6),
+//
+//	μ̄ ← (1 − m)·μ̄ + m·μ,   σ̄² ← (1 − m)·σ̄² + m·σ²·B/(B − 1)
+//
+// the unbiased variance, PyTorch's convention; evaluation normalizes with
+// them, yᵣ = γ·(xᵣ − μ̄)/√(σ̄² + ε) + β, so that a row's output depends on that
+// row alone. Both passes compute in float64 and round once to float32, as
+// LayerNorm does.
+type BatchNorm struct {
+	Gain, Bias *Param         // γ and β, H each
+	Mean, Var  []float64      // the running averages μ̄ and σ̄², H each
+	Momentum   float64        // m, in (0, 1]
+	xhat       *tensor.Tensor // x̂ of the last Forward if it trained, B×H, for Backward; nil after an evaluation
+	r          []float64      // r of every column of that Forward
+}
+
+// NewBatchNorm returns a BatchNorm of rows of h numbers with γ = 1 and β = 0,
+// so that it starts as the plain normalization (D3), the running mean 0 and
+// variance 1, and the momentum 0.1 (D6).
+//
+// Panics unless h ≥ 1.
+func NewBatchNorm(h int) *BatchNorm {
+	if h < 1 {
+		panic(fmt.Sprintf("nn: NewBatchNorm: h = %d, want ≥ 1", h))
+	}
+	gain, variance := tensor.New(h), make([]float64, h)
+	for j := range h {
+		gain.Data[j], variance[j] = 1, 1
+	}
+	return &BatchNorm{Gain: NewParam(gain), Bias: NewParam(tensor.New(h)), Mean: make([]float64, h), Var: variance, Momentum: 0.1}
+}
+
+// Forward returns Y (B×H) for x (B×H), each column normalized, a new tensor.
+// In training (train) it normalizes with the statistics of the batch, moves
+// the running averages towards them and keeps x̂ and r for Backward; a column
+// of equal numbers gives β, and a column with a NaN or an infinity gives NaN
+// in every entry of it, and its running averages stop being finite. In
+// evaluation it normalizes with the running averages and keeps nothing, so
+// that a Backward after it panics; a NaN gives NaN in its own entry alone. A
+// view is read through Contiguous.
+//
+// Panics unless x is a B×H matrix, and in training unless B ≥ 2: a batch of
+// one row has a variance of 0, and its unbiased variance divides by 0 (D6).
+func (bn *BatchNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
+	h := bn.Gain.W.Size()
+	if len(x.Shape) != 2 || x.Shape[1] != h {
+		panic(fmt.Sprintf("nn: BatchNorm.Forward: x has shape %v, want B×%d", x.Shape, h))
+	}
+	b := x.Shape[0]
+	if train && b < 2 {
+		panic(fmt.Sprintf("nn: BatchNorm.Forward: a training batch of %d rows, want ≥ 2 for a variance", b))
+	}
+	xs := x.Contiguous().Data
+	y := tensor.New(b, h)
+	gamma, beta := bn.Gain.W.Data, bn.Bias.W.Data
+	mean, r := make([]float64, h), make([]float64, h)
+	if train {
+		variance := make([]float64, h)
+		for i := range b {
+			for j, v := range xs[i*h : (i+1)*h] {
+				mean[j] += float64(v)
+			}
+		}
+		for j := range h {
+			mean[j] /= float64(b)
+		}
+		for i := range b {
+			for j, v := range xs[i*h : (i+1)*h] {
+				d := float64(v) - mean[j]
+				variance[j] += d * d
+			}
+		}
+		m := bn.Momentum
+		for j := range h {
+			variance[j] /= float64(b)
+			r[j] = 1 / math.Sqrt(variance[j]+NormEps)
+			bn.Mean[j] = (1-m)*bn.Mean[j] + m*mean[j]
+			bn.Var[j] = (1-m)*bn.Var[j] + m*variance[j]*float64(b)/float64(b-1)
+		}
+	} else {
+		for j := range h {
+			mean[j], r[j] = bn.Mean[j], 1/math.Sqrt(bn.Var[j]+NormEps)
+		}
+	}
+	bn.xhat, bn.r = nil, nil // an evaluation keeps nothing
+	if train {
+		bn.xhat, bn.r = tensor.New(b, h), r
+	}
+	for i := range b {
+		for j, v := range xs[i*h : (i+1)*h] {
+			n := (float64(v) - mean[j]) * r[j]
+			if train {
+				bn.xhat.Data[i*h+j] = float32(n)
+			}
+			y.Data[i*h+j] = float32(float64(gamma[j])*n + float64(beta[j]))
+		}
+	}
+	return y
+}
+
+// Backward takes dy = ∂L/∂Y (B×H) for the input of the last Forward, which
+// trained, adds Σᵣ dY ⊙ x̂ into Gain.Grad and the column sums of dY into
+// Bias.Grad, and returns dX (B×H), a new tensor. The sums run in float64 and
+// are rounded once before they are added; gradients accumulate (D3). A view
+// is read through Contiguous.
+//
+// Panics if no Forward came before or the last one evaluated (D6), or unless
+// dy has the shape of that Forward's x; both are checked before anything is
+// added.
+func (bn *BatchNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	if bn.xhat == nil {
+		panic("nn: BatchNorm.Backward: no training Forward before it")
+	}
+	g := checkedDY("BatchNorm", bn.xhat, dy)
+	b, h := bn.xhat.Shape[0], bn.xhat.Shape[1]
+	dgamma, dbeta := make([]float64, h), make([]float64, h)
+	for i := range b {
+		for j := range h {
+			gy := float64(g[i*h+j])
+			dgamma[j] += gy * float64(bn.xhat.Data[i*h+j])
+			dbeta[j] += gy
+		}
+	}
+	gamma := bn.Gain.W.Data
+	dx := tensor.New(b, h)
+	for i := range b {
+		for j := range h {
+			k := i*h + j
+			dx.Data[k] = float32(bn.r[j] * float64(gamma[j]) * (float64(g[k]) - dbeta[j]/float64(b) - float64(bn.xhat.Data[k])*dgamma[j]/float64(b)))
+		}
+	}
+	for j := range h {
+		bn.Gain.Grad.Data[j] += float32(dgamma[j])
+		bn.Bias.Grad.Data[j] += float32(dbeta[j])
+	}
+	return dx
+}
