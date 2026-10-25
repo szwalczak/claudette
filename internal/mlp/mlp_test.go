@@ -403,7 +403,8 @@ func TestOverfitOneBatch(t *testing.T) {
 }
 
 // sgd moves every parameter against its gradient, W ← W − lr·Grad: the plain
-// update of TestOverfitOneBatch. Step 8's Model.Step adds L2 (D7).
+// update of TestOverfitOneBatch, written out so that the test checks the
+// model's gradients alone; optim.SGD adds L2 (D7).
 func sgd(m *Model, lr float32) {
 	for _, p := range m.Params() {
 		for i, g := range p.Grad.Data {

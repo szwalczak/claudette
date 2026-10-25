@@ -54,6 +54,7 @@ import (
 	"llm/internal/bigram"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/tokenizer"
@@ -242,15 +243,15 @@ func run(w io.Writer, cfg config) error {
 		cfg.context, cfg.emb, cfg.hidden, cfg.act, m.NumParams())
 	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v", cfg.steps, cfg.batch,
 		float64(cfg.steps)*float64(cfg.batch)/float64(len(train)), cfg.lr)
-	if dropAt > 0 && dropAt < cfg.steps { // DropAt = 0: never
+	if dropAt > 0 && dropAt < cfg.steps { // a drop at 0: never
 		out.printf(", lr/10 from step %d", dropAt)
 	}
 	out.printf(", l2 %v, seed %d\n", cfg.l2, cfg.seed)
 
 	digits := len(fmt.Sprint(cfg.steps))
-	log := m.Train(c.ids, train, s.Val, mlp.TrainConfig{
-		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, DropAt: dropAt,
-		LR: float32(cfg.lr), L2: float32(cfg.l2), Seed: cfg.seed + 1,
+	log := m.Train(c.ids, train, s.Val, optim.NewSGD(m.Params(), 0, float32(cfg.l2)), mlp.TrainConfig{
+		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
+		LR: optim.Drop(float32(cfg.lr), dropAt), Seed: cfg.seed + 1,
 		Report: func(p mlp.Point) {
 			out.printf("step %*d  batch %6.4f  train %.4f  val %.4f\n", digits, p.Step, p.Batch, p.Train, p.Val)
 		},

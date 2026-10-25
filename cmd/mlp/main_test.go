@@ -15,6 +15,7 @@ import (
 	"llm/internal/bigram"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -91,8 +92,8 @@ func randomLines(n int, seed uint64) string {
 // trainByHand trains the model of cfg on the corpus file in cfg.data, a text
 // of ą, b and newlines, cut as cfg says, as run should: mlp.New with the
 // seed, Train on the train chunks that KeepChunks keeps with the split's
-// seed, with seed + 1 and DropAt = drop·steps rounded. It returns the model
-// and the log.
+// seed, with seed + 1, SGD with the L2 of cfg and the rate dropping at
+// drop·steps rounded. It returns the model and the log.
 func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	t.Helper()
 	text, err := os.ReadFile(filepath.Join(cfg.data, corpusFile))
@@ -102,8 +103,9 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	ids, s := abSplit(t, string(text), cfg.cut)
 	train := dataset.KeepChunks(s.Train, 1000, cfg.trainFrac, 1)
 	m := mlp.New(mlp.Config{V: 3, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Act: cfg.act}, tensor.NewRNG(cfg.seed))
-	return m, m.Train(ids, train, s.Val, mlp.TrainConfig{Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
-		DropAt: int(math.Round(cfg.drop * float64(cfg.steps))), LR: float32(cfg.lr), L2: float32(cfg.l2), Seed: cfg.seed + 1})
+	return m, m.Train(ids, train, s.Val, optim.NewSGD(m.Params(), 0, float32(cfg.l2)), mlp.TrainConfig{
+		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
+		LR: optim.Drop(float32(cfg.lr), int(math.Round(cfg.drop*float64(cfg.steps)))), Seed: cfg.seed + 1})
 }
 
 // sampleByHand returns the sample of m after the ids prompt that run should

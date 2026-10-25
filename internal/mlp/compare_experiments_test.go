@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"llm/internal/bigram"
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -70,8 +71,8 @@ func trainedModel(c *corpus, cfg Config) (*Model, Point) {
 	r.once.Do(func() {
 		const steps = 50000
 		r.m = New(cfg, tensor.NewRNG(1))
-		r.end = last(r.m.Train(c.ids, c.split.Train, c.split.Val,
-			TrainConfig{Batch: 64, Steps: steps, Every: steps, DropAt: steps * 4 / 5, LR: 0.3, Seed: 2}))
+		r.end = last(r.m.Train(c.ids, c.split.Train, c.split.Val, optim.NewSGD(r.m.Params(), 0, 0),
+			TrainConfig{Batch: 64, Steps: steps, Every: steps, LR: optim.Drop(0.3, steps*4/5), Seed: 2}))
 	})
 	return r.m, r.end
 }

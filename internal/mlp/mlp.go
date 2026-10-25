@@ -1,9 +1,10 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
 // numbers, put side by side, through a hidden layer of H tanh (or GELU) units
-// and a linear layer to V logits; its training by minibatch SGD, and sampling
-// from it. The plan and derivations are in tasks/04-mlp.md; the layers are
-// internal/nn's.
+// and a linear layer to V logits; its training on minibatches, and sampling
+// from it. The plan and derivations are in tasks/04-mlp.md, and phase 5's
+// changes in tasks/05-deep.md; the layers are internal/nn's, the optimizers
+// and the schedules of the rate internal/optim's.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of

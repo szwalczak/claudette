@@ -15,6 +15,7 @@ import (
 	"llm/internal/bigram"
 	"llm/internal/dataset"
 	"llm/internal/nn"
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -125,6 +126,7 @@ func TestLearningRateRange(t *testing.T) {
 	const steps, lo, hi, beta = 2000, 1e-3, 10.0, 0.98
 	ids, v, s := shakespeare(t)
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
+	opt := optim.NewSGD(m.Params(), 0, 0)
 	rng := tensor.NewRNG(2)
 	batch := make([]int, 64)
 	var logRate, raw, smooth []float64
@@ -141,7 +143,7 @@ func TestLearningRateRange(t *testing.T) {
 		avg = beta*avg + (1-beta)*loss
 		logRate, raw = append(logRate, math.Log10(lr)), append(raw, loss)
 		smooth = append(smooth, avg/(1-math.Pow(beta, float64(step+1))))
-		m.Step(float32(lr), 0)
+		opt.Step(float32(lr))
 	}
 
 	best := slices.Index(smooth, slices.Min(smooth))
@@ -199,7 +201,8 @@ func TestLearningRateSweep(t *testing.T) {
 			t.Run(fmt.Sprint(lr), func(t *testing.T) {
 				t.Parallel()
 				m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
-				logs[i] = m.Train(ids, s.Train, s.Val, TrainConfig{Batch: 64, Steps: steps, Every: every, LR: lr, Seed: 2})
+				logs[i] = m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
+					TrainConfig{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(lr), Seed: 2})
 			})
 		}
 	})
@@ -257,14 +260,14 @@ func TestNoiseFloor(t *testing.T) {
 	// there at lr and, on a copy, at lr/10, with the same batches; it returns
 	// the three val losses.
 	run := func(cfg Config, b int) (r [3]float64) {
-		tc := TrainConfig{Batch: b, Steps: steps, Every: steps, LR: lr, Seed: 2}
+		tc := TrainConfig{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(lr), Seed: 2}
 		m := New(cfg, tensor.NewRNG(1))
-		r[0] = last(m.Train(ids, s.Train, s.Val, tc)).Val
+		r[0] = last(m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
 		tc.Steps, tc.Every, tc.Seed = more, more, 3
 		d := clone(m)
-		r[1] = last(m.Train(ids, s.Train, s.Val, tc)).Val
-		tc.LR = lr / 10
-		r[2] = last(d.Train(ids, s.Train, s.Val, tc)).Val
+		r[1] = last(m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
+		tc.LR = optim.Constant(lr / 10)
+		r[2] = last(d.Train(ids, s.Train, s.Val, optim.NewSGD(d.Params(), 0, 0), tc)).Val
 		return r
 	}
 
@@ -329,6 +332,7 @@ func TestStepTime(t *testing.T) {
 	const rounds, steps, b = 5, 300, 64
 	ids, v, s := shakespeare(t)
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
+	opt := optim.NewSGD(m.Params(), 0, 0)
 	rng := tensor.NewRNG(2)
 	batch := make([]int, b)
 	parts := []string{"embedding", "hidden", "tanh", "output", "softmax + CE",
@@ -344,7 +348,7 @@ func TestStepTime(t *testing.T) {
 			draw(rng, s.Train, batch)
 			m.ZeroGrad()
 			m.LossGrad(ids, batch)
-			m.Step(0.3, 0)
+			opt.Step(0.3)
 		}
 		whole[r] = time.Since(start).Seconds() / steps
 
@@ -380,7 +384,7 @@ func TestStepTime(t *testing.T) {
 			m.Emb.Backward(de)
 			lap(8)
 			m.ZeroGrad()
-			m.Step(0.3, 0)
+			opt.Step(0.3)
 			lap(9)
 			e.Transpose(0, 1).Contiguous()
 			m.Hidden.W.W.Transpose(0, 1).Contiguous()
@@ -497,7 +501,8 @@ func TestTrainedModel(t *testing.T) {
 	testutil.LongExperiment(t)
 	ids, v, s := shakespeare(t)
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
-	log := m.Train(ids, s.Train, s.Val, TrainConfig{Batch: 64, Steps: 50000, Every: 2500, DropAt: 40000, LR: 0.3, Seed: 2})
+	log := m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
+		TrainConfig{Batch: 64, Steps: 50000, Every: 2500, LR: optim.Drop(0.3, 40000), Seed: 2})
 	for _, p := range log {
 		t.Logf("step %5d  batch %6.4f  train %.4f  val %.4f", p.Step, p.Batch, p.Train, p.Val)
 	}

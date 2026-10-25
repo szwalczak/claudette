@@ -1,105 +1,29 @@
 package mlp
 
 import (
+	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 )
 
-// TestStepByHand (D7, derivation 8): one step with L2 moves every weight by
-// −lr·(g + l2·w) and every bias by −lr·g, computed here in float64 from the
-// numbers before the step; they agree to float32 rounding. l2 = 0.5 is large,
-// so that a decayed bias would be off by lr·l2·|b| ≈ 0.05. Grad is left as it
-// is.
-func TestStepByHand(t *testing.T) {
-	const lr, l2 = 0.3, 0.5
-	m, ids, pos := newSmall(1, "tanh")
-	m.LossGrad(ids, pos)
-	before := make([][]float32, 0, 5)
-	for _, p := range m.Params() {
-		before = append(before, slices.Clone(p.W.Data))
-	}
-	grads := gradients(m)
-	m.Step(lr, l2)
-	for i, p := range m.Params() {
-		decay := float64(l2)
-		if i == 2 || i == 4 { // b₁ and b₂
-			decay = 0
-		}
-		for j, got := range p.W.Data {
-			w, g := float64(before[i][j]), float64(grads[i][j])
-			if want := w - lr*(g+decay*w); !(math.Abs(float64(got)-want) <= 1e-6) {
-				t.Errorf("%s[%d] = %v after the step, want %v − %v·(%v + %v·%v) = %v",
-					paramNames[i], j, got, w, lr, g, decay, w, want)
-			}
-		}
-		if !slices.Equal(p.Grad.Data, grads[i]) {
-			t.Errorf("Step changed the gradient of %s", paramNames[i])
-		}
-	}
-}
-
-// TestWeightDecay (derivation 8): with a zero gradient, every step multiplies
-// a weight by 1 − lr·l2 and leaves a bias alone. With lr = l2 = 0.5 every
-// product is exact in float32 (0.75ᵏ needs the bits of 3ᵏ, under 2²⁴ for
-// k ≤ 15), so after k steps a weight of 1 is 0.75ᵏ exactly.
-func TestWeightDecay(t *testing.T) {
-	const steps = 10
-	m := New(small("gelu"), tensor.NewRNG(1))
-	for _, p := range m.Params() {
-		for j := range p.W.Data {
-			p.W.Data[j] = 1
-		}
-	}
-	for range steps {
-		m.Step(0.5, 0.5)
-	}
-	for i, p := range m.Params() {
-		want := float32(math.Pow(0.75, steps))
-		if i == 2 || i == 4 {
-			want = 1
-		}
-		for j, got := range p.W.Data {
-			if got != want {
-				t.Errorf("%s[%d] = %v after %d steps, want %v", paramNames[i], j, got, steps, want)
-			}
-		}
-	}
-}
-
-// TestRate (D7): LR before DropAt, LR/10 from it on, and LR throughout if
-// DropAt = 0.
-func TestRate(t *testing.T) {
-	const lr = float32(0.3)
-	tests := []struct {
-		dropAt, step int
-		want         float32
-	}{
-		{0, 0, lr}, {0, 1000, lr},
-		{4, 0, lr}, {4, 3, lr}, {4, 4, lr / 10}, {4, 1000, lr / 10},
-		{1, 0, lr}, {1, 1, lr / 10},
-	}
-	for _, tt := range tests {
-		tc := TrainConfig{LR: lr, DropAt: tt.dropAt}
-		if got := tc.rate(tt.step); got != tt.want {
-			t.Errorf("DropAt %d: rate(%d) = %v, want %v", tt.dropAt, tt.step, got, tt.want)
-		}
-	}
-}
-
 // trainByHand is Train's contract written out step by step, for
 // TestTrainIsTheLoop: from one RNG the train sample and then the batches;
-// ZeroGrad, LossGrad and Step at LR (LR/10 from DropAt on, unless DropAt = 0);
-// a point at step 0, every Every steps and after the last, with the mean of
-// the minibatch losses since the last point; and a stop, logged, at the first
-// loss that is not finite.
-func trainByHand(m *Model, ids, train, val []int, tc TrainConfig) []Point {
+// ZeroGrad, LossGrad and opt.Step at the rate LR(s); a point at step 0, every
+// Every steps and after the last, with the mean of the minibatch losses since
+// the last point; and a stop, logged, at the first loss that is not finite.
+func trainByHand(m *Model, ids, train, val []int, opt optim.Optimizer, tc TrainConfig) []Point {
 	rng := tensor.NewRNG(tc.Seed)
 	sample := trainSample(rng, train, len(val))
 	point := func(step int, losses []float64) Point {
@@ -124,11 +48,7 @@ func trainByHand(m *Model, ids, train, val []int, tc TrainConfig) []Point {
 		if !finite(loss) {
 			return append(log, point(s+1, losses))
 		}
-		lr := tc.LR
-		if tc.DropAt != 0 && s >= tc.DropAt {
-			lr = tc.LR / 10
-		}
-		m.Step(lr, tc.L2)
+		opt.Step(tc.LR(s))
 		if (s+1)%tc.Every == 0 || s+1 == tc.Steps {
 			log = append(log, point(s+1, losses))
 			losses = nil
@@ -162,20 +82,21 @@ func sameParams(a, b *Model) bool {
 // sample is then all of train), and a rate so large that the loss stops being
 // finite. Report sees every point of the log, in order.
 func TestTrainIsTheLoop(t *testing.T) {
-	plain := TrainConfig{Batch: 4, Steps: 12, Every: 3, LR: 0.3, Seed: 9}
+	plain := TrainConfig{Batch: 4, Steps: 12, Every: 3, LR: optim.Constant(0.3), Seed: 9}
 	tests := []struct {
 		name   string
 		change func(tc *TrainConfig)
+		l2     float32
 		short  bool // val larger than train
 		stops  bool // the loss stops being finite
 	}{
-		{"plain", func(tc *TrainConfig) {}, false, false},
-		{"drop", func(tc *TrainConfig) { tc.DropAt = 5 }, false, false},
-		{"l2", func(tc *TrainConfig) { tc.L2 = 0.1 }, false, false},
-		{"steps not a multiple of every", func(tc *TrainConfig) { tc.Steps = 13 }, false, false},
-		{"no steps", func(tc *TrainConfig) { tc.Steps = 0 }, false, false},
-		{"val larger than train", func(tc *TrainConfig) {}, true, false},
-		{"diverging", func(tc *TrainConfig) { tc.LR, tc.Steps = 1e30, 50 }, false, true},
+		{"plain", func(tc *TrainConfig) {}, 0, false, false},
+		{"drop", func(tc *TrainConfig) { tc.LR = optim.Drop(0.3, 5) }, 0, false, false},
+		{"l2", func(tc *TrainConfig) {}, 0.1, false, false},
+		{"steps not a multiple of every", func(tc *TrainConfig) { tc.Steps = 13 }, 0, false, false},
+		{"no steps", func(tc *TrainConfig) { tc.Steps = 0 }, 0, false, false},
+		{"val larger than train", func(tc *TrainConfig) {}, 0, true, false},
+		{"diverging", func(tc *TrainConfig) { tc.LR, tc.Steps = optim.Constant(1e30), 50 }, 0, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -189,11 +110,11 @@ func TestTrainIsTheLoop(t *testing.T) {
 				train, val = span(3, 20), span(20, 200)
 			}
 			byHand := New(m.Config, tensor.NewRNG(8))
-			want := trainByHand(byHand, ids, train, val, tc)
+			want := trainByHand(byHand, ids, train, val, optim.NewSGD(byHand.Params(), 0, tt.l2), tc)
 
 			var reported []Point
 			tc.Report = func(p Point) { reported = append(reported, p) }
-			got := m.Train(ids, train, val, tc)
+			got := m.Train(ids, train, val, optim.NewSGD(m.Params(), 0, tt.l2), tc)
 			if !sameLog(got, want) {
 				t.Errorf("log %v, want %v", got, want)
 			}
@@ -219,18 +140,49 @@ func TestTrainIsTheLoop(t *testing.T) {
 	}
 }
 
-// TestTrainStopsAtInf: a minibatch loss of +Inf stops training as NaN does.
-// A bias of −Inf gives character 0 the probability 0, so the first batch with
-// a target 0 has the loss +Inf, while every gradient stays finite (D7: the
-// stop is at the first loss that is not finite, whatever the gradients).
+// recorder is an Optimizer that updates nothing and records the rate of
+// every Step.
+type recorder struct{ rates []float32 }
+
+func (r *recorder) Step(lr float32) { r.rates = append(r.rates, lr) }
+
+// TestTrainRates (D11 of tasks/05-deep.md): Train calls the optimizer once
+// per step, with the rate LR(s) of step s counted from 0, and nothing else
+// of it; a schedule with a different rate at every step shows an off-by-one.
+func TestTrainRates(t *testing.T) {
+	rng := tensor.NewRNG(8)
+	m := New(small("tanh"), rng)
+	ids := randomText(rng, 200, m.Config.V)
+	lr := func(s int) float32 { return float32(s+1) / 64 }
+	var opt recorder
+	m.Train(ids, span(3, 150), span(150, 200), &opt, TrainConfig{Batch: 4, Steps: 7, Every: 3, LR: lr, Seed: 9})
+	var want []float32
+	for s := range 7 {
+		want = append(want, lr(s))
+	}
+	if !slices.Equal(opt.rates, want) {
+		t.Errorf("the optimizer was called with %v, want LR(0) … LR(6) = %v", opt.rates, want)
+	}
+}
+
+// TestTrainStopsAtInf: a minibatch loss of +Inf stops training as NaN does,
+// before the update of its step. A bias of −Inf gives character 0 the
+// probability 0, so the first batch with a target 0 has the loss +Inf, while
+// every gradient stays finite (D7: the stop is at the first loss that is not
+// finite, whatever the gradients). The recorder updates nothing, so the bias
+// stays −Inf, and the steps before the stop are the ones it saw.
 func TestTrainStopsAtInf(t *testing.T) {
 	rng := tensor.NewRNG(8)
 	m := New(small("tanh"), rng)
 	ids := randomText(rng, 200, m.Config.V)
 	m.Out.B.W.Data[0] = float32(math.Inf(-1))
-	log := m.Train(ids, span(3, 150), span(150, 200), TrainConfig{Batch: 4, Steps: 50, Every: 10, LR: 0.3, Seed: 9})
+	var opt recorder
+	log := m.Train(ids, span(3, 150), span(150, 200), &opt, TrainConfig{Batch: 4, Steps: 50, Every: 10, LR: optim.Constant(0.3), Seed: 9})
 	if last := log[len(log)-1]; !last.Stopped() || !math.IsInf(last.Batch, 1) || !(last.Step < 50) {
 		t.Errorf("the last point %+v, want a stop before step 50 with Batch +Inf", last)
+	} else if len(opt.rates) != last.Step-1 {
+		t.Errorf("stopped at step %d after %d updates, want %d: none for the step that stopped",
+			last.Step, len(opt.rates), last.Step-1)
 	} else {
 		t.Logf("stopped at step %d", last.Step)
 	}
@@ -269,7 +221,8 @@ func TestTrainLog(t *testing.T) {
 		rng := tensor.NewRNG(1)
 		m := New(small("gelu"), rng)
 		ids := randomText(rng, 300, m.Config.V)
-		return m.Train(ids, span(3, 250), span(250, 300), TrainConfig{Batch: 8, Steps: 25, Every: 10, LR: 0.3, Seed: seed})
+		return m.Train(ids, span(3, 250), span(250, 300), optim.NewSGD(m.Params(), 0, 0),
+			TrainConfig{Batch: 8, Steps: 25, Every: 10, LR: optim.Constant(0.3), Seed: seed})
 	}
 	log := run(1)
 	var steps []int
@@ -385,12 +338,13 @@ func TestBatchGradientIsUnbiased(t *testing.T) {
 	}
 }
 
-// TestTrainPanics: a bad TrainConfig, or an empty split, panics in Train's
-// own check, before anything changes: not later, in LossGrad or in an index
-// out of range.
+// TestTrainPanics: a bad TrainConfig, a missing optimizer, a schedule that
+// gives some step a rate that is not positive and finite, or an empty split
+// panics in Train's own check, before anything changes: not later, in
+// LossGrad, in an index out of range or at the step with the bad rate.
 func TestTrainPanics(t *testing.T) {
-	good := TrainConfig{Batch: 4, Steps: 5, Every: 1, LR: 0.3}
-	inf := float32(math.Inf(1))
+	good := TrainConfig{Batch: 4, Steps: 5, Every: 1, LR: optim.Constant(0.3)}
+	rate := func(lr float32) optim.Schedule { return func(int) float32 { return lr } }
 	bad := []struct {
 		name   string
 		change func(tc *TrainConfig)
@@ -398,35 +352,43 @@ func TestTrainPanics(t *testing.T) {
 		{"Batch 0", func(tc *TrainConfig) { tc.Batch = 0 }},
 		{"Steps −1", func(tc *TrainConfig) { tc.Steps = -1 }},
 		{"Every 0", func(tc *TrainConfig) { tc.Every = 0 }},
-		{"DropAt −1", func(tc *TrainConfig) { tc.DropAt = -1 }},
-		{"LR 0", func(tc *TrainConfig) { tc.LR = 0 }},
-		{"LR NaN", func(tc *TrainConfig) { tc.LR = float32(math.NaN()) }},
-		{"LR +Inf", func(tc *TrainConfig) { tc.LR = inf }},
-		{"L2 −0.01", func(tc *TrainConfig) { tc.L2 = -0.01 }},
-		{"L2 NaN", func(tc *TrainConfig) { tc.L2 = float32(math.NaN()) }},
-		{"L2 +Inf", func(tc *TrainConfig) { tc.L2 = inf }},
+		{"no schedule", func(tc *TrainConfig) { tc.LR = nil }},
+		{"LR 0", func(tc *TrainConfig) { tc.LR = rate(0) }},
+		{"LR −0.3", func(tc *TrainConfig) { tc.LR = rate(-0.3) }},
+		{"LR NaN", func(tc *TrainConfig) { tc.LR = rate(float32(math.NaN())) }},
+		{"LR +Inf", func(tc *TrainConfig) { tc.LR = rate(float32(math.Inf(1))) }},
+		{"LR NaN at the last step", func(tc *TrainConfig) {
+			tc.LR = func(s int) float32 {
+				if s == good.Steps-1 {
+					return float32(math.NaN())
+				}
+				return 0.3
+			}
+		}},
 	}
 	rng := tensor.NewRNG(1)
 	m := New(small("tanh"), rng)
 	ids := randomText(rng, 50, m.Config.V)
 	train, val := span(3, 40), span(40, 50)
 	start := New(m.Config, tensor.NewRNG(1))
-	mustPanic := func(what string, tc TrainConfig, train, val []int) {
+	opt := optim.NewSGD(m.Params(), 0, 0)
+	mustPanic := func(what string, opt optim.Optimizer, tc TrainConfig, train, val []int) {
 		t.Helper()
 		defer func() {
 			if r := recover(); !strings.HasPrefix(fmt.Sprint(r), "mlp: Train: ") {
 				t.Errorf("Train %s: panic %v, want Train's own", what, r)
 			}
 		}()
-		m.Train(ids, train, val, tc)
+		m.Train(ids, train, val, opt, tc)
 	}
 	for _, tt := range bad {
 		tc := good
 		tt.change(&tc)
-		mustPanic("with "+tt.name, tc, train, val)
+		mustPanic("with "+tt.name, opt, tc, train, val)
 	}
-	mustPanic("without train positions", good, nil, val)
-	mustPanic("without val positions", good, train, nil)
+	mustPanic("without an optimizer", nil, good, train, val)
+	mustPanic("without train positions", opt, good, nil, val)
+	mustPanic("without val positions", opt, good, train, nil)
 	if !sameParams(m, start) {
 		t.Error("a Train that panicked changed the model")
 	}
@@ -452,11 +414,7 @@ func TestWriteCSV(t *testing.T) {
 	if want := []string{"step", "batch", "train", "val"}; !slices.Equal(header, want) {
 		t.Errorf("header %v, want %v", header, want)
 	}
-	var got []Point
-	for k := range cols[0] {
-		got = append(got, Point{int(cols[0][k]), cols[1][k], cols[2][k], cols[3][k]})
-	}
-	if !sameLog(got, log) {
+	if got := points(cols); !sameLog(got, log) {
 		t.Errorf("read back %v, want %v:\n%s", got, log, b.String())
 	}
 	if err := WriteCSV(failingWriter{}, log); !errors.Is(err, errBoom) {
@@ -469,3 +427,70 @@ var errBoom = errors.New("boom")
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errBoom }
+
+var update = flag.Bool("update", false, "rewrite the training logs in testdata")
+
+// TestPhase4Logs: two seeded runs of phase 4's main model (n = 8, d = 16,
+// H = 256, tanh, seeds 1 and 2), 500 steps at η = 0.3 with a point every 250,
+// give the logs in testdata to the bit: one with the drop to η/10 at step 400,
+// one with phase 4's best L2, λ = 3·10⁻³. They were recorded before step 1 of
+// tasks/05-deep.md moved the update into internal/optim, so they check that
+// the move changed no number (D11 there). Go may fuse x·y + z into one
+// rounding, and does on arm64, where they were recorded; on another
+// architecture the test skips. To record them again, run
+// go test ./internal/mlp -run TestPhase4Logs -update.
+func TestPhase4Logs(t *testing.T) {
+	if runtime.GOARCH != "arm64" {
+		t.Skipf("the logs were recorded on arm64, and %s rounds x·y + z differently", runtime.GOARCH)
+	}
+	ids, v, s := shakespeare(t)
+	runs := []struct {
+		file string
+		lr   optim.Schedule
+		l2   float32
+	}{
+		{"phase4-drop.csv", optim.Drop(0.3, 400), 0},
+		{"phase4-l2.csv", optim.Constant(0.3), 3e-3},
+	}
+	for _, r := range runs {
+		t.Run(r.file, func(t *testing.T) {
+			t.Parallel()
+			m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
+			got := m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, r.l2),
+				TrainConfig{Batch: 64, Steps: 500, Every: 250, LR: r.lr, Seed: 2})
+			path := filepath.Join("testdata", r.file)
+			if *update {
+				var b bytes.Buffer
+				if err := WriteCSV(&b, got); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			text, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cols, err := plot.ReadCSV(bytes.NewReader(text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := points(cols); !sameLog(got, want) {
+				t.Errorf("log %v, want %v", got, want)
+			}
+			t.Logf("%d points, the last %+v", len(got), got[len(got)-1])
+		})
+	}
+}
+
+// points returns the log whose columns step, batch, train and val
+// plot.ReadCSV read from a file of WriteCSV.
+func points(cols [][]float64) []Point {
+	var log []Point
+	for k := range cols[0] {
+		log = append(log, Point{int(cols[0][k]), cols[1][k], cols[2][k], cols[3][k]})
+	}
+	return log
+}

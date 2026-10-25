@@ -9,6 +9,8 @@ import (
 
 	"llm/internal/bigram"
 	"llm/internal/dataset"
+	"llm/internal/nn"
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -99,11 +101,11 @@ func TestOverfitting(t *testing.T) {
 				cfg := overfitModel(v)
 				cfg.Hidden = r.hidden
 				m := New(cfg, tensor.NewRNG(1))
-				tc := TrainConfig{Batch: 64, Steps: steps, Every: every, LR: 0.3, L2: r.l2, Seed: 2}
+				tc := TrainConfig{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(0.3), Seed: 2}
 				if i == 0 {
 					tc.Every = fine
 				}
-				log := m.Train(ids, train, s.Val, tc)
+				log := m.Train(ids, train, s.Val, optim.NewSGD(m.Params(), 0, r.l2), tc)
 				_, entropy := perCharacter(m, ids, s.Val)
 				h, _ := meanSD(entropy)
 				results[i] = result{log, m.NumParams(), len(train), h, weightNorm(m)}
@@ -245,10 +247,13 @@ func TestFinalModels(t *testing.T) {
 }
 
 // weightNorm returns the length ‖w‖ = √(Σ w²) of the parameters that L2
-// decays (weights): C, W₁ and W₂, not the biases (derivation 8).
+// decays (optim.Decayed): C, W₁ and W₂, not the biases (derivation 8).
 func weightNorm(m *Model) float64 {
 	var sum float64
-	for _, p := range m.weights() {
+	for _, p := range m.Params() {
+		if !optim.Decayed(p) {
+			continue
+		}
 		for _, w := range p.W.Data {
 			sum += float64(w) * float64(w)
 		}
@@ -316,7 +321,7 @@ func TestWeightNorm(t *testing.T) {
 			p.W.Data[i] = 7
 		}
 	}
-	for _, p := range m.weights() {
+	for _, p := range []*nn.Param{m.Emb.Table, m.Hidden.W, m.Out.W} {
 		for i := range p.W.Data {
 			p.W.Data[i] = 0.5
 		}

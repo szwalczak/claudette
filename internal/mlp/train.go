@@ -8,56 +8,21 @@ import (
 	"slices"
 	"strconv"
 
-	"llm/internal/nn"
+	"llm/internal/optim"
 	"llm/internal/tensor"
 )
 
-// Step updates every parameter by one step of SGD with L2 regularization
-// (D7, derivation 8), element by element in float32:
-//
-//	w ← w − lr·(∂L/∂w + l2·w)   for C, W₁ and W₂
-//	b ← b − lr·∂L/∂b            for b₁ and b₂: biases are not decayed
-//
-// with ∂L/∂θ the Grad that LossGrad added up. With a zero gradient, a weight
-// shrinks by the factor 1 − lr·l2 per step: weight decay. Grad is left as it
-// is, so the next step calls ZeroGrad first.
-func (m *Model) Step(lr, l2 float32) {
-	for _, p := range m.weights() {
-		for i, g := range p.Grad.Data {
-			p.W.Data[i] -= lr * (g + l2*p.W.Data[i])
-		}
-	}
-	for _, p := range []*nn.Param{m.Hidden.B, m.Out.B} {
-		for i, g := range p.Grad.Data {
-			p.W.Data[i] -= lr * g
-		}
-	}
-}
-
-// weights returns the parameters that L2 decays (derivation 8): C, W₁ and
-// W₂, and not the biases.
-func (m *Model) weights() []*nn.Param { return []*nn.Param{m.Emb.Table, m.Hidden.W, m.Out.W} }
-
-// TrainConfig is how Train trains (D7): Steps steps on minibatches of Batch
-// positions, at the rate LR before step DropAt and LR/10 from it on (DropAt
-// = 0: never), with the L2 regularization L2, and a point of the log every
-// Every steps. Seed seeds the draws of the train sample and of the batches.
-// Report, if not nil, is called with every point as it is logged, so that a
-// long run can show its progress.
+// TrainConfig is how Train trains (D11 of tasks/05-deep.md): Steps steps on
+// minibatches of Batch positions, step s at the rate LR(s), and a point of the
+// log every Every steps. Phase 4's training (its D7) is LR = optim.Drop(η, at)
+// with the optimizer optim.NewSGD(m.Params(), 0, λ). Seed seeds the draws of
+// the train sample and of the batches. Report, if not nil, is called with
+// every point as it is logged, so that a long run can show its progress.
 type TrainConfig struct {
-	Batch, Steps, Every, DropAt int
-	LR, L2                      float32
-	Seed                        uint64
-	Report                      func(Point)
-}
-
-// rate returns the learning rate of step s, counted from 0 (D7): LR before
-// DropAt, LR/10 from it on, and LR throughout if DropAt = 0.
-func (tc TrainConfig) rate(s int) float32 {
-	if tc.DropAt > 0 && s >= tc.DropAt {
-		return tc.LR / 10
-	}
-	return tc.LR
+	Batch, Steps, Every int
+	LR                  optim.Schedule
+	Seed                uint64
+	Report              func(Point)
 }
 
 // Point is one row of a training log (D7), after Step steps: Batch is the
@@ -79,12 +44,13 @@ func (p Point) Stopped() bool { return p.Step > 0 && !finite(p.Batch) }
 // panics.
 func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 
-// Train trains m by minibatch SGD (D7, derivation 6) on the train positions of
-// the text ids, and returns the log. Step s = 0, 1, …, Steps−1 is
+// Train trains m on minibatches (D7, derivation 6) of the train positions of
+// the text ids with the optimizer opt, built from m.Params() (D11 of
+// tasks/05-deep.md), and returns the log. Step s = 0, 1, …, Steps−1 is
 //
 //	draw Batch positions of train, uniformly and with replacement (draw)
 //	ZeroGrad;  ℓₛ = LossGrad(ids, batch)
-//	Step(rate(s), L2)
+//	opt.Step(LR(s))
 //
 // A point is logged at step 0, after every Every steps, and after the last
 // step. Its losses are on all of val and on the train sample: a fixed random
@@ -103,15 +69,22 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 //     mean loss over train, with covariance Σ/Batch (derivation 6)
 //   - evaluation runs after the update, never between LossGrad and Step (D3)
 //
-// Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, DropAt ≥ 0, LR is positive
-// and finite and L2 is finite and ≥ 0, if train or val is empty, or as
-// LossGrad does.
-func (m *Model) Train(ids, train, val []int, tc TrainConfig) []Point {
-	if tc.Batch < 1 || tc.Steps < 0 || tc.Every < 1 || tc.DropAt < 0 ||
-		!(tc.LR > 0 && finite(float64(tc.LR))) || !(tc.L2 >= 0 && finite(float64(tc.L2))) {
-		panic(fmt.Sprintf("mlp: Train: Batch = %d, Steps = %d, Every = %d, DropAt = %d, LR = %v, L2 = %v; "+
-			"want Batch, Every ≥ 1, Steps, DropAt ≥ 0, LR > 0 and L2 ≥ 0, both finite",
-			tc.Batch, tc.Steps, tc.Every, tc.DropAt, tc.LR, tc.L2))
+// Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, opt and LR are not nil and
+// the rate LR(s) of every step s < Steps is positive and finite, if train or
+// val is empty, or as LossGrad does. All but LossGrad's are checked before
+// the first step, so a Train that panics on them leaves m as it was.
+func (m *Model) Train(ids, train, val []int, opt optim.Optimizer, tc TrainConfig) []Point {
+	if tc.Batch < 1 || tc.Steps < 0 || tc.Every < 1 {
+		panic(fmt.Sprintf("mlp: Train: Batch = %d, Steps = %d, Every = %d; want Batch, Every ≥ 1 and Steps ≥ 0",
+			tc.Batch, tc.Steps, tc.Every))
+	}
+	if opt == nil || tc.LR == nil {
+		panic(fmt.Sprintf("mlp: Train: optimizer %v, schedule nil: %v; want both", opt, tc.LR == nil))
+	}
+	for s := range tc.Steps {
+		if lr := tc.LR(s); !optim.ValidRate(lr) {
+			panic(fmt.Sprintf("mlp: Train: the schedule gives step %d the rate %v, want a positive finite number", s, lr))
+		}
 	}
 	if len(train) == 0 || len(val) == 0 {
 		panic(fmt.Sprintf("mlp: Train: %d train and %d val positions, want both non-empty", len(train), len(val)))
@@ -140,7 +113,7 @@ func (m *Model) Train(ids, train, val []int, tc TrainConfig) []Point {
 			logPoint(s+1, sum/float64(count))
 			return log
 		}
-		m.Step(tc.rate(s), tc.L2)
+		opt.Step(tc.LR(s))
 		if done := s + 1; done%tc.Every == 0 || done == tc.Steps {
 			logPoint(done, sum/float64(count))
 			sum, count = 0, 0
