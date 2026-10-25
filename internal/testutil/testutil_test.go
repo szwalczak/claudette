@@ -92,6 +92,29 @@ func TestSame(t *testing.T) {
 	}
 }
 
+// TestNormalMean: the moments of the standard normal, 1, 0, 1, 0, 3 and 15
+// for u⁰ … u⁴ and u⁶, and E[cos u] = e^{−1/2}, to 10⁻¹².
+func TestNormalMean(t *testing.T) {
+	tests := []struct {
+		name string
+		f    func(float64) float64
+		want float64
+	}{
+		{"1", func(float64) float64 { return 1 }, 1},
+		{"u", func(u float64) float64 { return u }, 0},
+		{"u²", func(u float64) float64 { return u * u }, 1},
+		{"u³", func(u float64) float64 { return u * u * u }, 0},
+		{"u⁴", func(u float64) float64 { return math.Pow(u, 4) }, 3},
+		{"u⁶", func(u float64) float64 { return math.Pow(u, 6) }, 15},
+		{"cos u", math.Cos, math.Exp(-0.5)},
+	}
+	for _, tt := range tests {
+		if got := NormalMean(tt.f); !(math.Abs(got-tt.want) <= 1e-12) {
+			t.Errorf("E[%s] = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 // recorder is a testing.TB that records failures instead of failing the test.
 type recorder struct {
 	testing.TB

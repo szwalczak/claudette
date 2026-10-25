@@ -57,7 +57,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ## Commands
 
 ```sh
-go test ./...                          # all tests, with the experiments (under a minute)
+go test ./...                          # all tests, with the experiments (about a minute)
 go test -short ./...                   # skips the experiments
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks

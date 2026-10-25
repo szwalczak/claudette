@@ -1,10 +1,11 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora, one-hot matrices, comparisons of numbers, and the gradient check of
-// float32 parameters (gradcheck.go). Only tests import it. The plans are in
-// tasks/03-bigram.md, in tasks/04-mlp.md for the gradient check and OneHot,
-// which moved here from the tests of bigram, and for LongExperiment, and in
-// tasks/05-deep.md for Same.
+// corpora, one-hot matrices, comparisons of numbers, a mean over the standard
+// normal by quadrature, and the gradient check of float32 parameters
+// (gradcheck.go). Only tests import it. The plans are in tasks/03-bigram.md,
+// in tasks/04-mlp.md for the gradient check and OneHot, which moved here from
+// the tests of bigram, and for LongExperiment, and in tasks/05-deep.md for
+// Same and NormalMean, which moved here from the tests of nn.
 package testutil
 
 import (
@@ -92,6 +93,29 @@ func IsZero(xs []float32) bool {
 // numbers that may be NaN on purpose, a log's missing values or a statistic of
 // a diverged layer.
 func Same(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) }
+
+// NormalMean returns E[f(u)] for u ~ N(0, 1), the integral of
+// f(u)·e^{−u²/2}/√(2π), by Simpson's rule on [−12, 12] in 24,000 intervals.
+// The density beyond |u| = 12 is below 10⁻³¹, so an f that grows no faster
+// than a low power of u loses nothing there. It is the quadrature of the
+// gains and of the variance map of tasks/05-deep.md (D3, derivation 2).
+func NormalMean(f func(float64) float64) float64 {
+	const lo, hi, n = -12.0, 12.0, 24000
+	h := (hi - lo) / n
+	var sum float64
+	for i := range n + 1 {
+		u := lo + float64(i)*h
+		w := 2.0
+		switch {
+		case i == 0 || i == n:
+			w = 1
+		case i%2 == 1:
+			w = 4
+		}
+		sum += w * f(u) * math.Exp(-u*u/2)
+	}
+	return sum * h / 3 / math.Sqrt(2*math.Pi)
+}
 
 // MustPanic fails t unless f panics. what names the call in the message.
 func MustPanic(t testing.TB, what string, f func()) {

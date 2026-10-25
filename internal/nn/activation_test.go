@@ -151,46 +151,24 @@ func TestActivationSymmetry(t *testing.T) {
 
 // TestGains (D3 and derivation 2 of tasks/05-deep.md): TanhGain and GELUGain
 // are 1/√E[φ(u)²] for u ~ N(0, 1) to 10⁻⁴, the four decimals they are stored
-// with. E[φ(u)²] = ∫ φ(u)²·e^{−u²/2}/√(2π) du is computed by Simpson's rule on
-// [−12, 12] in 24,000 intervals: φ(u)² grows no faster than u², and the
-// density beyond |u| = 12 is below 10⁻³¹. GELU is written out here from its
+// with. E[φ(u)²] is computed by testutil.NormalMean, Simpson's rule on
+// [−12, 12]: φ(u)² grows no faster than u². GELU is written out here from its
 // tanh form, not taken from the layer.
 func TestGains(t *testing.T) {
 	gelu := func(u float64) float64 {
 		return 0.5 * u * (1 + math.Tanh(math.Sqrt(2/math.Pi)*(u+0.044715*u*u*u)))
-	}
-	secondMoment := func(f func(float64) float64) float64 {
-		const lo, hi, n = -12.0, 12.0, 24000
-		h := (hi - lo) / n
-		var sum float64
-		for i := range n + 1 {
-			u := lo + float64(i)*h
-			w := 2.0
-			switch {
-			case i == 0 || i == n:
-				w = 1
-			case i%2 == 1:
-				w = 4
-			}
-			y := f(u)
-			sum += w * y * y * math.Exp(-u*u/2)
-		}
-		return sum * h / 3 / math.Sqrt(2*math.Pi)
 	}
 	for _, tt := range []struct {
 		name string
 		f    func(float64) float64
 		gain float64
 	}{{"tanh", math.Tanh, TanhGain}, {"gelu", gelu, GELUGain}} {
-		e := secondMoment(tt.f)
+		e := testutil.NormalMean(func(u float64) float64 { y := tt.f(u); return y * y })
 		g := 1 / math.Sqrt(e)
 		t.Logf("%s: E[φ(u)²] = %.8f, 1/√E = %.6f, stored %v", tt.name, e, g, tt.gain)
 		if !(math.Abs(g-tt.gain) <= 1e-4) {
 			t.Errorf("%s: 1/√E[φ(u)²] = %v, the stored gain %v", tt.name, g, tt.gain)
 		}
-	}
-	if e := secondMoment(func(u float64) float64 { return u }); !(math.Abs(e-1) <= 1e-12) {
-		t.Errorf("the quadrature gives E[u²] = %v, want 1", e)
 	}
 }
 

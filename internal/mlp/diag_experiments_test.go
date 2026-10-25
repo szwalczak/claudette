@@ -58,9 +58,9 @@ func diagnose(traces []Trace) []layerStats {
 func logLayers(t *testing.T, what string, stats []layerStats) {
 	t.Helper()
 	t.Logf("%s:", what)
-	t.Logf("  layer  input: mean    std  output: mean    std  saturated  spread  ∂L/∂h: std")
+	t.Logf("  layer  input: mean       std  output: mean       std  saturated     spread  ∂L/∂h: std")
 	for l, s := range stats {
-		t.Logf("  %5d  %11.4f %6.4f  %12.4f %6.4f  %8.2f%%  %6.4f  %10.2e",
+		t.Logf("  %5d  %11.4f %9.4g  %12.4f %9.4g  %8.2f%%  %9.4g  %10.2e",
 			l+1, s.in.Mean, s.in.Std, s.out.Mean, s.out.Std, 100*s.saturated, s.spread, s.grad.Std)
 	}
 }
@@ -118,12 +118,17 @@ func logTenths(t *testing.T, u *diag.Updates, steps int) {
 	t.Helper()
 	t.Logf("log₁₀ std(ΔW)/std(W), the mean over each tenth of %d steps:", steps)
 	for k, means := range tenths(u, steps) {
-		var b strings.Builder
-		for _, x := range means {
-			fmt.Fprintf(&b, " %6.2f", x)
-		}
-		t.Logf("  %-5s%s", u.Names[k], b.String())
+		t.Logf("  %-5s%s", u.Names[k], formatRow(" %6.2f", means))
 	}
+}
+
+// formatRow returns xs as a row of a logged table, each in format.
+func formatRow(format string, xs []float64) string {
+	var b strings.Builder
+	for _, x := range xs {
+		fmt.Fprintf(&b, format, x)
+	}
+	return b.String()
 }
 
 // histogramChart draws the densities of the tensors xs, one line each, named
