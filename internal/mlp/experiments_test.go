@@ -275,3 +275,37 @@ func TestBatchNormGradCheckStep(t *testing.T) {
 		t.Errorf("the largest error at GradStepDeep over L ≤ 4 is %v, want above a third of the tolerance %v", atDeep, testutil.GradTolDeep)
 	}
 }
+
+// TestResidualGradCheckStep is the experiment of step 7 of tasks/05-deep.md
+// (derivation 14, D12): TestDeepGradCheckStep for the residual models, with
+// each norm, at L = 2, 3, 4 and 8, on BatchNorm's finer steps. Measured on 8
+// seeds before the experiment was written: a skip adds no curvature of its
+// own, but a stream that grows makes larger numbers, and their rounding a
+// higher floor. Without a norm the GELU stream doubles per block
+// (TestStreamVariance), the largest |g| at L = 4 is 7.0, and the error at
+// GradStepDeep, 5.5·10⁻⁴, is rounding (it grows as h falls); at L = 8 it is
+// 142. With BatchNorm, GELU at L = 4 has 5.8·10⁻⁴ at GradStepBatch. So the
+// pairs of gradPair hold for every residual model at L ≤ 4, where the checks
+// run, five times below the tolerance and not ten: the experiment asks four,
+// as TestBatchNormGradCheckStep does. At L = 8 no check runs; with BatchNorm
+// and GELU the error stays near 5 down to h = 2·10⁻³ and is still 0.16 at
+// 3·10⁻⁴ (the largest |g| is 20), a function too curved for any step of the
+// list.
+func TestResidualGradCheckStep(t *testing.T) {
+	testutil.Experiment(t)
+	steps := []float64{3e-2, 1e-2, 5e-3, 3e-3, 2e-3, 1e-3, 7e-4, 5e-4, 4e-4, 3e-4, 1e-4}
+	for _, norm := range norms {
+		for _, act := range acts {
+			for _, layers := range []int{2, 3, 4, 8} {
+				cfg := withResidual(withNorm(smallDeep(act, layers), norm))
+				name := describe(cfg)
+				realized, nominal, largest := stepErrors(cfg, steps, 8)
+				logStepErrors(t, name, steps, realized, nominal, largest)
+				step, tol := gradPair(cfg)
+				if e := realized[slices.Index(steps, step)]; layers <= 4 && !(e <= tol/4) {
+					t.Errorf("%s: error %v at gradPair's h = %v, want four times below the tolerance %v", name, e, step, tol)
+				}
+			}
+		}
+	}
+}

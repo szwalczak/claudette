@@ -24,20 +24,22 @@ import (
 // ones of derivation 4, told apart by their signatures, and trained.
 
 // varianceMap returns the standard deviations of the input of the activation
-// of layers 1 … layers of a plain network at initialization, by derivation 2
-// of tasks/05-deep.md: √q₁, and then
+// of layers 1 … layers of a network without a norm at initialization, by
+// derivation 2 of tasks/05-deep.md: √q₁, and then
 //
-//	q_{l+1} = g²·E[φ(√q_l·u)²],   u ~ N(0, 1)
+//	q_{l+1} = R·q_l + g²·E[φ(√q_l·u)²],   u ~ N(0, 1)
 //
 // by quadrature (testutil.NormalMean), through a layer of the model's own
-// activation act.
-func varianceMap(act string, gain, q1 float64, layers int) []float64 {
+// activation act. R = r is derivation 1's: 0 for a plain network, and 1 for
+// a residual one, whose stream adds the variance of every branch (derivation
+// 7, step 7).
+func varianceMap(act string, gain, q1 float64, layers int, r float64) []float64 {
 	a, _ := newActivation(act)
 	phi := func(x float64) float64 { return float64(a.Forward(tensor.FromSlice([]float32{float32(x)}, 1)).Data[0]) }
 	q := q1
 	stds := []float64{math.Sqrt(q)}
 	for len(stds) < layers {
-		q = gain * gain * testutil.NormalMean(func(u float64) float64 {
+		q = r*q + gain*gain*testutil.NormalMean(func(u float64) float64 {
 			y := phi(math.Sqrt(q) * u)
 			return y * y
 		})
@@ -53,6 +55,9 @@ func varianceMap(act string, gain, q1 float64, layers int) []float64 {
 // fixed point; GELU at D3's gain, which keeps q = 1, and at 1.5 and 5/3, where
 // the standard deviation falls from 0.98 to 0.78 and grows to 2.3. And the map
 // is an iteration: started from layer 2's q, it gives layers 2 … 8 again.
+// With R = 1, a residual stream, it adds g²·E[φ(√q·u)²] to q, which at D3's
+// gain and q₁ = 1 is 1 (derivation 7): q₂ = 2, to the rounding of the gains
+// to four decimals.
 func TestVarianceMap(t *testing.T) {
 	tests := []struct {
 		act  string
@@ -72,7 +77,7 @@ func TestVarianceMap(t *testing.T) {
 		{"gelu", 5.0 / 3, []string{"1", "", "", "", "", "", "", "2.3"}},
 	}
 	for _, tt := range tests {
-		got := varianceMap(tt.act, tt.gain, 1, len(tt.want))
+		got := varianceMap(tt.act, tt.gain, 1, len(tt.want), 0)
 		if len(got) != len(tt.want) {
 			t.Fatalf("%s, g = %.4f: %d layers, want %d", tt.act, tt.gain, len(got), len(tt.want))
 		}
@@ -93,12 +98,18 @@ func TestVarianceMap(t *testing.T) {
 				break
 			}
 		}
-		rest := varianceMap(tt.act, tt.gain, got[1]*got[1], len(got)-1)
+		rest := varianceMap(tt.act, tt.gain, got[1]*got[1], len(got)-1, 0)
 		for l := range rest {
 			if !(math.Abs(rest[l]/got[l+1]-1) <= 1e-9) {
 				t.Errorf("%s, g = %.4f: from layer 2's q, layer %d has std %v, from q₁ = 1 %v", tt.act, tt.gain, l+2, rest[l], got[l+1])
 				break
 			}
+		}
+	}
+	for _, act := range acts {
+		_, g := newActivation(act)
+		if s := varianceMap(act, g, 1, 2, 1)[1]; !(math.Abs(s*s-2) <= 1e-3) {
+			t.Errorf("%s, R = 1, D3's gain: q₂ = %v, want q₁ + 1 = 2", act, s*s)
 		}
 	}
 }
@@ -115,7 +126,7 @@ func againstMap(ids, batch []int, v int, act string, g float64, seed uint64) (me
 	for _, tr := range traces {
 		measured = append(measured, diag.Summarize(tr.In.Data).Std)
 	}
-	return measured, varianceMap(act, g, measured[0]*measured[0], cfg.Layers)
+	return measured, varianceMap(act, g, measured[0]*measured[0], cfg.Layers, 0)
 }
 
 // TestVarianceMapMeasured is experiments (a) and (d) of step 4 of
@@ -310,11 +321,12 @@ func TestInitializationWeights(t *testing.T) {
 }
 
 // initRun is one run of step 4: a network of Shakespeare, the main deep one
-// (D13) with tanh, without a norm in step 4 and with LayerNorm in step 5,
-// initialized by an initialization and trained by SGD at η = 0.1 from the
-// seed 2, through diag.Updates; the loss of D4's batch at step 0, and the
-// traces of Inspect on it at step 0 and after the run. A shorter run is the
-// start of a longer one (D4).
+// (D13) with tanh, without a norm in step 4 and with LayerNorm in step 5, and
+// in the forms and depths of step 7, initialized by an initialization and
+// trained by SGD from the seed 2, at η = 0.1 in steps 4 and 5 and with phase
+// 4's drop in step 7, through diag.Updates; the loss of D4's batch at step 0,
+// and the traces of Inspect on it at step 0 and after the run. A shorter run
+// is the start of a longer one with the same rate over its steps (D4).
 type initRun struct {
 	m          *Model
 	log        []Point
@@ -323,16 +335,16 @@ type initRun struct {
 	at0, atEnd []Trace
 }
 
-// runInit trains in's model of the shape cfg for steps steps, logging every
-// every steps and recording the update ratios of its matrices every record
-// steps.
-func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, steps, every, record int) initRun {
+// runInit trains in's model of the shape cfg for steps steps at the rate lr,
+// logging every every steps and recording the update ratios of its matrices
+// every record steps.
+func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, lr optim.Schedule, steps, every, record int) initRun {
 	r := initRun{m: in.model(cfg)}
 	batch := inspectBatch(s.Train)
 	r.firstLoss, r.at0 = r.m.Inspect(ids, batch)
 	names, ws := matrices(r.m)
 	r.u = diag.NewUpdates(optim.NewSGD(r.m.Params(), 0, 0), names, ws, record)
-	r.log = r.m.Train(ids, s.Train, s.Val, r.u, TrainConfig{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(0.1), Seed: 2})
+	r.log = r.m.Train(ids, s.Train, s.Val, r.u, TrainConfig{Batch: 64, Steps: steps, Every: every, LR: lr, Seed: 2})
 	_, r.atEnd = r.m.Inspect(ids, batch)
 	return r
 }
@@ -475,7 +487,7 @@ func TestInitializations(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), steps, steps, steps)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), optim.Constant(0.1), steps, steps, steps)
 			})
 		}
 	})
@@ -552,7 +564,7 @@ func TestInitializationsTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), steps, every, record)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), optim.Constant(0.1), steps, every, record)
 			})
 		}
 	})

@@ -1,11 +1,12 @@
 // Package mlp is the character language model of Bengio et al. (2003): the n
 // characters before a position, each looked up as a learned vector of d
 // numbers, put side by side, through L hidden layers of H tanh (or GELU) units,
-// each with or without a LayerNorm or a BatchNorm before its activation, and a
-// linear layer to V logits; its training on minibatches, sampling from it, and
-// the traces of its hidden layers, which internal/diag measures (Inspect). The
-// plan and derivations are in tasks/04-mlp.md, which has one hidden layer, and
-// phase 5's deep model in tasks/05-deep.md; the layers are internal/nn's, the
+// each with or without a LayerNorm or a BatchNorm before its activation, with
+// or without residual connections between them, and a linear layer to V
+// logits; its training on minibatches, sampling from it, and the traces of its
+// hidden layers, which internal/diag measures (Inspect). The plan and
+// derivations are in tasks/04-mlp.md, which has one hidden layer, and phase
+// 5's deep model in tasks/05-deep.md; the layers are internal/nn's, the
 // optimizers and the schedules of the rate internal/optim's.
 //
 // Conventions:
@@ -42,33 +43,39 @@ const MaxContext = 16
 // tasks/04-mlp.md) or "gelu". Norm is the normalization N_l of every hidden
 // layer, "none", "layer" (nn.LayerNorm) or "batch" (nn.BatchNorm, which
 // trains only on batches of B ≥ 2; D1, D2 and D6 of tasks/05-deep.md),
-// required as Act is. Gain is the g of the weights W₂ … W_L, drawn from
-// N(0, g²/H) (D3 of tasks/05-deep.md); 0 means the activation's own gain,
-// nn.TanhGain or nn.GELUGain. Phase 4's model is Layers: 1 and Norm: "none",
-// where Gain changes nothing.
+// required as Act is. Residual adds the skips of derivation 7, R = 1: the
+// network is plain without it, R = 0. Gain is the g of the weights W₂ … W_L,
+// drawn from N(0, g²/H) (D3 of tasks/05-deep.md); 0 means the activation's
+// own gain, nn.TanhGain or nn.GELUGain. Phase 4's model is Layers: 1 and
+// Norm: "none", where Residual and Gain change nothing: one layer has no skip,
+// and no W₂ … W_L.
 type Config struct {
 	V, Context, Emb, Hidden, Layers int
 	Act, Norm                       string
+	Residual                        bool
 	Gain                            float64
 }
 
-// Model is the deep MLP of derivation 1 of tasks/05-deep.md, a plain network.
-// The B positions of a batch go through
+// Model is the deep MLP of derivation 1 of tasks/05-deep.md. The B positions
+// of a batch go through
 //
-//	E       = [C[x_{t−n}], …, C[x_{t−1}]]   B×nd   Emb: the n rows of each context side by side
-//	Z₁      = E·W₁ + b₁                     B×H    Hidden[0]
-//	h_l     = φ(N_l(Z_l))                   B×H    l = 1 … L; N_l the identity, a LayerNorm or a BatchNorm, φ tanh or GELU
-//	Z_{l+1} = h_l·W_{l+1} + b_{l+1}         B×H    Hidden[l], l = 1 … L − 1
-//	Z       = h_L·W_out + b_out             B×V    Out: the logits
+//	E       = [C[x_{t−n}], …, C[x_{t−1}]]     B×nd   Emb: the n rows of each context side by side
+//	Z₁      = E·W₁ + b₁                       B×H    Hidden[0]
+//	h_l     = φ(N_l(Z_l))                     B×H    l = 1 … L; N_l the identity, a LayerNorm or a BatchNorm, φ tanh or GELU
+//	Z_{l+1} = R·Z_l + h_l·W_{l+1} + b_{l+1}   B×H    Hidden[l], l = 1 … L − 1; R = 1 if Residual, else 0
+//	Z       = h_L·W_out + b_out               B×V    Out: the logits
 //
 // Every hidden layer normalizes the input of its activation, the last one's
-// included, which the head reads (D2). With L = 1 and no norm it is phase 4's
-// model (its derivation 1, where W_out is W₂), operation for operation.
-// Backward runs the layers' Backward in reverse order. Each layer keeps what
-// its Backward needs (D3 of tasks/04-mlp.md); the model keeps nothing of its
-// own. Config is a field, not embedded: embedded, m.Hidden would name both
-// the number of units and the layers, and Go would pick the layers without a
-// word.
+// included, which the head reads (D2). In a residual network Z_l is the
+// stream, every branch F_l(Z_l) = h_l·W_{l+1} + b_{l+1} reads it through its
+// own norm and adds into it, and the skip is the identity: L − 1 skips, none
+// into the first layer, whose input has nd numbers, nor into the head (D2,
+// D7). With L = 1 and no norm it is phase 4's model (its derivation 1, where
+// W_out is W₂), operation for operation. Backward runs the layers' Backward
+// in reverse order. Each layer keeps what its Backward needs (D3 of
+// tasks/04-mlp.md); the model keeps nothing of its own. Config is a field,
+// not embedded: embedded, m.Hidden would name both the number of units and
+// the layers, and Go would pick the layers without a word.
 type Model struct {
 	Config Config
 	Emb    *nn.Embedding // C: V×d
@@ -151,9 +158,10 @@ func newActivation(name string) (activation, float64) {
 //	every b_l = 0,  W_out = 0,  b_out = 0   so every logit is 0, and the first loss is ln V at any depth
 //	every γ_l = 1,  β_l = 0                 drawn from nothing; a BatchNorm's running mean 0 and variance 1
 //
-// with g the activation's gain, or cfg.Gain if it is above 0. The draws are
-// tensor.Randn's, so a seed fixes the model, whatever its norm; with
-// Layers: 1 they are phase 4's, number for number.
+// with g the activation's gain, or cfg.Gain if it is above 0, and the same
+// rule for the branches of a residual network (D3, D7). The draws are
+// tensor.Randn's, so a seed fixes the model, whatever its norm and its skips;
+// with Layers: 1 they are phase 4's, number for number.
 //
 // Panics unless V, Emb, Hidden and Layers are ≥ 1, 1 ≤ Context ≤ MaxContext,
 // Act is "tanh" or "gelu", Norm is "none", "layer" or "batch", and Gain is
@@ -237,18 +245,33 @@ func (m *Model) ZeroGrad() {
 func (m *Model) Forward(ids, pos []int) *tensor.Tensor { return m.forward(ids, pos, true, nil) }
 
 // forward is Forward in the mode train, and when trace is not nil, one Trace
-// per hidden layer, it also puts the input and the output of every
-// activation into it.
+// per hidden layer, it also puts the input of every norm and the input and
+// the output of every activation into it.
 func (m *Model) forward(ids, pos []int, train bool, trace []Trace) *tensor.Tensor {
 	h := m.Emb.Forward(m.contexts(ids, pos), m.Config.Context)
+	var z *tensor.Tensor // Z_l
 	for l, layer := range m.Hidden {
-		in := m.norms[l].Forward(layer.Forward(h), train)
+		f := layer.Forward(h) // Z₁, or the branch's h_l·W_{l+1} + b_{l+1}
+		if m.Config.Residual && l > 0 {
+			addInto(f, z) // the skip: Z_{l+1} = Z_l + F_l(Z_l)
+		}
+		z = f
+		in := m.norms[l].Forward(z, train)
 		h = m.acts[l].Forward(in)
 		if trace != nil {
-			trace[l].In, trace[l].Out = in, h
+			trace[l].Z, trace[l].In, trace[l].Out = z, in, h
 		}
 	}
 	return m.Out.Forward(h)
+}
+
+// addInto adds x into y, entry by entry, in place: the skip of a residual
+// network (D7), forward and backward. y is a fresh tensor of a layer's
+// Forward or Backward, which nothing else reads, of x's shape.
+func addInto(y, x *tensor.Tensor) {
+	for i, v := range x.Data {
+		y.Data[i] += v
+	}
 }
 
 // contexts returns the contexts of the positions pos one after the other, the
@@ -275,8 +298,13 @@ func (m *Model) contexts(ids, pos []int) []int {
 //	then for l = L … 1:
 //	  φ:         dN_l = dh_l ⊙ φ′(N_l(Z_l))
 //	  N_l:       dZ_l = dN_l, or the norm's backward (derivations 5 and 6 of tasks/05-deep.md), adding dγ_l and dβ_l
+//	  skip:      dZ_l += dZ_{l+1}, if Residual and l < L (derivation 7)
 //	  Hidden:    dW_l += h_{l−1}ᵀ·dZ_l,  db_l += 1ᵀ·dZ_l,  dh_{l−1} = dZ_l·W_lᵀ   (h₀ = E)
 //	Emb:         dC += the scatter-add of dh₀ = dE
+//
+// In a residual network the gradient reaches Z_l twice, through its own
+// branch and through the identity from Z_{l+1}, and the sum is what flows
+// into W_l, the branch below that wrote into the stream.
 //
 // Panics if no Forward came before, or unless dz is B×V for the B of that
 // Forward; both are checked before anything is added.
@@ -287,11 +315,17 @@ func (m *Model) Backward(dz *tensor.Tensor) { m.backward(dz, nil) }
 // into it.
 func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 	dh := m.Out.Backward(dz)
+	var up *tensor.Tensor // dZ_{l+1}, the stream's gradient from above
 	for l := len(m.Hidden) - 1; l >= 0; l-- {
 		if trace != nil {
 			trace[l].Grad = dh
 		}
-		dh = m.Hidden[l].Backward(m.norms[l].Backward(m.acts[l].Backward(dh)))
+		d := m.norms[l].Backward(m.acts[l].Backward(dh))
+		if m.Config.Residual && up != nil {
+			addInto(d, up)
+		}
+		up = d
+		dh = m.Hidden[l].Backward(d)
 	}
 	m.Emb.Backward(dh)
 }
@@ -322,21 +356,23 @@ func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
 // Trace is what Inspect sees of one hidden layer l (D4 of tasks/05-deep.md),
 // for the B positions of its batch, each B×H:
 //
+//	Z    = Z_l          the input of the norm: the stream of a residual network (derivation 7)
 //	In   = N_l(Z_l)     the input of the activation, Z_l itself without a norm
 //	Out  = h_l = φ(In)  its output
 //	Grad = ∂L/∂h_l      the gradient of the batch's mean loss at that output
 //
 // They are the tensors of the pass, not copies; nothing changes them
 // afterwards, since every pass makes new ones.
-type Trace struct{ In, Out, Grad *tensor.Tensor }
+type Trace struct{ Z, In, Out, Grad *tensor.Tensor }
 
 // Inspect returns the loss of the positions pos and the Trace of every hidden
-// layer, from the first up (D4): what each activation took in and gave out,
-// and the gradient that came back to it. It sets every Grad to 0 first and
-// leaves the gradient of this batch in it, as LossGrad would leave it, so
-// that the gradient of every weight can be read too. Inside a training run
-// it would replace the gradient of a step, so it is called between runs: a
-// run of 100 steps is the start of a longer run with the same seeds (D4).
+// layer, from the first up (D4): what each norm took in, what each activation
+// took in and gave out, and the gradient that came back to it. It sets every
+// Grad to 0 first and leaves the gradient of this batch in it, as LossGrad
+// would leave it, so that the gradient of every weight can be read too.
+// Inside a training run it would replace the gradient of a step, so it is
+// called between runs: a run of 100 steps is the start of a longer run with
+// the same seeds (D4).
 // With BatchNorm it moves the running averages, as LossGrad does: an
 // inspection is a training step without the update (D6).
 //

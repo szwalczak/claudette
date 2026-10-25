@@ -16,14 +16,17 @@
 // embedding of -emb numbers, through -layers hidden layers of -hidden units of
 // -act (tanh or gelu), each normalized before its activation by -norm (none,
 // layer, a LayerNorm, or batch, a BatchNorm, which needs -batch ≥ 2), to the
-// logits of the next character (derivation 1 of both plans). It is
-// initialized with -seed by D5 of tasks/04-mlp.md and D3 of tasks/05-deep.md:
-// the weights of layers 2 … L from N(0, g²/H) with the gain g = -gain, or the
-// activation's own for -gain 0; with one layer there are no such weights, and
-// -gain is an error. It trains by -steps steps of minibatch
-// SGD (D7): -batch train positions drawn per step with the seed -seed + 1, the
-// rate -lr for the first -drop of the steps and -lr/10 after them, and the L2
-// regularization -l2 on the weights and embeddings.
+// logits of the next character (derivation 1 of both plans). With -residual
+// every layer above the first adds its output into the stream of the layer
+// below (derivation 7 of tasks/05-deep.md); one layer has no skip, and
+// -residual with -layers 1 is an error. It is initialized with -seed by D5 of
+// tasks/04-mlp.md and D3 of tasks/05-deep.md: the weights of layers 2 … L
+// from N(0, g²/H) with the gain g = -gain, or the activation's own for
+// -gain 0; with one layer there are no such weights, and -gain is an error.
+// It trains by -steps steps of minibatch SGD (D7): -batch train positions
+// drawn per step with the seed -seed + 1, the rate -lr for the first -drop of
+// the steps and -lr/10 after them, and the L2 regularization -l2 on the
+// weights and embeddings.
 //
 // The program prints the size of the vocabulary V, the split, the baseline
 // (the counted bigram at the α that suits val best), the model and its number
@@ -47,6 +50,7 @@
 //	go run ./cmd/mlp -layers 8 -hidden 128
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -lr 0.1
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm batch -lr 0.1
+//	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -lr 0.1
 package main
 
 import (
@@ -86,6 +90,7 @@ type config struct {
 	test                 bool    // whether to read the test split
 	context, emb, hidden int
 	layers               int     // the hidden layers L
+	residual             bool    // whether the layers above the first add into a stream
 	gain                 float64 // the g of W₂ … W_L; 0: the activation's own
 	act, norm            string
 	batch, steps, every  int
@@ -107,6 +112,7 @@ func main() {
 	flag.IntVar(&cfg.emb, "emb", 16, "numbers per embedding d")
 	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H per layer")
 	flag.IntVar(&cfg.layers, "layers", 1, "hidden layers L")
+	flag.BoolVar(&cfg.residual, "residual", false, "residual connections: every layer above the first adds its output into the stream (needs -layers ≥ 2)")
 	flag.Float64Var(&cfg.gain, "gain", 0, fmt.Sprintf("gain g of the weights of layers 2 … L, drawn from N(0, g²/H); 0: the activation's own (%v for tanh, %v for gelu)",
 		nn.TanhGain, nn.GELUGain))
 	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layers: tanh or gelu")
@@ -148,6 +154,8 @@ func validate(cfg config) error {
 		return fmt.Errorf("batch = %d with BatchNorm, want ≥ 2: a batch of one has no variance", cfg.batch)
 	case cfg.gain > 0 && cfg.layers == 1:
 		return fmt.Errorf("gain = %v with layers = 1: the gain is that of layers 2 … L, and there are none", cfg.gain)
+	case cfg.residual && cfg.layers == 1:
+		return errors.New("residual with layers = 1: a network of one layer has no skip")
 	case cfg.steps < 0:
 		return fmt.Errorf("negative number of steps %d", cfg.steps)
 	case cfg.cut < 0 || cfg.n < 0:
@@ -252,7 +260,7 @@ func run(w io.Writer, cfg config) error {
 	}
 	baseline, alpha := bigram.Baseline(c.ids, train, s.Val, v)
 	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
-		Act: cfg.act, Norm: cfg.norm, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
+		Act: cfg.act, Norm: cfg.norm, Residual: cfg.residual, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
 	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
 
 	out := &printer{w: w}
@@ -326,14 +334,18 @@ func run(w io.Writer, cfg config) error {
 }
 
 // shape describes the model of cfg as the report and the chart's title name
-// it: n, d and H; L, the gain and the norm only where they are not phase 4's
-// (one layer, the activation's own gain, no norm), so that phase 4's report
-// stays as it was; and the activation. For example "n = 8, d = 16, H = 128,
-// L = 8, LayerNorm, tanh" or "…, BatchNorm, tanh".
+// it: n, d and H; L, the skips, the gain and the norm only where they are not
+// phase 4's (one layer, no skip, the activation's own gain, no norm), so that
+// phase 4's report stays as it was; and the activation. For example "n = 8,
+// d = 16, H = 128, L = 8, residual, LayerNorm, tanh" or "…, L = 8, BatchNorm,
+// tanh".
 func shape(cfg config) string {
 	s := fmt.Sprintf("n = %d, d = %d, H = %d", cfg.context, cfg.emb, cfg.hidden)
 	if cfg.layers > 1 {
 		s += fmt.Sprintf(", L = %d", cfg.layers)
+	}
+	if cfg.residual {
+		s += ", residual"
 	}
 	if cfg.gain > 0 {
 		s += fmt.Sprintf(", gain %v", cfg.gain)

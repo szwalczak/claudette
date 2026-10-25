@@ -29,16 +29,19 @@ const (
 
 // GradStepDeep and GradTolDeep are the step and the tolerance of GradCheck for
 // a deep float32 network: the MLP of tasks/05-deep.md with L ≥ 2 hidden layers,
-// with or without LayerNorm (D12 and derivation 14); with BatchNorm the step is
-// GradStepBatch. A deeper chain is more curved, so the truncation error c₃·h²
-// grows with depth, and the best step moves below GradStep32:
-// TestDeepGradCheckStep in internal/mlp measures the error against the step at
-// L = 2, 4 and 8. At h = 10⁻³, the step whose worst error over those models is
-// the least, it is up to 2.1·10⁻⁴ (GELU, L = 4, rounding), and the tolerance is
-// ten times that, rounded up, as GradTol32's is. With LayerNorm it is up to
-// 1.9·10⁻⁴ at L = 2 and 4, and 6.2·10⁻⁴ at L = 8, where no check runs. A bug
-// that leaves a term of the gradient out fails by the size of that term: 0.35
-// to 1.14 for the planted bugs of TestModelGradCheckCatchesBugs at L = 3.
+// with or without LayerNorm, plain or residual (D12 and derivation 14); with
+// BatchNorm the step is GradStepBatch. A deeper chain is more curved, so the
+// truncation error c₃·h² grows with depth, and the best step moves below
+// GradStep32: TestDeepGradCheckStep in internal/mlp measures the error
+// against the step at L = 2, 4 and 8. At h = 10⁻³, the step whose worst error
+// over those models is the least, it is up to 2.1·10⁻⁴ (GELU, L = 4,
+// rounding), and the tolerance is ten times that, rounded up, as GradTol32's
+// is. With LayerNorm it is up to 1.9·10⁻⁴ at L = 2 and 4, and 6.2·10⁻⁴ at
+// L = 8, where no check runs. With skips TestResidualGradCheckStep finds up
+// to 5.5·10⁻⁴ at L ≤ 4 (GELU without a norm, whose stream doubles per block,
+// so its rounding is larger), five times below the tolerance. A bug that
+// leaves a term of the gradient out fails by the size of that term: 0.31 to
+// 1.20 for the planted bugs of TestModelGradCheckCatchesBugs at L = 3.
 const (
 	GradStepDeep = 1e-3
 	GradTolDeep  = 3e-3
@@ -52,8 +55,9 @@ const (
 // truncation, and at L = 1 at GradStep32 it is 3·10⁻³.
 // TestBatchNormGradCheckStep in internal/mlp measures it against the step:
 // the least worst error over L ≤ 4 is at h = 4·10⁻⁴ to 5·10⁻⁴, up to 7·10⁻⁴,
-// a fourth of the tolerance, not a tenth. The planted bugs of
-// TestModelGradCheckCatchesBugs fail it by more than 100 times the tolerance.
+// a fourth of the tolerance, not a tenth; with skips (step 7) up to 5.8·10⁻⁴
+// at L ≤ 4. The planted bugs of TestModelGradCheckCatchesBugs fail it by more
+// than 100 times the tolerance.
 const GradStepBatch = 5e-4
 
 // CentralDiff32 is the central difference of f in the float32 parameter x[i]

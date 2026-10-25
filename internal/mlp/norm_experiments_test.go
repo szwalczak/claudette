@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"llm/internal/diag"
+	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -51,8 +52,16 @@ func hiddenRatios(u *diag.Updates) []float64 {
 	return y
 }
 
+// hiddenTenths returns the mean of hiddenRatios(u) over each tenth of a run of
+// steps steps (tenths): the values that are not finite left out, NaN where
+// none is left.
+func hiddenTenths(u *diag.Updates, steps int) []float64 {
+	return tenths(&diag.Updates{Names: []string{"W₂ … W_L"}, Steps: u.Steps, Ratios: [][]float64{hiddenRatios(u)}}, steps)[0]
+}
+
 // TestHiddenRatios: the log of C, W₁, W₂, W₃, W_out gives the mean of W₂ and
-// W₃ at every step.
+// W₃ at every step, and over the tenths of a run of 10 steps, those of steps
+// 0 and 5.
 func TestHiddenRatios(t *testing.T) {
 	u := &diag.Updates{
 		Names:  []string{"C", "W₁", "W₂", "W₃", "W_out"},
@@ -61,6 +70,10 @@ func TestHiddenRatios(t *testing.T) {
 	}
 	if got := hiddenRatios(u); !slices.Equal(got, []float64{-2.5, -4.5}) {
 		t.Errorf("hiddenRatios = %v, want [-2.5 -4.5]", got)
+	}
+	nan := math.NaN()
+	if got, want := hiddenTenths(u, 10), []float64{-2.5, nan, nan, nan, nan, -4.5, nan, nan, nan, nan}; !slices.EqualFunc(got, want, testutil.Same) {
+		t.Errorf("hiddenTenths = %v, want %v", got, want)
 	}
 }
 
@@ -96,7 +109,7 @@ func TestInitializationsLayerNorm(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, lnModel(v), steps, steps, 1)
+				runs[i] = runInit(ids, s, in, lnModel(v), optim.Constant(0.1), steps, steps, 1)
 			})
 		}
 	})
@@ -168,7 +181,7 @@ func TestInitializationsLayerNormTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, lnModel(v), steps, every, record)
+				runs[i] = runInit(ids, s, in, lnModel(v), optim.Constant(0.1), steps, every, record)
 			})
 		}
 	})
@@ -199,8 +212,7 @@ func TestInitializationsLayerNormTrained(t *testing.T) {
 		logGradRatios(t, "  after training", r.m)
 		logTenths(t, r.u, steps)
 		hidden := hiddenRatios(r.u)
-		mean := &diag.Updates{Names: []string{"W₂ … W₈"}, Steps: r.u.Steps, Ratios: [][]float64{hidden}}
-		t.Logf("  W₂ … W₈, the mean of their log₁₀ r over each tenth: %s", formatRow(" %6.2f", tenths(mean, steps)[0]))
+		t.Logf("  W₂ … W₈, the mean of their log₁₀ r over each tenth: %s", formatRow(" %6.2f", hiddenTenths(r.u, steps)))
 		losses = append(losses, plot.Series{Name: in.name, Y: below(val, 4.5)})
 		if in.key != "zero" && in.key != "constant" {
 			ratios = append(ratios, plot.Series{Name: in.name, Y: hidden})
