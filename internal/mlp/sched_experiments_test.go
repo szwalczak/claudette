@@ -23,9 +23,34 @@ import (
 // opt builds and the steps, rates, clipping and points of tc, and returns its
 // log.
 func trainLog(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc TrainConfig) []Point {
-	m := New(cfg, tensor.NewRNG(1))
-	tc.Batch, tc.Seed = 64, 2
+	return trainSeeds(ids, s, cfg, opt, tc, 1, 2)
+}
+
+// trainSeeds is trainLog with the initialization drawn from the seed init and
+// the batches from the seed batches.
+func trainSeeds(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc TrainConfig, init, batches uint64) []Point {
+	m := New(cfg, tensor.NewRNG(init))
+	tc.Batch, tc.Seed = 64, batches
 	return m.Train(ids, s.Train, s.Val, opt(m.Params()), tc)
+}
+
+// TestTrainSeeds: trainLog is trainSeeds from the seeds 1 and 2, to the bit,
+// and another seed of the initialization or of the batches changes the run.
+func TestTrainSeeds(t *testing.T) {
+	rng := tensor.NewRNG(9)
+	ids := randomText(rng, 200, 7)
+	pos := randomPositions(rng, 50, 3, len(ids))
+	s := dataset.Positions{Train: pos, Val: pos}
+	tc := TrainConfig{Steps: 20, Every: 10, LR: optim.Constant(0.1)}
+	log := trainLog(ids, s, small("tanh"), newSGD, tc)
+	if got := trainSeeds(ids, s, small("tanh"), newSGD, tc, 1, 2); !sameLog(got, log) {
+		t.Errorf("trainSeeds from the seeds 1 and 2 = %+v, trainLog = %+v; want the same", got, log)
+	}
+	for _, sd := range []struct{ init, batches uint64 }{{3, 2}, {1, 3}} {
+		if got := last(trainSeeds(ids, s, small("tanh"), newSGD, tc, sd.init, sd.batches)); got.Train == last(log).Train {
+			t.Errorf("the seeds %d and %d end at train %v, as the seeds 1 and 2 do; want another", sd.init, sd.batches, got.Train)
+		}
+	}
 }
 
 // schedules are the four of experiment (a) for a run of steps steps at the

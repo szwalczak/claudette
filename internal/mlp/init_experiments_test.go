@@ -331,10 +331,10 @@ func newSGD(params []*nn.Param) optim.Optimizer { return optim.NewSGD(params, 0,
 // (D13) with tanh, without a norm in step 4 and with LayerNorm in step 5, and
 // in the forms and depths of step 7, initialized by an initialization and
 // trained from the seed 2 through diag.Updates, by SGD at η = 0.1 in steps 4
-// and 5 and with phase 4's drop in step 7, and by the optimizers of step 8;
-// the loss of D4's batch at step 0, and the traces of Inspect on it at step 0
-// and after the run. A shorter run is the start of a longer one with the same
-// rate over its steps (D4).
+// and 5 and with phase 4's drop in step 7, by the optimizers of step 8, and
+// by the recipe of step 10, on both corpora; the loss of D4's batch at step
+// 0, and the traces of Inspect on it at step 0 and after the run. A shorter
+// run is the start of a longer one with the same rates over its steps (D4).
 type initRun struct {
 	m          *Model
 	log        []Point
@@ -344,15 +344,18 @@ type initRun struct {
 }
 
 // runInit trains in's model of the shape cfg with the optimizer that opt
-// builds for steps steps at the rate lr, logging every every steps and
-// recording the update ratios of its matrices every record steps.
-func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, opt newOptimizer, lr optim.Schedule, steps, every, record int) initRun {
+// builds, on batches of 64 from the seed 2 (it sets tc.Batch and tc.Seed, as
+// trainLog does), for the steps, at the rates, with the clipping and the
+// points of tc, recording the update ratios of its matrices every record
+// steps.
+func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, opt newOptimizer, tc TrainConfig, record int) initRun {
 	r := initRun{m: in.model(cfg)}
 	batch := inspectBatch(s.Train)
 	r.firstLoss, r.at0 = r.m.Inspect(ids, batch)
 	names, ws := matrices(r.m)
 	r.u = diag.NewUpdates(opt(r.m.Params()), names, ws, record)
-	r.log = r.m.Train(ids, s.Train, s.Val, r.u, TrainConfig{Batch: 64, Steps: steps, Every: every, LR: lr, Seed: 2})
+	tc.Batch, tc.Seed = 64, 2
+	r.log = r.m.Train(ids, s.Train, s.Val, r.u, tc)
 	_, r.atEnd = r.m.Inspect(ids, batch)
 	return r
 }
@@ -495,7 +498,7 @@ func TestInitializations(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, optim.Constant(0.1), steps, steps, steps)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, TrainConfig{Steps: steps, Every: steps, LR: optim.Constant(0.1)}, steps)
 			})
 		}
 	})
@@ -572,7 +575,7 @@ func TestInitializationsTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, optim.Constant(0.1), steps, every, record)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, TrainConfig{Steps: steps, Every: every, LR: optim.Constant(0.1)}, record)
 			})
 		}
 	})

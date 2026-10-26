@@ -399,11 +399,6 @@ func TestStepTime(t *testing.T) {
 			split[i][r] = spent[i].Seconds() / steps
 		}
 	}
-	median := func(xs []float64) float64 {
-		ys := slices.Clone(xs)
-		slices.Sort(ys)
-		return ys[len(ys)/2]
-	}
 	step := median(whole)
 	weights := m.Config.Context*m.Config.Emb*m.Config.Hidden + m.Config.Hidden*v
 	flops := 6 * float64(weights) * b
@@ -464,6 +459,15 @@ func meanSD(xs []float64) (mean, sd float64) {
 	return mean, math.Sqrt(sd / float64(len(xs)))
 }
 
+// median returns the middle of xs sorted, the upper of the two middles of an
+// even number, and leaves xs as it is: the time of a step from a few rounds
+// of a timing, one of which a busy machine may slow.
+func median(xs []float64) float64 {
+	ys := slices.Clone(xs)
+	slices.Sort(ys)
+	return ys[len(ys)/2]
+}
+
 // TestPerCharacter: logits b₂ = (0, ln 2, ln 3) for every context (W₂ = 0 at
 // D5's start) are p = (1/6, 2/6, 3/6), so the loss of the targets 2, 1, 0 is
 // ln 2, ln 3, ln 6, and the entropy of each (1/6)·ln 6 + (1/3)·ln 3 + (1/2)·ln 2.
@@ -490,6 +494,18 @@ func TestPerCharacter(t *testing.T) {
 func TestMeanSD(t *testing.T) {
 	if m, sd := meanSD([]float64{1, 2, 3, 4}); m != 2.5 || !(math.Abs(sd-math.Sqrt(1.25)) <= 1e-15) {
 		t.Errorf("meanSD = %v, %v; want 2.5, √1.25", m, sd)
+	}
+}
+
+// TestMedian: the median of 3, 1, 2 is 2, and of 4, 1, 3, 2 the upper middle,
+// 3; xs keeps its order.
+func TestMedian(t *testing.T) {
+	odd, even := []float64{3, 1, 2}, []float64{4, 1, 3, 2}
+	if m, n := median(odd), median(even); m != 2 || n != 3 {
+		t.Errorf("median = %v and %v, want 2 and 3", m, n)
+	}
+	if !slices.Equal(odd, []float64{3, 1, 2}) || !slices.Equal(even, []float64{4, 1, 3, 2}) {
+		t.Errorf("median reordered its arguments: %v, %v", odd, even)
 	}
 }
 

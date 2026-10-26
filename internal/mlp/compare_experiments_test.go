@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -478,38 +479,30 @@ func TestSamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			prompt := slices.Repeat(newline, m.Config.Context)
-			known := map[string]bool{}
 			text, err := c.tok.Decode(c.ids)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, w := range words(text) {
-				known[w] = true
-			}
+			vocabulary := known(text)
 			var shares []float64 // the bigram's, then the MLP's
 			for _, model := range []struct {
 				name   string
-				sample func(n int) []int
+				sample func(n int) string
 			}{
-				{fmt.Sprintf("counted bigram, alpha %v", alpha), func(n int) []int { return bigram.Sample(p, tensor.NewRNG(3), newline[0], n) }},
-				{"MLP, the main model", func(n int) []int { return m.Sample(tensor.NewRNG(3), prompt, n) }},
-			} {
-				sample, err := c.tok.Decode(model.sample(long))
-				if err != nil {
-					t.Fatal(err)
-				}
-				ws := words(sample)
-				var real int
-				for _, w := range ws {
-					if known[w] {
-						real++
+				{fmt.Sprintf("counted bigram, alpha %v", alpha), func(n int) string {
+					sample, err := c.tok.Decode(bigram.Sample(p, tensor.NewRNG(3), newline[0], n))
+					if err != nil {
+						t.Fatal(err)
 					}
-				}
-				share := float64(real) / float64(len(ws))
+					return sample
+				}},
+				{"MLP, the main model", func(n int) string { return sampleText(t, c, m, n) }},
+			} {
+				sample := model.sample(long)
+				share, n := realShare(sample, vocabulary)
 				shares = append(shares, share)
 				t.Logf("%s, %s: %.1f%% of %d words of %d characters are words of the corpus; its first %d characters:\n%s",
-					c.name, model.name, 100*share, len(ws), long, shown, string([]rune(sample)[:shown]))
+					c.name, model.name, 100*share, n, long, shown, string([]rune(sample)[:shown]))
 			}
 			if bi, mlp := shares[0], shares[1]; !(mlp > bi) {
 				t.Errorf("%.3f of the MLP's words are real, %.3f of the bigram's: want more", mlp, bi)
@@ -530,4 +523,57 @@ func TestWords(t *testing.T) {
 	if want := []string{"żółw", "o", "er", "gęś", "ąb"}; !slices.Equal(got, want) {
 		t.Errorf("words = %q, want %q", got, want)
 	}
+}
+
+// known returns the set of the words of text (words).
+func known(text string) map[string]bool {
+	set := map[string]bool{}
+	for _, w := range words(text) {
+		set[w] = true
+	}
+	return set
+}
+
+// realShare returns the share of the words of s (words) that are in set, and
+// their number: NaN of 0 if s has none.
+func realShare(s string, set map[string]bool) (share float64, n int) {
+	ws := words(s)
+	var real int
+	for _, w := range ws {
+		if set[w] {
+			real++
+		}
+	}
+	return float64(real) / float64(len(ws)), len(ws)
+}
+
+// TestRealShare: the words of "Not to be, or to be" are not, to, be and or;
+// of "to bee or not to", four of the five are among them; "?!" has no words.
+func TestRealShare(t *testing.T) {
+	set := known("Not to be, or to be")
+	if want := map[string]bool{"not": true, "to": true, "be": true, "or": true}; !maps.Equal(set, want) {
+		t.Errorf("known = %v, want %v", set, want)
+	}
+	if share, n := realShare("to bee or not to", set); share != 0.8 || n != 5 {
+		t.Errorf("realShare = %v of %d words, want 0.8 of 5", share, n)
+	}
+	if share, n := realShare("?!", set); !math.IsNaN(share) || n != 0 {
+		t.Errorf("realShare of no words = %v of %d, want NaN of 0", share, n)
+	}
+}
+
+// sampleText returns n characters that m samples with the seed 3 after a
+// prompt of newlines as long as its context, decoded by c's tokenizer: the
+// start of cmd/mlp's default sample (phase 4's D9).
+func sampleText(t *testing.T, c *corpus, m *Model, n int) string {
+	t.Helper()
+	newline, err := c.tok.Encode("\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := c.tok.Decode(m.Sample(tensor.NewRNG(3), slices.Repeat(newline, m.Config.Context), n))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
 }

@@ -109,7 +109,7 @@ func TestInitializationsLayerNorm(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, optim.Constant(0.1), steps, steps, 1)
+				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, TrainConfig{Steps: steps, Every: steps, LR: optim.Constant(0.1)}, 1)
 			})
 		}
 	})
@@ -181,7 +181,7 @@ func TestInitializationsLayerNormTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, optim.Constant(0.1), steps, every, record)
+				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, TrainConfig{Steps: steps, Every: every, LR: optim.Constant(0.1)}, record)
 			})
 		}
 	})
