@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
@@ -20,48 +21,72 @@ import (
 
 // trainByHand is Train's contract written out step by step, for
 // TestTrainIsTheLoop: from one RNG the train sample and then the batches;
-// ZeroGrad, LossGrad and opt.Step at the rate LR(s); a point at step 0, every
-// Every steps and after the last, with the mean of the minibatch losses since
-// the last point; and a stop, logged, at the first loss that is not finite.
+// ZeroGrad, LossGrad, the norm of the gradient, which is then clipped if it
+// is above Clip > 0, and opt.Step at the rate LR(s); a point at step 0, every
+// Every steps and after the last, with the means of the minibatch losses and
+// of the norms since the last point, the largest norm and the number above
+// Clip; and a stop, logged, at the first loss that is not finite.
 func trainByHand(m *Model, ids, train, val []int, opt optim.Optimizer, tc TrainConfig) []Point {
 	rng := tensor.NewRNG(tc.Seed)
 	sample := trainSample(rng, train, len(val))
-	point := func(step int, losses []float64) Point {
-		batch := math.NaN()
-		if len(losses) > 0 {
-			var sum float64
-			for _, l := range losses {
-				sum += l
-			}
-			batch = sum / float64(len(losses))
+	mean := func(xs []float64) float64 {
+		var sum float64
+		for _, x := range xs {
+			sum += x
 		}
-		return Point{step, batch, m.Loss(ids, sample), m.Loss(ids, val)}
+		return sum / float64(len(xs))
 	}
-	log := []Point{point(0, nil)}
-	var losses []float64
+	point := func(step int, losses, norms []float64) Point {
+		p := Point{Step: step, Batch: math.NaN(), Train: m.Loss(ids, sample), Val: m.Loss(ids, val), Norm: math.NaN(), MaxNorm: math.NaN()}
+		if len(losses) > 0 {
+			p.Batch, p.Norm, p.MaxNorm = mean(losses), mean(norms), slices.Max(norms)
+			for _, n := range norms {
+				if tc.Clip > 0 && n > tc.Clip {
+					p.Clipped++
+				}
+			}
+		}
+		return p
+	}
+	log := []Point{point(0, nil, nil)}
+	var losses, norms []float64
 	for s := 0; s < tc.Steps; s++ {
 		pos := make([]int, tc.Batch)
 		draw(rng, train, pos)
 		m.ZeroGrad()
 		loss := m.LossGrad(ids, pos)
-		losses = append(losses, loss)
+		norm := optim.GradNorm(m.Params())
+		if tc.Clip > 0 {
+			optim.ClipGradNorm(m.Params(), tc.Clip)
+		}
+		losses, norms = append(losses, loss), append(norms, norm)
 		if !finite(loss) {
-			return append(log, point(s+1, losses))
+			return append(log, point(s+1, losses, norms))
 		}
 		opt.Step(tc.LR(s))
 		if (s+1)%tc.Every == 0 || s+1 == tc.Steps {
-			log = append(log, point(s+1, losses))
-			losses = nil
+			log = append(log, point(s+1, losses, norms))
+			losses, norms = nil, nil
 		}
 	}
 	return log
 }
 
-// sameLog reports whether two logs are equal to the bit, NaN included.
-func sameLog(a, b []Point) bool {
+// sameLosses reports whether two logs have the same steps and losses, to the
+// bit, NaN included: the columns of phase 4's logs.
+func sameLosses(a, b []Point) bool {
 	bits := func(x float64) uint64 { return math.Float64bits(x) }
 	return slices.EqualFunc(a, b, func(p, q Point) bool {
 		return p.Step == q.Step && bits(p.Batch) == bits(q.Batch) && bits(p.Train) == bits(q.Train) && bits(p.Val) == bits(q.Val)
+	})
+}
+
+// sameLog reports whether two logs are equal in every field, to the bit, NaN
+// included: their losses (sameLosses), norms and clipped steps.
+func sameLog(a, b []Point) bool {
+	bits := func(x float64) uint64 { return math.Float64bits(x) }
+	return sameLosses(a, b) && slices.EqualFunc(a, b, func(p, q Point) bool {
+		return bits(p.Norm) == bits(q.Norm) && bits(p.MaxNorm) == bits(q.MaxNorm) && p.Clipped == q.Clipped
 	})
 }
 
@@ -79,8 +104,9 @@ func sameParams(a, b *Model) bool {
 // TestTrainIsTheLoop: Train gives the log of trainByHand to the bit, and the
 // same parameters, for a plain run, a drop of the rate, L2, a number of steps
 // that Every does not divide, no steps, a val split larger than train (the
-// sample is then all of train), and a rate so large that the loss stops being
-// finite. Report sees every point of the log, in order.
+// sample is then all of train), a rate so large that the loss stops being
+// finite, and clipping at a norm that some steps are above and some below,
+// with a cosine schedule. Report sees every point of the log, in order.
 func TestTrainIsTheLoop(t *testing.T) {
 	plain := TrainConfig{Batch: 4, Steps: 12, Every: 3, LR: optim.Constant(0.3), Seed: 9}
 	tests := []struct {
@@ -97,6 +123,7 @@ func TestTrainIsTheLoop(t *testing.T) {
 		{"no steps", func(tc *TrainConfig) { tc.Steps = 0 }, 0, false, false},
 		{"val larger than train", func(tc *TrainConfig) {}, 0, true, false},
 		{"diverging", func(tc *TrainConfig) { tc.LR, tc.Steps = optim.Constant(1e30), 50 }, 0, false, true},
+		{"clip, cosine", func(tc *TrainConfig) { tc.Clip, tc.LR = 0.9, optim.WarmupCosine(0.3, 0.03, 3, 12) }, 0, false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,6 +162,13 @@ func TestTrainIsTheLoop(t *testing.T) {
 			if !tt.stops && last.Step != tc.Steps {
 				t.Errorf("the last point is at step %d, want %d", last.Step, tc.Steps)
 			}
+			clipped := 0
+			for _, p := range got {
+				clipped += p.Clipped
+			}
+			if tc.Clip > 0 && !(clipped > 0 && clipped < tc.Steps) {
+				t.Errorf("clipping at %v clipped %d of %d steps, want some but not all", tc.Clip, clipped, tc.Steps)
+			}
 			t.Logf("%d points, the last %+v", len(got), last)
 		})
 	}
@@ -145,6 +179,72 @@ func TestTrainIsTheLoop(t *testing.T) {
 type recorder struct{ rates []float32 }
 
 func (r *recorder) Step(lr float32) { r.rates = append(r.rates, lr) }
+
+// gradNorms is an Optimizer that updates nothing and records the global norm
+// of the gradients of params at every Step: the gradients it is given.
+type gradNorms struct {
+	params []*nn.Param
+	norms  []float64
+}
+
+func (g *gradNorms) Step(float32) { g.norms = append(g.norms, optim.GradNorm(g.params)) }
+
+// TestTrainClips (D10 of tasks/05-deep.md): with an optimizer that updates
+// nothing, every step has the same batch and the same gradient with and
+// without clipping. Without it the optimizer is given the norms nₛ, and every
+// point has Clipped 0; with Clip = c, the sixth smallest of the 12 nₛ, it is
+// given min(nₛ, c) within 10⁻⁶ relative, and each point counts the nₛ above c
+// of its steps (a norm at c itself is not clipped), while its losses, Norm,
+// the mean of its nₛ, and MaxNorm, the largest, are those without clipping,
+// to the bit. The point of step 0 has Norm and MaxNorm NaN.
+func TestTrainClips(t *testing.T) {
+	rng := tensor.NewRNG(8)
+	m := New(small("tanh"), rng)
+	ids := randomText(rng, 200, m.Config.V)
+	train, val := span(3, 150), span(150, 200)
+	tc := TrainConfig{Batch: 4, Steps: 12, Every: 5, LR: optim.Constant(0.3), Seed: 9}
+	free := &gradNorms{params: m.Params()}
+	unclipped := m.Train(ids, train, val, free, tc)
+	tc.Clip = slices.Sorted(slices.Values(free.norms))[5]
+	given := &gradNorms{params: m.Params()}
+	clipped := m.Train(ids, train, val, given, tc)
+
+	for s, n := range free.norms {
+		if want := min(n, tc.Clip); !(math.Abs(given.norms[s]-want) <= 1e-6*want) {
+			t.Errorf("step %d: the norm %v clipped at %v gave the optimizer %v, want %v", s, n, tc.Clip, given.norms[s], want)
+		}
+	}
+	if !sameLosses(clipped, unclipped) {
+		t.Errorf("clipping changed the losses of a model that does not learn:\n%v\n%v", clipped, unclipped)
+	}
+	if p := clipped[0]; !math.IsNaN(p.Norm) || !math.IsNaN(p.MaxNorm) || p.Clipped != 0 {
+		t.Errorf("the point of step 0 %+v, want Norm and MaxNorm NaN and Clipped 0", p)
+	}
+	total := 0
+	for k := 1; k < len(clipped); k++ {
+		norms := free.norms[clipped[k-1].Step:clipped[k].Step]
+		var sum float64
+		above := 0
+		for _, n := range norms {
+			sum += n
+			if n > tc.Clip {
+				above++
+			}
+		}
+		p, q := clipped[k], unclipped[k]
+		if p.Clipped != above || q.Clipped != 0 {
+			t.Errorf("point %d: Clipped %d with clipping and %d without, want %d and 0", p.Step, p.Clipped, q.Clipped, above)
+		}
+		if p.Norm != sum/float64(len(norms)) || p.MaxNorm != slices.Max(norms) || p.Norm != q.Norm || p.MaxNorm != q.MaxNorm {
+			t.Errorf("point %d: Norm %v and MaxNorm %v (%v and %v without clipping), want the mean %v and the largest %v of %v",
+				p.Step, p.Norm, p.MaxNorm, q.Norm, q.MaxNorm, sum/float64(len(norms)), slices.Max(norms), norms)
+		}
+		total += above
+	}
+	if total != 6 {
+		t.Errorf("%d of 12 steps clipped at the sixth smallest norm, want 6", total)
+	}
+}
 
 // TestTrainRates (D11 of tasks/05-deep.md): Train calls the optimizer once
 // per step, with the rate LR(s) of step s counted from 0, and nothing else
@@ -213,7 +313,8 @@ func TestPointDiverged(t *testing.T) {
 
 // TestTrainLog: the points are at steps 0, Every, 2·Every, … and the last
 // step; the first is the model of D5, before any batch, whose losses are ln V
-// on both splits, up to the float64 rounding of a mean of 50 equal terms; and
+// on both splits, up to the float64 rounding of a mean of 50 equal terms, and
+// whose norms, of no steps, are NaN; and
 // two runs with one seed give the same log to the bit, while another seed
 // gives another.
 func TestTrainLog(t *testing.T) {
@@ -233,8 +334,9 @@ func TestTrainLog(t *testing.T) {
 		t.Errorf("points at steps %v, want %v", steps, want)
 	}
 	lnV := math.Log(7)
-	if p := log[0]; !math.IsNaN(p.Batch) || !(math.Abs(p.Train-lnV) <= 1e-14) || !(math.Abs(p.Val-lnV) <= 1e-14) {
-		t.Errorf("the first point %+v, want batch NaN and both losses ln 7 = %v", p, lnV)
+	if p := log[0]; !math.IsNaN(p.Batch) || !(math.Abs(p.Train-lnV) <= 1e-14) || !(math.Abs(p.Val-lnV) <= 1e-14) ||
+		!math.IsNaN(p.Norm) || !math.IsNaN(p.MaxNorm) || p.Clipped != 0 {
+		t.Errorf("the first point %+v, want batch NaN, both losses ln 7 = %v, the norms NaN and none clipped", p, lnV)
 	}
 	if again := run(1); !sameLog(again, log) {
 		t.Errorf("one seed gave two logs:\n%v\n%v", log, again)
@@ -338,7 +440,8 @@ func TestBatchGradientIsUnbiased(t *testing.T) {
 	}
 }
 
-// TestTrainPanics: a bad TrainConfig, a missing optimizer, a schedule that
+// TestTrainPanics: a bad TrainConfig (a clip that is not a finite norm
+// among them), a missing optimizer, a schedule that
 // gives some step a rate that is not positive and finite, or an empty split
 // panics in Train's own check, before anything changes: not later, in
 // LossGrad, in an index out of range or at the step with the bad rate.
@@ -353,6 +456,9 @@ func TestTrainPanics(t *testing.T) {
 		{"Steps −1", func(tc *TrainConfig) { tc.Steps = -1 }},
 		{"Every 0", func(tc *TrainConfig) { tc.Every = 0 }},
 		{"no schedule", func(tc *TrainConfig) { tc.LR = nil }},
+		{"Clip −1", func(tc *TrainConfig) { tc.Clip = -1 }},
+		{"Clip NaN", func(tc *TrainConfig) { tc.Clip = math.NaN() }},
+		{"Clip +Inf", func(tc *TrainConfig) { tc.Clip = math.Inf(1) }},
 		{"LR 0", func(tc *TrainConfig) { tc.LR = rate(0) }},
 		{"LR −0.3", func(tc *TrainConfig) { tc.LR = rate(-0.3) }},
 		{"LR NaN", func(tc *TrainConfig) { tc.LR = rate(float32(math.NaN())) }},
@@ -394,14 +500,15 @@ func TestTrainPanics(t *testing.T) {
 	}
 }
 
-// TestWriteCSV: the header step,batch,train,val, then the points, which
-// plot.ReadCSV (and so cmd/plot) reads back to the bit, NaN and ±Inf
-// included. A failed write is the error.
+// TestWriteCSV: the header step,batch,train,val,norm,max_norm,clipped, then
+// the points, which plot.ReadCSV (and so cmd/plot) reads back to the bit, NaN
+// and ±Inf included. A failed write is the error.
 func TestWriteCSV(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
 	log := []Point{
-		{0, math.NaN(), 4.174387269895637, 4.174387269895637},
-		{2500, 2.0123456789012345, 1.9876543210987654, 2.000000000000001},
-		{2501, math.Inf(1), math.NaN(), math.Inf(-1)},
+		{0, nan, 4.174387269895637, 4.174387269895637, nan, nan, 0},
+		{2500, 2.0123456789012345, 1.9876543210987654, 2.000000000000001, 1.0987654321098765, 3.75, 2500},
+		{2501, inf, nan, -inf, nan, inf, 1},
 	}
 	var b strings.Builder
 	if err := WriteCSV(&b, log); err != nil {
@@ -411,7 +518,7 @@ func TestWriteCSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"step", "batch", "train", "val"}; !slices.Equal(header, want) {
+	if want := []string{"step", "batch", "train", "val", "norm", "max_norm", "clipped"}; !slices.Equal(header, want) {
 		t.Errorf("header %v, want %v", header, want)
 	}
 	if got := points(cols); !sameLog(got, log) {
@@ -435,7 +542,8 @@ var update = flag.Bool("update", false, "rewrite the training logs in testdata")
 // give the logs in testdata to the bit: one with the drop to η/10 at step 400,
 // one with phase 4's best L2, λ = 3·10⁻³. They were recorded before step 1 of
 // tasks/05-deep.md moved the update into internal/optim, so they check that
-// the move changed no number (D11 there). Go may fuse x·y + z into one
+// the move changed no number (D11 there), and they have phase 4's columns:
+// the norms of step 9 are not compared. Go may fuse x·y + z into one
 // rounding, and does on arm64, where they were recorded; on another
 // architecture the test skips. To record them again, run
 // go test ./internal/mlp -run TestPhase4Logs -update.
@@ -477,7 +585,7 @@ func TestPhase4Logs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := points(cols); !sameLog(got, want) {
+			if want := points(cols); !sameLosses(got, want) {
 				t.Errorf("log %v, want %v", got, want)
 			}
 			t.Logf("%d points, the last %+v", len(got), got[len(got)-1])
@@ -485,21 +593,28 @@ func TestPhase4Logs(t *testing.T) {
 	}
 }
 
-// points returns the log whose columns step, batch, train and val
-// plot.ReadCSV read from a file of WriteCSV.
+// points returns the log whose columns plot.ReadCSV read from a file of
+// WriteCSV: step, batch, train, val, and norm, max_norm and clipped if there
+// are seven (phase 4's files have the first four).
 func points(cols [][]float64) []Point {
 	var log []Point
 	for k := range cols[0] {
-		log = append(log, Point{int(cols[0][k]), cols[1][k], cols[2][k], cols[3][k]})
+		p := Point{Step: int(cols[0][k]), Batch: cols[1][k], Train: cols[2][k], Val: cols[3][k]}
+		if len(cols) == 7 {
+			p.Norm, p.MaxNorm, p.Clipped = cols[4][k], cols[5][k], int(cols[6][k])
+		}
+		log = append(log, p)
 	}
 	return log
 }
 
 // BenchmarkTrainStep: one step of Train's loop, ZeroGrad, LossGrad on a batch
-// of 64 positions and the optimizer's step, of the main deep network (D13 of
-// tasks/05-deep.md: L = 8, H = 128, here residual with LayerNorm) over V = 65,
-// on a random text; with SGD and with AdamW, whose difference is the
-// optimizer's share (BenchmarkStep of internal/optim times the steps alone).
+// of 64 positions, the gradient's norm and the optimizer's step, of the main
+// deep network (D13 of tasks/05-deep.md: L = 8, H = 128, here residual with
+// LayerNorm) over V = 65, on a random text; with SGD and with AdamW, whose
+// difference is the optimizer's share (BenchmarkStep of internal/optim times
+// the steps alone), and with AdamW clipping every step, at c = 10⁻³, whose
+// difference from AdamW is the clipping's.
 func BenchmarkTrainStep(b *testing.B) {
 	rng := tensor.NewRNG(1)
 	ids := randomText(rng, 10000, 65)
@@ -510,16 +625,24 @@ func BenchmarkTrainStep(b *testing.B) {
 	for _, bb := range []struct {
 		name string
 		opt  newOptimizer
+		clip float64
 	}{
-		{"SGD", newSGD},
-		{"AdamW", adamW(0.01)},
+		{"SGD", newSGD, 0},
+		{"AdamW", adamW(0.01), 0},
+		{"AdamW, clip", adamW(0.01), 1e-3},
 	} {
 		b.Run(bb.name, func(b *testing.B) {
 			m := New(withResidual(withNorm(deepModel(65, "tanh"), "layer")), tensor.NewRNG(1))
-			opt := bb.opt(m.Params())
+			params := m.Params()
+			opt := bb.opt(params)
 			for b.Loop() {
 				m.ZeroGrad()
 				m.LossGrad(ids, batch)
+				if bb.clip > 0 {
+					optim.ClipGradNorm(params, bb.clip)
+				} else {
+					optim.GradNorm(params)
+				}
 				opt.Step(1e-3)
 			}
 		})

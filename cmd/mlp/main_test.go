@@ -47,7 +47,7 @@ func corpusDir(t *testing.T, text string) string {
 // default prompt.
 func smallConfig(dir string) config {
 	return config{data: dir, corpus: "shakespeare", trainFrac: 1, context: 2, emb: 2, hidden: 4, layers: 1, act: "tanh", norm: "none",
-		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, opt: "sgd", beta2: optim.AdamBeta2, seed: 1, n: 20, prompt: `\n`}
+		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, sched: "drop", opt: "sgd", beta2: optim.AdamBeta2, seed: 1, n: 20, prompt: `\n`}
 }
 
 func output(t *testing.T, cfg config) string {
@@ -94,9 +94,11 @@ func randomLines(n int, seed uint64) string {
 // of ą, b and newlines, cut as cfg says, as run should: mlp.New with the
 // layers, the norm, the skips, the gain and the seed, Train on the train
 // chunks that KeepChunks keeps with the split's seed, with seed + 1, the rate
-// dropping at drop·steps rounded, and the optimizer of cfg: SGD with its
-// momentum and L2, Adam with its β₂ and L2, or AdamW with its β₂ and decay,
-// both at β₁ = 0.9. It returns the model and the log.
+// dropping at drop·steps rounded, or warming up over -warmup steps and then
+// following a cosine to lr/10 at the end, the gradient clipped at -clip, and
+// the optimizer of cfg: SGD with its momentum and L2, Adam with its β₂ and
+// L2, or AdamW with its β₂ and decay, both at β₁ = 0.9. It returns the model
+// and the log.
 func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	t.Helper()
 	text, err := os.ReadFile(filepath.Join(cfg.data, corpusFile))
@@ -116,9 +118,12 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	default:
 		opt = optim.NewSGD(m.Params(), float32(cfg.momentum), float32(cfg.l2))
 	}
+	lr := optim.Drop(float32(cfg.lr), int(math.Round(cfg.drop*float64(cfg.steps))))
+	if cfg.sched == "cosine" {
+		lr = optim.WarmupCosine(float32(cfg.lr), float32(cfg.lr)/10, cfg.warmup, cfg.steps)
+	}
 	return m, m.Train(ids, train, s.Val, opt, mlp.TrainConfig{
-		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
-		LR: optim.Drop(float32(cfg.lr), int(math.Round(cfg.drop*float64(cfg.steps)))), Seed: cfg.seed + 1})
+		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, LR: lr, Clip: cfg.clip, Seed: cfg.seed + 1})
 }
 
 // sampleByHand returns the sample of m after the ids prompt that run should
@@ -193,8 +198,12 @@ func TestRun(t *testing.T) {
 // per layer, 49 and 105; and the skips of three layers, without a norm and
 // with LayerNorm, which are named and add no parameter; and the optimizers:
 // SGD with momentum, Adam with and without L2 and with another β₂, and AdamW,
-// which the training line names after the rate, with their λ. Each is the log
-// of Train with what run passes, and none stops early.
+// which the training line names after the rate, with their λ; the cosine
+// schedule, with and without a warmup and over no steps, which the line names
+// in place of the drop; and clipping, which it names after the λ, and which
+// adds the norms and the clipped steps to the progress lines, at a norm that
+// some steps are above. Each is the log of Train with what run passes, and
+// none stops early.
 func TestRunVariants(t *testing.T) {
 	dir := corpusDir(t, abText)
 	tests := []struct {
@@ -223,6 +232,13 @@ func TestRunVariants(t *testing.T) {
 			", lr 0.01, lr/10 from step 24, Adam, β₂ 0.95, l2 0.01, seed 1\n"},
 		{"adamw", func(c *config) { c.opt, c.lr, c.lrGiven, c.wd = "adamw", 0.01, true, 0.1 },
 			", lr 0.01, lr/10 from step 24, AdamW, β₂ 0.999, weight decay 0.1, seed 1\n"},
+		{"cosine", func(c *config) { c.sched = "cosine" }, ", lr 0.3, cosine to lr/10 at step 30, l2 0, seed 1\n"},
+		{"warmup, cosine", func(c *config) { c.sched, c.warmup = "cosine", 5 }, ", lr 0.3, warmup 5 steps, cosine to lr/10 at step 30, l2 0, seed 1\n"},
+		{"cosine over no steps", func(c *config) { c.sched, c.steps = "cosine", 0 }, ", lr 0.3, cosine to lr/10 at step 0, l2 0, seed 1\n"},
+		{"clip", func(c *config) { c.clip = 0.5 }, ", lr 0.3, lr/10 from step 24, l2 0, clip at norm 0.5, seed 1\n"},
+		{"adamw, warmup, cosine, clip", func(c *config) {
+			c.opt, c.lr, c.lrGiven, c.wd, c.sched, c.warmup, c.clip = "adamw", 0.01, true, 0.01, "cosine", 3, 0.5
+		}, ", lr 0.01, warmup 3 steps, cosine to lr/10 at step 30, AdamW, β₂ 0.999, weight decay 0.01, clip at norm 0.5, seed 1\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -234,10 +250,19 @@ func TestRunVariants(t *testing.T) {
 			}
 			_, log := trainByHand(t, cfg)
 			digits := len(fmt.Sprint(cfg.steps))
+			clipped := 0
 			for _, p := range log {
-				if line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f\n", digits, p.Step, p.Batch, p.Train, p.Val); !strings.Contains(out, line) {
+				line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
+				if cfg.clip > 0 {
+					line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
+				}
+				if !strings.Contains(out, line+"\n") {
 					t.Errorf("output lacks %q:\n%s", line, out)
 				}
+				clipped += p.Clipped
+			}
+			if cfg.clip > 0 && clipped == 0 {
+				t.Errorf("clipping at %v clipped no step: the case cannot tell whether run clips", cfg.clip)
 			}
 			if n := strings.Count(out, "\nstep "); n != len(log) {
 				t.Errorf("%d progress lines, want %d", n, len(log))
@@ -463,8 +488,8 @@ func TestRunTest(t *testing.T) {
 }
 
 // checkCSV fails t unless the CSV file path reads back, with plot.ReadCSV, as
-// the header step,batch,train,val and then log, to the bit; a NaN only as a
-// NaN, since text does not keep the bits of its payload.
+// the header step,batch,train,val,norm,max_norm,clipped and then log, to the
+// bit; a NaN only as a NaN, since text does not keep the bits of its payload.
 func checkCSV(t *testing.T, path string, log []mlp.Point) {
 	t.Helper()
 	f, err := os.Open(path)
@@ -476,12 +501,17 @@ func checkCSV(t *testing.T, path string, log []mlp.Point) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(header, ",") != "step,batch,train,val" || len(cols[0]) != len(log) {
-		t.Fatalf("CSV with header %v and %d rows, want step,batch,train,val and %d", header, len(cols[0]), len(log))
+	const want = "step,batch,train,val,norm,max_norm,clipped"
+	if strings.Join(header, ",") != want || len(cols[0]) != len(log) {
+		t.Fatalf("CSV with header %v and %d rows, want %s and %d", header, len(cols[0]), want, len(log))
 	}
 	for k, p := range log {
-		if int(cols[0][k]) != p.Step || !testutil.Same(cols[1][k], p.Batch) || !testutil.Same(cols[2][k], p.Train) || !testutil.Same(cols[3][k], p.Val) {
-			t.Errorf("CSV row %d = %v %v %v %v, want %+v", k, cols[0][k], cols[1][k], cols[2][k], cols[3][k], p)
+		row := make([]float64, len(cols))
+		for j := range cols {
+			row[j] = cols[j][k]
+		}
+		if !slices.EqualFunc(row, []float64{float64(p.Step), p.Batch, p.Train, p.Val, p.Norm, p.MaxNorm, float64(p.Clipped)}, testutil.Same) {
+			t.Errorf("CSV row %d = %v, want %+v", k, row, p)
 		}
 	}
 }
@@ -588,6 +618,17 @@ func TestRunErrors(t *testing.T) {
 		{"lr 0", func(c *config) { c.lr = 0 }, "lr = 0"},
 		{"NaN lr", func(c *config) { c.lr = math.NaN() }, "lr = NaN"},
 		{"lr beyond float32", func(c *config) { c.lr = 1e39 }, "lr = 1e+39"},
+		{"lr whose tenth is 0 in float32", func(c *config) { c.lr = 1e-45 }, "lr = 1e-45, want"},
+		{"a warmup whose first rate is 0 in float32", func(c *config) { c.lr, c.sched, c.warmup = 1e-44, "cosine", 20 },
+			"lr = 1e-44 gives step 0 the rate 0 in float32"},
+		{"unknown schedule", func(c *config) { c.sched = "linear" }, `unknown schedule "linear"`},
+		{"negative warmup", func(c *config) { c.sched, c.warmup = "cosine", -1 }, "warmup = -1, want 0 to steps = 30"},
+		{"warmup beyond the steps", func(c *config) { c.sched, c.warmup = "cosine", 31 }, "warmup = 31, want 0 to steps = 30"},
+		{"drop with cosine", func(c *config) { c.sched, c.drop = "cosine", 0.5 }, "drop = 0.5 with -sched cosine"},
+		{"warmup with drop", func(c *config) { c.warmup = 10 }, "warmup = 10 with -sched drop"},
+		{"negative clip", func(c *config) { c.clip = -1 }, "clip = -1, want"},
+		{"NaN clip", func(c *config) { c.clip = math.NaN() }, "clip = NaN, want"},
+		{"infinite clip", func(c *config) { c.clip = math.Inf(1) }, "clip = +Inf, want"},
 		{"train-frac 0", func(c *config) { c.trainFrac = 0 }, "train-frac = 0, want"},
 		{"train-frac above 1", func(c *config) { c.trainFrac = 1.01 }, "train-frac = 1.01, want"},
 		{"NaN train-frac", func(c *config) { c.trainFrac = math.NaN() }, "train-frac = NaN, want"},
@@ -753,7 +794,7 @@ func TestRunRealCorpora(t *testing.T) {
 			testutil.Corpus(t, tt.corpus) // skips if the file is missing
 			cfg := config{data: testutil.DataDir, corpus: tt.corpus, cut: tt.cut, trainFrac: tt.trainFrac, test: true,
 				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", norm: "none", batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8,
-				opt: "sgd", beta2: optim.AdamBeta2, seed: 1}
+				sched: "drop", opt: "sgd", beta2: optim.AdamBeta2, seed: 1}
 			out := output(t, cfg)
 			for _, want := range tt.want {
 				if !strings.Contains(out, want) {

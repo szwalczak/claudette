@@ -68,11 +68,12 @@ func TestDecayed(t *testing.T) {
 	}
 }
 
-// BenchmarkStep: one step of each optimizer over the parameters of the main
-// deep network of tasks/05-deep.md (D13: V = 65, n = 8, d = 16, H = 128,
-// L = 8, LayerNorm), 143,569 numbers: C, W₁ and b₁, then γ, β of every layer
-// and W_l, b_l of the layers above, then W_out and b_out.
-func BenchmarkStep(b *testing.B) {
+// deepParams returns parameters of the shapes of the main deep network of
+// tasks/05-deep.md (D13: V = 65, n = 8, d = 16, H = 128, L = 8, LayerNorm),
+// 143,569 numbers: C, W₁ and b₁, then γ, β of every layer and W_l, b_l of the
+// layers above, then W_out and b_out; their weights and gradients drawn
+// N(0, 1) from the seed 1.
+func deepParams() []*nn.Param {
 	const v, nd, h, layers = 65, 128, 128, 8
 	shapes := [][]int{{v, 16}, {nd, h}, {h}}
 	for l := range layers {
@@ -87,6 +88,13 @@ func BenchmarkStep(b *testing.B) {
 	for _, s := range shapes {
 		params = append(params, param(rng, s...))
 	}
+	return params
+}
+
+// BenchmarkStep: one step of each optimizer over the parameters of the main
+// deep network (deepParams).
+func BenchmarkStep(b *testing.B) {
+	params := deepParams()
 	for _, bb := range []struct {
 		name string
 		opt  Optimizer

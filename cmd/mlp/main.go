@@ -24,29 +24,36 @@
 // from N(0, g²/H) with the gain g = -gain, or the activation's own for
 // -gain 0; with one layer there are no such weights, and -gain is an error.
 // It trains by -steps steps on minibatches (D7): -batch train positions drawn
-// per step with the seed -seed + 1, the rate -lr for the first -drop of the
-// steps and -lr/10 after them, and the optimizer -opt (D8 of tasks/05-deep.md):
-// sgd, with the momentum -momentum (derivation 8 there), or adam or adamw
-// (derivations 9 and 10), with β₁ = 0.9 and β₂ = -beta2. sgd and adam take the
-// L2 regularization -l2, adamw the decoupled weight decay -wd, each on the
-// weights and embeddings only. A flag set for another optimizer than -opt is
-// an error, not ignored, and so is adam or adamw without -lr, whose default
-// is SGD's rate of phase 4.
+// per step with the seed -seed + 1, at the rates of the schedule -sched (D9 of
+// tasks/05-deep.md): drop, -lr for the first -drop of the steps and -lr/10
+// after them, or cosine, a linear warmup to -lr over -warmup steps and a
+// cosine decay to -lr/10 at the last step (derivation 11 there); with the
+// gradient of every step clipped at the global norm -clip, if -clip > 0 (D10,
+// derivation 12); and with the optimizer -opt (D8): sgd, with the momentum
+// -momentum (derivation 8), or adam or adamw (derivations 9 and 10), with
+// β₁ = 0.9 and β₂ = -beta2. sgd and adam take the L2 regularization -l2, adamw
+// the decoupled weight decay -wd, each on the weights and embeddings only. A
+// flag set for another optimizer than -opt, or for another schedule than
+// -sched, is an error, not ignored, and so is adam or adamw without -lr, whose
+// default is SGD's rate of phase 4.
 //
 // The program prints the size of the vocabulary V, the split, the baseline
 // (the counted bigram at the α that suits val best), the model and its number
 // of parameters, and every -every steps a line with the mean minibatch loss
 // since the last line, the loss on a sample of train as large as val (all of
-// train if it is not larger), and the val loss. At the end it prints the train
+// train if it is not larger), and the val loss; with -clip, also the mean and
+// the largest gradient norm of the steps since the last line, before
+// clipping, and how many of them were clipped. At the end it prints the train
 // (sample) and val loss in nats, bits per character and bits per byte of
 // UTF-8, and -n characters sampled from the model with the seed -seed + 2
 // after -prompt (D9), in which \n stands for a newline; a prompt shorter than
 // the context is padded with newlines in front. A minibatch loss that is not
 // finite stops training, and is reported; a model that stopped, or whose val
 // loss is not finite, gives no sample. -csv writes the log as
-// step,batch,train,val, and -svg draws it. The test split is read only with
-// -test, which also prints the test loss: once, for a model chosen without it
-// (D1). For example:
+// step,batch,train,val,norm,max_norm,clipped, whatever -clip, and -svg draws
+// its losses (cmd/plot -cols draws the other columns). The test split is read
+// only with -test, which also prints the test loss: once, for a model chosen
+// without it (D1). For example:
 //
 //	go run ./cmd/mlp
 //	go run ./cmd/mlp -corpus pan-tadeusz -act gelu -csv loss.csv -svg loss.svg
@@ -58,6 +65,7 @@
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -lr 0.1
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -momentum 0.9 -lr 0.01
 //	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -opt adamw -lr 3e-3 -wd 0.01
+//	go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -opt adamw -lr 3e-3 -wd 0.01 -sched cosine -warmup 500 -clip 2
 package main
 
 import (
@@ -90,7 +98,11 @@ const (
 )
 
 // sgdRate is -lr's default, phase 4's rate for SGD; Adam takes no default.
-const sgdRate = 0.3
+// dropShare is -drop's default, phase 4's drop at 80% of the steps (its D7).
+const (
+	sgdRate   = 0.3
+	dropShare = 0.8
+)
 
 // config holds the flag values.
 type config struct {
@@ -105,8 +117,11 @@ type config struct {
 	act, norm            string
 	batch, steps, every  int
 	lr, drop             float64
-	lrGiven              bool   // whether -lr was given: Adam has no default rate
-	opt                  string // the optimizer: sgd, adam or adamw
+	lrGiven              bool    // whether -lr was given: Adam has no default rate
+	sched                string  // the schedule: drop or cosine
+	warmup               int     // the steps of warmup before the cosine
+	clip                 float64 // the global norm of the gradient's clipping; 0: never
+	opt                  string  // the optimizer: sgd, adam or adamw
 	momentum, beta2      float64
 	l2, wd               float64 // the L2 of sgd and adam, the decoupled decay of adamw
 	seed                 uint64  // seeds the initialization, seed + 1 the batches and seed + 2 the sample
@@ -133,7 +148,10 @@ func main() {
 	flag.StringVar(&cfg.norm, "norm", "none", "normalization of the input of every activation: none, layer (LayerNorm) or batch (BatchNorm)")
 	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
 	flag.Float64Var(&cfg.lr, "lr", sgdRate, "learning rate η; required with -opt adam or adamw")
-	flag.Float64Var(&cfg.drop, "drop", 0.8, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop")
+	flag.StringVar(&cfg.sched, "sched", "drop", "learning-rate schedule: drop (to η/10 after -drop of the steps) or cosine (after -warmup steps, to η/10 at the end)")
+	flag.Float64Var(&cfg.drop, "drop", dropShare, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop (-sched drop)")
+	flag.IntVar(&cfg.warmup, "warmup", 0, "steps of linear warmup to η before the cosine decay (-sched cosine)")
+	flag.Float64Var(&cfg.clip, "clip", 0, "clip the gradient of every step at this global norm; 0: never")
 	flag.StringVar(&cfg.opt, "opt", "sgd", "optimizer: sgd, adam or adamw")
 	flag.Float64Var(&cfg.momentum, "momentum", 0, "momentum μ of sgd, in [0, 1)")
 	flag.Float64Var(&cfg.beta2, "beta2", optim.AdamBeta2, fmt.Sprintf("β₂ of adam and adamw, in [0, 1); their β₁ is %v", optim.AdamBeta1))
@@ -172,6 +190,8 @@ func validate(cfg config) error {
 		return fmt.Errorf("unknown normalization %q: want none, layer or batch", cfg.norm)
 	case cfg.opt != "sgd" && cfg.opt != "adam" && cfg.opt != "adamw":
 		return fmt.Errorf("unknown optimizer %q: want sgd, adam or adamw", cfg.opt)
+	case cfg.sched != "drop" && cfg.sched != "cosine":
+		return fmt.Errorf("unknown schedule %q: want drop or cosine", cfg.sched)
 	case cfg.context < 1 || cfg.context > mlp.MaxContext:
 		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
 	case cfg.emb < 1 || cfg.hidden < 1 || cfg.layers < 1 || cfg.batch < 1 || cfg.every < 1:
@@ -189,8 +209,8 @@ func validate(cfg config) error {
 		return fmt.Errorf("negative number of steps %d", cfg.steps)
 	case cfg.cut < 0 || cfg.n < 0:
 		return fmt.Errorf("cut = %d, n = %d: want each ≥ 0", cfg.cut, cfg.n)
-	case !(cfg.lr > 0 && cfg.lr <= math.MaxFloat32):
-		return fmt.Errorf("lr = %v, want a positive number up to %g", cfg.lr, math.MaxFloat32)
+	case !(float32(cfg.lr)/10 > 0 && cfg.lr <= math.MaxFloat32): // both schedules end at lr/10 in float32
+		return fmt.Errorf("lr = %v, want a positive number up to %g whose tenth is above 0 in float32", cfg.lr, math.MaxFloat32)
 	case !(cfg.drop > 0 && cfg.drop <= 1):
 		return fmt.Errorf("drop = %v, want a share of the steps in (0, 1]", cfg.drop)
 	case !(cfg.trainFrac > 0 && cfg.trainFrac <= 1):
@@ -211,6 +231,14 @@ func validate(cfg config) error {
 		return fmt.Errorf("l2 = %v with -opt adamw: adamw decays by -wd", cfg.l2)
 	case cfg.wd != 0 && cfg.opt != "adamw":
 		return fmt.Errorf("wd = %v with -opt %s: decoupled weight decay is adamw's; %s takes -l2", cfg.wd, cfg.opt, cfg.opt)
+	case !(cfg.clip >= 0 && cfg.clip <= math.MaxFloat64):
+		return fmt.Errorf("clip = %v, want a finite norm ≥ 0 (0: never)", cfg.clip)
+	case cfg.warmup < 0 || cfg.warmup > cfg.steps:
+		return fmt.Errorf("warmup = %d, want 0 to steps = %d", cfg.warmup, cfg.steps)
+	case cfg.drop != dropShare && cfg.sched != "drop":
+		return fmt.Errorf("drop = %v with -sched %s: the drop is -sched drop's", cfg.drop, cfg.sched)
+	case cfg.warmup != 0 && cfg.sched != "cosine":
+		return fmt.Errorf("warmup = %d with -sched %s: warmup is -sched cosine's", cfg.warmup, cfg.sched)
 	case cfg.opt != "sgd" && !cfg.lrGiven:
 		return fmt.Errorf("-opt %s without -lr: its default, %v, is sgd's, and would blow Adam up", cfg.opt, sgdRate)
 	}
@@ -233,6 +261,29 @@ func optimizer(cfg config, params []*nn.Param) (opt optim.Optimizer, name, decay
 		name = fmt.Sprintf("momentum %v", cfg.momentum)
 	}
 	return optim.NewSGD(params, float32(cfg.momentum), float32(cfg.l2)), name, fmt.Sprintf("l2 %v", cfg.l2)
+}
+
+// schedule returns the schedule of cfg (D9 of tasks/05-deep.md), with what the
+// training line says of it after the rate. drop is -lr until step
+// round(drop·steps) and -lr/10 from it, ", lr/10 from step 40000", or nothing
+// if that step is 0 (which Drop takes as never) or the end; cosine is a warmup
+// over -warmup steps and a cosine decay to -lr/10 at the last step,
+// ", warmup 500 steps, cosine to lr/10 at step 50000", without the warmup's
+// part for -warmup 0.
+func schedule(cfg config) (sched optim.Schedule, when string) {
+	lr := float32(cfg.lr)
+	if cfg.sched == "cosine" {
+		when = fmt.Sprintf(", cosine to lr/10 at step %d", cfg.steps)
+		if cfg.warmup > 0 {
+			when = fmt.Sprintf(", warmup %d steps", cfg.warmup) + when
+		}
+		return optim.WarmupCosine(lr, lr/10, cfg.warmup, cfg.steps), when
+	}
+	at := int(math.Round(cfg.drop * float64(cfg.steps)))
+	if at > 0 && at < cfg.steps {
+		when = fmt.Sprintf(", lr/10 from step %d", at)
+	}
+	return optim.Drop(lr, at), when
 }
 
 // corpus is a cleaned text cut into character ids, with the split of D1.
@@ -300,12 +351,20 @@ func promptIDs(tok *tokenizer.Char, prompt string, n int) ([]int, error) {
 // run trains the model that cfg describes on its corpus and writes the report
 // to w, the progress lines as training goes, and a sample at the end; with
 // -csv and -svg it also writes the log and its chart to those files. It
-// returns an error for an invalid cfg, a corpus that cannot be loaded or is
-// too short to split, a -train-frac that keeps no train chunk, a prompt that
-// the vocabulary cannot encode, or the first failed write.
+// returns an error for an invalid cfg, a schedule that gives a step a rate
+// that is 0 in float32 (the first of a long warmup from a tiny -lr), a corpus
+// that cannot be loaded or is too short to split, a -train-frac that keeps no
+// train chunk, a prompt that the vocabulary cannot encode, or the first failed
+// write.
 func run(w io.Writer, cfg config) error {
 	if err := validate(cfg); err != nil {
 		return err
+	}
+	sched, when := schedule(cfg)
+	for s := range cfg.steps {
+		if lr := sched(s); !optim.ValidRate(lr) {
+			return fmt.Errorf("lr = %v gives step %d the rate %v in float32, want a positive one", cfg.lr, s, lr)
+		}
 	}
 	c, err := load(cfg.data, cfg.corpus, cfg.cut)
 	if err != nil {
@@ -324,7 +383,6 @@ func run(w io.Writer, cfg config) error {
 	baseline, alpha := bigram.Baseline(c.ids, train, s.Val, v)
 	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
 		Act: cfg.act, Norm: cfg.norm, Residual: cfg.residual, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
-	dropAt := int(math.Round(cfg.drop * float64(cfg.steps)))
 	opt, name, decay := optimizer(cfg, m.Params())
 
 	out := &printer{w: w}
@@ -337,22 +395,27 @@ func run(w io.Writer, cfg config) error {
 	}
 	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
 	out.printf("model: %s: %d parameters\n", shape(cfg), m.NumParams())
-	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v", cfg.steps, cfg.batch,
-		float64(cfg.steps)*float64(cfg.batch)/float64(len(train)), cfg.lr)
-	if dropAt > 0 && dropAt < cfg.steps { // a drop at 0: never
-		out.printf(", lr/10 from step %d", dropAt)
-	}
+	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v%s", cfg.steps, cfg.batch,
+		float64(cfg.steps)*float64(cfg.batch)/float64(len(train)), cfg.lr, when)
 	if name != "" {
 		name = ", " + name // as the training line and the chart's title name it
 	}
-	out.printf("%s, %s, seed %d\n", name, decay, cfg.seed)
+	clip := ""
+	if cfg.clip > 0 {
+		clip = fmt.Sprintf(", clip at norm %v", cfg.clip)
+	}
+	out.printf("%s, %s%s, seed %d\n", name, decay, clip, cfg.seed)
 
 	digits := len(fmt.Sprint(cfg.steps))
 	log := m.Train(c.ids, train, s.Val, opt, mlp.TrainConfig{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
-		LR: optim.Drop(float32(cfg.lr), dropAt), Seed: cfg.seed + 1,
+		LR: sched, Clip: cfg.clip, Seed: cfg.seed + 1,
 		Report: func(p mlp.Point) {
-			out.printf("step %*d  batch %6.4f  train %.4f  val %.4f\n", digits, p.Step, p.Batch, p.Train, p.Val)
+			line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
+			if cfg.clip > 0 {
+				line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
+			}
+			out.printf("%s\n", line)
 		},
 	})
 	last := log[len(log)-1]

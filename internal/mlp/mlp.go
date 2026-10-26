@@ -7,7 +7,8 @@
 // hidden layers, which internal/diag measures (Inspect). The plan and
 // derivations are in tasks/04-mlp.md, which has one hidden layer, and phase
 // 5's deep model in tasks/05-deep.md; the layers are internal/nn's, the
-// optimizers and the schedules of the rate internal/optim's.
+// optimizers, the schedules of the rate and the clipping of the gradient
+// internal/optim's.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of

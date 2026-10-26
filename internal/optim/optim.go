@@ -1,10 +1,12 @@
 // Package optim updates the parameters of a model from their gradients: an
 // Optimizer takes one step at the learning rate that a Schedule gives for that
-// step. The plan and derivations are in tasks/05-deep.md (D8, D9; derivations
-// 8–10). SGD with L2 regularization and the drop of the rate are phase 4's
+// step, after the training loop has clipped the gradients at a global norm.
+// The plan and derivations are in tasks/05-deep.md (D8–D10; derivations
+// 8–12). SGD with L2 regularization and the drop of the rate are phase 4's
 // (tasks/04-mlp.md, D7 and derivation 8), moved here from internal/mlp when
 // phase 5 came to need more than one optimizer: SGD with momentum, Adam with
-// L2, and AdamW with decoupled weight decay.
+// L2, and AdamW with decoupled weight decay; and more than one schedule: a
+// warmup and a cosine decay.
 //
 // Conventions:
 //   - An optimizer is built from the parameters it updates, as PyTorch's are,
