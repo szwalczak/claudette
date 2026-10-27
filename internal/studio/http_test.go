@@ -98,7 +98,9 @@ func nextStatus(sc *bufio.Scanner) (Status, error) {
 }
 
 // follow opens the stream of /api/events of srv until ctx ends, and returns
-// a scanner of its lines.
+// a scanner of its lines. A line holds a whole status, which grows by about
+// 0.5 kB with each run that has ended (D15), so it may be longer than
+// bufio's 64 kB: TestHandlerRace ends hundreds of runs.
 func follow(ctx context.Context, srv *httptest.Server) (*bufio.Scanner, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
 	if err != nil {
@@ -113,7 +115,9 @@ func follow(ctx context.Context, srv *httptest.Server) (*bufio.Scanner, error) {
 		return nil, fmt.Errorf("/api/events: %d %s, want 200 text/event-stream", res.StatusCode, typ)
 	}
 	context.AfterFunc(ctx, func() { res.Body.Close() })
-	return bufio.NewScanner(res.Body), nil
+	sc := bufio.NewScanner(res.Body)
+	sc.Buffer(nil, 16<<20)
+	return sc, nil
 }
 
 // statusRoutes are the routes that answer with the session's status.
@@ -124,8 +128,9 @@ var statusRoutes = []string{"/api/status", "/api/build", "/api/train", "/api/sto
 // and ready again. An error is {"error": message}: 409 for an action that
 // the state does not allow, 404 for a chart that does not exist, and 400 for
 // a recipe that fails Check, a corpus not fetched, a body that is not one
-// JSON value of the request's keys within 1 MB, or a sample out of bounds.
-// Every status answered is consistent.
+// JSON value of the request's keys within 1 MB, a sample out of bounds, or a
+// compare chart of runs that are not numbers or have not ended (D15). Every
+// status answered is consistent.
 func TestRoutes(t *testing.T) {
 	s := newSession(t, testutil.CorpusDir(t, abText))
 	srv := serve(t, s)
@@ -153,6 +158,11 @@ func TestRoutes(t *testing.T) {
 		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},
 		{"a chart while empty", "GET", "/chart/loss.svg", "", 409, "application/json", "chart while empty", ""},
 		{"the log while empty", "GET", "/log.csv", "", 409, "application/json", "csv while empty", ""},
+		{"a compare chart while empty", "GET", "/chart/compare.svg?runs=1", "", 400, "application/json",
+			"compare run 1, want a run that has ended; the session has 0", ""},
+		{"a compare chart of no runs", "GET", "/chart/compare.svg", "", 400, "application/json", "compare 0 runs, want 1 to 8", ""},
+		{"a compare chart of runs that are not numbers", "GET", "/chart/compare.svg?runs=1,,2", "", 400, "application/json",
+			`runs "1,,2", want run numbers separated by commas`, ""},
 		{"a stop with no run", "POST", "/api/stop", "", 200, "application/json", `"state":"empty"`, ""},
 		{"a recipe that fails Check", "POST", "/api/build", jsonOf(t, bad), 400, "application/json", "batch = 0, want ≥ 1", ""},
 		{"a corpus not fetched", "POST", "/api/build", jsonOf(t, missing), 400, "application/json", "run go run ./cmd/fetch", ""},
@@ -166,7 +176,7 @@ func TestRoutes(t *testing.T) {
 		{"build, from a body of 1 MB", "POST", "/api/build", full, 200, "application/json", `"state":"ready"`, ""},
 		{"the status while ready", "GET", "/api/status", "", 200, "application/json",
 			`"command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000",` +
-				`"params":41,"step":0,"steps":1000000,"note":"","err":"","last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
+				`"params":41,"step":0,"steps":1000000,"note":"","err":"","runs":[],"last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
 		{"a sample at step 0", "POST", "/api/sample", `{"prompt":"ą","n":5,"seed":1}`, 200, "application/json", `"step":0}`, ""},
 		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 characters", ""},
 		{"a prompt outside the vocabulary", "POST", "/api/sample", `{"prompt":"x","n":1}`, 400, "application/json", `'x' (U+0078) at byte 0 is not in the vocabulary`, ""},
@@ -174,7 +184,7 @@ func TestRoutes(t *testing.T) {
 		{"the loss chart", "GET", "/chart/loss.svg", "", 200, svg, ">Loss</text>", ""},
 		{"the norm chart", "GET", "/chart/norm.svg", "", 200, svg, ">Gradient norm, before clipping</text>", ""},
 		{"the rate chart", "GET", "/chart/rate.svg", "", 200, svg, ">Learning rate</text>", ""},
-		{"a chart that does not exist", "GET", "/chart/compare.svg", "", 404, "application/json", `"compare", want loss, norm or rate`, ""},
+		{"a chart that does not exist", "GET", "/chart/grad.svg", "", 404, "application/json", `"grad", want loss, norm or rate`, ""},
 		{"a chart not in SVG", "GET", "/chart/loss.png", "", 404, "application/json", `"loss.png", want a name.svg`, ""},
 		{"the log of a model just built", "GET", "/log.csv", "", 200, csvType, "step,batch,train,val,norm,max_norm,clipped\n", ""},
 
@@ -186,6 +196,15 @@ func TestRoutes(t *testing.T) {
 		{"stop", "POST", "/api/stop", "", 200, "application/json", `"state":"`, Done},
 
 		{"the status when done", "GET", "/api/status", "", 200, "application/json", `"note":"stopped at step `, ""},
+		{"the runs when done", "GET", "/api/status", "", 200, "application/json",
+			`"runs":[{"n":1,"recipe":{"corpus":"shakespeare",`, ""},
+		{"a run's summary", "GET", "/api/status", "", 200, "application/json",
+			`},"shape":"n = 2, d = 2, H = 4, tanh","command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine ` +
+				`-batch 8 -steps 1000000 -every 1000000","note":"stopped at step `, ""},
+		{"the compare chart when done", "GET", "/chart/compare.svg?runs=1&v=2", "", 200, svg,
+			">Val loss (a difference below 0.01 is noise)</text>", ""},
+		{"a compare chart of a run that has not ended", "GET", "/chart/compare.svg?runs=1,2", "", 400, "application/json",
+			"compare run 2, want a run that has ended; the session has 1", ""},
 		{"train when done", "POST", "/api/train", "", 409, "application/json", "train while done", ""},
 		{"a sample when done", "POST", "/api/sample", `{"n":5}`, 200, "application/json", `"text":"`, ""},
 		{"the log when done", "GET", "/log.csv", "", 200, csvType, "\n0,NaN,", ""},

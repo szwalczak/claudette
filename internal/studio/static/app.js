@@ -6,7 +6,8 @@
 // sample may well contain "<".
 
 import {
-  allows, chartURL, failure, fields, formValues, grouped, reads, recipe, runText, sampleBody,
+  allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, reads, recipe, runRow, runText,
+  sampleBody,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -74,8 +75,8 @@ function showFields() {
 }
 
 // show writes the status st into the page: the run panel, the buttons that
-// its state allows, and the charts; the parts that show a model are hidden
-// while the session has none.
+// its state allows, the charts, and the list of runs; the parts that show a
+// model are hidden while the session has none.
 function show(st) {
   for (const [key, text] of Object.entries(runText(st))) {
     document.querySelector(`[data-run="${key}"]`).textContent = text;
@@ -87,6 +88,7 @@ function show(st) {
     part.hidden = st.state === "empty";
   }
   charts(st);
+  showRuns(st.runs);
 }
 
 // The charts are fetched again at most once a second (D2): latest is the
@@ -118,6 +120,55 @@ function swap() {
   }
 }
 
+// showRuns writes the session's runs into the list (D15). They only grow
+// during a session, so it adds the rows of the runs that it does not show
+// yet, and the others keep their ticks; a list shorter than the one shown is
+// that of a studio started again, and the list starts over from none.
+function showRuns(runs) {
+  const table = $("runs");
+  if (runs.length < table.tBodies.length) {
+    for (const body of [...table.tBodies]) {
+      body.remove();
+    }
+    compare();
+  }
+  for (const run of runs.slice(table.tBodies.length)) {
+    const body = $("run").content.firstElementChild.cloneNode(true);
+    for (const [key, text] of Object.entries(runRow(run))) {
+      body.querySelector(`[data-field="${key}"]`).textContent = text;
+    }
+    body.querySelector("input").value = run.n;
+    table.append(body);
+  }
+  limit();
+  $("runs-part").hidden = runs.length === 0;
+}
+
+// ticked returns the numbers of the runs ticked in the list, in its order.
+function ticked() {
+  return [...$("runs").querySelectorAll("input:checked")].map((box) => box.value);
+}
+
+// limit lets no more runs be ticked once maxCompare are, the most that the
+// compare chart draws.
+function limit() {
+  const full = ticked().length >= maxCompare;
+  for (const box of $("runs").querySelectorAll("input")) {
+    box.disabled = full && !box.checked;
+  }
+}
+
+// compare shows the compare chart of the runs ticked, at a new URL, and no
+// chart while none is.
+function compare() {
+  const runs = ticked();
+  limit();
+  $("compare").hidden = runs.length === 0;
+  if (runs.length > 0) {
+    $("compare").src = compareURL(runs, ++version);
+  }
+}
+
 // The session's events (D8): each is the whole status. EventSource
 // reconnects by itself; until it has, the page says that the studio does not
 // answer.
@@ -129,6 +180,9 @@ events.addEventListener("status", (e) => {
 events.addEventListener("error", () => {
   $("offline").hidden = false;
 });
+
+$("max-compare").textContent = maxCompare;
+$("runs").addEventListener("change", compare);
 
 const presets = await call("GET", "/api/presets");
 for (const name of presets.corpora) {

@@ -189,3 +189,47 @@ dd {
   height: auto;
   border: 1px solid var(--grid);
 }
+
+/* The list of runs, below both columns. */
+#runs-part {
+  grid-column: 1 / -1;
+}
+
+table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+th {
+  border-bottom: 1px solid var(--axis);
+  color: var(--ink-soft);
+  font-weight: normal;
+  text-align: left;
+}
+
+th, td {
+  padding: 0.15rem 1rem 0.15rem 0;
+  vertical-align: baseline;
+}
+
+#runs tbody {
+  border-bottom: 1px solid var(--grid);
+}
+
+.detail td {
+  padding-bottom: 0.4rem;
+  color: var(--ink-soft);
+}
+
+.detail code {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+#compare {
+  display: block;
+  width: min(100%, 54rem);
+  height: auto;
+  margin-top: 0.75rem;
+  border: 1px solid var(--grid);
+}

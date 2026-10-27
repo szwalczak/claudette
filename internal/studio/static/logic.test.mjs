@@ -4,15 +4,16 @@
 //
 // They read ../testdata/page.json, which TestPageData keeps equal to what the
 // server sends and decides: the fields of a recipe with their kinds, the
-// presets, a status in each state, and the states that each action needs. They also read index.html, whose elements
-// app.js fills from what logic.mjs returns.
+// presets, a status in each state with its runs, the states that each action
+// needs, and the most runs that the compare chart draws. They also read
+// index.html, whose elements app.js fills from what logic.mjs returns.
 
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
-  allows, chartURL, duration, failure, fields, float, formValues, grouped, nats, reads, recipe,
-  runText, sampleBody, whole,
+  allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, reads,
+  recipe, runRow, runText, sampleBody, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -168,6 +169,25 @@ test("the run panel of a status in each state", () => {
   assert.equal(runText({...statuses.empty, state: "paused"}).state, "paused"); // a state the page does not know
 });
 
+test("the row of each run that has ended, and the most runs that can be ticked", () => {
+  const {stopped, diverged} = page.statuses;
+  assert.deepEqual(stopped.runs.map(runRow), [
+    {
+      n: "1", corpus: "shakespeare", shape: "n = 8, d = 16, H = 256, tanh", opt: "sgd", lr: "0.3",
+      steps: "50,000 of 50,000", val: "1.7689", note: "done: 50000 steps", command: "go run ./cmd/mlp",
+    },
+    {
+      n: "2", corpus: "shakespeare", shape: "n = 8, d = 16, H = 128, L = 8, residual, LayerNorm, gelu", opt: "adamw",
+      lr: "0.003", steps: "1,234 of 50,000", val: "1.6125", note: stopped.note, command: stopped.command,
+    },
+  ]);
+  assert.deepEqual(runRow(diverged.runs[0]), {
+    n: "1", corpus: "shakespeare", shape: "n = 8, d = 16, H = 256, tanh", opt: "sgd", lr: "30", steps: "7 of 50,000",
+    val: "–", note: "diverged at step 7: the minibatch loss is not finite", command: "go run ./cmd/mlp -lr 30",
+  });
+  assert.equal(maxCompare, page.maxCompare);
+});
+
 test("the message of an answer that failed", () => {
   for (const [code, text, want] of [
     [400, '{"error":"batch = 0, want ≥ 1"}\n', "batch = 0, want ≥ 1"],
@@ -189,9 +209,20 @@ test("the page has an element for each thing that logic.mjs gives app.js", () =>
   assert.deepEqual(all(/data-run="([^"]+)"/g, html).sort(), Object.keys(runText(page.statuses.training)).sort(),
     "the run panel's elements");
   assert.deepEqual(all(/data-action="([^"]+)"/g, html), ["build", "train", "stop", "sample"], "the buttons");
+  assert.deepEqual(all(/data-field="([^"]+)"/g, html).sort(), Object.keys(runRow(page.statuses.stopped.runs[0])).sort(),
+    "the row of a run");
+  // Each column's heading over its field: the first column is the tick box.
+  const head = html.slice(html.indexOf('<table id="runs">'), html.indexOf("</thead>"));
+  const row = all(/data-field="([^"]+)"/g, html.slice(html.indexOf('<template id="run">'), html.indexOf('class="detail"')));
+  assert.deepEqual(all(/<th[^>]*>([^<]*)<\/th>/g, head).map((heading, i) => [heading, row[i - 1]]), [
+    ["", undefined], ["run", "n"], ["corpus", "corpus"], ["model", "shape"], ["optimizer", "opt"], ["η", "lr"],
+    ["steps", "steps"], ["val loss", "val"],
+  ], "the columns of the list of runs");
 });
 
 test("a chart's URL", () => {
   assert.equal(chartURL("loss", 1), "/chart/loss.svg?v=1");
   assert.equal(chartURL("rate", 12), "/chart/rate.svg?v=12");
+  assert.equal(compareURL([3], 7), "/chart/compare.svg?runs=3&v=7");
+  assert.equal(compareURL(["1", "4", "12"], 8), "/chart/compare.svg?runs=1,4,12&v=8");
 });

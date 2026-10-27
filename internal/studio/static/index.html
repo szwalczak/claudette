@@ -129,6 +129,27 @@
   </div>
 </section>
 </div>
+<section id="runs-part" hidden>
+  <h2>Runs</h2>
+  <p>The runs of this session, in the order they ended. Tick up to <span id="max-compare"></span> to draw their
+    val losses on one chart.</p>
+  <table id="runs">
+    <thead>
+      <tr><th></th><th>run</th><th>corpus</th><th>model</th><th>optimizer</th><th>η</th><th>steps</th>
+        <th title="the val loss of the run's last point, in nats">val loss</th></tr>
+    </thead>
+  </table>
+  <template id="run">
+    <tbody>
+      <tr><td><input type="checkbox" aria-label="compare this run"></td><td data-field="n"></td>
+        <td data-field="corpus"></td><td data-field="shape"></td><td data-field="opt"></td><td data-field="lr"></td>
+        <td data-field="steps"></td><td data-field="val"></td></tr>
+      <tr class="detail"><td></td><td colspan="7"><span data-field="note"></span>
+        <code data-field="command"></code></td></tr>
+    </tbody>
+  </template>
+  <img id="compare" alt="the val losses of the runs ticked" width="720" height="450" hidden>
+</section>
 </main>
 </body>
 </html>

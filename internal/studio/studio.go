@@ -40,22 +40,27 @@ const (
 // action is what a caller asks of a session, and needs the states in which
 // each is allowed (D3, D7). Stop is allowed in every state, and does nothing
 // unless the session is training. A model that diverged cannot be sampled.
+// The compare chart reads only the runs that have ended (D15), so it is
+// allowed in every state; like every action, it is refused once the session
+// is closed.
 type action string
 
 const (
-	build  action = "build"
-	train  action = "train"
-	sample action = "sample"
-	chart  action = "chart"
-	csv    action = "csv"
+	build   action = "build"
+	train   action = "train"
+	sample  action = "sample"
+	chart   action = "chart"
+	csv     action = "csv"
+	compare action = "compare"
 )
 
 var needs = map[action][]State{
-	build:  {Empty, Ready, Done},
-	train:  {Ready},
-	sample: {Ready, Training, Stopping, Done},
-	chart:  {Ready, Training, Stopping, Done},
-	csv:    {Ready, Training, Stopping, Done},
+	build:   {Empty, Ready, Done},
+	train:   {Ready},
+	sample:  {Ready, Training, Stopping, Done},
+	chart:   {Ready, Training, Stopping, Done},
+	csv:     {Ready, Training, Stopping, Done},
+	compare: {Empty, Ready, Training, Stopping, Done},
 }
 
 var (
@@ -96,10 +101,30 @@ type Status struct {
 	Baseline float64 `json:"-"`    // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
 	Note     string  `json:"note"` // why the run ended, once it has (note)
 	Err      string  `json:"err"`  // the message of the last action, if it failed: Build, Train or Sample
+
+	// The runs of the session that have ended, numbered from 1 in the order
+	// they ended (D15). A run joins them in the change that leaves it Done,
+	// so a Done status's model is the last of them. Status never leaves it
+	// nil, so that its JSON is a list.
+	Runs []RunSummary `json:"runs"`
+}
+
+// RunSummary is what the page lists of a run that has ended (D15),
+// finished, stopped or diverged. Its JSON (json.go) writes Val as null when
+// it is not finite.
+type RunSummary struct {
+	N       int           `json:"n"` // numbered from 1
+	Recipe  recipe.Recipe `json:"recipe"`
+	Shape   string        `json:"shape"`   // Recipe.Shape
+	Command string        `json:"command"` // as Status.Command
+	Note    string        `json:"note"`    // why it ended, as Status.Note
+	Steps   int           `json:"steps"`   // the steps done: the step of its last point
+	Val     float64       `json:"-"`       // the val loss of its last point; NaN or ±Inf if it diverged there
 }
 
 // Session is the studio's one session (D3): at most one model, its recipe,
-// its log and its ticks. Its methods may be called from any goroutine.
+// its log and its ticks, and the runs that have ended (D15). Its methods may
+// be called from any goroutine.
 //
 // The owner, a goroutine that NewSession starts, runs every use of the model:
 // Build, Train and Sample are commands that it takes from cmds. While it
@@ -121,9 +146,20 @@ type Session struct {
 	mu     sync.Mutex // guards the fields below, and those of m
 	state  State
 	m      *model // nil while Empty
+	runs   []ended
 	err    string
 	closed bool
 	subs   map[chan struct{}]struct{} // Subscribe's channels
+}
+
+// ended is a run that has ended (D15): its summary, and its log of points
+// for the compare chart, a few kB. Neither changes once the run has ended,
+// and runs is only appended to, so that a reader that took runs under the
+// mutex may go on reading them once it has released it. The model and its
+// ticks are not kept.
+type ended struct {
+	summary RunSummary
+	log     []mlp.Point
 }
 
 // model is a model built by Build, and what its run has published. The owner
@@ -322,7 +358,8 @@ func (s *Session) Train() error {
 // one command, so that a client that keeps asking cannot hold the run; each
 // point is published with the time of its evaluation, from the end of the
 // last tick to the point (D17). Once Train returns, the run is Done, with its
-// note, and its model has diverged if its last point has.
+// note, and its model has diverged if its last point has; in the same change,
+// the run joins the session's runs (D15).
 func (s *Session) run(m *model) {
 	x, c := m.run, m.corpus
 	tc := x.TC
@@ -349,6 +386,8 @@ func (s *Session) run(m *model) {
 	s.update(func() {
 		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()
 		s.state = Done
+		s.runs = append(s.runs, ended{RunSummary{N: len(s.runs) + 1, Recipe: m.recipe, Shape: m.recipe.Shape(),
+			Command: m.command, Note: m.note, Steps: last.Step, Val: last.Val}, m.log})
 	})
 }
 
@@ -439,7 +478,10 @@ func drawSample(m *mlp.Model, rng *tensor.RNG, prompt []int, n int) (ids []int, 
 func (s *Session) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Status{State: s.state, Left: math.NaN(), Err: s.err}
+	st := Status{State: s.state, Left: math.NaN(), Err: s.err, Runs: make([]RunSummary, len(s.runs))}
+	for i, r := range s.runs {
+		st.Runs[i] = r.summary
+	}
 	m := s.m
 	if m == nil {
 		return st

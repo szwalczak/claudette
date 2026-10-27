@@ -119,8 +119,15 @@ func hold(t *testing.T, s *Session) (release func()) {
 // a recipe exactly when not Empty, no step and no point before training, the
 // steps done within the recipe's and the last point at most at them, a note
 // exactly when Done, with the last point at the steps done, a time left only
-// while Training, and finite, and a share of evaluation in [0, 1].
+// while Training, and finite, and a share of evaluation in [0, 1]; a list of
+// runs numbered from 1 in order, of which a Done model is the last, with its
+// command, note and steps (D15).
 func consistent(st Status) error {
+	numbered := st.Runs != nil
+	for i, r := range st.Runs {
+		numbered = numbered && r.N == i+1
+	}
+	n := len(st.Runs)
 	for _, c := range []struct {
 		ok   bool
 		want string
@@ -133,6 +140,9 @@ func consistent(st Status) error {
 		{st.State != Done || st.Last != nil && st.Last.Step == st.Step, "a done run's last point at its steps"},
 		{math.IsNaN(st.Left) || st.State == Training && st.Left >= 0 && !math.IsInf(st.Left, 1), "a finite time left only while training"},
 		{st.Evaluating >= 0 && st.Evaluating <= 1, "a share of evaluation in [0, 1]"},
+		{numbered, "a list of runs numbered from 1 in order"},
+		{st.State != Done || n > 0 && st.Runs[n-1].Command == st.Command && st.Runs[n-1].Note == st.Note &&
+			st.Runs[n-1].Steps == st.Step, "a done model the last of the runs"},
 	} {
 		if !c.ok {
 			return fmt.Errorf("status %+v (last %+v): want %s", st, st.Last, c.want)
@@ -478,8 +488,8 @@ func TestClose(t *testing.T) {
 		t.Fatalf("Close has not returned after %v", timeout)
 	}
 	st := s.Status()
-	if st.State != Done || !strings.HasPrefix(st.Note, "stopped at step") {
-		t.Errorf("after Close: %s, %q; want a stopped run", st.State, st.Note)
+	if st.State != Done || !strings.HasPrefix(st.Note, "stopped at step") || len(st.Runs) != 1 {
+		t.Errorf("after Close: %s, %q, %d runs; want a stopped run, the first", st.State, st.Note, len(st.Runs))
 	}
 	if err := s.Build(small()); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "closed") {
 		t.Errorf("Build after Close = %v, want ErrState: closed", err)
@@ -489,6 +499,9 @@ func TestClose(t *testing.T) {
 	}
 	if err := s.WriteCSV(io.Discard); !errors.Is(err, ErrState) {
 		t.Errorf("WriteCSV after Close = %v, want ErrState", err)
+	}
+	if err := s.Compare(io.Discard, []int{1}); !errors.Is(err, ErrState) {
+		t.Errorf("Compare(1) after Close = %v, want ErrState", err)
 	}
 }
 
@@ -607,6 +620,81 @@ func TestStatus(t *testing.T) {
 	}
 }
 
+// sameRuns reports whether a and b are the same runs, NaN to NaN.
+func sameRuns(a, b []RunSummary) bool {
+	return slices.EqualFunc(a, b, func(x, y RunSummary) bool {
+		same := testutil.Same(x.Val, y.Val)
+		x.Val, y.Val = 0, 0
+		return same && x == y
+	})
+}
+
+// TestRuns is D15: a run joins the session's runs once it has ended, done,
+// stopped or diverged, numbered in turn, with its recipe, its shape, its
+// command, its note, its steps and its last point's val loss, and keeps the
+// log it had then; the earlier runs stay as they were. A model that trains
+// is not one of them yet, and Build adds none: neither a model built in
+// place of one that never trained, nor a Build that fails.
+func TestRuns(t *testing.T) {
+	s, _ := built(t, small())
+	diverging, bad := small(), small()
+	diverging.Act, diverging.LR = "gelu", 1000 // diverges at step 5 (TestDiverged)
+	bad.Batch = 0
+	var want []RunSummary
+	var logs []string // the log of each run, as WriteCSV wrote it once the run was done
+	for _, tt := range []struct {
+		r    recipe.Recipe
+		stop bool
+		note string // how its note starts
+	}{
+		{small(), false, "done: "},
+		{long(), true, "stopped at step "},
+		{diverging, false, "diverged at step "},
+	} {
+		// A model that never trains, a Build that fails, and the run's model.
+		for _, r := range []recipe.Recipe{small(), bad, tt.r} {
+			s.Build(r)
+		}
+		if st := s.Status(); st.State != Ready || *st.Recipe != tt.r || !sameRuns(st.Runs, want) {
+			t.Fatalf("built: %s, runs %+v; want ready, runs %+v", st.State, st.Runs, want)
+		}
+		if err := s.Train(); err != nil {
+			t.Fatal(err)
+		}
+		if tt.stop {
+			release := hold(t, s)
+			if st := s.Status(); !sameRuns(st.Runs, want) {
+				t.Errorf("training: runs %+v, want %+v", st.Runs, want)
+			}
+			s.Stop()
+			release()
+		}
+		st := wait(t, s, Done)
+		if !strings.HasPrefix(st.Note, tt.note) {
+			t.Errorf("note %q, want %q…", st.Note, tt.note)
+		}
+		want = append(want, RunSummary{N: len(want) + 1, Recipe: tt.r, Shape: tt.r.Shape(), Command: commandLine(tt.r),
+			Note: st.Note, Steps: st.Step, Val: st.Last.Val})
+		if !sameRuns(st.Runs, want) {
+			t.Errorf("done: runs %+v, want %+v", st.Runs, want)
+		}
+		var b bytes.Buffer
+		if err := s.WriteCSV(&b); err != nil {
+			t.Fatal(err)
+		}
+		logs = append(logs, b.String())
+		s.mu.Lock()
+		runs := s.runs
+		s.mu.Unlock()
+		for i, r := range runs {
+			var b bytes.Buffer
+			if err := mlp.WriteCSV(&b, r.log); err != nil || b.String() != logs[i] {
+				t.Errorf("run %d keeps the log\n%s\nwant\n%s", i+1, b.String(), logs[i])
+			}
+		}
+	}
+}
+
 // TestSubscribe: a subscriber that never reads does not hold the run (design
 // note 4): the run ends, and its channel holds the one notification it has
 // room for. A subscription cancelled is told of no later change. Only a
@@ -656,8 +744,9 @@ func TestSubscribe(t *testing.T) {
 }
 
 // TestRace is done-when 4, under go test -race: 8 goroutines build, train,
-// stop, sample, subscribe and read the status, the charts and the log of one
-// session in a random order for 2 s. Every error is either nil or wraps
+// stop, sample, subscribe and read the status, the charts, the compare chart
+// of the runs that have ended and the log of one session in a random order
+// for 2 s. Every error is either nil or wraps
 // ErrState, and every status they read is consistent. So that the test is
 // not one of refusals, at least one run has started, one has been stopped,
 // and one sample has been drawn from a model that has trained.
@@ -671,7 +760,7 @@ func TestRace(t *testing.T) {
 			rng := tensor.NewRNG(uint64(g))
 			for time.Now().Before(deadline) {
 				var err error
-				switch rng.IntN(8) {
+				switch rng.IntN(9) {
 				case 0:
 					r := small()
 					r.Steps, r.Every = 20+rng.IntN(200), 1+rng.IntN(50)
@@ -703,6 +792,14 @@ func TestRace(t *testing.T) {
 					err = s.Chart(io.Discard, []string{"loss", "norm", "rate"}[rng.IntN(3)])
 				case 7:
 					err = s.WriteCSV(io.Discard)
+				case 8:
+					if n := len(s.Status().Runs); n > 0 { // runs only grow, so run n stays
+						runs := []int{n}
+						if k := rng.IntN(n); k > 0 {
+							runs = append(runs, k)
+						}
+						err = s.Compare(io.Discard, runs)
+					}
 				}
 				if err != nil && !errors.Is(err, ErrState) {
 					t.Error(err)

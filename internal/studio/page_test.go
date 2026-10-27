@@ -111,10 +111,13 @@ func kinds() [][2]string {
 
 // TestPageData: testdata/page.json, which logic.test.mjs reads, holds what
 // the server sends and decides: the fields of a recipe with their kinds
-// (kinds), the body of /api/presets, statuses in each state as JSON (D10),
-// and the states that each action needs (needs). So the page's tests run on
-// the server's keys, kinds and nulls, and its buttons follow the server's
-// states. The statuses' numbers are made up, but consistent.
+// (kinds), the body of /api/presets, statuses in each state as JSON (D10)
+// with their runs (D15), the states that each action needs (needs), and the
+// most runs that the compare chart draws (maxCompare). So the page's tests
+// run on the server's keys, kinds and nulls, its buttons follow the server's
+// states, and it lets no more runs be ticked than Compare draws. The
+// statuses' numbers are made up, but each is a status that a session can
+// show (consistent).
 func TestPageData(t *testing.T) {
 	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
 	_, _, presets, err := request(srv.Client(), "GET", srv.URL+"/api/presets", "")
@@ -124,26 +127,40 @@ func TestPageData(t *testing.T) {
 	nan, inf := math.NaN(), math.Inf(1)
 	p4, p5, fast := recipe.Phase4(), recipe.Phase5(), recipe.Phase4()
 	fast.LR = 30
-	b, err := json.MarshalIndent(struct {
-		Fields   [][2]string        `json:"fields"`
-		Presets  json.RawMessage    `json:"presets"`
-		Needs    map[action][]State `json:"needs"`
-		Statuses map[string]Status  `json:"statuses"`
-	}{kinds(), json.RawMessage(presets), needs, map[string]Status{
-		"empty": {State: Empty, Left: nan},
-		"ready": {State: Ready, Recipe: &p4, Command: commandLine(p4), Params: 50769, Steps: 50000, Left: nan, Baseline: 2.4547},
+	run := func(n int, r recipe.Recipe, note string, steps int, val float64) RunSummary {
+		return RunSummary{N: n, Recipe: r, Shape: r.Shape(), Command: commandLine(r), Note: note, Steps: steps, Val: val}
+	}
+	done := run(1, p4, "done: 50000 steps", 50000, 1.7689)
+	stopped := "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003"
+	diverged := "diverged at step 7: the minibatch loss is not finite"
+	statuses := map[string]Status{
+		"empty": {State: Empty, Left: nan, Runs: []RunSummary{}},
+		"ready": {State: Ready, Recipe: &p4, Command: commandLine(p4), Params: 50769, Steps: 50000, Left: nan, Baseline: 2.4547,
+			Runs: []RunSummary{}},
 		"training": {State: Training, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
 			Last:    &mlp.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
-			Elapsed: 10.5, PerSec: 1234 / 10.5, Left: 414.95, Evaluating: 0.089, Baseline: 2.4547},
+			Elapsed: 10.5, PerSec: 1234 / 10.5, Left: 414.95, Evaluating: 0.089, Baseline: 2.4547, Runs: []RunSummary{done}},
 		"stopped": {State: Done, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
 			Last:    &mlp.Point{Step: 1234, Batch: 1.7, Train: 1.55, Val: 1.6125, Norm: 0.5, MaxNorm: 1, Clipped: 3},
-			Elapsed: 14.6, PerSec: 1234 / 14.6, Left: nan, Evaluating: 0.2534, Baseline: 2.4547,
-			Note: "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003"},
+			Elapsed: 14.6, PerSec: 1234 / 14.6, Left: nan, Evaluating: 0.2534, Baseline: 2.4547, Note: stopped,
+			Runs: []RunSummary{done, run(2, p5, stopped, 1234, 1.6125)}},
 		"diverged": {State: Done, Recipe: &fast, Command: commandLine(fast), Params: 50769, Step: 7, Steps: 50000,
 			Last:    &mlp.Point{Step: 7, Batch: inf, Train: nan, Val: nan, Norm: nan, MaxNorm: inf},
-			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547,
-			Note: "diverged at step 7: the minibatch loss is not finite"},
-	}}, "", "  ")
+			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547, Note: diverged,
+			Runs: []RunSummary{run(1, fast, diverged, 7, nan)}},
+	}
+	for name, st := range statuses {
+		if err := consistent(st); err != nil {
+			t.Errorf("the status %s: %v", name, err)
+		}
+	}
+	b, err := json.MarshalIndent(struct {
+		Fields     [][2]string        `json:"fields"`
+		Presets    json.RawMessage    `json:"presets"`
+		Needs      map[action][]State `json:"needs"`
+		MaxCompare int                `json:"maxCompare"`
+		Statuses   map[string]Status  `json:"statuses"`
+	}{kinds(), json.RawMessage(presets), needs, maxCompare, statuses}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

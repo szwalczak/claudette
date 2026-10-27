@@ -1,6 +1,7 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
 // form's values and the recipe they make, the fields that a choice shows, a
-// status as the text of the run panel, an answer's error, and a chart's URL.
+// status as the text of the run panel, a run that has ended as a row of the
+// list of runs, an answer's error, and the charts' URLs.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -136,6 +137,11 @@ export function grouped(n) {
   return String(n).replace(/\B(?=(\d{3})+$)/g, ",");
 }
 
+// progress returns step steps done of steps: "1,234 of 50,000".
+function progress(step, steps) {
+  return `${grouped(step)} of ${grouped(steps)}`;
+}
+
 // duration returns s seconds as text, rounded to its last unit: "12.3 s"
 // below a minute, "4 min 05 s" below an hour, and "2 h 07 min" from then on;
 // a dash for null.
@@ -181,7 +187,7 @@ export function runText(st) {
   const known = (ok, f) => (ok ? f() : dash);
   return {
     state: states[st.state] ?? st.state,
-    steps: known(model, () => `${grouped(st.step)} of ${grouped(st.steps)}`),
+    steps: known(model, () => progress(st.step, st.steps)),
     perSec: known(started, () => `${st.perSec.toFixed(1)} steps/s`),
     elapsed: known(started, () => duration(st.elapsed)),
     left: duration(st.left),
@@ -193,6 +199,30 @@ export function runText(st) {
     baseline: known(model, () => nats(st.baseline)),
     command: st.command || dash,
     note: st.note || dash,
+  };
+}
+
+// maxCompare is the most runs that the compare chart draws (D15), as
+// maxCompare in charts.go: the page lets no more be ticked.
+export const maxCompare = 8;
+
+// runRow returns what the list of runs shows of a run that has ended, as
+// Status.Runs sends it (D15): a text for each of the row's fields, under the
+// keys of its elements' data-field. They are the run's number, its corpus,
+// its model's shape, its optimizer and rate, its steps done of its recipe's,
+// its last val loss in nats (a dash for null: a run that diverged), its note
+// and its command line.
+export function runRow(run) {
+  return {
+    n: String(run.n),
+    corpus: run.recipe.corpus,
+    shape: run.shape,
+    opt: run.recipe.opt,
+    lr: String(run.recipe.lr),
+    steps: progress(run.steps, run.recipe.steps),
+    val: run.val === null ? dash : run.val.toFixed(4),
+    note: run.note,
+    command: run.command,
   };
 }
 
@@ -217,4 +247,11 @@ export function failure(code, text) {
 // again instead of showing the image it has (D2).
 export function chartURL(name, version) {
   return `/chart/${name}.svg?v=${version}`;
+}
+
+// compareURL returns the URL of the compare chart of the runs numbered runs
+// (D15), in their order. The version makes it new as chartURL's does: a
+// studio started again numbers its runs from 1 again.
+export function compareURL(runs, version) {
+  return `/chart/compare.svg?runs=${runs.join(",")}&v=${version}`;
 }

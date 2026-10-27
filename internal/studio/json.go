@@ -9,7 +9,8 @@ import (
 
 // The JSON of the API (D10). JSON has no NaN and no ±Inf, and a status holds
 // them where a number is unknown: Left before the first step, a point's
-// minibatch loss and norms at step 0, the losses of a model that diverged.
+// minibatch loss and norms at step 0, the losses of a model that diverged,
+// among them the val loss of a run that diverged (RunSummary).
 // So each field that may hold one has the type number, which JSON writes as
 // null and reads back as NaN.
 
@@ -94,5 +95,32 @@ func (st *Status) UnmarshalJSON(b []byte) error {
 	*st = Status(j.plainStatus)
 	st.Last, st.Elapsed, st.PerSec, st.Left, st.Evaluating, st.Baseline = j.Last.mlp(),
 		float64(j.Elapsed), float64(j.PerSec), float64(j.Left), float64(j.Evaluating), float64(j.Baseline)
+	return nil
+}
+
+// plainRun is RunSummary without its methods, as plainStatus is Status.
+type plainRun RunSummary
+
+// runJSON is RunSummary in JSON: the fields of RunSummary under their tags,
+// and Val as a number.
+type runJSON struct {
+	plainRun
+	Val number `json:"val"`
+}
+
+// MarshalJSON writes r as runJSON: a Val that is NaN or ±Inf as null.
+func (r RunSummary) MarshalJSON() ([]byte, error) {
+	return json.Marshal(runJSON{plainRun(r), number(r.Val)})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes: the same summary, but for a
+// null Val, which it reads as NaN, ±Inf included.
+func (r *RunSummary) UnmarshalJSON(b []byte) error {
+	var j runJSON
+	if err := json.Unmarshal(b, &j); err != nil {
+		return err
+	}
+	*r = RunSummary(j.plainRun)
+	r.Val = float64(j.Val)
 	return nil
 }

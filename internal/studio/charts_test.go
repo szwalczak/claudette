@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"testing"
 
 	"llm/internal/mlp"
@@ -167,8 +168,86 @@ func TestCharts(t *testing.T) {
 	if err := s.Chart(io.Discard, "loss"); !errors.Is(err, ErrState) {
 		t.Errorf("Chart before Build = %v, want ErrState", err)
 	}
-	if err := s.Chart(io.Discard, "compare"); !errors.Is(err, ErrNoChart) {
-		t.Errorf("Chart(compare) = %v, want ErrNoChart", err)
+	if err := s.Chart(io.Discard, "grad"); !errors.Is(err, ErrNoChart) {
+		t.Errorf("Chart(grad) = %v, want ErrNoChart", err)
+	}
+}
+
+// TestCompare is D15: the compare chart is plot.Lines of the val losses of
+// the runs asked for, at every point that each logged, one line each in the
+// order asked, named by its number, under the title of phase 5's noise. It
+// draws up to 8 of the runs that have ended, while the session's model
+// trains too. It refuses, with an error that is neither ErrState's nor
+// ErrNoChart's (400 in D10), no runs, more than 8, a number that no run has,
+// and one asked for twice; in a session where no run has ended, every
+// number.
+func TestCompare(t *testing.T) {
+	err := newSession(t, t.TempDir()).Compare(io.Discard, []int{1})
+	if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "compare run 1, want a run that has ended; the session has 0") {
+		t.Errorf("Compare(1) of a new session = %v", err)
+	}
+	s, _ := built(t, small())
+	var logs [][]mlp.Point // of each run, once it was done
+	for i := range maxCompare + 1 {
+		r := small()
+		r.Every, r.Seed = 1+i, uint64(i+1) // logs of other lengths, and other losses
+		if err := s.Build(r); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Train(); err != nil {
+			t.Fatal(err)
+		}
+		wait(t, s, Done)
+		m, err := s.snapshot(csv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs = append(logs, m.log)
+	}
+	if err := s.Build(long()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	defer hold(t, s)() // the chart is drawn while the model trains
+	for _, runs := range [][]int{{1}, {9, 2}, {1, 2, 3, 4, 5, 6, 7, 8}} {
+		var series []plot.Series
+		for _, n := range runs {
+			var steps, val []float64
+			for _, p := range logs[n-1] {
+				steps, val = append(steps, float64(p.Step)), append(val, p.Val)
+			}
+			series = append(series, plot.Series{Name: fmt.Sprintf("run %d", n), X: steps, Y: val})
+		}
+		var got, want bytes.Buffer
+		if err := s.Compare(&got, runs); err != nil {
+			t.Fatalf("Compare(%v) = %v", runs, err)
+		}
+		if err := plot.Lines(&want, "Val loss (a difference below 0.01 is noise)", "step", "val loss (nats)", nil, series); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Errorf("Compare(%v): not plot.Lines of the runs' val losses", runs)
+		}
+		isSVG(t, got.Bytes())
+	}
+	for _, tt := range []struct {
+		runs []int
+		want string
+	}{
+		{nil, "compare 0 runs, want 1 to 8"},
+		{[]int{}, "compare 0 runs, want 1 to 8"},
+		{[]int{1, 2, 3, 4, 5, 6, 7, 8, 9}, "compare 9 runs, want 1 to 8"},
+		{[]int{10}, "compare run 10, want a run that has ended; the session has 9"},
+		{[]int{0}, "compare run 0, want"},
+		{[]int{2, -1}, "compare run -1, want"},
+		{[]int{3, 4, 3}, "compare run 3 twice"},
+	} {
+		err := s.Compare(io.Discard, tt.runs)
+		if err == nil || errors.Is(err, ErrState) || errors.Is(err, ErrNoChart) || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Compare(%v) = %v, want an error with %q", tt.runs, err, tt.want)
+		}
 	}
 }
 

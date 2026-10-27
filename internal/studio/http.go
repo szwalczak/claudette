@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,13 +46,15 @@ const eventGap = 250 * time.Millisecond
 //     and they answer with the status after the action.
 //   - POST /api/sample takes {"prompt", "n", "seed"} and answers {"text",
 //     "step"}.
-//   - GET /chart/{name}.svg is s.Chart(name), and GET /log.csv s.WriteCSV.
+//   - GET /chart/{name}.svg is s.Chart(name), and GET
+//     /chart/compare.svg?runs=1,3 s.Compare of the runs 1 and 3 (D15).
+//   - GET /log.csv is s.WriteCSV.
 //
 // A body is one JSON value of at most 1 MB with no unknown key (decode). An
 // action that fails answers {"error": message}, with the code of D10 (fail):
 // 409 for an action that the state does not allow, 404 for a chart that does
 // not exist, and 400 for any other error, among them a recipe that fails
-// Check.
+// Check and a compare chart of runs that it cannot draw.
 func Handler(s *Session) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -112,8 +115,15 @@ func Handler(s *Session) http.Handler {
 		file := r.PathValue("file")
 		name, svg := strings.CutSuffix(file, ".svg")
 		render(w, "image/svg+xml", func(w io.Writer) error {
-			if !svg {
+			switch {
+			case !svg:
 				return fmt.Errorf("%w: %q, want a name.svg", ErrNoChart, file)
+			case name == "compare":
+				runs, err := runNumbers(r.URL.Query().Get("runs"))
+				if err != nil {
+					return err
+				}
+				return s.Compare(w, runs)
 			}
 			return s.Chart(w, name)
 		})
@@ -153,6 +163,24 @@ func guard(h http.Handler) http.Handler {
 func LoopbackHost(host string) bool {
 	ip, err := netip.ParseAddr(host)
 	return strings.EqualFold(host, "localhost") || err == nil && ip.IsLoopback()
+}
+
+// runNumbers returns the run numbers of the query's runs, "1,3", for
+// Compare, and none for "". It returns an error for a part that is not a
+// whole number.
+func runNumbers(text string) ([]int, error) {
+	if text == "" {
+		return nil, nil
+	}
+	var runs []int
+	for part := range strings.SplitSeq(text, ",") {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, fmt.Errorf("studio: runs %q, want run numbers separated by commas", text)
+		}
+		runs = append(runs, n)
+	}
+	return runs, nil
 }
 
 // decode reads r's body, at most maxBody bytes, as one JSON value into v. A

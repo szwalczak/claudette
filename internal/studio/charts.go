@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 
 	"llm/internal/plot"
 )
@@ -129,4 +130,44 @@ func rateChart(w io.Writer, m model) error {
 		{Name: "schedule", X: plan, Y: planned},
 		{Name: "steps done", X: done, Y: rates},
 	})
+}
+
+// maxCompare is the most runs that the compare chart draws (D15): one color
+// each, of plot's palette.
+const maxCompare = 8
+
+// Compare writes the compare chart to w as SVG (D15): the val loss of every
+// point of the log of each run numbered in runs (RunSummary.N), one line
+// each, in the order given, drawn up to the step the run ended at. A val
+// loss that is not finite breaks its line. The title recalls the noise of
+// phase 5's runs (step 10(c) of tasks/05-deep.md): a difference below about
+// 0.01 between two runs is noise. Compare reads only the runs that have
+// ended, so it draws in any state. It returns an error for no runs, more
+// than maxCompare, a number that no run has or one given twice; an error
+// wrapping ErrState once the session is closed; or the error of plot.Lines.
+func (s *Session) Compare(w io.Writer, runs []int) error {
+	if len(runs) == 0 || len(runs) > maxCompare {
+		return fmt.Errorf("studio: compare %d runs, want 1 to %d", len(runs), maxCompare)
+	}
+	s.mu.Lock()
+	err, past := s.allows(compare), s.runs // what runs holds never changes (ended)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	series := make([]plot.Series, len(runs))
+	for i, n := range runs {
+		switch {
+		case n < 1 || n > len(past):
+			return fmt.Errorf("studio: compare run %d, want a run that has ended; the session has %d", n, len(past))
+		case slices.Contains(runs[:i], n):
+			return fmt.Errorf("studio: compare run %d twice", n)
+		}
+		var steps, val []float64
+		for _, p := range past[n-1].log {
+			steps, val = append(steps, float64(p.Step)), append(val, p.Val)
+		}
+		series[i] = plot.Series{Name: fmt.Sprintf("run %d", n), X: steps, Y: val}
+	}
+	return plot.Lines(w, "Val loss (a difference below 0.01 is noise)", "step", "val loss (nats)", nil, series)
 }
