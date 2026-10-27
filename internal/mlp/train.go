@@ -19,12 +19,41 @@ import (
 // with the optimizer optim.NewSGD(m.Params(), 0, λ). Seed seeds the draws of
 // the train sample and of the batches. Report, if not nil, is called with
 // every point as it is logged, so that a long run can show its progress.
+//
+// Tick and Done are for a program that watches a run and may stop it (D6 of
+// tasks/05b-studio.md). Tick, if not nil, is called after every step with
+// what the step measured. Done, if not nil, is checked before every step, and
+// once it is closed Train returns, with a point at the steps done unless one
+// was just logged there; ctx.Done() is such a channel. Their zero values
+// change nothing: a nil Tick is never called, and a nil channel never closes.
 type TrainConfig struct {
 	Batch, Steps, Every int
 	LR                  optim.Schedule
 	Clip                float64
 	Seed                uint64
 	Report              func(Point)
+	Tick                func(Tick)
+	Done                <-chan struct{}
+}
+
+// Tick is what one step of Train measured (D6 of tasks/05b-studio.md): Step,
+// the steps done with it (1 … Steps); Loss, its minibatch loss ℓₛ; Norm, its
+// global gradient norm nₛ before clipping; LR, its rate LR(s); and whether its
+// gradient was clipped. A point of the log is the mean of the ticks of its
+// steps: Batch of their losses and Norm of their norms, MaxNorm their largest
+// norm, and Clipped the number clipped. It is the live signal of a run
+// (design note 1 there): a point costs two evaluations, a tick nothing.
+//
+// Tick is called in Train's goroutine, after the step's update and before
+// its point if it has one: m is then consistent, and may be evaluated or
+// sampled (Loss, Sample), which changes no number of the run (design note 2
+// there), but not changed.
+type Tick struct {
+	Step    int
+	Loss    float64
+	Norm    float64
+	LR      float32
+	Clipped bool
 }
 
 // Point is one row of a training log (D7), after Step steps: Batch is the
@@ -60,16 +89,24 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 //	nₛ = ‖g‖, the global norm of the gradient (optim.GradNorm), and if
 //	    Clip > 0 and nₛ > Clip, g ← g·Clip/nₛ (optim.ClipGradNorm; D10 there)
 //	opt.Step(LR(s))
+//	Tick{s + 1, ℓₛ, nₛ, LR(s), Clip > 0 and nₛ > Clip}, if Tick is not nil
 //
-// A point is logged at step 0, after every Every steps, and after the last
-// step. Its losses are on all of val and on the train sample: a fixed random
-// len(val) positions of train (all of train if that is not more), so that
-// its noise is val's (D7).
+// A point is logged at step 0, after every Every steps, and when training
+// ends with steps that no point has counted yet: after the last step, at a
+// stop (below) or at Done. Its losses are on all of val and on the train
+// sample: a fixed random len(val) positions of train (all of train if that
+// is not more), so that its noise is val's (D7).
 //
 // The first ℓₛ that is not finite stops training before its update, and is
-// logged: the last point then counts step s as done, its Batch is not
-// finite (Stopped), its losses are those of the model that gave ℓₛ, and its
-// norms count nₛ, measured and clipped as at any step.
+// ticked and logged: the last point then counts step s as done, its Batch is
+// not finite (Stopped), its losses are those of the model that gave ℓₛ, and
+// its norms count nₛ, measured and clipped as at any step.
+//
+// Done is checked before every step, so a Done closed in the tick of step s
+// stops the run after s steps, with the log and the model of a run of s
+// steps under the same schedule (D6 of tasks/05b-studio.md). A schedule that
+// depends on the planned length is not the same schedule: stopping is not
+// shortening (design note 3 there).
 //
 // Contract:
 //   - the draws come from tensor.NewRNG(Seed), the train sample first and then
@@ -122,7 +159,8 @@ func (m *Model) Train(ids, train, val []int, opt optim.Optimizer, tc TrainConfig
 	logPoint(0)
 	params := m.Params()
 	batch := make([]int, tc.Batch)
-	for s := range tc.Steps {
+	step := 0 // the steps done, and so the index s of the next
+	for step < tc.Steps && !closed(tc.Done) {
 		draw(rng, train, batch)
 		m.ZeroGrad()
 		loss := m.LossGrad(ids, batch)
@@ -132,17 +170,38 @@ func (m *Model) Train(ids, train, val []int, opt optim.Optimizer, tc TrainConfig
 		} else {
 			norm = optim.GradNorm(params)
 		}
-		since.add(loss, norm, tc.Clip > 0 && norm > tc.Clip)
-		if !finite(loss) {
-			logPoint(s + 1)
-			return log
+		clipped := tc.Clip > 0 && norm > tc.Clip
+		since.add(loss, norm, clipped)
+		lr, stop := tc.LR(step), !finite(loss) // a loss that is not finite stops training, before its update
+		if !stop {
+			opt.Step(lr)
 		}
-		opt.Step(tc.LR(s))
-		if done := s + 1; done%tc.Every == 0 || done == tc.Steps {
-			logPoint(done)
+		step++
+		if tc.Tick != nil {
+			tc.Tick(Tick{Step: step, Loss: loss, Norm: norm, LR: lr, Clipped: clipped})
+		}
+		if stop {
+			break
+		}
+		if step%tc.Every == 0 {
+			logPoint(step)
 		}
 	}
+	if since.steps > 0 { // the last step, a stop or Done, unless a point has just counted it
+		logPoint(step)
+	}
 	return log
+}
+
+// closed reports whether done is closed, without waiting; a nil channel
+// never is.
+func closed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // stretch sums up the steps of a training run since the last point of its

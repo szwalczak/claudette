@@ -20,36 +20,34 @@ import (
 )
 
 // trainByHand is Train's contract written out step by step, for
-// TestTrainIsTheLoop: from one RNG the train sample and then the batches;
-// ZeroGrad, LossGrad, the norm of the gradient, which is then clipped if it
-// is above Clip > 0, and opt.Step at the rate LR(s); a point at step 0, every
-// Every steps and after the last, with the means of the minibatch losses and
-// of the norms since the last point, the largest norm and the number above
-// Clip; and a stop, logged, at the first loss that is not finite.
-func trainByHand(m *Model, ids, train, val []int, opt optim.Optimizer, tc TrainConfig) []Point {
+// TestTrainIsTheLoop, without its hooks: from one RNG the train sample and
+// then the batches; ZeroGrad, LossGrad, the norm of the gradient, which is
+// then clipped if it is above Clip > 0, and opt.Step at the rate LR(s); the
+// tick of every step; a point at step 0, every Every steps and after the
+// last, of the ticks since the last point: the means of their losses and of
+// their norms, the largest norm and the number clipped; and a stop, ticked
+// and logged, at the first loss that is not finite. It returns the log and
+// the ticks.
+func trainByHand(m *Model, ids, train, val []int, opt optim.Optimizer, tc TrainConfig) ([]Point, []Tick) {
 	rng := tensor.NewRNG(tc.Seed)
 	sample := trainSample(rng, train, len(val))
-	mean := func(xs []float64) float64 {
-		var sum float64
-		for _, x := range xs {
-			sum += x
-		}
-		return sum / float64(len(xs))
-	}
-	point := func(step int, losses, norms []float64) Point {
+	point := func(step int, ticks []Tick) Point {
 		p := Point{Step: step, Batch: math.NaN(), Train: m.Loss(ids, sample), Val: m.Loss(ids, val), Norm: math.NaN(), MaxNorm: math.NaN()}
-		if len(losses) > 0 {
-			p.Batch, p.Norm, p.MaxNorm = mean(losses), mean(norms), slices.Max(norms)
-			for _, n := range norms {
-				if tc.Clip > 0 && n > tc.Clip {
+		if len(ticks) > 0 {
+			var loss, norm float64
+			p.MaxNorm = math.Inf(-1)
+			for _, k := range ticks {
+				loss, norm, p.MaxNorm = loss+k.Loss, norm+k.Norm, max(p.MaxNorm, k.Norm)
+				if k.Clipped {
 					p.Clipped++
 				}
 			}
+			p.Batch, p.Norm = loss/float64(len(ticks)), norm/float64(len(ticks))
 		}
 		return p
 	}
-	log := []Point{point(0, nil, nil)}
-	var losses, norms []float64
+	log := []Point{point(0, nil)}
+	var ticks, since []Tick // all of them, and those since the last point
 	for s := 0; s < tc.Steps; s++ {
 		pos := make([]int, tc.Batch)
 		draw(rng, train, pos)
@@ -59,17 +57,28 @@ func trainByHand(m *Model, ids, train, val []int, opt optim.Optimizer, tc TrainC
 		if tc.Clip > 0 {
 			optim.ClipGradNorm(m.Params(), tc.Clip)
 		}
-		losses, norms = append(losses, loss), append(norms, norm)
+		k := Tick{Step: s + 1, Loss: loss, Norm: norm, LR: tc.LR(s), Clipped: tc.Clip > 0 && norm > tc.Clip}
+		ticks, since = append(ticks, k), append(since, k)
 		if !finite(loss) {
-			return append(log, point(s+1, losses, norms))
+			return append(log, point(s+1, since)), ticks
 		}
-		opt.Step(tc.LR(s))
+		opt.Step(k.LR)
 		if (s+1)%tc.Every == 0 || s+1 == tc.Steps {
-			log = append(log, point(s+1, losses, norms))
-			losses, norms = nil, nil
+			log = append(log, point(s+1, since))
+			since = nil
 		}
 	}
-	return log
+	return log, ticks
+}
+
+// sameTicks reports whether two runs ticked the same, to the bit, NaN
+// included.
+func sameTicks(a, b []Tick) bool {
+	bits := func(x float64) uint64 { return math.Float64bits(x) }
+	return slices.EqualFunc(a, b, func(j, k Tick) bool {
+		return j.Step == k.Step && bits(j.Loss) == bits(k.Loss) && bits(j.Norm) == bits(k.Norm) &&
+			math.Float32bits(j.LR) == math.Float32bits(k.LR) && j.Clipped == k.Clipped
+	})
 }
 
 // sameLosses reports whether two logs have the same steps and losses, to the
@@ -106,7 +115,11 @@ func sameParams(a, b *Model) bool {
 // that Every does not divide, no steps, a val split larger than train (the
 // sample is then all of train), a rate so large that the loss stops being
 // finite, and clipping at a norm that some steps are above and some below,
-// with a cosine schedule. Report sees every point of the log, in order.
+// with a cosine schedule. Report sees every point of the log, in order. Tick
+// sees trainByHand's ticks, one per step done, the stop's included, so every
+// point is the mean of the ticks of its steps, to the bit (D6 of
+// tasks/05b-studio.md); and each point comes after the ticks of its steps and
+// before the next one.
 func TestTrainIsTheLoop(t *testing.T) {
 	plain := TrainConfig{Batch: 4, Steps: 12, Every: 3, LR: optim.Constant(0.3), Seed: 9}
 	tests := []struct {
@@ -137,16 +150,26 @@ func TestTrainIsTheLoop(t *testing.T) {
 				train, val = span(3, 20), span(20, 200)
 			}
 			byHand := New(m.Config, tensor.NewRNG(8))
-			want := trainByHand(byHand, ids, train, val, optim.NewSGD(byHand.Params(), 0, tt.l2), tc)
+			want, wantTicks := trainByHand(byHand, ids, train, val, optim.NewSGD(byHand.Params(), 0, tt.l2), tc)
 
 			var reported []Point
-			tc.Report = func(p Point) { reported = append(reported, p) }
+			var ticks []Tick
+			tc.Report = func(p Point) {
+				if len(ticks) != p.Step {
+					t.Errorf("the point of step %d came after %d ticks, want %d", p.Step, len(ticks), p.Step)
+				}
+				reported = append(reported, p)
+			}
+			tc.Tick = func(k Tick) { ticks = append(ticks, k) }
 			got := m.Train(ids, train, val, optim.NewSGD(m.Params(), 0, tt.l2), tc)
 			if !sameLog(got, want) {
 				t.Errorf("log %v, want %v", got, want)
 			}
 			if !sameLog(reported, got) {
 				t.Errorf("Report saw %v, the log is %v", reported, got)
+			}
+			if !sameTicks(ticks, wantTicks) {
+				t.Errorf("ticks %v, want %v", ticks, wantTicks)
 			}
 			if !sameParams(m, byHand) {
 				t.Error("Train and the loop by hand end with different parameters")
@@ -249,19 +272,27 @@ func TestTrainClips(t *testing.T) {
 // TestTrainRates (D11 of tasks/05-deep.md): Train calls the optimizer once
 // per step, with the rate LR(s) of step s counted from 0, and nothing else
 // of it; a schedule with a different rate at every step shows an off-by-one.
+// The tick of step s comes after its update, and carries its rate (D6 of
+// tasks/05b-studio.md).
 func TestTrainRates(t *testing.T) {
 	rng := tensor.NewRNG(8)
 	m := New(small("tanh"), rng)
 	ids := randomText(rng, 200, m.Config.V)
 	lr := func(s int) float32 { return float32(s+1) / 64 }
 	var opt recorder
-	m.Train(ids, span(3, 150), span(150, 200), &opt, TrainConfig{Batch: 4, Steps: 7, Every: 3, LR: lr, Seed: 9})
+	ticks := 0
+	tick := func(k Tick) {
+		if ticks++; k.Step != ticks || len(opt.rates) != k.Step || opt.rates[k.Step-1] != k.LR {
+			t.Errorf("tick %d %+v after the updates %v, want step %d after its update at the rate it gives", ticks, k, opt.rates, ticks)
+		}
+	}
+	m.Train(ids, span(3, 150), span(150, 200), &opt, TrainConfig{Batch: 4, Steps: 7, Every: 3, LR: lr, Seed: 9, Tick: tick})
 	var want []float32
 	for s := range 7 {
 		want = append(want, lr(s))
 	}
-	if !slices.Equal(opt.rates, want) {
-		t.Errorf("the optimizer was called with %v, want LR(0) … LR(6) = %v", opt.rates, want)
+	if !slices.Equal(opt.rates, want) || ticks != 7 {
+		t.Errorf("the optimizer was called with %v and %d ticks, want LR(0) … LR(6) = %v and 7", opt.rates, ticks, want)
 	}
 }
 
@@ -270,21 +301,117 @@ func TestTrainRates(t *testing.T) {
 // probability 0, so the first batch with a target 0 has the loss +Inf, while
 // every gradient stays finite (D7: the stop is at the first loss that is not
 // finite, whatever the gradients). The recorder updates nothing, so the bias
-// stays −Inf, and the steps before the stop are the ones it saw.
+// stays −Inf, and the steps before the stop are the ones it saw. The step
+// that stops ticks too, with the loss +Inf and no update before its tick
+// (D6 of tasks/05b-studio.md).
 func TestTrainStopsAtInf(t *testing.T) {
 	rng := tensor.NewRNG(8)
 	m := New(small("tanh"), rng)
 	ids := randomText(rng, 200, m.Config.V)
 	m.Out.B.W.Data[0] = float32(math.Inf(-1))
 	var opt recorder
-	log := m.Train(ids, span(3, 150), span(150, 200), &opt, TrainConfig{Batch: 4, Steps: 50, Every: 10, LR: optim.Constant(0.3), Seed: 9})
+	var final Tick          // the last tick
+	ticks, updates := 0, -1 // the ticks, and the updates done at the last
+	tick := func(k Tick) { ticks, final, updates = ticks+1, k, len(opt.rates) }
+	log := m.Train(ids, span(3, 150), span(150, 200), &opt, TrainConfig{Batch: 4, Steps: 50, Every: 10, LR: optim.Constant(0.3), Seed: 9, Tick: tick})
 	if last := log[len(log)-1]; !last.Stopped() || !math.IsInf(last.Batch, 1) || !(last.Step < 50) {
 		t.Errorf("the last point %+v, want a stop before step 50 with Batch +Inf", last)
 	} else if len(opt.rates) != last.Step-1 {
 		t.Errorf("stopped at step %d after %d updates, want %d: none for the step that stopped",
 			last.Step, len(opt.rates), last.Step-1)
+	} else if ticks != last.Step || final.Step != last.Step || !math.IsInf(final.Loss, 1) || updates != last.Step-1 {
+		t.Errorf("%d ticks, the last %+v after %d updates; want %d, the last the stop's, with the loss +Inf after %d updates",
+			ticks, final, updates, last.Step, last.Step-1)
 	} else {
 		t.Logf("stopped at step %d", last.Step)
+	}
+}
+
+// TestTrainDone (D6 of tasks/05b-studio.md): a run of 12 steps whose Done is
+// closed in the tick of step s gives the log and the parameters of a run of
+// s steps with the same schedule, to the bit: the points of the full run
+// before step s, then one point at s, of the model after s steps. When s is
+// a step of the log (6) or the last step (12) the point there is the full
+// run's, and comes once. A Done closed before Train (s = 0) logs only step 0,
+// takes no step and never ticks. The cosine is the full run's in every run,
+// so stopping at s is a run of s steps here; a cosine built for s steps would
+// not be (design note 3 there).
+func TestTrainDone(t *testing.T) {
+	cfg := small("tanh")
+	ids := randomText(tensor.NewRNG(7), 200, cfg.V)
+	train, val := span(3, 150), span(150, 200)
+	full := TrainConfig{Batch: 4, Steps: 12, Every: 3, LR: optim.WarmupCosine(0.3, 0.03, 3, 12), Clip: 0.9, Seed: 9}
+	run := func(tc TrainConfig) (*Model, []Point) {
+		m := New(cfg, tensor.NewRNG(8))
+		return m, m.Train(ids, train, val, optim.NewSGD(m.Params(), 0, 0), tc)
+	}
+	_, fullLog := run(full)
+	for _, s := range []int{0, 1, 5, 6, 11, 12} {
+		t.Run(fmt.Sprintf("s=%d", s), func(t *testing.T) {
+			done := make(chan struct{})
+			if s == 0 {
+				close(done)
+			}
+			stopped, ticks := full, 0
+			stopped.Done, stopped.Tick = done, func(k Tick) {
+				if ticks++; k.Step == s {
+					close(done)
+				}
+			}
+			m, got := run(stopped)
+			short := full
+			short.Steps = s
+			want, wantLog := run(short)
+			if !sameLog(got, wantLog) || !sameParams(m, want) {
+				t.Errorf("stopped at step %d: log %v, want the log of a run of %d steps %v, and its parameters", s, got, s, wantLog)
+			}
+			before := slices.IndexFunc(fullLog, func(p Point) bool { return p.Step >= s })
+			if n := len(got) - 1; n != before || !sameLog(got[:n], fullLog[:before]) || got[n].Step != s {
+				t.Errorf("stopped at step %d: log %v, want the full run's %v before step %d, then one point at %d", s, got, fullLog[:before], s, s)
+			}
+			if s%full.Every == 0 && !sameLog(got[len(got)-1:], fullLog[before:before+1]) {
+				t.Errorf("stopped at step %d of the log: its point %+v, want the full run's %+v", s, got[len(got)-1], fullLog[before])
+			}
+			if ticks != s {
+				t.Errorf("stopped at step %d after %d ticks, want %d", s, ticks, s)
+			}
+		})
+	}
+}
+
+// TestTrainSampling (design note 2 of tasks/05b-studio.md): a sample drawn in
+// every tenth tick, from its own RNG, as the studio draws one between two
+// steps, changes no number of the run. With each norm, AdamW and clipping,
+// the log and the parameters are those of the run without it, to the bit.
+// BatchNorm's running statistics, which a sample reads and must not move,
+// are in the log's val losses. The samples fall both between two points and
+// on one (steps 30 and 40), before its evaluation.
+func TestTrainSampling(t *testing.T) {
+	ids := randomText(tensor.NewRNG(7), 300, 7)
+	train, val := span(3, 250), span(250, 300)
+	for _, norm := range norms {
+		t.Run(norm, func(t *testing.T) {
+			cfg := withResidual(withNorm(smallDeep("gelu", 3), norm))
+			tc := TrainConfig{Batch: 8, Steps: 40, Every: 15, LR: optim.Constant(0.01), Clip: 1, Seed: 9}
+			plain := New(cfg, tensor.NewRNG(8))
+			want := plain.Train(ids, train, val, adamW(recipeDecay)(plain.Params()), tc)
+
+			m := New(cfg, tensor.NewRNG(8))
+			samples := 0
+			tc.Tick = func(k Tick) {
+				if k.Step%10 == 0 {
+					m.Sample(tensor.NewRNG(uint64(k.Step)), ids[:cfg.Context], 20)
+					samples++
+				}
+			}
+			got := m.Train(ids, train, val, adamW(recipeDecay)(m.Params()), tc)
+			if !sameLog(got, want) || !sameParams(m, plain) {
+				t.Errorf("sampling in the ticks gave the log %v, want %v, and the same parameters", got, want)
+			}
+			if samples != 4 {
+				t.Errorf("%d samples in 40 steps, want 4", samples)
+			}
+		})
 	}
 }
 
@@ -646,5 +773,50 @@ func BenchmarkTrainStep(b *testing.B) {
 				opt.Step(1e-3)
 			}
 		})
+	}
+}
+
+// BenchmarkTrainHooks (D6 of tasks/05b-studio.md): Train's steps of phase 5's
+// final network under the recipe (L = 8, GELU, AdamW clipped at 2; finals) on
+// a random text over V = 65, without hooks and with what the studio adds: a
+// Tick that does nothing and a Done that never closes. An op is a run of 50
+// steps whose two points evaluate one position each, and ns/step is the time
+// of a step. Both train one model, so that neither gets a better place in
+// memory. -count repeats each one before the next, so to alternate them, run
+// the test binary (go test -c) once per variant and round.
+func BenchmarkTrainHooks(b *testing.B) {
+	const steps = 50
+	ids := randomText(tensor.NewRNG(1), 10000, 65)
+	train, val := span(MaxContext, len(ids)), span(MaxContext, MaxContext+1)
+	m := New(finalNetwork(65, "gelu", 8), tensor.NewRNG(1))
+	opt := adamW(recipeDecay)(m.Params())
+	for _, bb := range []struct {
+		name string
+		tick func(Tick)
+		done <-chan struct{}
+	}{
+		{"hooks=none", nil, nil},
+		{"hooks=tick,done", func(Tick) {}, make(chan struct{})},
+	} {
+		b.Run(bb.name, func(b *testing.B) {
+			tc := TrainConfig{Batch: 64, Steps: steps, Every: steps, LR: optim.Constant(recipeLR), Clip: recipeClip, Seed: 2, Tick: bb.tick, Done: bb.done}
+			for b.Loop() {
+				m.Train(ids, train, val, opt, tc)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*steps), "ns/step")
+		})
+	}
+}
+
+// BenchmarkHooks: what Train adds to each step when both hooks are set, timed
+// alone: the check of a Done that is open and the call of a Tick that does
+// nothing, Train's two lines copied. BenchmarkTrainHooks cannot resolve them
+// against a step of milliseconds.
+func BenchmarkHooks(b *testing.B) {
+	tc := TrainConfig{Tick: func(Tick) {}, Done: make(chan struct{})}
+	for b.Loop() {
+		if !closed(tc.Done) && tc.Tick != nil {
+			tc.Tick(Tick{Step: 1, Loss: 2, Norm: 1, LR: 3e-3})
+		}
 	}
 }
