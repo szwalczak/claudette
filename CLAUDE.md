@@ -13,6 +13,11 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
   even if the system Go is older.
 - No ready-made implementations (BLAS, gonum, etc.). If something seems to need a library,
   we write it ourselves or ask first.
+- The studio's page (phase 5b) is plain HTML, CSS and JavaScript, written by hand and embedded
+  with `embed`: no npm, no JavaScript or CSS library, nothing loaded from the network. The
+  JavaScript is glue only; everything that computes, the charts included, is Go. Its pure
+  logic (`logic.mjs`) is tested with Node's built-in runner, `node --test`, still without npm
+  or a `package.json`; a Go test runs it when Node 20+ is installed and skips otherwise.
 - No external numerical oracle (e.g. PyTorch): correctness comes from gradcheck tests and the GPT-2 weights.
 - Datasets and weights (Tiny Shakespeare, TinyStories, Wolne Lektury, GPT-2) are data, not libraries,
   so downloading them is fine. We work with both English and Polish text. Every dataset is
@@ -86,7 +91,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4); later train, sample, tokenize
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b); later train, sample, tokenize
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
@@ -96,6 +101,8 @@ internal/         # library code, importable only from inside this module
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
+  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b)
+  studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4), batching (phases 3–4, 8)
   testutil/       # helpers shared by tests: real corpora, the experiment gates, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature (phases 3–5)
