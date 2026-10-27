@@ -128,7 +128,8 @@ var statusRoutes = []string{"/api/status", "/api/build", "/api/train", "/api/sto
 // and ready again. An error is {"error": message}: 409 for an action that
 // the state does not allow, 404 for a chart that does not exist, and 400 for
 // a recipe that fails Check, a corpus not fetched, a body that is not one
-// JSON value of the request's keys within 1 MB, a sample out of bounds, or a
+// JSON value of the request's keys within 1 MB, a sample out of bounds, a
+// text to score that is empty or outside the vocabulary (D18), or a
 // compare chart of runs that are not numbers or have not ended (D15). Every
 // status answered is consistent.
 func TestRoutes(t *testing.T) {
@@ -156,6 +157,7 @@ func TestRoutes(t *testing.T) {
 		{"the presets", "GET", "/api/presets", "", 200, "application/json", `{"corpora":["pan-tadeusz","shakespeare"],`, ""},
 		{"train while empty", "POST", "/api/train", "", 409, "application/json", "train while empty", ""},
 		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},
+		{"a score while empty", "POST", "/api/score", `{"text":"ąb"}`, 409, "application/json", "score while empty", ""},
 		{"a chart while empty", "GET", "/chart/loss.svg", "", 409, "application/json", "chart while empty", ""},
 		{"the log while empty", "GET", "/log.csv", "", 409, "application/json", "csv while empty", ""},
 		{"a compare chart while empty", "GET", "/chart/compare.svg?runs=1", "", 400, "application/json",
@@ -181,6 +183,12 @@ func TestRoutes(t *testing.T) {
 		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 characters", ""},
 		{"a prompt outside the vocabulary", "POST", "/api/sample", `{"prompt":"x","n":1}`, 400, "application/json", `'x' (U+0078) at byte 0 is not in the vocabulary`, ""},
 		{"the err of the last action", "GET", "/api/status", "", 200, "application/json", `is not in the vocabulary"`, ""},
+		{"a score at step 0", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json",
+			`{"chars":["ą","b"],"uniform":1.0986122886681096,"step":0,"loss":[1.0986122886681096,1.0986122886681096],"mean":1.0986122886681096}`, ""},
+		{"a score of no text", "POST", "/api/score", `{}`, 400, "application/json", "score a text of 0 characters, want 1 to 10000", ""},
+		{"a text outside the vocabulary", "POST", "/api/score", `{"text":"ąx"}`, 400, "application/json",
+			`score: tokenizer: Encode: character 'x' (U+0078) at byte 2 is not in the vocabulary`, ""},
+		{"a score's unknown key", "POST", "/api/score", `{"prompt":"ąb"}`, 400, "application/json", `unknown field "prompt"`, ""},
 		{"the loss chart", "GET", "/chart/loss.svg", "", 200, svg, ">Loss</text>", ""},
 		{"the norm chart", "GET", "/chart/norm.svg", "", 200, svg, ">Gradient norm, before clipping</text>", ""},
 		{"the rate chart", "GET", "/chart/rate.svg", "", 200, svg, ">Learning rate</text>", ""},
@@ -192,6 +200,7 @@ func TestRoutes(t *testing.T) {
 		{"train while training", "POST", "/api/train", "", 409, "application/json", "train while training", ""},
 		{"build while training", "POST", "/api/build", jsonOf(t, r), 409, "application/json", "build while training", ""},
 		{"a sample while training", "POST", "/api/sample", `{"prompt":"ąb","n":5}`, 200, "application/json", `"text":"`, ""},
+		{"a score while training", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json", `{"chars":["ą","b"],`, ""},
 		{"a chart while training", "GET", "/chart/loss.svg", "", 200, svg, "<svg", ""},
 		{"stop", "POST", "/api/stop", "", 200, "application/json", `"state":"`, Done},
 
@@ -207,6 +216,7 @@ func TestRoutes(t *testing.T) {
 			"compare run 2, want a run that has ended; the session has 1", ""},
 		{"train when done", "POST", "/api/train", "", 409, "application/json", "train while done", ""},
 		{"a sample when done", "POST", "/api/sample", `{"n":5}`, 200, "application/json", `"text":"`, ""},
+		{"a score when done", "POST", "/api/score", `{"text":"b"}`, 200, "application/json", `{"chars":["b"],`, ""},
 		{"the log when done", "GET", "/log.csv", "", 200, csvType, "\n0,NaN,", ""},
 		{"build again", "POST", "/api/build", jsonOf(t, r), 200, "application/json", `"state":"ready"`, ""},
 	} {
@@ -329,6 +339,26 @@ func TestSampleRoute(t *testing.T) {
 	}
 	if texts[0] == texts[1] {
 		t.Errorf("seeds 0 and 1 both draw %q", texts[0])
+	}
+}
+
+// TestScoreRoute: /api/score answers the JSON of what Score makes of the
+// text of its body, here with a run done, at its steps.
+func TestScoreRoute(t *testing.T) {
+	s, _ := built(t, small())
+	srv := serve(t, s)
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s, Done)
+	sc, err := s.Score("ąb\nb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := jsonOf(t, sc) + "\n"
+	_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/score", `{"text":"ąb\nb"}`)
+	if err != nil || body != want || sc.Step != small().Steps {
+		t.Errorf("%q %v, want %q at step %d", body, err, want, small().Steps)
 	}
 }
 

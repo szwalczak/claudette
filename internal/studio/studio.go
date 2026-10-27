@@ -1,9 +1,10 @@
 // Package studio is the training studio of phase 5b (tasks/05b-studio.md): a
 // session that holds one model of internal/mlp at a time, built from a
 // recipe, trains it while others read its status, its log and its charts,
-// stops it, and samples from it before, during and after its run. One
-// goroutine, the owner, runs every use of the model (D7, design note 2); the
-// others send it commands, and read what it publishes under a mutex.
+// stops it, and samples from it and scores a text with it before, during and
+// after its run. One goroutine, the owner, runs every use of the model (D7,
+// design note 2); the others send it commands, and read what it publishes
+// under a mutex.
 package studio
 
 import (
@@ -39,7 +40,8 @@ const (
 
 // action is what a caller asks of a session, and needs the states in which
 // each is allowed (D3, D7). Stop is allowed in every state, and does nothing
-// unless the session is training. A model that diverged cannot be sampled.
+// unless the session is training. A model that diverged cannot be sampled,
+// but it can score a text: its losses are NaN or +Inf.
 // The compare chart reads only the runs that have ended (D15), so it is
 // allowed in every state; like every action, it is refused once the session
 // is closed.
@@ -49,6 +51,7 @@ const (
 	build   action = "build"
 	train   action = "train"
 	sample  action = "sample"
+	score   action = "score"
 	chart   action = "chart"
 	csv     action = "csv"
 	compare action = "compare"
@@ -58,6 +61,7 @@ var needs = map[action][]State{
 	build:   {Empty, Ready, Done},
 	train:   {Ready},
 	sample:  {Ready, Training, Stopping, Done},
+	score:   {Ready, Training, Stopping, Done},
 	chart:   {Ready, Training, Stopping, Done},
 	csv:     {Ready, Training, Stopping, Done},
 	compare: {Empty, Ready, Training, Stopping, Done},
@@ -72,8 +76,11 @@ var (
 	ErrNoChart = errors.New("studio: no such chart")
 )
 
-// The bounds of a sample (D10), so that one request cannot hold the owner
-// for long: 10,000 characters of a small model take about 0.6 s.
+// The bounds of a sample and of a text to score (D10, D18), so that one
+// request cannot hold the owner for long: 10,000 characters take 0.18 s to
+// sample with phase 4's model and 0.63 s with phase 5's recipe, a forward
+// pass each, and 0.04 s and 0.19 s to score, in batches (BenchmarkScore). A
+// text to score is bounded as a prompt is.
 const maxPrompt, maxSample = 10000, 10000
 
 // Status is a copy of what the page shows of a session (D12), taken at one
@@ -100,7 +107,7 @@ type Status struct {
 
 	Baseline float64 `json:"-"`    // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
 	Note     string  `json:"note"` // why the run ended, once it has (note)
-	Err      string  `json:"err"`  // the message of the last action, if it failed: Build, Train or Sample
+	Err      string  `json:"err"`  // the message of the last action, if it failed: Build, Train, Sample or Score
 
 	// The runs of the session that have ended, numbered from 1 in the order
 	// they ended (D15). A run joins them in the change that leaves it Done,
@@ -122,17 +129,35 @@ type RunSummary struct {
 	Val     float64       `json:"-"`       // the val loss of its last point; NaN or ±Inf if it diverged there
 }
 
+// Score is what a model makes of a text (D18): the loss of each of its
+// characters, the surprise of the model at it,
+//
+//	ℓ_t = −ln p(x_t | x_{t−n}, …, x_{t−1})   (nats, mlp.Model.Losses)
+//
+// at the steps done when it was scored. The context of the first characters
+// reaches before the text, into the n line breaks that pad a short prompt
+// (recipe.Corpus.Prompt), so that every character is scored and the first
+// as the start of a line. Its JSON (json.go) writes Losses as "loss", and a
+// loss or a Mean that is not finite as null.
+type Score struct {
+	Chars   []string  `json:"chars"`   // the text's characters, one rune each
+	Losses  []float64 `json:"-"`       // ℓ of each character; NaN or +Inf where the logits are not finite
+	Mean    float64   `json:"-"`       // their mean: the text's loss, as the val loss is the val split's
+	Uniform float64   `json:"uniform"` // ln V: the loss of every character under a uniform guess
+	Step    int       `json:"step"`    // the steps done
+}
+
 // Session is the studio's one session (D3): at most one model, its recipe,
 // its log and its ticks, and the runs that have ended (D15). Its methods may
 // be called from any goroutine.
 //
 // The owner, a goroutine that NewSession starts, runs every use of the model:
-// Build, Train and Sample are commands that it takes from cmds. While it
-// trains, it takes one in every tick, between two steps, where the model is
-// consistent (design note 2): a sample is served there, and Build and Train
-// are refused. A command that the state does not allow is refused at once,
-// without waiting for the owner, and the owner checks again when it takes
-// it. Stop needs no owner: it closes the run's Done.
+// Build, Train, Sample and Score are commands that it takes from cmds. While
+// it trains, it takes one in every tick, between two steps, where the model
+// is consistent (design note 2): a sample and a score are served there, and
+// Build and Train are refused. A command that the state does not allow is
+// refused at once, without waiting for the owner, and the owner checks again
+// when it takes it. Stop needs no owner: it closes the run's Done.
 //
 // What the others read is published under mu: the owner writes it there, and
 // every reader copies it out, so that no lock is held over a step and no
@@ -442,9 +467,7 @@ func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step i
 		return "", 0, err
 	}
 	err = s.do(sample, func() (func(), error) {
-		s.mu.Lock()
-		m, at := s.m, len(s.m.ticks)
-		s.mu.Unlock()
+		m, at := s.current()
 		ids, err := m.corpus.Prompt(prompt, m.recipe.Context)
 		if err != nil {
 			return nil, err
@@ -460,6 +483,15 @@ func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step i
 	return text, step, err
 }
 
+// current returns the session's model and the steps it has done, for a
+// command of the owner that uses the model, Sample or Score. Both are
+// published under the mutex; the tensors of the model are the owner's.
+func (s *Session) current() (m *model, step int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m, len(s.m.ticks)
+}
+
 // drawSample is m.Sample, with its one panic left as an error wrapping
 // ErrState: once the prompt and n are checked, it panics only for logits that
 // are not finite. A model may diverge before its run ends on a point that
@@ -472,6 +504,46 @@ func drawSample(m *mlp.Model, rng *tensor.RNG, prompt []int, n int) (ids []int, 
 		}
 	}()
 	return m.Sample(rng, prompt, n), nil
+}
+
+// Score scores text with the session's model (Score): the loss of each of
+// its characters. While Training it is served between two steps, as a
+// sample is, and changes no number of the run (design note 2): the model
+// evaluates, as Loss does. It returns an error for a text of no character
+// or of more than 10,000, or one that the vocabulary cannot encode, and an
+// error wrapping ErrState before the first Build. A model whose logits are
+// not finite, as those of a model that diverged may be, scores NaN or +Inf.
+func (s *Session) Score(text string) (Score, error) {
+	if n := utf8.RuneCountInString(text); n < 1 || n > maxPrompt {
+		err := fmt.Errorf("studio: score a text of %d characters, want 1 to %d", n, maxPrompt)
+		s.record(err)
+		return Score{}, err
+	}
+	var sc Score
+	err := s.do(score, func() (func(), error) {
+		m, at := s.current()
+		ids, err := m.corpus.Tok.Encode(text)
+		if err != nil {
+			return nil, fmt.Errorf("studio: score: %w", err)
+		}
+		pad, err := m.corpus.Prompt("", m.recipe.Context) // n line breaks
+		if err != nil {
+			return nil, err
+		}
+		pos := make([]int, len(ids))
+		for i := range pos {
+			pos[i] = len(pad) + i
+		}
+		losses := m.run.Model.Losses(append(pad, ids...), pos)
+		var sum float64
+		for _, l := range losses {
+			sum += l
+		}
+		sc = Score{Chars: strings.Split(text, ""), Losses: losses, Mean: sum / float64(len(losses)),
+			Uniform: math.Log(float64(m.corpus.Tok.Size())), Step: at}
+		return nil, nil
+	})
+	return sc, err
 }
 
 // Status returns a copy of the session's status.

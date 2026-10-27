@@ -3,15 +3,15 @@
 // events, and writes into the page what logic.mjs makes of them. It computes
 // nothing itself, and is checked by hand (done-when 1). Everything that comes
 // from the server is written as text (textContent), never parsed as HTML: a
-// sample may well contain "<".
+// sample or a text scored may well contain "<".
 
 import {
-  allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, reads, recipe, runRow, runText,
-  sampleBody,
+  allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, recipe, runRow, runText,
+  sampleBody, scoreChars,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
-const recipeForm = $("recipe"), sampleForm = $("sample");
+const recipeForm = $("recipe"), sampleForm = $("sample"), scoreForm = $("score");
 
 // call sends a request to the API's path, with body as JSON unless it is
 // undefined, and returns the answer's JSON. It throws an Error with the
@@ -169,6 +169,28 @@ function compare() {
   }
 }
 
+// showScore writes the score sc into the page (D18): its step, its mean
+// and a uniform guess's loss, and each character in a span of its own, as
+// scoreChars has it, red by its heat.
+function showScore(sc) {
+  $("scored-at").textContent = grouped(sc.step);
+  $("scored-mean").textContent = nats(sc.mean);
+  $("scored-uniform").textContent = nats(sc.uniform);
+  const spans = scoreChars(sc).map(({text, heat, title}) => {
+    const span = document.createElement("span");
+    span.textContent = text;
+    span.title = title;
+    if (heat === null) {
+      span.className = "unknown";
+    } else {
+      span.style.setProperty("--heat", `${heat}%`);
+    }
+    return span;
+  });
+  $("scored-text").replaceChildren(...spans);
+  $("scored").hidden = false;
+}
+
 // The session's events (D8): each is the whole status. EventSource
 // reconnects by itself; until it has, the page says that the studio does not
 // answer.
@@ -212,4 +234,8 @@ sampleForm.addEventListener("submit", (e) => {
     $("drawn-at").textContent = grouped(step);
     $("drawn").hidden = false;
   });
+});
+scoreForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  act($("score-error"), async () => showScore(await call("POST", "/api/score", {text: scoreForm.elements.text.value})));
 });

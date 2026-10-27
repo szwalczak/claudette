@@ -14,7 +14,8 @@
 //   - A text is a []int of token ids in [0, V). A batch is a list of
 //     positions t of the text, and position t predicts ids[t] from its context
 //     ids[t−n : t], read from the whole text whatever split t is in (D1).
-//   - Losses are mean negative log-likelihoods in nats.
+//   - Losses are negative log-likelihoods in nats: the mean over a batch's
+//     positions, or one per position (Losses).
 //   - Gradients accumulate, as in internal/nn (D3): LossGrad adds into the
 //     Grad of every parameter, and ZeroGrad clears them.
 //   - A bad configuration, a position without a full context and an id outside
@@ -429,6 +430,41 @@ func (m *Model) Loss(ids, pos []int) float64 {
 		sum += float64(len(batch)) * loss
 	}
 	return sum / float64(len(pos))
+}
+
+// Losses returns the loss of every position of pos, in order: the
+// cross-entropy of its target, the surprise of the model at it (D18 of
+// tasks/05b-studio.md),
+//
+//	ℓ_t = −ln p(ids[t] | ids[t−n : t]) = LSE(Z_t) − Z_t,ids[t]   (nats)
+//
+// whose mean Loss returns. It runs forward as Loss does, in evaluation mode
+// and in batches of lossBatch positions, and each ℓ_t is
+// nn.SoftmaxCrossEntropy of its row alone.
+//
+// Contract:
+//   - a position's loss does not depend on the others of pos: it is the same
+//     to the bit alone, as MatMul's sums do not depend on the rows beside
+//     them and evaluation normalizes each row by itself
+//   - the mean of the losses is Loss, up to the order of the sums
+//   - finite logits give a finite ℓ_t ≥ 0; logits that are not finite, as a
+//     model that diverged may give, give NaN or +Inf, without a panic
+//   - no positions give none
+//   - like Loss, it leaves every Grad and a BatchNorm's running averages as
+//     they are, and the layers keep the last batch (D3)
+//
+// Panics as Loss does, for a position outside n ≤ t < len(ids) or an id
+// outside [0, V).
+func (m *Model) Losses(ids, pos []int) []float64 {
+	v, losses := m.Config.V, make([]float64, 0, len(pos))
+	for batch := range slices.Chunk(pos, lossBatch) {
+		z := m.forward(ids, batch, false, nil) // Linear's, from MatMul: contiguous, so row k is z.Data[k·V : (k+1)·V]
+		for k, y := range targets(ids, batch) {
+			row := tensor.FromSlice(z.Data[k*v:(k+1)*v], 1, v)
+			losses = append(losses, nn.SoftmaxCrossEntropy(row, []int{y}, nil, nil))
+		}
+	}
+	return losses
 }
 
 // Sample continues the text prompt by n ids drawn from the model (D9), and

@@ -1,7 +1,8 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
 // form's values and the recipe they make, the fields that a choice shows, a
 // status as the text of the run panel, a run that has ended as a row of the
-// list of runs, an answer's error, and the charts' URLs.
+// list of runs, the characters of a text scored, an answer's error, and the
+// charts' URLs.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -117,14 +118,14 @@ export function sampleBody(values) {
 // enables only their buttons; the server refuses the others with a 409.
 const allowed = {
   empty: ["build"],
-  ready: ["build", "train", "sample"],
-  training: ["stop", "sample"],
-  stopping: ["sample"],
-  done: ["build", "sample"],
+  ready: ["build", "train", "sample", "score"],
+  training: ["stop", "sample", "score"],
+  stopping: ["sample", "score"],
+  done: ["build", "sample", "score"],
 };
 
 // allows reports whether a session in state allows action: "build",
-// "train", "stop" or "sample".
+// "train", "stop", "sample" or "score".
 export function allows(state, action) {
   return allowed[state]?.includes(action) ?? false;
 }
@@ -224,6 +225,26 @@ export function runRow(run) {
     note: run.note,
     command: run.command,
   };
+}
+
+// scoreChars returns what the page shows of each character of a score, as
+// /api/score sends it (D18):
+//   - text: the character, a line break as "↵" before the break itself, so
+//     that its color shows;
+//   - heat: how red it shows, its loss as a share of a uniform guess's, ln V,
+//     in whole percent from 0 to 100, at which it stays past ln V; null for a
+//     loss of null (a model that diverged);
+//   - title: the character in quotes, its loss in nats and the probability
+//     that the model gave it, p = e^−loss: "\"e\": 0.42 nats, p = 0.66".
+export function scoreChars(score) {
+  return score.chars.map((c, i) => {
+    const loss = score.loss[i], quoted = JSON.stringify(c);
+    return {
+      text: c === "\n" ? "↵\n" : c,
+      heat: loss === null ? null : Math.round(100 * Math.min(1, loss / score.uniform)),
+      title: loss === null ? `${quoted}: ${dash}` : `${quoted}: ${loss.toFixed(2)} nats, p = ${Math.exp(-loss).toPrecision(2)}`,
+    };
+  });
 }
 
 // failure returns the message of an answer that is not 2xx, with the status

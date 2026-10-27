@@ -112,12 +112,14 @@ func kinds() [][2]string {
 // TestPageData: testdata/page.json, which logic.test.mjs reads, holds what
 // the server sends and decides: the fields of a recipe with their kinds
 // (kinds), the body of /api/presets, statuses in each state as JSON (D10)
-// with their runs (D15), the states that each action needs (needs), and the
-// most runs that the compare chart draws (maxCompare). So the page's tests
-// run on the server's keys, kinds and nulls, its buttons follow the server's
-// states, and it lets no more runs be ticked than Compare draws. The
-// statuses' numbers are made up, but each is a status that a session can
-// show (consistent).
+// with their runs (D15), the states that each action needs (needs), the
+// most runs that the compare chart draws (maxCompare), and the scores of a
+// text by a model that has trained and by one that diverged (D18). So the
+// page's tests run on the server's keys, kinds and nulls, its buttons follow
+// the server's states, and it lets no more runs be ticked than Compare
+// draws. The statuses' numbers are made up, but each is a status that a
+// session can show (consistent); so are the scores' losses, of which one is
+// past ln V.
 func TestPageData(t *testing.T) {
 	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
 	_, _, presets, err := request(srv.Client(), "GET", srv.URL+"/api/presets", "")
@@ -154,13 +156,20 @@ func TestPageData(t *testing.T) {
 			t.Errorf("the status %s: %v", name, err)
 		}
 	}
+	uniform := math.Log(65)
+	scores := map[string]Score{
+		"trained": {Chars: strings.Split("To be\n", ""), Losses: []float64{2.5, 0.75, 0.125, 3, 0.5, 6}, Mean: 12.875 / 6,
+			Uniform: uniform, Step: 1234},
+		"diverged": {Chars: []string{"T", "o"}, Losses: []float64{nan, nan}, Mean: nan, Uniform: uniform, Step: 7},
+	}
 	b, err := json.MarshalIndent(struct {
 		Fields     [][2]string        `json:"fields"`
 		Presets    json.RawMessage    `json:"presets"`
 		Needs      map[action][]State `json:"needs"`
 		MaxCompare int                `json:"maxCompare"`
 		Statuses   map[string]Status  `json:"statuses"`
-	}{kinds(), json.RawMessage(presets), needs, maxCompare, statuses}, "", "  ")
+		Scores     map[string]Score   `json:"scores"`
+	}{kinds(), json.RawMessage(presets), needs, maxCompare, statuses, scores}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -115,3 +115,56 @@ func TestStatusJSON(t *testing.T) {
 		}
 	}
 }
+
+// TestScoreJSON (D18): a score in JSON under the keys the page reads,
+// Losses as "loss", with null for a loss or a mean that is NaN or ±Inf, and
+// read back as the same score, but for NaN in place of ±Inf.
+func TestScoreJSON(t *testing.T) {
+	inf, nan := math.Inf(1), math.NaN()
+	for _, c := range []struct {
+		name string
+		sc   Score
+		json string
+	}{
+		{"known", Score{Chars: []string{"ą", "\n", "<"}, Losses: []float64{0.125, 2.5, 0.1234567890123456789}, Mean: 0.9,
+			Uniform: math.Log(65), Step: 1234},
+			`{"chars":["ą","\n","\u003c"],"uniform":4.174387269895637,"step":1234,"loss":[0.125,2.5,0.12345678901234568],"mean":0.9}`},
+		{"unknown", Score{Chars: []string{"a", "b", "c"}, Losses: []float64{nan, inf, -inf}, Mean: nan, Uniform: 1},
+			`{"chars":["a","b","c"],"uniform":1,"step":0,"loss":[null,null,null],"mean":null}`},
+	} {
+		b, err := json.Marshal(c.sc)
+		if err != nil || string(b) != c.json {
+			t.Errorf("%s: JSON\n%s (%v)\nwant\n%s", c.name, b, err, c.json)
+		}
+		var back Score
+		if err := json.Unmarshal(b, &back); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		want := c.sc
+		want.Losses = slices.Clone(want.Losses)
+		for _, x := range append([]*float64{&want.Mean}, pointers(want.Losses)...) {
+			if math.IsInf(*x, 0) {
+				*x = nan
+			}
+		}
+		if got := fmt.Sprintf("%+v", back); got != fmt.Sprintf("%+v", want) {
+			t.Errorf("%s: read back as\n%s\nwant\n%+v", c.name, got, want)
+		}
+	}
+	var sc Score
+	for _, bad := range []string{`{"loss":[1,"2"]}`, `{"mean":"1"}`, `{"chars":"ab"}`, `[`} {
+		if err := json.Unmarshal([]byte(bad), &sc); err == nil {
+			t.Errorf("Unmarshal(%s): no error", bad)
+		}
+	}
+}
+
+// pointers returns a pointer to each number of xs.
+func pointers(xs []float64) []*float64 {
+	ps := make([]*float64, len(xs))
+	for i := range xs {
+		ps[i] = &xs[i]
+	}
+	return ps
+}

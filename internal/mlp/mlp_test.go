@@ -988,6 +988,77 @@ func TestLossInBatches(t *testing.T) {
 	}
 }
 
+// TestLosses: the losses of 9,997 positions, which span three batches of
+// lossBatch, with each norm, after a LossGrad that left gradients and moved a
+// BatchNorm's running averages: one per position, finite and ≥ 0, each the
+// −ln of its target's probability under Softmax (within float32's rounding
+// of p), the same to the bit as the position alone, at the edges of the
+// batches and between them; their mean is Loss within 10⁻¹², every Grad is
+// left as it was, and no positions give none.
+func TestLosses(t *testing.T) {
+	for _, norm := range norms {
+		rng := tensor.NewRNG(5)
+		m := New(withNorm(small("tanh"), norm), rng)
+		randomize(m, rng)
+		ids := randomText(rng, 10000, m.Config.V)
+		pos := span(m.Config.Context, len(ids))
+		m.LossGrad(ids, pos)
+		grads := gradients(m)
+		losses := m.Losses(ids, pos)
+		if len(losses) != len(pos) {
+			t.Fatalf("norm %s: %d losses of %d positions", norm, len(losses), len(pos))
+		}
+		var sum float64
+		for k, l := range losses {
+			if !(l >= 0 && !math.IsInf(l, 1)) {
+				t.Fatalf("norm %s: the loss of position %d is %v, want finite and ≥ 0", norm, pos[k], l)
+			}
+			sum += l
+		}
+		if loss := m.Loss(ids, pos); !(math.Abs(sum/float64(len(pos))-loss) <= 1e-12) {
+			t.Errorf("norm %s: the mean of the losses %v, Loss %v", norm, sum/float64(len(pos)), loss)
+		}
+		for _, k := range []int{0, 1, lossBatch - 1, lossBatch, 5000, 2*lossBatch - 1, 2 * lossBatch, len(pos) - 1} {
+			t0 := pos[k]
+			if alone := m.Losses(ids, []int{t0}); len(alone) != 1 || alone[0] != losses[k] {
+				t.Errorf("norm %s: position %d alone has the loss %v, among the others %v", norm, t0, alone, losses[k])
+			}
+			p := nn.Softmax(m.forward(ids, []int{t0}, false, nil)).Data[ids[t0]]
+			if want := -math.Log(float64(p)); !(math.Abs(losses[k]-want) <= 1e-6) {
+				t.Errorf("norm %s: the loss of position %d is %v, −ln p = %v", norm, t0, losses[k], want)
+			}
+		}
+		for i, p := range m.Params() {
+			if !slices.Equal(p.Grad.Data, grads[i]) {
+				t.Errorf("norm %s: Losses changed the gradient of %s", norm, paramNames(m.Config)[i])
+			}
+		}
+		if got := m.Losses(ids, nil); got == nil || len(got) != 0 {
+			t.Errorf("norm %s: the losses of no positions are %v, want none", norm, got)
+		}
+	}
+}
+
+// TestLossesNotFinite: a logit of −Inf, as a model that diverged may give,
+// gives +Inf to the positions whose target it is, and leaves the others
+// finite; a logit of NaN gives NaN to every position. Neither panics.
+func TestLossesNotFinite(t *testing.T) {
+	m, ids, pos := newSmall(7, small("tanh"))
+	j := ids[pos[0]]
+	m.Out.B.W.Data[j] = float32(math.Inf(-1))
+	for k, l := range m.Losses(ids, pos) {
+		if target := ids[pos[k]]; target == j && !math.IsInf(l, 1) || target != j && !(l >= 0 && !math.IsInf(l, 1)) {
+			t.Errorf("a logit of −Inf for id %d: position %d, whose target is %d, has the loss %v", j, pos[k], target, l)
+		}
+	}
+	m.Out.B.W.Data[j] = float32(math.NaN())
+	for k, l := range m.Losses(ids, pos) {
+		if !math.IsNaN(l) {
+			t.Errorf("a logit of NaN: position %d has the loss %v, want NaN", pos[k], l)
+		}
+	}
+}
+
 // TestContextAcrossSplits (D1): the context of a position is the n ids before
 // it in the whole text, whatever split they are in. For every val position
 // whose context reaches into a chunk of another split, the logits equal those
@@ -1181,6 +1252,8 @@ func TestBadInputPanics(t *testing.T) {
 		{"LossGrad of no positions", func() { m.LossGrad(ids, nil) }},
 		{"Loss of no positions", func() { m.Loss(ids, nil) }},
 		{"Loss of a position with no target", func() { m.Loss(ids, []int{3, 5}) }},
+		{"Losses of a position with no target", func() { m.Losses(ids, []int{3, 5}) }},
+		{"Losses of a position before n", func() { m.Losses(ids, []int{2}) }},
 		{"Backward of the wrong shape", func() { m.Forward(ids, []int{3, 4}); m.Backward(tensor.New(3, good.V)) }},
 		{"Sample after an id outside [0, V)", func() { m.Sample(tensor.NewRNG(1), []int{1, 7, 2}, 5) }},
 	}
@@ -1226,8 +1299,8 @@ func TestBadInputPanics(t *testing.T) {
 
 // TestNormModes (D6 of tasks/05-deep.md): the model decides the mode of its
 // norms. With BatchNorm at L = 3, LossGrad, Forward and Inspect train, and
-// move the running averages; Loss and Sample evaluate, and leave them as they
-// are, to the bit. Sample runs one position at a time, which a training pass
+// move the running averages; Loss, Losses and Sample evaluate, and leave them
+// as they are, to the bit. Sample runs one position at a time, which a training pass
 // would refuse (TestBadInputPanics).
 func TestNormModes(t *testing.T) {
 	m, ids, pos := newSmall(6, withNorm(smallDeep("tanh", 3), "batch"))
@@ -1240,6 +1313,7 @@ func TestNormModes(t *testing.T) {
 		{"Forward", true, func() { m.Forward(ids, pos) }},
 		{"Inspect", true, func() { m.Inspect(ids, pos) }},
 		{"Loss", false, func() { m.Loss(ids, pos) }},
+		{"Losses", false, func() { m.Losses(ids, pos) }},
 		{"Sample", false, func() { m.Sample(tensor.NewRNG(1), ids, 3) }},
 	} {
 		before := running(m)

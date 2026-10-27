@@ -155,9 +155,9 @@ func consistent(st Status) error {
 // with the state it leaves and whether it is refused (its error wraps
 // ErrState). The model of the states Training and Stopping is held between
 // two steps (hold), so that they stay as they are: an action that is refused
-// there answers without waiting for the owner, and a Sample that is allowed
-// waits for it. A Sample while Stopping is served once the run has ended,
-// and so leaves the session Done.
+// there answers without waiting for the owner, and a Sample or a Score that
+// is allowed waits for it. A Sample or a Score while Stopping is served once
+// the run has ended, and so leaves the session Done.
 func TestStates(t *testing.T) {
 	type cell struct {
 		after   State
@@ -174,6 +174,7 @@ func TestStates(t *testing.T) {
 		{"Train", true, (*Session).Train},
 		{"Stop", false, func(s *Session) error { s.Stop(); return nil }},
 		{"Sample", true, func(s *Session) error { _, _, err := s.Sample("ąb", 5, 1); return err }},
+		{"Score", true, func(s *Session) error { _, err := s.Score("ąb"); return err }},
 		{"Chart", false, func(s *Session) error { return s.Chart(io.Discard, "loss") }},
 		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
 	}
@@ -183,13 +184,13 @@ func TestStates(t *testing.T) {
 		want  []cell                                          // per action
 	}{
 		{Empty, func(*testing.T, *Session) func() { return nil },
-			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty)}},
+			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty), no(Empty)}},
 		{Ready, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
 			}
 			return nil
-		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready)}},
+		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready), ok(Ready)}},
 		{Training, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
@@ -198,7 +199,7 @@ func TestStates(t *testing.T) {
 				t.Fatal(err)
 			}
 			return hold(t, s)
-		}, []cell{no(Training), no(Training), ok(Stopping), ok(Training), ok(Training), ok(Training)}},
+		}, []cell{no(Training), no(Training), ok(Stopping), ok(Training), ok(Training), ok(Training), ok(Training)}},
 		{Stopping, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
@@ -209,7 +210,7 @@ func TestStates(t *testing.T) {
 			release := hold(t, s)
 			s.Stop()
 			return release
-		}, []cell{no(Stopping), no(Stopping), ok(Stopping), ok(Done), ok(Stopping), ok(Stopping)}},
+		}, []cell{no(Stopping), no(Stopping), ok(Stopping), ok(Done), ok(Done), ok(Stopping), ok(Stopping)}},
 		{Done, func(t *testing.T, s *Session) func() {
 			if err := s.Build(small()); err != nil {
 				t.Fatal(err)
@@ -219,7 +220,7 @@ func TestStates(t *testing.T) {
 			}
 			wait(t, s, Done)
 			return nil
-		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done)}},
+		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done)}},
 	}
 	for _, tt := range tests {
 		for i, a := range actions {
@@ -288,9 +289,9 @@ func TestCheckedAgain(t *testing.T) {
 // TestSessionIsTrain is the second link of done-when 2, and done-when 3: a
 // run of the session has the log of recipe.New and Train, to the byte as
 // CSV, for phase 4's main model and for phase 5's recipe at short lengths,
-// although a subscriber draws a sample after every change it is told of. At
-// least one sample is drawn between two steps. The status at the end has the
-// run's steps, its last point and its note.
+// although a subscriber draws a sample and scores a text after every change
+// it is told of. At least one sample is drawn between two steps. The status
+// at the end has the run's steps, its last point and its note.
 func TestSessionIsTrain(t *testing.T) {
 	phase5 := recipe.Phase5()
 	phase5.Warmup = 20 // of the 60 steps below, as the 500 of phase 5's 50,000
@@ -318,6 +319,9 @@ func TestSessionIsTrain(t *testing.T) {
 					text, step, err := s.Sample("ąb", 20, 3)
 					if err != nil || len([]rune(text)) != 20 {
 						t.Errorf("Sample = %q, %v; want 20 characters", text, err)
+					}
+					if sc, err := s.Score("ąb\nąb"); err != nil || len(sc.Losses) != 5 {
+						t.Errorf("Score = %+v, %v; want 5 losses", sc, err)
 					}
 					steps = append(steps, step)
 				}
@@ -392,7 +396,8 @@ func TestStop(t *testing.T) {
 // TestDiverged: a run that diverges ends Done with a note that says so, and
 // its model refuses Sample with an error wrapping ErrState that says so too,
 // and not only the one drawSample gives for logits that are not finite,
-// which the status shows; its charts and its log are still there.
+// which the status shows; it still scores a text, and its charts and its log
+// are still there.
 func TestDiverged(t *testing.T) {
 	r := small()
 	r.Act, r.LR = "gelu", 1000 // diverges at step 5
@@ -406,6 +411,9 @@ func TestDiverged(t *testing.T) {
 		s.Status().Err != err.Error() {
 		t.Errorf("Sample = %v, status error %q; want ErrState with %q in both", err, s.Status().Err, want)
 	}
+	if sc, err := s.Score("ąb"); err != nil || len(sc.Losses) != 2 {
+		t.Errorf("Score = %+v, %v; want 2 losses", sc, err)
+	}
 	for _, name := range []string{"loss", "norm", "rate"} {
 		if err := s.Chart(io.Discard, name); err != nil {
 			t.Errorf("Chart(%s) = %v", name, err)
@@ -418,8 +426,9 @@ func TestDiverged(t *testing.T) {
 
 // TestSampleNotFinite: a model whose logits are not finite, which an update
 // can leave between two ticks before any loss shows it, refuses Sample with
-// an error wrapping ErrState instead of the panic of mlp's Sample, and the
-// owner goes on serving: the next model built samples.
+// an error wrapping ErrState instead of the panic of mlp's Sample, and scores
+// NaN for every character of a text and for their mean; the owner goes on
+// serving: the next model built samples.
 func TestSampleNotFinite(t *testing.T) {
 	s, _ := built(t, small())
 	s.mu.Lock()
@@ -432,6 +441,10 @@ func TestSampleNotFinite(t *testing.T) {
 	}
 	if _, _, err := s.Sample("ąb", 7, 1); !errors.Is(err, ErrState) {
 		t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
+	}
+	if sc, err := s.Score("ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
+		!math.IsNaN(sc.Mean) {
+		t.Errorf("NaN parameters: Score = %+v, %v; want 3 losses of NaN, and a mean of NaN", sc, err)
 	}
 	if err := s.Build(small()); err != nil {
 		t.Fatal(err)
@@ -503,6 +516,9 @@ func TestClose(t *testing.T) {
 	if err := s.Compare(io.Discard, []int{1}); !errors.Is(err, ErrState) {
 		t.Errorf("Compare(1) after Close = %v, want ErrState", err)
 	}
+	if _, err := s.Score("ąb"); !errors.Is(err, ErrState) {
+		t.Errorf("Score after Close = %v, want ErrState", err)
+	}
 }
 
 // TestSampleErrors: a sample of n outside 0 … 10,000, a prompt of more than
@@ -536,6 +552,96 @@ func TestSampleErrors(t *testing.T) {
 		if err != nil || len([]rune(text)) != tt.n || step != 0 || again != text || s.Status().Err != "" {
 			t.Errorf("Sample(%.10q…, %d) = %d characters, step %d, %v; status error %q", tt.prompt, tt.n, len([]rune(text)), step, err, s.Status().Err)
 		}
+	}
+}
+
+// TestScore is D18: the score of a text is the losses of its characters
+// under the session's model, to the bit those of mlp.Model.Losses of the
+// model that recipe.New and Train make (TestSessionIsTrain), after n line
+// breaks, and their mean, summed in order: before training, at step 0, and
+// once the run is done, at its steps. A character is one rune, and Uniform
+// is ln V. Training on lines of "ąb" lowers the loss of a text of them, and
+// leaves that of a text against them higher.
+func TestScore(t *testing.T) {
+	r := small()
+	s, dir := built(t, r)
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := recipe.New(r, c)
+	newline, _ := c.Tok.Encode("\n")
+	check := func(text string, step int) Score {
+		t.Helper()
+		sc, err := s.Score(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, _ := c.Tok.Encode(text)
+		pos := make([]int, len(ids))
+		for i := range pos {
+			pos[i] = r.Context + i
+		}
+		want := x.Model.Losses(append(slices.Repeat(newline, r.Context), ids...), pos)
+		var sum float64
+		for _, l := range want {
+			sum += l
+		}
+		if !slices.Equal(sc.Chars, strings.Split(text, "")) || len(sc.Chars) != len([]rune(text)) || !slices.Equal(sc.Losses, want) ||
+			sc.Mean != sum/float64(len(want)) || sc.Uniform != math.Log(3) || sc.Step != step {
+			t.Errorf("Score(%q) = %+v, want the characters, losses %v, mean %v, uniform ln 3 and step %d", text, sc, want, sum/float64(len(want)), step)
+		}
+		return sc
+	}
+	const pattern, against = "ąb\nąb\nąb\n", "bą\n\nąąbb"
+	before := check(pattern, 0)
+	check(against, 0)
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s, Done)
+	x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+	after, worse := check(pattern, r.Steps), check(against, r.Steps)
+	t.Logf("the mean loss of %q: %.4f before training, %.4f after; of %q after: %.4f; ln 3 = %.4f",
+		pattern, before.Mean, after.Mean, against, worse.Mean, math.Log(3))
+	if !(after.Mean < before.Mean && after.Mean < worse.Mean) {
+		t.Errorf("trained on lines of ąb, the mean loss of %q went from %v to %v, and that of %q is %v; want lower, and lower than it",
+			pattern, before.Mean, after.Mean, against, worse.Mean)
+	}
+}
+
+// TestScoreErrors: a text of no character or of more than 10,000, one with
+// a character outside the vocabulary, or one that is not UTF-8, is an error
+// that is not ErrState's (400 in D10), which the status shows until an
+// action succeeds; the bounds themselves are allowed. A vocabulary without
+// "\n" cannot pad the context before a text, and every score is an error.
+func TestScoreErrors(t *testing.T) {
+	s, _ := built(t, small())
+	for _, tt := range []struct {
+		text string
+		want string // a substring of the error
+	}{
+		{"", "score a text of 0 characters, want 1 to 10000"},
+		{strings.Repeat("b", maxPrompt+1), "score a text of 10001 characters"},
+		{"ąbc", "'c' (U+0063) at byte 3 is not in the vocabulary"},
+		{"ą\xffb", "not valid UTF-8"},
+	} {
+		_, err := s.Score(tt.text)
+		if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || s.Status().Err != err.Error() {
+			t.Errorf("Score(%.10q…) = %v, status error %q; want an error with %q in both", tt.text, err, s.Status().Err, tt.want)
+		}
+	}
+	for _, text := range []string{"b", strings.Repeat("ąb", maxPrompt/2)} {
+		if sc, err := s.Score(text); err != nil || len(sc.Losses) != len([]rune(text)) || s.Status().Err != "" {
+			t.Errorf("Score(%.10q…) = %d losses, %v; status error %q", text, len(sc.Losses), err, s.Status().Err)
+		}
+	}
+	unbroken := newSession(t, testutil.CorpusDir(t, strings.Repeat("ąb", 6000)))
+	if err := unbroken.Build(small()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unbroken.Score("ąb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), `padding it needs "\n"`) {
+		t.Errorf("a vocabulary without \"\\n\": Score = %v, want an error about padding", err)
 	}
 }
 
@@ -744,23 +850,24 @@ func TestSubscribe(t *testing.T) {
 }
 
 // TestRace is done-when 4, under go test -race: 8 goroutines build, train,
-// stop, sample, subscribe and read the status, the charts, the compare chart
+// stop, sample, score, subscribe and read the status, the charts, the compare chart
 // of the runs that have ended and the log of one session in a random order
 // for 2 s. Every error is either nil or wraps
 // ErrState, and every status they read is consistent. So that the test is
 // not one of refusals, at least one run has started, one has been stopped,
-// and one sample has been drawn from a model that has trained.
+// one sample has been drawn from a model that has trained, and one text has
+// been scored by one.
 func TestRace(t *testing.T) {
 	s := newSession(t, testutil.CorpusDir(t, abText))
 	deadline := time.Now().Add(2 * time.Second)
-	var trains, stops, samples atomic.Int64
+	var trains, stops, samples, scores atomic.Int64
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
 			rng := tensor.NewRNG(uint64(g))
 			for time.Now().Before(deadline) {
 				var err error
-				switch rng.IntN(9) {
+				switch rng.IntN(10) {
 				case 0:
 					r := small()
 					r.Steps, r.Every = 20+rng.IntN(200), 1+rng.IntN(50)
@@ -800,6 +907,11 @@ func TestRace(t *testing.T) {
 						}
 						err = s.Compare(io.Discard, runs)
 					}
+				case 9:
+					var sc Score
+					if sc, err = s.Score([]string{"b", "ąb\n"}[rng.IntN(2)]); err == nil && sc.Step > 0 {
+						scores.Add(1)
+					}
 				}
 				if err != nil && !errors.Is(err, ErrState) {
 					t.Error(err)
@@ -810,8 +922,9 @@ func TestRace(t *testing.T) {
 	}
 	wg.Wait()
 	s.Close()
-	t.Logf("%d runs started, %d statuses of a stopped run, %d samples of a trained model", trains.Load(), stops.Load(), samples.Load())
-	if trains.Load() == 0 || stops.Load() == 0 || samples.Load() == 0 {
+	t.Logf("%d runs started, %d statuses of a stopped run, %d samples and %d scores of a trained model",
+		trains.Load(), stops.Load(), samples.Load(), scores.Load())
+	if trains.Load() == 0 || stops.Load() == 0 || samples.Load() == 0 || scores.Load() == 0 {
 		t.Error("want at least one of each")
 	}
 	if err := consistent(s.Status()); err != nil {
@@ -819,5 +932,38 @@ func TestRace(t *testing.T) {
 	}
 	if err := s.Build(small()); !errors.Is(err, ErrState) {
 		t.Errorf("Build after Close = %v, want ErrState", err)
+	}
+}
+
+// BenchmarkScore scores the first 10,000 characters of Tiny Shakespeare, the
+// longest text that Score takes, and draws a sample as long, with phase 4's
+// main model and phase 5's recipe, untrained: their time does not depend on
+// the weights. The prediction of D18 is about 0.15 s for a score with phase
+// 5's recipe, a quarter of a sample. It skips without the corpus.
+func BenchmarkScore(b *testing.B) {
+	text := string([]rune(testutil.Corpus(b, "shakespeare"))[:maxPrompt])
+	for _, tt := range []struct {
+		name string
+		r    recipe.Recipe
+	}{{"phase4", recipe.Phase4()}, {"phase5", recipe.Phase5()}} {
+		s := NewSession(testutil.DataDir)
+		if err := s.Build(tt.r); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tt.name+"/score", func(b *testing.B) {
+			for b.Loop() {
+				if _, err := s.Score(text); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tt.name+"/sample", func(b *testing.B) {
+			for b.Loop() {
+				if _, _, err := s.Sample("", maxSample, 1); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		s.Close()
 	}
 }

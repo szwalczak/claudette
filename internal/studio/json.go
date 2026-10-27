@@ -10,7 +10,8 @@ import (
 // The JSON of the API (D10). JSON has no NaN and no ±Inf, and a status holds
 // them where a number is unknown: Left before the first step, a point's
 // minibatch loss and norms at step 0, the losses of a model that diverged,
-// among them the val loss of a run that diverged (RunSummary).
+// among them the val loss of a run that diverged (RunSummary) and those of a
+// text that it scores (Score).
 // So each field that may hold one has the type number, which JSON writes as
 // null and reads back as NaN.
 
@@ -122,5 +123,42 @@ func (r *RunSummary) UnmarshalJSON(b []byte) error {
 	}
 	*r = RunSummary(j.plainRun)
 	r.Val = float64(j.Val)
+	return nil
+}
+
+// plainScore is Score without its methods, as plainStatus is Status.
+type plainScore Score
+
+// scoreJSON is Score in JSON: the fields of Score under their tags, Losses
+// as "loss", a list of numbers, and Mean as a number.
+type scoreJSON struct {
+	plainScore
+	Loss []number `json:"loss"`
+	Mean number   `json:"mean"`
+}
+
+// MarshalJSON writes sc as scoreJSON: a loss or a Mean that is NaN or ±Inf
+// as null.
+func (sc Score) MarshalJSON() ([]byte, error) {
+	loss := make([]number, len(sc.Losses))
+	for i, l := range sc.Losses {
+		loss[i] = number(l)
+	}
+	return json.Marshal(scoreJSON{plainScore(sc), loss, number(sc.Mean)})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes: the same score, but for a
+// null, which it reads as NaN, ±Inf included.
+func (sc *Score) UnmarshalJSON(b []byte) error {
+	var j scoreJSON
+	if err := json.Unmarshal(b, &j); err != nil {
+		return err
+	}
+	*sc = Score(j.plainScore)
+	sc.Losses = make([]float64, len(j.Loss))
+	for i, l := range j.Loss {
+		sc.Losses[i] = float64(l)
+	}
+	sc.Mean = float64(j.Mean)
 	return nil
 }

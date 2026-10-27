@@ -5,15 +5,16 @@
 // They read ../testdata/page.json, which TestPageData keeps equal to what the
 // server sends and decides: the fields of a recipe with their kinds, the
 // presets, a status in each state with its runs, the states that each action
-// needs, and the most runs that the compare chart draws. They also read
-// index.html, whose elements app.js fills from what logic.mjs returns.
+// needs, the most runs that the compare chart draws, and two scores of a
+// text. They also read index.html, whose elements app.js fills from what
+// logic.mjs returns.
 
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
   allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, reads,
-  recipe, runRow, runText, sampleBody, whole,
+  recipe, runRow, runText, sampleBody, scoreChars, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -114,7 +115,7 @@ test("the buttons that each state allows are those of the server's needs, and St
   const states = new Set(Object.values(page.needs).flat());
   assert.deepEqual([...states].sort(), ["done", "empty", "ready", "stopping", "training"]);
   for (const state of states) {
-    for (const action of ["build", "train", "sample"]) {
+    for (const action of ["build", "train", "sample", "score"]) {
       assert.equal(allows(state, action), page.needs[action].includes(state), `${action} while ${state}`);
     }
     assert.equal(allows(state, "stop"), state === "training", `stop while ${state}`);
@@ -188,6 +189,24 @@ test("the row of each run that has ended, and the most runs that can be ticked",
   assert.equal(maxCompare, page.maxCompare);
 });
 
+test("the characters of a score: a line break shown, the heat up to ln V, and null as a dash", () => {
+  assert.deepEqual(scoreChars(page.scores.trained), [
+    {text: "T", heat: 60, title: '"T": 2.50 nats, p = 0.082'},
+    {text: "o", heat: 18, title: '"o": 0.75 nats, p = 0.47'},
+    {text: " ", heat: 3, title: '" ": 0.13 nats, p = 0.88'},
+    {text: "b", heat: 72, title: '"b": 3.00 nats, p = 0.050'},
+    {text: "e", heat: 12, title: '"e": 0.50 nats, p = 0.61'},
+    {text: "↵\n", heat: 100, title: '"\\n": 6.00 nats, p = 0.0025'},
+  ]);
+  assert.deepEqual(scoreChars(page.scores.diverged), [
+    {text: "T", heat: null, title: '"T": –'},
+    {text: "o", heat: null, title: '"o": –'},
+  ]);
+  const {uniform} = page.scores.trained;
+  const heat = (loss) => scoreChars({chars: ["a"], loss: [loss], uniform})[0].heat;
+  assert.deepEqual([0, uniform / 2, uniform, 2 * uniform, 1e-3].map(heat), [0, 50, 100, 100, 0]);
+});
+
 test("the message of an answer that failed", () => {
   for (const [code, text, want] of [
     [400, '{"error":"batch = 0, want ≥ 1"}\n', "batch = 0, want ≥ 1"],
@@ -208,7 +227,11 @@ test("the page has an element for each thing that logic.mjs gives app.js", () =>
   assert.deepEqual(all(/name="([^"]+)"/g, form).sort(), Object.keys(fields).sort(), "the recipe form's inputs");
   assert.deepEqual(all(/data-run="([^"]+)"/g, html).sort(), Object.keys(runText(page.statuses.training)).sort(),
     "the run panel's elements");
-  assert.deepEqual(all(/data-action="([^"]+)"/g, html), ["build", "train", "stop", "sample"], "the buttons");
+  assert.deepEqual(all(/data-action="([^"]+)"/g, html), ["build", "train", "stop", "sample", "score"], "the buttons");
+  // Every element that app.js finds by its id.
+  for (const id of new Set(all(/\$\("([^"]+)"\)/g, read("./app.js")))) {
+    assert.ok(html.includes(`id="${id}"`), `app.js finds #${id}, which index.html does not have`);
+  }
   assert.deepEqual(all(/data-field="([^"]+)"/g, html).sort(), Object.keys(runRow(page.statuses.stopped.runs[0])).sort(),
     "the row of a run");
   // Each column's heading over its field: the first column is the tick box.

@@ -96,6 +96,22 @@
     <pre class="sample"><span id="drawn-prompt" class="prompt"></span><span id="drawn-text"></span></pre>
   </div>
 </section>
+<section id="score-part">
+  <h2>Score</h2>
+  <form id="score">
+    <label class="wide">text
+      <textarea name="text" rows="3" placeholder="a text in the corpus's characters"></textarea></label>
+    <p><button data-action="score" disabled>Score</button></p>
+    <p class="error" id="score-error"></p>
+  </form>
+  <div id="scored" hidden>
+    <p>Scored at step <span id="scored-at"></span>: on average <span id="scored-mean"></span> a character,
+      against <span id="scored-uniform"></span> for a uniform guess. The redder a character, the more it
+      surprised the model: its loss, −ln p, as a share of the uniform guess's, full red from it on. A character
+      shows its loss and p when pointed at.</p>
+    <pre class="score" id="scored-text"></pre>
+  </div>
+</section>
 </div>
 <div class="column">
 <section id="run-part">

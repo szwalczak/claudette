@@ -53,7 +53,7 @@ pre {
   overflow-wrap: anywhere;
 }
 
-/* The recipe and the sample on the left, the run and its charts on the right. */
+/* The recipe, the sample and the score on the left, the run and its charts on the right. */
 main {
   display: grid;
   grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
@@ -176,6 +176,16 @@ dd {
 .sample .prompt {
   color: var(--ink-soft);
   background: var(--grid);
+}
+
+/* A character scored: its heat, from 0 to 100, is the share of red in its
+   background. A loss that is not known has none, and is outlined. */
+.score span {
+  background: color-mix(in srgb, var(--red) var(--heat), transparent);
+}
+
+.score span.unknown {
+  outline: 1px dashed var(--axis);
 }
 
 .charts {

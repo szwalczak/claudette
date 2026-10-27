@@ -192,6 +192,12 @@
       "stopping",
       "done"
     ],
+    "score": [
+      "ready",
+      "training",
+      "stopping",
+      "done"
+    ],
     "train": [
       "ready"
     ]
@@ -553,6 +559,42 @@
       "left": 414.95,
       "evaluating": 0.089,
       "baseline": 2.4547
+    }
+  },
+  "scores": {
+    "diverged": {
+      "chars": [
+        "T",
+        "o"
+      ],
+      "uniform": 4.174387269895637,
+      "step": 7,
+      "loss": [
+        null,
+        null
+      ],
+      "mean": null
+    },
+    "trained": {
+      "chars": [
+        "T",
+        "o",
+        " ",
+        "b",
+        "e",
+        "\n"
+      ],
+      "uniform": 4.174387269895637,
+      "step": 1234,
+      "loss": [
+        2.5,
+        0.75,
+        0.125,
+        3,
+        0.5,
+        6
+      ],
+      "mean": 2.1458333333333335
     }
   }
 }

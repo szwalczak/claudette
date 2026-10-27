@@ -45,7 +45,7 @@ const eventGap = 250 * time.Millisecond
 //   - POST /api/build takes a recipe, POST /api/train and /api/stop no body,
 //     and they answer with the status after the action.
 //   - POST /api/sample takes {"prompt", "n", "seed"} and answers {"text",
-//     "step"}.
+//     "step"}, and POST /api/score takes {"text"} and answers s.Score of it.
 //   - GET /chart/{name}.svg is s.Chart(name), and GET
 //     /chart/compare.svg?runs=1,3 s.Compare of the runs 1 and 3 (D15).
 //   - GET /log.csv is s.WriteCSV.
@@ -110,6 +110,21 @@ func Handler(s *Session) http.Handler {
 			Text string `json:"text"`
 			Step int    `json:"step"`
 		}{text, step})
+	})
+	mux.HandleFunc("POST /api/score", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Text string `json:"text"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			fail(w, err)
+			return
+		}
+		sc, err := s.Score(q.Text)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, http.StatusOK, sc)
 	})
 	mux.HandleFunc("GET /chart/{file}", func(w http.ResponseWriter, r *http.Request) {
 		file := r.PathValue("file")
