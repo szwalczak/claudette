@@ -70,6 +70,19 @@ func TestCleanUnknownCorpusPanics(t *testing.T) {
 	testutil.MustPanic(t, "Clean of a corpus without a rule", func() { dataset.Clean("no-such-corpus", "text") })
 }
 
+// TestCorpora: the corpora that Load knows, each with a fetch source.
+func TestCorpora(t *testing.T) {
+	got := dataset.Corpora()
+	if want := []string{"pan-tadeusz", "shakespeare"}; !slices.Equal(got, want) {
+		t.Errorf("Corpora() = %q, want %q", got, want)
+	}
+	for _, name := range got {
+		if _, ok := fetch.Lookup(name); !ok {
+			t.Errorf("%s is not a fetch source", name)
+		}
+	}
+}
+
 func TestLoad(t *testing.T) {
 	shakespeare, _ := fetch.Lookup("shakespeare")
 	panTadeusz, _ := fetch.Lookup("pan-tadeusz")

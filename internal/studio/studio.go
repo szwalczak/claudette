@@ -72,15 +72,18 @@ var (
 const maxPrompt, maxSample = 10000, 10000
 
 // Status is a copy of what the page shows of a session (D12), taken at one
-// moment, so that its fields agree with each other.
+// moment, so that its fields agree with each other. Its JSON (D10, json.go)
+// has the keys of its tags, and those of statusJSON for the fields tagged
+// "-": the last point and the numbers that may be NaN, which it writes as
+// null.
 type Status struct {
-	State   State
-	Recipe  *recipe.Recipe // nil while Empty
-	Command string         // the command of cmd/mlp that runs Recipe: "go run ./cmd/mlp" and Recipe.Args (done-when 2)
-	Params  int            // the model's parameters
-	Step    int            // the steps done
-	Steps   int            // the recipe's steps
-	Last    *mlp.Point     // the last point of the log; nil before the first
+	State   State          `json:"state"`
+	Recipe  *recipe.Recipe `json:"recipe"`  // nil while Empty
+	Command string         `json:"command"` // the command of cmd/mlp that runs Recipe: "go run ./cmd/mlp" and Recipe.Args (done-when 2)
+	Params  int            `json:"params"`  // the model's parameters
+	Step    int            `json:"step"`    // the steps done
+	Steps   int            `json:"steps"`   // the recipe's steps
+	Last    *mlp.Point     `json:"-"`       // the last point of the log; nil before the first
 
 	// The run's times (D17), in seconds, its evaluations and the samples drawn
 	// in it included. Elapsed is the run's so far, or the whole run's once it
@@ -88,11 +91,11 @@ type Status struct {
 	// first step; Left is the time to the last step at PerSec while training,
 	// NaN when unknown or not training; Evaluating is the share of Elapsed
 	// spent evaluating the points of the log.
-	Elapsed, PerSec, Left, Evaluating float64
+	Elapsed, PerSec, Left, Evaluating float64 `json:"-"`
 
-	Baseline float64 // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
-	Note     string  // why the run ended, once it has (note)
-	Err      string  // the message of the last action, if it failed: Build, Train or Sample
+	Baseline float64 `json:"-"`    // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
+	Note     string  `json:"note"` // why the run ended, once it has (note)
+	Err      string  `json:"err"`  // the message of the last action, if it failed: Build, Train or Sample
 }
 
 // Session is the studio's one session (D3): at most one model, its recipe,

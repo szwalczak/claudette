@@ -1,0 +1,786 @@
+package studio
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"llm/internal/dataset"
+	"llm/internal/mlp"
+	"llm/internal/recipe"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+)
+
+// serve returns a test server of Handler(s). When t ends, the contexts of
+// its requests end, as cmd/studio's do on Ctrl+C, so that a stream of
+// events still open does not hold its Close.
+func serve(t *testing.T, s *Session) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(Handler(s))
+	ctx, cancel := context.WithCancel(context.Background())
+	srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
+	srv.Start()
+	t.Cleanup(func() {
+		cancel()
+		srv.Close()
+	})
+	return srv
+}
+
+// request sends method to url with body, as JSON for a POST, and returns the
+// answer's code, the media type of its content and its body.
+func request(c *http.Client, method, url, body string) (code int, typ, text string, err error) {
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		return 0, "", "", err
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	typ, _, _ = mime.ParseMediaType(res.Header.Get("Content-Type"))
+	return res.StatusCode, typ, string(b), err
+}
+
+// jsonOf returns v in JSON, for a request's body.
+func jsonOf(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// nextStatus reads the next event of a stream of /api/events from sc: an
+// event "status" whose data is a Status in JSON. It returns io.EOF at the
+// end of the stream.
+func nextStatus(sc *bufio.Scanner) (Status, error) {
+	var name, data string
+	for sc.Scan() {
+		switch line := sc.Text(); {
+		case line == "" && name == "status":
+			var st Status
+			return st, json.Unmarshal([]byte(data), &st)
+		case strings.HasPrefix(line, "event: "):
+			name = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			data += strings.TrimPrefix(line, "data: ")
+		default:
+			return Status{}, fmt.Errorf("line %q in an event %q", line, name)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return Status{}, err
+	}
+	return Status{}, io.EOF
+}
+
+// follow opens the stream of /api/events of srv until ctx ends, and returns
+// a scanner of its lines.
+func follow(ctx context.Context, srv *httptest.Server) (*bufio.Scanner, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if typ := res.Header.Get("Content-Type"); res.StatusCode != http.StatusOK || typ != "text/event-stream" {
+		res.Body.Close()
+		return nil, fmt.Errorf("/api/events: %d %s, want 200 text/event-stream", res.StatusCode, typ)
+	}
+	context.AfterFunc(ctx, func() { res.Body.Close() })
+	return bufio.NewScanner(res.Body), nil
+}
+
+// statusRoutes are the routes that answer with the session's status.
+var statusRoutes = []string{"/api/status", "/api/build", "/api/train", "/api/stop"}
+
+// TestRoutes: every route's status code, media type and body (D10), in the
+// states of one session in turn: empty, ready, training, done after a stop,
+// and ready again. An error is {"error": message}: 409 for an action that
+// the state does not allow, 404 for a chart that does not exist, and 400 for
+// a recipe that fails Check, a corpus not fetched, a body that is not one
+// JSON value of the request's keys within 1 MB, or a sample out of bounds.
+// Every status answered is consistent.
+func TestRoutes(t *testing.T) {
+	s := newSession(t, testutil.CorpusDir(t, abText))
+	srv := serve(t, s)
+	r := long()
+	bad, missing := r, r
+	bad.Batch, missing.Corpus = 0, "pan-tadeusz"
+	full := jsonOf(t, r)
+	full += strings.Repeat(" ", 1<<20-len(full)) // a body of 1 MB, the most that a request may have (D10)
+	const svg, csvType = "image/svg+xml", "text/csv"
+	for _, c := range []struct {
+		name, method, path, body string
+		code                     int
+		typ                      string // the media type of the answer
+		want                     string // in the body, or in its error's message
+		then                     State  // if not "", wait for the session to be in it
+	}{
+		{"the page", "GET", "/", "", 200, "text/html", "<title>Training studio</title>", ""},
+		{"a file of the page", "GET", "/static/style.css", "", 200, "text/css", "background", ""},
+		{"a file the page does not have", "GET", "/static/none.js", "", 404, "text/plain", "not found", ""},
+		{"a route that does not exist", "GET", "/api/none", "", 404, "text/plain", "not found", ""},
+		{"a route by another method", "GET", "/api/build", "", 405, "text/plain", "Method Not Allowed", ""},
+		{"the status while empty", "GET", "/api/status", "", 200, "application/json", `{"state":"empty","recipe":null,`, ""},
+		{"the presets", "GET", "/api/presets", "", 200, "application/json", `{"corpora":["pan-tadeusz","shakespeare"],`, ""},
+		{"train while empty", "POST", "/api/train", "", 409, "application/json", "train while empty", ""},
+		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},
+		{"a chart while empty", "GET", "/chart/loss.svg", "", 409, "application/json", "chart while empty", ""},
+		{"the log while empty", "GET", "/log.csv", "", 409, "application/json", "csv while empty", ""},
+		{"a stop with no run", "POST", "/api/stop", "", 200, "application/json", `"state":"empty"`, ""},
+		{"a recipe that fails Check", "POST", "/api/build", jsonOf(t, bad), 400, "application/json", "batch = 0, want ≥ 1", ""},
+		{"a corpus not fetched", "POST", "/api/build", jsonOf(t, missing), 400, "application/json", "run go run ./cmd/fetch", ""},
+		{"an unknown key", "POST", "/api/build", `{"lrate":0.1}`, 400, "application/json", `unknown field "lrate"`, ""},
+		{"a key of the wrong type", "POST", "/api/sample", `{"n":"1"}`, 400, "application/json", "cannot unmarshal string", ""},
+		{"a body that is not JSON", "POST", "/api/build", "corpus=shakespeare", 400, "application/json", "invalid character", ""},
+		{"two values", "POST", "/api/build", jsonOf(t, r) + "{}", 400, "application/json", "more than one JSON value", ""},
+		{"a value and a stray brace", "POST", "/api/build", jsonOf(t, r) + "}", 400, "application/json", "more than one JSON value", ""},
+		{"a body over 1 MB", "POST", "/api/build", `{"corpus":"` + strings.Repeat("a", 1<<20) + `"}`, 400, "application/json", "request body too large", ""},
+
+		{"build, from a body of 1 MB", "POST", "/api/build", full, 200, "application/json", `"state":"ready"`, ""},
+		{"the status while ready", "GET", "/api/status", "", 200, "application/json",
+			`"command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000",` +
+				`"params":41,"step":0,"steps":1000000,"note":"","err":"","last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
+		{"a sample at step 0", "POST", "/api/sample", `{"prompt":"ą","n":5,"seed":1}`, 200, "application/json", `"step":0}`, ""},
+		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 characters", ""},
+		{"a prompt outside the vocabulary", "POST", "/api/sample", `{"prompt":"x","n":1}`, 400, "application/json", `'x' (U+0078) at byte 0 is not in the vocabulary`, ""},
+		{"the err of the last action", "GET", "/api/status", "", 200, "application/json", `is not in the vocabulary"`, ""},
+		{"the loss chart", "GET", "/chart/loss.svg", "", 200, svg, ">Loss</text>", ""},
+		{"the norm chart", "GET", "/chart/norm.svg", "", 200, svg, ">Gradient norm, before clipping</text>", ""},
+		{"the rate chart", "GET", "/chart/rate.svg", "", 200, svg, ">Learning rate</text>", ""},
+		{"a chart that does not exist", "GET", "/chart/compare.svg", "", 404, "application/json", `"compare", want loss, norm or rate`, ""},
+		{"a chart not in SVG", "GET", "/chart/loss.png", "", 404, "application/json", `"loss.png", want a name.svg`, ""},
+		{"the log of a model just built", "GET", "/log.csv", "", 200, csvType, "step,batch,train,val,norm,max_norm,clipped\n", ""},
+
+		{"train", "POST", "/api/train", "", 200, "application/json", `"state":"training"`, ""},
+		{"train while training", "POST", "/api/train", "", 409, "application/json", "train while training", ""},
+		{"build while training", "POST", "/api/build", jsonOf(t, r), 409, "application/json", "build while training", ""},
+		{"a sample while training", "POST", "/api/sample", `{"prompt":"ąb","n":5}`, 200, "application/json", `"text":"`, ""},
+		{"a chart while training", "GET", "/chart/loss.svg", "", 200, svg, "<svg", ""},
+		{"stop", "POST", "/api/stop", "", 200, "application/json", `"state":"`, Done},
+
+		{"the status when done", "GET", "/api/status", "", 200, "application/json", `"note":"stopped at step `, ""},
+		{"train when done", "POST", "/api/train", "", 409, "application/json", "train while done", ""},
+		{"a sample when done", "POST", "/api/sample", `{"n":5}`, 200, "application/json", `"text":"`, ""},
+		{"the log when done", "GET", "/log.csv", "", 200, csvType, "\n0,NaN,", ""},
+		{"build again", "POST", "/api/build", jsonOf(t, r), 200, "application/json", `"state":"ready"`, ""},
+	} {
+		code, typ, body, err := request(srv.Client(), c.method, srv.URL+c.path, c.body)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		text := body
+		if typ == "application/json" {
+			var e struct{ Error string }
+			if !json.Valid([]byte(body)) || !strings.HasSuffix(body, "\n") || code >= 400 && json.Unmarshal([]byte(body), &e) != nil {
+				t.Errorf("%s: not a line of JSON: %q", c.name, body)
+			}
+			if code >= 400 {
+				text = e.Error
+			}
+		}
+		if code != c.code || typ != c.typ || !strings.Contains(text, c.want) {
+			t.Errorf("%s: %s %s = %d %s %.300q, want %d %s with %q", c.name, c.method, c.path, code, typ, text, c.code, c.typ, c.want)
+		}
+		if code == 200 && slices.Contains(statusRoutes, c.path) {
+			var st Status
+			if err := json.Unmarshal([]byte(body), &st); err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			} else if err := consistent(st); err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+		}
+		if c.then != "" {
+			wait(t, s, c.then)
+		}
+	}
+}
+
+// TestPresets: /api/presets reads back as the corpora that dataset.Load
+// knows and the recipes of phases 4 and 5, which /api/build builds as they
+// are, as the page will send them.
+func TestPresets(t *testing.T) {
+	s := newSession(t, testutil.CorpusDir(t, abText))
+	srv := serve(t, s)
+	_, _, body, err := request(srv.Client(), "GET", srv.URL+"/api/presets", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Corpora        []string
+		Phase4, Phase5 json.RawMessage
+	}
+	if err := json.Unmarshal([]byte(body), &p); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.Corpora, dataset.Corpora()) {
+		t.Errorf("corpora %q, want %q", p.Corpora, dataset.Corpora())
+	}
+	for _, c := range []struct {
+		name string
+		raw  json.RawMessage
+		want recipe.Recipe
+	}{{"phase4", p.Phase4, recipe.Phase4()}, {"phase5", p.Phase5, recipe.Phase5()}} {
+		var r recipe.Recipe
+		if err := json.Unmarshal(c.raw, &r); err != nil || r != c.want {
+			t.Errorf("%s = %+v (%v), want %+v", c.name, r, err, c.want)
+		}
+		if code, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/build", string(c.raw)); err != nil || code != 200 {
+			t.Errorf("build %s: %d %s %v", c.name, code, body, err)
+		}
+	}
+}
+
+// TestLogCSV: /log.csv is mlp.WriteCSV of the session's log, which is
+// cmd/mlp's -csv (done-when 2): the header alone once the model is built,
+// and every point once it has trained.
+func TestLogCSV(t *testing.T) {
+	s, _ := built(t, small())
+	srv := serve(t, s)
+	for _, when := range []State{Ready, Done} {
+		if when == Done {
+			if err := s.Train(); err != nil {
+				t.Fatal(err)
+			}
+			wait(t, s, Done)
+		}
+		m, err := s.snapshot(csv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want bytes.Buffer
+		if err := mlp.WriteCSV(&want, m.log); err != nil {
+			t.Fatal(err)
+		}
+		code, typ, body, err := request(srv.Client(), "GET", srv.URL+"/log.csv", "")
+		if err != nil || code != 200 || typ != "text/csv" || body != want.String() {
+			t.Errorf("%s: %d %s %v\n%s\nwant 200 text/csv\n%s", when, code, typ, err, body, want.String())
+		}
+	}
+}
+
+// TestSampleRoute: /api/sample answers what Sample draws for the prompt, n
+// and seed of its body, with the step it was drawn at, here those of a run
+// done. Two seeds draw two texts, so that the seed is seen to reach Sample.
+func TestSampleRoute(t *testing.T) {
+	s, _ := built(t, small())
+	srv := serve(t, s)
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s, Done)
+	var texts []string
+	for seed := range uint64(2) {
+		text, step, err := s.Sample("ąb", 40, seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf(`{"text":%s,"step":%d}`+"\n", jsonOf(t, text), step)
+		_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/sample", fmt.Sprintf(`{"prompt":"ąb","n":40,"seed":%d}`, seed))
+		if err != nil || body != want || step != small().Steps {
+			t.Errorf("seed %d: %q %v, want %q at step %d", seed, body, err, want, small().Steps)
+		}
+		texts = append(texts, text)
+	}
+	if texts[0] == texts[1] {
+		t.Errorf("seeds 0 and 1 both draw %q", texts[0])
+	}
+}
+
+// TestEvents: the stream of /api/events (D8). Its first event is the status
+// at once. While a run trains, each event comes at least eventGap after the
+// one before, here allowing half of it for the delivery, and its steps have
+// grown since the one before; once the run is stopped, the last event is the
+// status of the run done. Every event is a consistent status. When the
+// client goes, the handler ends, and its subscription with it.
+func TestEvents(t *testing.T) {
+	s, _ := built(t, long())
+	srv := serve(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	sc, err := follow(ctx, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Status
+	var at []time.Time
+	next := func() Status {
+		st, err := nextStatus(sc)
+		if err != nil {
+			t.Fatalf("after %d events: %v", len(got), err)
+		}
+		got, at = append(got, st), append(at, time.Now())
+		return st
+	}
+	if st := next(); st.State != Ready || st.Step != 0 {
+		t.Fatalf("the first event: %s at step %d, want ready at 0", st.State, st.Step)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	for trained := 0; trained < 3; {
+		if st := next(); st.State == Training && st.Step > 0 {
+			trained++
+		}
+	}
+	s.Stop()
+	for next().State != Done {
+	}
+	if last, st := got[len(got)-1], s.Status(); last.Step != st.Step || last.Note != st.Note || last.Last.Step != st.Step {
+		t.Errorf("the last event at step %d (%q), want the status at %d (%q)", last.Step, last.Note, st.Step, st.Note)
+	}
+	for i, st := range got {
+		if err := consistent(st); err != nil {
+			t.Errorf("event %d: %v", i, err)
+		}
+		if i == 0 {
+			continue
+		}
+		if gap := at[i].Sub(at[i-1]); gap < eventGap/2 {
+			t.Errorf("event %d: %v after the one before, want about %v", i, gap, eventGap)
+		}
+		if prev := got[i-1]; st.Step < prev.Step || st.State == Training && prev.State == Training && st.Step == prev.Step {
+			t.Errorf("event %d: %s at step %d after %s at %d, want the steps grown", i, st.State, st.Step, prev.State, prev.Step)
+		}
+	}
+	t.Logf("%d events", len(got))
+
+	cancel()
+	for deadline := time.Now().Add(timeout); subscribers(s) > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d subscriptions left after the client has gone, want 0", subscribers(s))
+		}
+	}
+}
+
+// TestEventsAtOnce: the event of a change that comes more than eventGap
+// after the event before is sent at once (D8): the gap runs from the last
+// event, not from the change.
+func TestEventsAtOnce(t *testing.T) {
+	s := newSession(t, t.TempDir())
+	srv := serve(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	sc, err := follow(ctx, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nextStatus(sc); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * eventGap)
+	start := time.Now()
+	s.record(errors.New("a change"))
+	st, err := nextStatus(sc)
+	if d := time.Since(start); err != nil || st.Err != "a change" || d >= eventGap/2 {
+		t.Errorf("a change %v after the last event: event %q (%v) after %v, want it at once", 2*eventGap, st.Err, err, d)
+	}
+}
+
+// writer is an http.ResponseWriter that cannot flush, and whose every Write
+// fails if broken.
+type writer struct {
+	header http.Header
+	body   bytes.Buffer
+	broken bool
+}
+
+func (w *writer) Header() http.Header { return w.header }
+func (w *writer) WriteHeader(int)     {}
+func (w *writer) Write(b []byte) (int, error) {
+	if w.broken {
+		return 0, errors.New("broken pipe")
+	}
+	return w.body.Write(b)
+}
+
+// subscribers returns the number of subscriptions of s.
+func subscribers(s *Session) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.subs)
+}
+
+// TestEventsEnd: a stream of events ends as soon as it cannot go on. A
+// response that cannot be flushed ends after its first event, and one to a
+// client that has gone at its first Write. A client that leaves ends the
+// stream at once, with only the first event sent: while nothing changes,
+// and while the event of a change waits for its gap.
+func TestEventsEnd(t *testing.T) {
+	s := newSession(t, t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for _, c := range []struct {
+		name   string
+		broken bool
+		events int
+	}{
+		{"a response that cannot be flushed", false, 1},
+		{"a client gone", true, 0},
+	} {
+		w := &writer{header: http.Header{}, broken: c.broken}
+		events(w, httptest.NewRequestWithContext(ctx, "GET", "/api/events", nil), s)
+		if n := strings.Count(w.body.String(), "event: status\n"); n != c.events {
+			t.Errorf("%s: %d events, want %d", c.name, n, c.events)
+		}
+	}
+
+	for _, change := range []bool{false, true} {
+		leave, cancel := context.WithCancel(ctx)
+		w, took, start := httptest.NewRecorder(), make(chan time.Duration), time.Now()
+		go func() {
+			events(w, httptest.NewRequestWithContext(leave, "GET", "/api/events", nil), s)
+			took <- time.Since(start)
+		}()
+		for subscribers(s) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		if change {
+			s.record(fmt.Errorf("change %v", start)) // whose event waits for the gap
+		}
+		time.Sleep(eventGap / 5)
+		cancel()
+		if d := <-took; d >= eventGap {
+			t.Errorf("a client that leaves, change %v: the stream ended %v after it began, want before the gap of %v", change, d, eventGap)
+		}
+		if n := strings.Count(w.Body.String(), "event: status\n"); n != 1 {
+			t.Errorf("a client that leaves, change %v: %d events, want 1", change, n)
+		}
+	}
+}
+
+// TestGuard: D11's checks, on a request to /api/status or to /api/stop,
+// which answer 200 when the request passes. A Host that is not a loopback
+// name, a cross-origin POST by Sec-Fetch-Site or by Origin, and a POST that
+// is not JSON are refused; a request from no browser, which sends neither
+// header, passes, as does a cross-origin GET, which changes nothing.
+func TestGuard(t *testing.T) {
+	h := Handler(newSession(t, t.TempDir()))
+	const local = "127.0.0.1:8080"
+	jsonType := map[string]string{"Content-Type": "application/json"}
+	with := func(k, v string) map[string]string {
+		return map[string]string{"Content-Type": "application/json", k: v}
+	}
+	for _, c := range []struct {
+		name, method, host string
+		header             map[string]string
+		code               int
+	}{
+		{"a loopback address", "GET", local, nil, 200},
+		{"another of 127.0.0.0/8, with no port", "GET", "127.0.0.2", nil, 200},
+		{"IPv6's", "GET", "[::1]:8080", nil, 200},
+		{"localhost, in capitals", "GET", "LOCALHOST:8080", nil, 200},
+		{"a name rebound to the loopback address", "GET", "evil.example:8080", nil, 403},
+		{"a name that starts with localhost", "GET", "localhost.evil.example", nil, 403},
+		{"an address of the network", "GET", "192.168.1.2:8080", nil, 403},
+		{"every address", "GET", "0.0.0.0:8080", nil, 403},
+		{"no Host", "GET", "", nil, 403},
+		{"a cross-origin GET", "GET", local, map[string]string{"Sec-Fetch-Site": "cross-site"}, 200},
+		{"a POST from no browser", "POST", local, jsonType, 200},
+		{"a same-origin POST", "POST", local, with("Sec-Fetch-Site", "same-origin"), 200},
+		{"a same-origin POST by Origin", "POST", local, with("Origin", "http://"+local), 200},
+		{"a cross-site POST", "POST", local, with("Sec-Fetch-Site", "cross-site"), 403},
+		{"a POST from another origin", "POST", local, with("Origin", "http://evil.example"), 403},
+		{"a POST of a rebound name", "POST", "evil.example:8080", jsonType, 403},
+		{"JSON with a charset", "POST", local, map[string]string{"Content-Type": "application/json; charset=utf-8"}, 200},
+		{"JSON with a parameter that does not parse", "POST", local, map[string]string{"Content-Type": "application/json; charset"}, 415},
+		{"a form", "POST", local, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, 415},
+		{"text", "POST", local, map[string]string{"Content-Type": "text/plain"}, 415},
+		{"no content type", "POST", local, nil, 415},
+	} {
+		path := "/api/status"
+		if c.method == "POST" {
+			path = "/api/stop"
+		}
+		req := httptest.NewRequest(c.method, path, nil)
+		req.Host = c.host
+		for k, v := range c.header {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != c.code {
+			t.Errorf("%s: %s %s, Host %q, %v = %d %q, want %d", c.name, c.method, path, c.host, c.header, w.Code, w.Body, c.code)
+		}
+	}
+}
+
+// TestLoopbackHost: localhost in any case, and the addresses of 127.0.0.0/8
+// and ::1; no other name or address, and nothing with a port or brackets.
+func TestLoopbackHost(t *testing.T) {
+	for _, c := range []struct {
+		host string
+		want bool
+	}{
+		{"localhost", true}, {"LocalHost", true}, {"127.0.0.1", true}, {"127.255.0.9", true}, {"::1", true},
+		{"", false}, {"0.0.0.0", false}, {"::", false}, {"10.0.0.1", false}, {"128.0.0.1", false},
+		{"localhost.example", false}, {"evil.example", false}, {"127.0.0.1:8080", false}, {"[::1]", false},
+	} {
+		if got := LoopbackHost(c.host); got != c.want {
+			t.Errorf("LoopbackHost(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}
+
+// TestReply: a value that has no JSON is a 500, which no answer of Handler
+// gives: a Status writes its NaN as null.
+func TestReply(t *testing.T) {
+	w := httptest.NewRecorder()
+	reply(w, http.StatusOK, math.NaN())
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "unsupported value: NaN") {
+		t.Errorf("reply(NaN) = %d %q, want 500", w.Code, w.Body)
+	}
+}
+
+// TestRender: what render draws is written once it is done, with its type,
+// and a drawing that fails answers its error alone, with the error's code,
+// even after it has written part of itself.
+func TestRender(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		err       error
+		code      int
+		typ, body string
+	}{
+		{"done", nil, 200, "image/svg+xml", "<svg/>"},
+		{"failed", fmt.Errorf("%w: half drawn", ErrNoChart), 404, "application/json", `{"error":"studio: no such chart: half drawn"}` + "\n"},
+	} {
+		w := httptest.NewRecorder()
+		render(w, "image/svg+xml", func(w io.Writer) error {
+			if c.err != nil {
+				io.WriteString(w, "<svg")
+				return c.err
+			}
+			_, err := io.WriteString(w, "<svg/>")
+			return err
+		})
+		if typ := w.Header().Get("Content-Type"); w.Code != c.code || typ != c.typ || w.Body.String() != c.body {
+			t.Errorf("%s: %d %s %q, want %d %s %q", c.name, w.Code, typ, w.Body, c.code, c.typ, c.body)
+		}
+	}
+}
+
+// TestHandlerRace is done-when 4 through HTTP, under go test -race: 6
+// clients send the API's requests in a random order for a second while 2
+// more follow the events. Every answer is 200 or 409, and every status they
+// read, answered or streamed, is consistent. So that the test is not one of
+// refusals, at least one run has started and one sample has been drawn from
+// a model that has trained.
+func TestHandlerRace(t *testing.T) {
+	s := newSession(t, testutil.CorpusDir(t, abText))
+	srv := serve(t, s)
+	r := small()
+	r.Steps, r.Every = 2000, 500
+	routes := []struct{ method, path, body string }{
+		{"POST", "/api/build", jsonOf(t, r)}, {"POST", "/api/train", ""}, {"POST", "/api/stop", ""},
+		{"POST", "/api/sample", `{"prompt":"ąb","n":20}`}, {"GET", "/api/status", ""},
+		{"GET", "/chart/loss.svg", ""}, {"GET", "/chart/norm.svg", ""}, {"GET", "/chart/rate.svg", ""}, {"GET", "/log.csv", ""},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var trains, samples, events atomic.Int64
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Go(func() {
+			rng := tensor.NewRNG(uint64(g))
+			for ctx.Err() == nil {
+				q := routes[rng.IntN(len(routes))]
+				code, _, body, err := request(srv.Client(), q.method, srv.URL+q.path, q.body)
+				var st Status
+				var sample struct{ Step int }
+				switch {
+				case err != nil:
+				case code == 409:
+					continue
+				case code != 200:
+					err = fmt.Errorf("%d %s", code, body)
+				case slices.Contains(statusRoutes, q.path):
+					if err = json.Unmarshal([]byte(body), &st); err == nil {
+						err = consistent(st)
+					}
+					if err == nil && q.path == "/api/train" {
+						trains.Add(1)
+					}
+				case q.path == "/api/sample":
+					if err = json.Unmarshal([]byte(body), &sample); err == nil && sample.Step > 0 {
+						samples.Add(1)
+					}
+				}
+				if err != nil {
+					t.Errorf("%s %s: %v", q.method, q.path, err)
+					return
+				}
+			}
+		})
+	}
+	for range 2 {
+		wg.Go(func() {
+			sc, err := follow(ctx, srv)
+			for err == nil {
+				var st Status
+				if st, err = nextStatus(sc); err == nil {
+					err = consistent(st)
+					events.Add(1)
+				}
+			}
+			if ctx.Err() == nil {
+				t.Errorf("events: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	t.Logf("%d runs started, %d samples of a trained model, %d events", trains.Load(), samples.Load(), events.Load())
+	if trains.Load() == 0 || samples.Load() == 0 || events.Load() == 0 {
+		t.Error("want at least one of each")
+	}
+}
+
+// watched trains r once through the studio at srv, as the page watches it
+// (D2, D8): a client follows the events, and another fetches the three
+// charts every second, with the step in the URL as the page will. It returns
+// the status of the run done, the events and the charts.
+func watched(t *testing.T, srv *httptest.Server, r recipe.Recipe) (st Status, events, charts int) {
+	t.Helper()
+	c := srv.Client()
+	if code, _, body, err := request(c, "POST", srv.URL+"/api/build", jsonOf(t, r)); err != nil || code != 200 {
+		t.Fatalf("build: %d %s %v", code, body, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sc, err := follow(ctx, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			for _, name := range []string{"loss", "norm", "rate"} {
+				url := fmt.Sprintf("%s/chart/%s.svg?v=%d", srv.URL, name, charts)
+				if code, _, _, err := request(c, "GET", url, ""); err == nil && code == 200 {
+					charts++
+				}
+			}
+		}
+	})
+	if code, _, body, err := request(c, "POST", srv.URL+"/api/train", ""); err != nil || code != 200 {
+		t.Fatalf("train: %d %s %v", code, body, err)
+	}
+	for st.State != Done {
+		if st, err = nextStatus(sc); err != nil {
+			t.Fatal(err)
+		}
+		events++
+	}
+	cancel()
+	wg.Wait()
+	return st, events, charts
+}
+
+// TestWatching is the experiment of done-when 3, what watching costs (design
+// note 1). Phase 5's recipe trains for 3,000 steps 5 times through the
+// studio, watched as the page watches it, alternating with 5 runs of Train
+// called directly, and the medians of their steps per second are compared:
+// predicted within 2%. The corpus is the first 100,000 characters of Tiny
+// Shakespeare, so that the run's 3 points, whose evaluations both kinds of
+// run make alike, take a small share of it. Every run's log is the same to
+// the bit. Then, on the whole corpus, a run measures a sample of 500
+// characters drawn mid-run (predicted 30 ms, 8 steps) and the delay of a
+// stop (the rest of a step and one point: ≤ 3.6 s).
+func TestWatching(t *testing.T) {
+	testutil.LongExperiment(t)
+	testutil.Corpus(t, "shakespeare")
+	s := newSession(t, testutil.DataDir)
+	srv := serve(t, s)
+	r := recipe.Phase5()
+	r.Steps, r.Cut = 3000, 100_000
+	c, err := recipe.Load(testutil.DataDir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var direct, studio, evaluating []float64
+	for i := range 5 {
+		x := recipe.New(r, c)
+		start := time.Now()
+		log := x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+		direct = append(direct, float64(r.Steps)/time.Since(start).Seconds())
+		var want bytes.Buffer
+		if err := mlp.WriteCSV(&want, log); err != nil {
+			t.Fatal(err)
+		}
+
+		st, events, charts := watched(t, srv, r)
+		studio, evaluating = append(studio, st.PerSec), append(evaluating, st.Evaluating)
+		if _, _, got, err := request(srv.Client(), "GET", srv.URL+"/log.csv", ""); err != nil || got != want.String() {
+			t.Errorf("run %d: the studio's log is not Train's (%v)", i, err)
+		}
+		t.Logf("run %d: Train %.1f steps/s, the studio %.1f (%d events, %d charts; evaluating %.1f%%)",
+			i, direct[i], studio[i], events, charts, 100*st.Evaluating)
+	}
+	median := func(xs []float64) float64 { return slices.Sorted(slices.Values(xs))[len(xs)/2] }
+	t.Logf("medians: Train %.1f steps/s, the studio %.1f, %+.2f%%; evaluating %.1f%% of the studio's run",
+		median(direct), median(studio), 100*(median(studio)/median(direct)-1), 100*median(evaluating))
+
+	r = recipe.Phase5()
+	if code, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/build", jsonOf(t, r)); err != nil || code != 200 {
+		t.Fatalf("build: %d %s %v", code, body, err)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	for s.Status().Step < 1000 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := s.Status()
+	step := st.Elapsed * (1 - st.Evaluating) / float64(st.Step) // the time of a step, without the point's evaluation
+	var costs []float64
+	for seed := range 5 {
+		start := time.Now()
+		code, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/sample", fmt.Sprintf(`{"prompt":"ROMEO:","n":500,"seed":%d}`, seed))
+		if err != nil || code != 200 {
+			t.Fatalf("sample: %d %s %v", code, body, err)
+		}
+		costs = append(costs, time.Since(start).Seconds())
+	}
+	start := time.Now()
+	if code, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/stop", ""); err != nil || code != 200 {
+		t.Fatalf("stop: %d %s %v", code, body, err)
+	}
+	st = wait(t, s, Done)
+	t.Logf("the whole corpus: a sample of 500 characters at step 1000 or so takes %.1f ms (median of 5), %.1f steps of %.2f ms",
+		1000*median(costs), median(costs)/step, 1000*step)
+	t.Logf("a stop at step %d takes %.2f s to end the run, whose 2 points took %.2f s each: %s",
+		st.Step, time.Since(start).Seconds(), st.Evaluating*st.Elapsed/2, st.Note)
+}

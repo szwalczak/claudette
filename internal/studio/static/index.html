@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Training studio</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<h1>Training studio</h1>
+<p>The page comes in step 6 of <code>tasks/05b-studio.md</code>. Until then, the studio answers its API:</p>
+<ul>
+<li><a href="/api/status">/api/status</a>: the session's status</li>
+<li><a href="/api/presets">/api/presets</a>: the corpora, and the recipes of phases 4 and 5</li>
+<li><a href="/api/events">/api/events</a>: the status after every change</li>
+<li>the charts <a href="/chart/loss.svg">loss</a>, <a href="/chart/norm.svg">norm</a> and
+  <a href="/chart/rate.svg">rate</a>, and <a href="/log.csv">the log</a>, once a model is built</li>
+<li><code>POST</code> to <code>/api/build</code> (a recipe), <code>/api/train</code>, <code>/api/stop</code> and
+  <code>/api/sample</code> (<code>{"prompt", "n", "seed"}</code>), with <code>Content-Type: application/json</code></li>
+</ul>
+</body>
+</html>

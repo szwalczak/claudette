@@ -12,6 +12,7 @@ package dataset
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -60,6 +61,10 @@ func Load(dir, name string) (string, error) {
 	}
 	return Clean(name, string(b)), nil
 }
+
+// Corpora returns the names that Load knows, sorted: those of the corpora
+// with a cleaning rule, each a fetch source.
+func Corpora() []string { return slices.Sorted(maps.Keys(cleaners)) }
 
 // Clean applies the cleaning rule of the corpus registered under name (D1).
 //

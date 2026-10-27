@@ -1,0 +1,98 @@
+package studio
+
+import (
+	"encoding/json"
+	"math"
+
+	"llm/internal/mlp"
+)
+
+// The JSON of the API (D10). JSON has no NaN and no ±Inf, and a status holds
+// them where a number is unknown: Left before the first step, a point's
+// minibatch loss and norms at step 0, the losses of a model that diverged.
+// So each field that may hold one has the type number, which JSON writes as
+// null and reads back as NaN.
+
+// number is a float64 whose JSON is null when it is NaN or ±Inf.
+type number float64
+
+// MarshalJSON writes x as encoding/json writes a float64, or null if x is NaN
+// or ±Inf.
+func (x number) MarshalJSON() ([]byte, error) {
+	if f := float64(x); math.IsNaN(f) || math.IsInf(f, 0) {
+		return []byte("null"), nil
+	}
+	return json.Marshal(float64(x))
+}
+
+// UnmarshalJSON reads what MarshalJSON writes: null as NaN.
+func (x *number) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		*x = number(math.NaN())
+		return nil
+	}
+	return json.Unmarshal(b, (*float64)(x))
+}
+
+// point is an mlp.Point in JSON, NaN at step 0 (Point's contract).
+type point struct {
+	Step    int    `json:"step"`
+	Batch   number `json:"batch"`
+	Train   number `json:"train"`
+	Val     number `json:"val"`
+	Norm    number `json:"norm"`
+	MaxNorm number `json:"maxNorm"`
+	Clipped int    `json:"clipped"`
+}
+
+// newPoint returns p as a point, and nil for nil.
+func newPoint(p *mlp.Point) *point {
+	if p == nil {
+		return nil
+	}
+	return &point{p.Step, number(p.Batch), number(p.Train), number(p.Val), number(p.Norm), number(p.MaxNorm), p.Clipped}
+}
+
+// mlp returns p as an mlp.Point, and nil for nil.
+func (p *point) mlp() *mlp.Point {
+	if p == nil {
+		return nil
+	}
+	return &mlp.Point{Step: p.Step, Batch: float64(p.Batch), Train: float64(p.Train), Val: float64(p.Val),
+		Norm: float64(p.Norm), MaxNorm: float64(p.MaxNorm), Clipped: p.Clipped}
+}
+
+// plainStatus is Status without its methods, so that encoding it does not
+// call Status.MarshalJSON again.
+type plainStatus Status
+
+// statusJSON is Status in JSON: the fields of Status under their tags, and
+// those tagged "-" here as numbers and a point.
+type statusJSON struct {
+	plainStatus
+	Last       *point `json:"last"`
+	Elapsed    number `json:"elapsed"`
+	PerSec     number `json:"perSec"`
+	Left       number `json:"left"`
+	Evaluating number `json:"evaluating"`
+	Baseline   number `json:"baseline"`
+}
+
+// MarshalJSON writes st as statusJSON: a NaN or ±Inf as null.
+func (st Status) MarshalJSON() ([]byte, error) {
+	return json.Marshal(statusJSON{plainStatus(st), newPoint(st.Last),
+		number(st.Elapsed), number(st.PerSec), number(st.Left), number(st.Evaluating), number(st.Baseline)})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes: the same status, but for a
+// null, which it reads as NaN, ±Inf included.
+func (st *Status) UnmarshalJSON(b []byte) error {
+	var j statusJSON
+	if err := json.Unmarshal(b, &j); err != nil {
+		return err
+	}
+	*st = Status(j.plainStatus)
+	st.Last, st.Elapsed, st.PerSec, st.Left, st.Evaluating, st.Baseline = j.Last.mlp(),
+		float64(j.Elapsed), float64(j.PerSec), float64(j.Left), float64(j.Evaluating), float64(j.Baseline)
+	return nil
+}

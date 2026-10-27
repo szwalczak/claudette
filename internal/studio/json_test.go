@@ -1,0 +1,102 @@
+package studio
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"testing"
+
+	"llm/internal/mlp"
+	"llm/internal/recipe"
+)
+
+// show returns st as text that two statuses share exactly when they are
+// equal, NaN to NaN, with what their pointers point to.
+func show(st Status) string {
+	var r recipe.Recipe
+	var p mlp.Point
+	if st.Recipe != nil {
+		r = *st.Recipe
+	}
+	if st.Last != nil {
+		p = *st.Last
+	}
+	hasRecipe, hasLast := st.Recipe != nil, st.Last != nil
+	st.Recipe, st.Last = nil, nil
+	return fmt.Sprintf("%+v recipe %v %+v last %v %+v", st, hasRecipe, r, hasLast, p)
+}
+
+// TestStatusJSON is D10: a status in JSON under the keys the page reads,
+// with null for every number that is NaN or ±Inf, which JSON cannot write,
+// and read back as the same status, but for NaN in place of ±Inf. The first
+// three cases are the JSON in full: every number unknown, every one known
+// and distinct, so that each key holds its own field, and an empty status.
+func TestStatusJSON(t *testing.T) {
+	inf, nan := math.Inf(1), math.NaN()
+	r := small()
+	for _, c := range []struct {
+		name string
+		st   Status
+		json string // the whole JSON, if not ""
+	}{
+		{"every number unknown", Status{State: Done, Command: "go run ./cmd/mlp", Params: 41, Step: 7, Steps: 30,
+			Last:    &mlp.Point{Step: 7, Batch: inf, Train: nan, Val: -inf, Norm: nan, MaxNorm: inf, Clipped: 2},
+			Elapsed: nan, PerSec: inf, Left: nan, Evaluating: -inf, Baseline: nan, Note: "diverged at step 7", Err: "x"},
+			`{"state":"done","recipe":null,"command":"go run ./cmd/mlp","params":41,"step":7,"steps":30,` +
+				`"note":"diverged at step 7","err":"x",` +
+				`"last":{"step":7,"batch":null,"train":null,"val":null,"norm":null,"maxNorm":null,"clipped":2},` +
+				`"elapsed":null,"perSec":null,"left":null,"evaluating":null,"baseline":null}`},
+		{"every number known", Status{State: Training, Params: 41, Step: 12, Steps: 30,
+			Last:    &mlp.Point{Step: 10, Batch: 1.5, Train: 1.25, Val: 1.375, Norm: 0.75, MaxNorm: 0.875, Clipped: 3},
+			Elapsed: 0.125, PerSec: 96, Left: 0.1875, Evaluating: 0.0625, Baseline: 2.5},
+			`{"state":"training","recipe":null,"command":"","params":41,"step":12,"steps":30,"note":"","err":"",` +
+				`"last":{"step":10,"batch":1.5,"train":1.25,"val":1.375,"norm":0.75,"maxNorm":0.875,"clipped":3},` +
+				`"elapsed":0.125,"perSec":96,"left":0.1875,"evaluating":0.0625,"baseline":2.5}`},
+		{"empty", Status{State: Empty, Left: nan},
+			`{"state":"empty","recipe":null,"command":"","params":0,"step":0,"steps":0,"note":"","err":"",` +
+				`"last":null,"elapsed":0,"perSec":0,"left":null,"evaluating":0,"baseline":0}`},
+		{"training", Status{State: Training, Recipe: &r, Command: "go run ./cmd/mlp -context 2", Params: 41, Step: 12, Steps: 30,
+			Last:    &mlp.Point{Step: 10, Batch: 1.0986, Train: 1.05, Val: 1.1, Norm: 0.25, MaxNorm: 0.5, Clipped: 0},
+			Elapsed: 0.125, PerSec: 96, Left: 0.1875, Evaluating: 0.0625, Baseline: 0.1234567890123456789}, ""},
+		{"at step 0", Status{State: Training, Recipe: &r, Last: &mlp.Point{Batch: nan, Train: 1.1, Val: 1.2, Norm: nan, MaxNorm: nan},
+			Left: nan, Baseline: 1e-300}, ""},
+	} {
+		b, err := json.Marshal(c.st)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if c.json != "" && string(b) != c.json {
+			t.Errorf("%s: JSON\n%s\nwant\n%s", c.name, b, c.json)
+		}
+		var back Status
+		if err := json.Unmarshal(b, &back); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		want := c.st
+		if p := c.st.Last; p != nil {
+			q := *p
+			for _, x := range []*float64{&q.Batch, &q.Train, &q.Val, &q.Norm, &q.MaxNorm} {
+				if math.IsInf(*x, 0) {
+					*x = nan
+				}
+			}
+			want.Last = &q
+		}
+		for _, x := range []*float64{&want.Elapsed, &want.PerSec, &want.Left, &want.Evaluating, &want.Baseline} {
+			if math.IsInf(*x, 0) {
+				*x = nan
+			}
+		}
+		if got := show(back); got != show(want) {
+			t.Errorf("%s: read back as\n%s\nwant\n%s", c.name, got, show(want))
+		}
+	}
+	var st Status
+	for _, bad := range []string{`{"left":"1"}`, `{"last":{"val":true}}`, `{"state":1}`, `[`} {
+		if err := json.Unmarshal([]byte(bad), &st); err == nil {
+			t.Errorf("Unmarshal(%s): no error", bad)
+		}
+	}
+}

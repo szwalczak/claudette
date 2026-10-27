@@ -1,0 +1,17 @@
+/* The studio's page (D12): a light theme only, in the palette of plot's charts. */
+body {
+  margin: 2rem auto;
+  max-width: 48rem;
+  padding: 0 1rem;
+  background: #fcfcfb;
+  color: #0b0b0b;
+  font: 15px/1.5 system-ui, sans-serif;
+}
+
+a {
+  color: #2a78d6;
+}
+
+code {
+  color: #52514e;
+}
