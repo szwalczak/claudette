@@ -19,11 +19,11 @@ import (
 	"llm/internal/recipe"
 )
 
-//go:embed static
+//go:embed static/index.html static/style.css static/app.js static/logic.mjs
 var embedded embed.FS
 
 // static holds the page (D12): index.html, which / serves, and the files of
-// /static/.
+// /static/. Its tests, logic.test.mjs, stay out of the program.
 var static, _ = fs.Sub(embedded, "static") // no error: "static" is a valid path
 
 // maxBody is the most bytes of a request's body that a handler reads (D10).

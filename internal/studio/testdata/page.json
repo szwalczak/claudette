@@ -1,0 +1,402 @@
+{
+  "fields": [
+    [
+      "corpus",
+      "choice"
+    ],
+    [
+      "cut",
+      "int"
+    ],
+    [
+      "train-frac",
+      "float"
+    ],
+    [
+      "context",
+      "int"
+    ],
+    [
+      "emb",
+      "int"
+    ],
+    [
+      "layers",
+      "int"
+    ],
+    [
+      "hidden",
+      "int"
+    ],
+    [
+      "norm",
+      "choice"
+    ],
+    [
+      "residual",
+      "bool"
+    ],
+    [
+      "gain",
+      "float"
+    ],
+    [
+      "act",
+      "choice"
+    ],
+    [
+      "opt",
+      "choice"
+    ],
+    [
+      "lr",
+      "float"
+    ],
+    [
+      "momentum",
+      "float"
+    ],
+    [
+      "beta2",
+      "float"
+    ],
+    [
+      "l2",
+      "float"
+    ],
+    [
+      "wd",
+      "float"
+    ],
+    [
+      "sched",
+      "choice"
+    ],
+    [
+      "drop",
+      "float"
+    ],
+    [
+      "warmup",
+      "int"
+    ],
+    [
+      "clip",
+      "float"
+    ],
+    [
+      "batch",
+      "int"
+    ],
+    [
+      "steps",
+      "int"
+    ],
+    [
+      "every",
+      "int"
+    ],
+    [
+      "seed",
+      "int"
+    ]
+  ],
+  "presets": {
+    "corpora": [
+      "pan-tadeusz",
+      "shakespeare"
+    ],
+    "phase4": {
+      "corpus": "shakespeare",
+      "cut": 0,
+      "train-frac": 1,
+      "context": 8,
+      "emb": 16,
+      "layers": 1,
+      "hidden": 256,
+      "norm": "none",
+      "residual": false,
+      "gain": 0,
+      "act": "tanh",
+      "opt": "sgd",
+      "lr": 0.3,
+      "momentum": 0,
+      "beta2": 0,
+      "l2": 0,
+      "wd": 0,
+      "sched": "drop",
+      "drop": 0.8,
+      "warmup": 0,
+      "clip": 0,
+      "batch": 64,
+      "steps": 50000,
+      "every": 2500,
+      "seed": 1
+    },
+    "phase5": {
+      "corpus": "shakespeare",
+      "cut": 0,
+      "train-frac": 1,
+      "context": 8,
+      "emb": 16,
+      "layers": 8,
+      "hidden": 128,
+      "norm": "layer",
+      "residual": true,
+      "gain": 0,
+      "act": "gelu",
+      "opt": "adamw",
+      "lr": 0.003,
+      "momentum": 0,
+      "beta2": 0.999,
+      "l2": 0,
+      "wd": 0.01,
+      "sched": "cosine",
+      "drop": 0,
+      "warmup": 500,
+      "clip": 2,
+      "batch": 64,
+      "steps": 50000,
+      "every": 2500,
+      "seed": 1
+    }
+  },
+  "needs": {
+    "build": [
+      "empty",
+      "ready",
+      "done"
+    ],
+    "chart": [
+      "ready",
+      "training",
+      "stopping",
+      "done"
+    ],
+    "csv": [
+      "ready",
+      "training",
+      "stopping",
+      "done"
+    ],
+    "sample": [
+      "ready",
+      "training",
+      "stopping",
+      "done"
+    ],
+    "train": [
+      "ready"
+    ]
+  },
+  "statuses": {
+    "diverged": {
+      "state": "done",
+      "recipe": {
+        "corpus": "shakespeare",
+        "cut": 0,
+        "train-frac": 1,
+        "context": 8,
+        "emb": 16,
+        "layers": 1,
+        "hidden": 256,
+        "norm": "none",
+        "residual": false,
+        "gain": 0,
+        "act": "tanh",
+        "opt": "sgd",
+        "lr": 30,
+        "momentum": 0,
+        "beta2": 0,
+        "l2": 0,
+        "wd": 0,
+        "sched": "drop",
+        "drop": 0.8,
+        "warmup": 0,
+        "clip": 0,
+        "batch": 64,
+        "steps": 50000,
+        "every": 2500,
+        "seed": 1
+      },
+      "command": "go run ./cmd/mlp -lr 30",
+      "params": 50769,
+      "step": 7,
+      "steps": 50000,
+      "note": "diverged at step 7: the minibatch loss is not finite",
+      "err": "",
+      "last": {
+        "step": 7,
+        "batch": null,
+        "train": null,
+        "val": null,
+        "norm": null,
+        "maxNorm": null,
+        "clipped": 0
+      },
+      "elapsed": 0.05,
+      "perSec": 140,
+      "left": null,
+      "evaluating": 0,
+      "baseline": 2.4547
+    },
+    "empty": {
+      "state": "empty",
+      "recipe": null,
+      "command": "",
+      "params": 0,
+      "step": 0,
+      "steps": 0,
+      "note": "",
+      "err": "",
+      "last": null,
+      "elapsed": 0,
+      "perSec": 0,
+      "left": null,
+      "evaluating": 0,
+      "baseline": 0
+    },
+    "ready": {
+      "state": "ready",
+      "recipe": {
+        "corpus": "shakespeare",
+        "cut": 0,
+        "train-frac": 1,
+        "context": 8,
+        "emb": 16,
+        "layers": 1,
+        "hidden": 256,
+        "norm": "none",
+        "residual": false,
+        "gain": 0,
+        "act": "tanh",
+        "opt": "sgd",
+        "lr": 0.3,
+        "momentum": 0,
+        "beta2": 0,
+        "l2": 0,
+        "wd": 0,
+        "sched": "drop",
+        "drop": 0.8,
+        "warmup": 0,
+        "clip": 0,
+        "batch": 64,
+        "steps": 50000,
+        "every": 2500,
+        "seed": 1
+      },
+      "command": "go run ./cmd/mlp",
+      "params": 50769,
+      "step": 0,
+      "steps": 50000,
+      "note": "",
+      "err": "",
+      "last": null,
+      "elapsed": 0,
+      "perSec": 0,
+      "left": null,
+      "evaluating": 0,
+      "baseline": 2.4547
+    },
+    "stopped": {
+      "state": "done",
+      "recipe": {
+        "corpus": "shakespeare",
+        "cut": 0,
+        "train-frac": 1,
+        "context": 8,
+        "emb": 16,
+        "layers": 8,
+        "hidden": 128,
+        "norm": "layer",
+        "residual": true,
+        "gain": 0,
+        "act": "gelu",
+        "opt": "adamw",
+        "lr": 0.003,
+        "momentum": 0,
+        "beta2": 0.999,
+        "l2": 0,
+        "wd": 0.01,
+        "sched": "cosine",
+        "drop": 0,
+        "warmup": 500,
+        "clip": 2,
+        "batch": 64,
+        "steps": 50000,
+        "every": 2500,
+        "seed": 1
+      },
+      "command": "go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2",
+      "params": 150913,
+      "step": 1234,
+      "steps": 50000,
+      "note": "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003",
+      "err": "",
+      "last": {
+        "step": 1234,
+        "batch": 1.7,
+        "train": 1.55,
+        "val": 1.6125,
+        "norm": 0.5,
+        "maxNorm": 1,
+        "clipped": 3
+      },
+      "elapsed": 14.6,
+      "perSec": 84.52054794520548,
+      "left": null,
+      "evaluating": 0.2534,
+      "baseline": 2.4547
+    },
+    "training": {
+      "state": "training",
+      "recipe": {
+        "corpus": "shakespeare",
+        "cut": 0,
+        "train-frac": 1,
+        "context": 8,
+        "emb": 16,
+        "layers": 8,
+        "hidden": 128,
+        "norm": "layer",
+        "residual": true,
+        "gain": 0,
+        "act": "gelu",
+        "opt": "adamw",
+        "lr": 0.003,
+        "momentum": 0,
+        "beta2": 0.999,
+        "l2": 0,
+        "wd": 0.01,
+        "sched": "cosine",
+        "drop": 0,
+        "warmup": 500,
+        "clip": 2,
+        "batch": 64,
+        "steps": 50000,
+        "every": 2500,
+        "seed": 1
+      },
+      "command": "go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2",
+      "params": 150913,
+      "step": 1234,
+      "steps": 50000,
+      "note": "",
+      "err": "",
+      "last": {
+        "step": 1000,
+        "batch": 1.75,
+        "train": 1.6,
+        "val": 1.65,
+        "norm": 0.5,
+        "maxNorm": 1.25,
+        "clipped": 0
+      },
+      "elapsed": 10.5,
+      "perSec": 117.52380952380952,
+      "left": 414.95,
+      "evaluating": 0.089,
+      "baseline": 2.4547
+    }
+  }
+}

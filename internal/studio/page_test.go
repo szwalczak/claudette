@@ -1,0 +1,183 @@
+package studio
+
+import (
+	"encoding/json"
+	"io/fs"
+	"maps"
+	"math"
+	"os"
+	"os/exec"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"llm/internal/mlp"
+	"llm/internal/recipe"
+	"llm/internal/testutil"
+)
+
+// pageTypes are the files of the page (D12) and the media types they are
+// served with: a module script needs a JavaScript type, or the browser
+// refuses to run it.
+var pageTypes = map[string]string{
+	"index.html": "text/html",
+	"style.css":  "text/css",
+	"app.js":     "text/javascript",
+	"logic.mjs":  "text/javascript",
+}
+
+// TestPageFiles is D12 and done-when 5: the program embeds the page's four
+// files and no other (not logic.test.mjs), serves each with its type, and
+// everything they load is one of them: the /static/ paths that index.html
+// names and the modules that a script imports. Every file but index.html is
+// loaded. None names a URL with a scheme or one that starts with //, so the
+// page loads nothing from outside the program; none parses text as HTML; and
+// the page shows the charts that Chart draws.
+func TestPageFiles(t *testing.T) {
+	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
+	entries, err := fs.ReadDir(static, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := slices.Sorted(maps.Keys(pageTypes)); !slices.Equal(names, want) {
+		t.Errorf("embedded %q, want %q", names, want)
+	}
+	ref := regexp.MustCompile(`(?:src|href)="/static/([^"]+)"|from "\./([^"]+)"`)
+	// A URL with a scheme, or one that starts with // and takes the page's.
+	outside := regexp.MustCompile(`://|["'(=]//`)
+	// What would parse text as HTML (D12).
+	html := regexp.MustCompile(`innerHTML|outerHTML|insertAdjacentHTML|document\.write`)
+	chart := regexp.MustCompile(`data-chart="([^"]+)"`)
+	loaded, drawn := map[string]bool{}, map[string]bool{}
+	for name, typ := range pageTypes {
+		b, err := fs.ReadFile(static, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, re := range []*regexp.Regexp{outside, html} {
+			if i := re.FindIndex(b); i != nil {
+				t.Errorf("%s has %q", name, b[max(0, i[0]-20):min(len(b), i[1]+20)])
+			}
+		}
+		for _, m := range ref.FindAllStringSubmatch(string(b), -1) {
+			loaded[m[1]+m[2]] = true
+		}
+		for _, m := range chart.FindAllStringSubmatch(string(b), -1) {
+			drawn[m[1]] = true
+		}
+		path := "/static/" + name
+		if name == "index.html" {
+			path = "/"
+		}
+		code, got, body, err := request(srv.Client(), "GET", srv.URL+path, "")
+		if err != nil || code != 200 || got != typ || body != string(b) {
+			t.Errorf("GET %s: %d %s (%v), want 200 %s and the file", path, code, got, err, typ)
+		}
+	}
+	for name := range loaded {
+		if pageTypes[name] == "" {
+			t.Errorf("the page loads %s, which is not one of its files", name)
+		}
+	}
+	for name := range pageTypes {
+		if name != "index.html" && !loaded[name] {
+			t.Errorf("no file of the page loads %s", name)
+		}
+	}
+	if got, want := slices.Sorted(maps.Keys(drawn)), slices.Sorted(maps.Keys(charts)); !slices.Equal(got, want) {
+		t.Errorf("the page shows the charts %q, want those that Chart draws, %q", got, want)
+	}
+}
+
+// kinds returns the fields of recipe.Recipe as logic.mjs's fields has them:
+// for each, in order, its JSON key and the kind of its value, "int" for a
+// whole number, "float", "bool", or "choice" for a string.
+func kinds() [][2]string {
+	kind := map[reflect.Kind]string{reflect.Int: "int", reflect.Uint64: "int", reflect.Float64: "float",
+		reflect.Bool: "bool", reflect.String: "choice"}
+	var fields [][2]string
+	for f := range reflect.TypeFor[recipe.Recipe]().Fields() {
+		fields = append(fields, [2]string{f.Tag.Get("json"), kind[f.Type.Kind()]})
+	}
+	return fields
+}
+
+// TestPageData: testdata/page.json, which logic.test.mjs reads, holds what
+// the server sends and decides: the fields of a recipe with their kinds
+// (kinds), the body of /api/presets, statuses in each state as JSON (D10),
+// and the states that each action needs (needs). So the page's tests run on
+// the server's keys, kinds and nulls, and its buttons follow the server's
+// states. The statuses' numbers are made up, but consistent.
+func TestPageData(t *testing.T) {
+	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
+	_, _, presets, err := request(srv.Client(), "GET", srv.URL+"/api/presets", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nan, inf := math.NaN(), math.Inf(1)
+	p4, p5, fast := recipe.Phase4(), recipe.Phase5(), recipe.Phase4()
+	fast.LR = 30
+	b, err := json.MarshalIndent(struct {
+		Fields   [][2]string        `json:"fields"`
+		Presets  json.RawMessage    `json:"presets"`
+		Needs    map[action][]State `json:"needs"`
+		Statuses map[string]Status  `json:"statuses"`
+	}{kinds(), json.RawMessage(presets), needs, map[string]Status{
+		"empty": {State: Empty, Left: nan},
+		"ready": {State: Ready, Recipe: &p4, Command: commandLine(p4), Params: 50769, Steps: 50000, Left: nan, Baseline: 2.4547},
+		"training": {State: Training, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
+			Last:    &mlp.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
+			Elapsed: 10.5, PerSec: 1234 / 10.5, Left: 414.95, Evaluating: 0.089, Baseline: 2.4547},
+		"stopped": {State: Done, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
+			Last:    &mlp.Point{Step: 1234, Batch: 1.7, Train: 1.55, Val: 1.6125, Norm: 0.5, MaxNorm: 1, Clipped: 3},
+			Elapsed: 14.6, PerSec: 1234 / 14.6, Left: nan, Evaluating: 0.2534, Baseline: 2.4547,
+			Note: "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003"},
+		"diverged": {State: Done, Recipe: &fast, Command: commandLine(fast), Params: 50769, Step: 7, Steps: 50000,
+			Last:    &mlp.Point{Step: 7, Batch: inf, Train: nan, Val: nan, Norm: nan, MaxNorm: inf},
+			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547,
+			Note: "diverged at step 7: the minibatch loss is not finite"},
+	}}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.ReadFile("testdata/page.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want any
+	if err := json.Unmarshal(file, &got); err != nil {
+		t.Fatalf("testdata/page.json: %v", err)
+	}
+	if err := json.Unmarshal(b, &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("testdata/page.json is not what the server sends; it should read\n%s", b)
+	}
+}
+
+// TestLogic runs the tests of the page's logic, logic.test.mjs, under
+// node --test (D2), if Node 20 or later is installed, and skips otherwise.
+func TestLogic(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node: the page's logic is tested with Node 20 or later")
+	}
+	out, err := exec.Command(node, "--version").Output()
+	version := strings.TrimSpace(string(out))
+	major, _, _ := strings.Cut(strings.TrimPrefix(version, "v"), ".")
+	if n, e := strconv.Atoi(major); err != nil || e != nil || n < 20 {
+		t.Skipf("node %q (%v): the page's logic is tested with Node 20 or later", version, err)
+	}
+	if out, err := exec.Command(node, "--test", "static/logic.test.mjs").CombinedOutput(); err != nil {
+		t.Fatalf("node --test static/logic.test.mjs: %v\n%s", err, out)
+	}
+	t.Logf("node %s: the tests of logic.mjs pass", version)
+}

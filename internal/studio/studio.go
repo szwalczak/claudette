@@ -289,11 +289,16 @@ func (s *Session) Build(r recipe.Recipe) error {
 		}
 		x := recipe.New(r, c)
 		baseline, _ := c.Baseline()
-		m := &model{recipe: r, command: strings.Join(append([]string{"go run ./cmd/mlp"}, r.Args()...), " "),
-			corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline}
+		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline}
 		s.update(func() { s.state, s.m = Ready, m })
 		return nil, nil
 	})
+}
+
+// commandLine returns the command of cmd/mlp that runs r (done-when 2):
+// "go run ./cmd/mlp" and r.Args.
+func commandLine(r recipe.Recipe) string {
+	return strings.Join(append([]string{"go run ./cmd/mlp"}, r.Args()...), " ")
 }
 
 // Train starts training the model just built, for its recipe's steps, and

@@ -1,17 +1,191 @@
 /* The studio's page (D12): a light theme only, in the palette of plot's charts. */
+:root {
+  --surface: #fcfcfb;
+  --ink: #0b0b0b;
+  --ink-soft: #52514e;
+  --grid: #e1e0d9;
+  --axis: #c3c2b7;
+  --blue: #2a78d6;
+  --red: #e34948;
+}
+
+[hidden] {
+  display: none !important;
+}
+
 body {
-  margin: 2rem auto;
-  max-width: 48rem;
-  padding: 0 1rem;
-  background: #fcfcfb;
-  color: #0b0b0b;
+  margin: 0 auto;
+  max-width: 96rem;
+  padding: 1rem;
+  background: var(--surface);
+  color: var(--ink);
   font: 15px/1.5 system-ui, sans-serif;
 }
 
+h1 {
+  margin: 0 0 0.5rem;
+  font-size: 1.5rem;
+}
+
+h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+}
+
 a {
-  color: #2a78d6;
+  color: var(--blue);
+}
+
+code, pre {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 13px;
 }
 
 code {
-  color: #52514e;
+  color: var(--ink-soft);
+}
+
+pre {
+  margin: 0.25rem 0 1rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--grid);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The recipe and the sample on the left, the run and its charts on the right. */
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
+  gap: 1rem 2.5rem;
+}
+
+@media (max-width: 60rem) {
+  main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+fieldset {
+  margin: 0 0 0.75rem;
+  padding: 0.25rem 0.75rem 0.5rem;
+  border: 1px solid var(--grid);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 0.25rem 1.5rem;
+}
+
+legend {
+  color: var(--ink-soft);
+}
+
+label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+label.wide {
+  align-items: start;
+  flex-direction: column;
+}
+
+input, select, textarea {
+  font: inherit;
+  color: inherit;
+  background: white;
+  border: 1px solid var(--axis);
+  border-radius: 3px;
+  padding: 0.1rem 0.3rem;
+}
+
+input:not([type]), select {
+  box-sizing: border-box;
+  width: 8rem;
+}
+
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+
+#sample label:not(.wide) {
+  display: inline-flex;
+  margin-right: 1.5rem;
+}
+
+button {
+  font: inherit;
+  padding: 0.2rem 0.9rem;
+  border: 1px solid var(--blue);
+  border-radius: 3px;
+  background: var(--blue);
+  color: white;
+  cursor: pointer;
+}
+
+button[type="button"]:not([data-action]) {
+  background: white;
+  color: var(--blue);
+}
+
+button:disabled {
+  border-color: var(--axis);
+  background: var(--grid);
+  color: var(--ink-soft);
+  cursor: default;
+}
+
+.error {
+  margin: 0.5rem 0;
+  padding-left: 0.5rem;
+  border-left: 3px solid var(--red);
+}
+
+.error:empty {
+  display: none;
+}
+
+.state {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+  gap: 0.1rem 1rem;
+  margin: 0 0 0.75rem;
+}
+
+dd.wide {
+  grid-column: span 3;
+}
+
+dt {
+  color: var(--ink-soft);
+}
+
+dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.sample .prompt {
+  color: var(--ink-soft);
+  background: var(--grid);
+}
+
+.charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 36rem), 1fr));
+  gap: 1rem;
+}
+
+.charts img {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--grid);
 }

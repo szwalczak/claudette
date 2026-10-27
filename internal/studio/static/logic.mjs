@@ -1,0 +1,220 @@
+// The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
+// form's values and the recipe they make, the fields that a choice shows, a
+// status as the text of the run panel, an answer's error, and a chart's URL.
+// It has no DOM and no network, so that node --test runs it
+// (logic.test.mjs); app.js is the glue that calls it.
+
+// fields maps each field of a recipe (D4), in the order of recipe.Recipe and
+// of cmd/mlp's flags, to the kind of value it holds. The key is the flag's
+// name, the recipe's JSON key and the name of the form's input. A "choice" is
+// a select's text, a "bool" a checkbox, an "int" a whole number from 0 to
+// 2⁵³ − 1 (whole), and a "float" any finite number (float).
+export const fields = {
+  corpus: "choice", cut: "int", "train-frac": "float",
+  context: "int", emb: "int", layers: "int", hidden: "int",
+  norm: "choice", residual: "bool", gain: "float", act: "choice",
+  opt: "choice", lr: "float", momentum: "float", beta2: "float", l2: "float", wd: "float",
+  sched: "choice", drop: "float", warmup: "int",
+  clip: "float", batch: "int", steps: "int", every: "int", seed: "int",
+};
+
+// readBy maps each setting that only some optimizers or schedules read to
+// the choice that decides it and the values of that choice that read it.
+// recipe.Check wants the others to leave it 0 (D4).
+const readBy = {
+  momentum: ["opt", "sgd"],
+  beta2: ["opt", "adam", "adamw"],
+  l2: ["opt", "sgd", "adam"],
+  wd: ["opt", "adamw"],
+  drop: ["sched", "drop"],
+  warmup: ["sched", "cosine"],
+};
+
+// reads reports whether a recipe with the choices of values (a recipe, or
+// the form's values) reads the field key: every field but the settings of
+// the optimizers and schedules that values does not choose. The form shows
+// only the fields that it reads (D12).
+export function reads(key, values) {
+  const by = readBy[key];
+  return by === undefined || by.slice(1).includes(values[by[0]]);
+}
+
+// unread is what the form shows in a field that its recipe does not read,
+// so that choosing the optimizer or schedule that reads it starts from
+// cmd/mlp's default: 0.999 for β₂ (optim.AdamBeta2) and 0.8 for drop, the two
+// flags whose default is not 0 (D4), and 0 for the others.
+const unread = {beta2: 0.999, drop: 0.8};
+
+// formValues returns the form's values for the recipe r, as its inputs hold
+// them: true or false for a "bool", and text for the others, which recipe
+// reads back as r. A field that r does not read, and so holds 0, shows
+// unread's value instead.
+export function formValues(r) {
+  const values = {};
+  for (const [key, kind] of Object.entries(fields)) {
+    const v = reads(key, r) ? r[key] : unread[key] ?? 0;
+    values[key] = kind === "bool" ? v : String(v);
+  }
+  return values;
+}
+
+// recipe returns the recipe of the form's values (formValues): each field
+// that the choices read as a value of its kind, and 0 for each that they do
+// not, whatever the form holds there (D4). It throws an Error that names the
+// field for text that is not a number of its kind, and checks nothing else:
+// the ranges are recipe.Check's, which the server answers with a 400.
+export function recipe(values) {
+  const r = {};
+  for (const [key, kind] of Object.entries(fields)) {
+    if (!reads(key, values)) {
+      r[key] = 0;
+    } else if (kind === "int") {
+      r[key] = whole(key, values[key]);
+    } else if (kind === "float") {
+      r[key] = float(key, values[key]);
+    } else {
+      r[key] = values[key];
+    }
+  }
+  return r;
+}
+
+// whole returns text as a whole number from 0 to 2⁵³ − 1, the largest that a
+// JavaScript number holds exactly, so that a seed reaches the server's
+// uint64 as it was typed. It allows spaces around the digits and a "+", and
+// throws an Error that names the field otherwise.
+export function whole(name, text) {
+  const t = text.trim(), x = Number(t);
+  if (!/^\+?\d+$/.test(t) || !Number.isSafeInteger(x)) {
+    throw new Error(`${name}: want a whole number from 0 to ${Number.MAX_SAFE_INTEGER}, not ${JSON.stringify(text)}`);
+  }
+  return x;
+}
+
+// float returns text as a finite number, written in decimal with an optional
+// exponent ("3e-3"), with spaces around it allowed. It throws an Error that
+// names the field otherwise: for "", "1,5", "0x10", "Infinity", or a number
+// beyond float64, which JSON would send as null.
+export function float(name, text) {
+  const t = text.trim(), x = Number(t);
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t) || !Number.isFinite(x)) {
+    throw new Error(`${name}: want a number, not ${JSON.stringify(text)}`);
+  }
+  return x;
+}
+
+// sampleBody returns the body of /api/sample for the sample form's values
+// {prompt, n, seed}: the prompt as it is, and n and the seed as whole
+// numbers (whole), which it throws for. The bounds of n and of the prompt
+// are the server's (D10).
+export function sampleBody(values) {
+  return {prompt: values.prompt, n: whole("n", values.n), seed: whole("seed", values.seed)};
+}
+
+// allowed maps each state of a session to the actions that it allows (D3,
+// D7), as needs does in studio.go, with Stop while training. The page
+// enables only their buttons; the server refuses the others with a 409.
+const allowed = {
+  empty: ["build"],
+  ready: ["build", "train", "sample"],
+  training: ["stop", "sample"],
+  stopping: ["sample"],
+  done: ["build", "sample"],
+};
+
+// allows reports whether a session in state allows action: "build",
+// "train", "stop" or "sample".
+export function allows(state, action) {
+  return allowed[state]?.includes(action) ?? false;
+}
+
+const dash = "–"; // a number that is not known, or null in JSON (D10)
+
+// grouped returns the whole number n with its digits in groups of three:
+// "50,000".
+export function grouped(n) {
+  return String(n).replace(/\B(?=(\d{3})+$)/g, ",");
+}
+
+// duration returns s seconds as text, rounded to its last unit: "12.3 s"
+// below a minute, "4 min 05 s" below an hour, and "2 h 07 min" from then on;
+// a dash for null.
+export function duration(s) {
+  if (s === null) {
+    return dash;
+  }
+  if (Math.round(s * 10) < 600) {
+    return `${s.toFixed(1)} s`;
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  const sec = Math.round(s);
+  if (sec < 3600) {
+    return `${Math.floor(sec / 60)} min ${pad(sec % 60)} s`;
+  }
+  const min = Math.round(s / 60);
+  return `${Math.floor(min / 60)} h ${pad(min % 60)} min`;
+}
+
+// nats returns a loss of x nats per character with its bits, as cmd/mlp's
+// report writes them: "1.4900 nats = 2.150 bits"; a dash for null.
+export function nats(x) {
+  return x === null ? dash : `${x.toFixed(4)} nats = ${(x / Math.LN2).toFixed(3)} bits`;
+}
+
+// states says what each state of a session means (D3), for the run panel.
+const states = {
+  empty: "no model yet: build one",
+  ready: "built, not trained",
+  training: "training",
+  stopping: "stopping: evaluating the last point",
+  done: "done",
+};
+
+// runText returns what the run panel shows of the status st, as /api/status
+// and the events send it (D10, D12): a text for each of the panel's fields,
+// under the keys of its elements' data-run. The numbers of a session without
+// a model are dashes. The times and the rate are known once the run has
+// started (Elapsed above 0), the time left while it trains, and the losses
+// at the log's last point once it has one.
+export function runText(st) {
+  const model = st.recipe !== null, started = st.elapsed > 0, last = st.last ?? {};
+  const known = (ok, f) => (ok ? f() : dash);
+  return {
+    state: states[st.state] ?? st.state,
+    steps: known(model, () => `${grouped(st.step)} of ${grouped(st.steps)}`),
+    perSec: known(started, () => `${st.perSec.toFixed(1)} steps/s`),
+    elapsed: known(started, () => duration(st.elapsed)),
+    left: duration(st.left),
+    evaluating: known(started, () => `${(100 * st.evaluating).toFixed(1)}%`),
+    at: known(st.last !== null, () => `step ${grouped(last.step)}`),
+    train: nats(last.train ?? null),
+    val: nats(last.val ?? null),
+    params: known(model, () => grouped(st.params)),
+    baseline: known(model, () => nats(st.baseline)),
+    command: st.command || dash,
+    note: st.note || dash,
+  };
+}
+
+// failure returns the message of an answer that is not 2xx, with the status
+// code code and the body text: the "error" of the API's JSON (D10); or else
+// the text itself, as guard and the mux send it (403, 404, 405, 415); or else
+// the code.
+export function failure(code, text) {
+  try {
+    const e = JSON.parse(text).error;
+    if (typeof e === "string") {
+      return e;
+    }
+  } catch {
+    // not JSON: the text itself
+  }
+  return text.trim() || `HTTP ${code}`;
+}
+
+// chartURL returns the URL of the chart name (D9): "loss", "norm" or "rate".
+// The version only makes the URL new, so that the browser fetches the chart
+// again instead of showing the image it has (D2).
+export function chartURL(name, version) {
+  return `/chart/${name}.svg?v=${version}`;
+}

@@ -4,19 +4,131 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Training studio</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
 </head>
 <body>
-<h1>Training studio</h1>
-<p>The page comes in step 6 of <code>tasks/05b-studio.md</code>. Until then, the studio answers its API:</p>
-<ul>
-<li><a href="/api/status">/api/status</a>: the session's status</li>
-<li><a href="/api/presets">/api/presets</a>: the corpora, and the recipes of phases 4 and 5</li>
-<li><a href="/api/events">/api/events</a>: the status after every change</li>
-<li>the charts <a href="/chart/loss.svg">loss</a>, <a href="/chart/norm.svg">norm</a> and
-  <a href="/chart/rate.svg">rate</a>, and <a href="/log.csv">the log</a>, once a model is built</li>
-<li><code>POST</code> to <code>/api/build</code> (a recipe), <code>/api/train</code>, <code>/api/stop</code> and
-  <code>/api/sample</code> (<code>{"prompt", "n", "seed"}</code>), with <code>Content-Type: application/json</code></li>
-</ul>
+<header>
+  <h1>Training studio</h1>
+  <p id="offline" class="error" hidden>The studio does not answer. Is <code>go run ./cmd/studio</code> still
+    running? The page reconnects by itself.</p>
+</header>
+<main>
+<div class="column">
+<section id="recipe-part">
+  <h2>Recipe</h2>
+  <form id="recipe">
+    <p>Start from <button type="button" id="phase4">phase 4's model</button>
+      <button type="button" id="phase5">phase 5's recipe</button></p>
+    <fieldset>
+      <legend>Corpus</legend>
+      <label>corpus <select name="corpus"></select></label>
+      <label title="keep only the first cut characters of the corpus; 0: all">cut
+        <input name="cut" inputmode="numeric"></label>
+      <label title="train on this share of the train chunks, in (0, 1], drawn at random and whole">train-frac
+        <input name="train-frac" inputmode="decimal"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Model</legend>
+      <label title="characters of context, 1 to 8">context n <input name="context" inputmode="numeric"></label>
+      <label title="numbers per embedding">emb d <input name="emb" inputmode="numeric"></label>
+      <label title="hidden layers">layers L <input name="layers" inputmode="numeric"></label>
+      <label title="hidden units per layer">hidden H <input name="hidden" inputmode="numeric"></label>
+      <label title="normalization of the input of every activation">norm
+        <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>
+      <label title="every layer above the first adds its output into the stream (needs L ≥ 2)">residual
+        <input name="residual" type="checkbox"></label>
+      <label title="the gain of the weights of layers 2 … L; 0: the activation's own">gain
+        <input name="gain" inputmode="decimal"></label>
+      <label title="activation of the hidden layers">act
+        <select name="act"><option>tanh</option><option>gelu</option></select></label>
+    </fieldset>
+    <fieldset>
+      <legend>Optimizer</legend>
+      <label>opt <select name="opt"><option>sgd</option><option>adam</option><option>adamw</option></select></label>
+      <label title="the learning rate, the peak of the schedule">lr η <input name="lr" inputmode="decimal"></label>
+      <label title="sgd's momentum, in [0, 1)">momentum μ <input name="momentum" inputmode="decimal"></label>
+      <label title="adam's and adamw's β₂, in [0, 1); their β₁ is 0.9">beta2 β₂
+        <input name="beta2" inputmode="decimal"></label>
+      <label title="L2 regularization of sgd and adam, on the weights and embeddings">l2 λ
+        <input name="l2" inputmode="decimal"></label>
+      <label title="adamw's decoupled weight decay, on the weights and embeddings">wd λ
+        <input name="wd" inputmode="decimal"></label>
+      <label title="clip the gradient of every step at this global norm; 0: never">clip
+        <input name="clip" inputmode="decimal"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Schedule and steps</legend>
+      <label title="drop: to η/10 after a share of the steps; cosine: after a warmup, to η/10 at the end">sched
+        <select name="sched"><option>drop</option><option>cosine</option></select></label>
+      <label title="the share of the steps before the rate drops to η/10, in (0, 1]">drop
+        <input name="drop" inputmode="decimal"></label>
+      <label title="steps of linear warmup to η before the cosine">warmup
+        <input name="warmup" inputmode="numeric"></label>
+      <label title="positions per minibatch">batch B <input name="batch" inputmode="numeric"></label>
+      <label title="the steps of training">steps <input name="steps" inputmode="numeric"></label>
+      <label title="the steps between two points of the log, each of which evaluates train and val">every
+        <input name="every" inputmode="numeric"></label>
+      <label title="draws the initialization; seed + 1 draws the batches">seed
+        <input name="seed" inputmode="numeric"></label>
+    </fieldset>
+    <p>
+      <button data-action="build" disabled>Build</button>
+      <button type="button" data-action="train" id="train" disabled>Train</button>
+      <button type="button" data-action="stop" id="stop" disabled>Stop</button>
+    </p>
+    <p class="error" id="recipe-error"></p>
+  </form>
+</section>
+<section id="sample-part">
+  <h2>Sample</h2>
+  <form id="sample">
+    <label class="wide">prompt
+      <textarea name="prompt" rows="2" placeholder="empty: from the start of a line"></textarea></label>
+    <label>characters <input name="n" value="500" inputmode="numeric"></label>
+    <label>seed <input name="seed" value="1" inputmode="numeric"></label>
+    <p><button data-action="sample" disabled>Sample</button></p>
+    <p class="error" id="sample-error"></p>
+  </form>
+  <div id="drawn" hidden>
+    <p>Drawn at step <span id="drawn-at"></span>, after the prompt in grey:</p>
+    <pre class="sample"><span id="drawn-prompt" class="prompt"></span><span id="drawn-text"></span></pre>
+  </div>
+</section>
+</div>
+<div class="column">
+<section id="run-part">
+  <h2>Run</h2>
+  <p class="state" data-run="state"></p>
+  <div class="model" hidden>
+    <dl>
+      <dt>steps</dt><dd data-run="steps"></dd>
+      <dt>speed</dt><dd data-run="perSec"></dd>
+      <dt>elapsed</dt><dd data-run="elapsed"></dd>
+      <dt>left</dt><dd data-run="left"></dd>
+      <dt title="the share of the time spent evaluating the points of the log">evaluating</dt><dd data-run="evaluating"></dd>
+      <dt>parameters</dt><dd data-run="params"></dd>
+      <dt>train loss</dt><dd data-run="train"></dd>
+      <dt>val loss</dt><dd data-run="val"></dd>
+      <dt>last point</dt><dd data-run="at"></dd>
+      <dt title="the val loss of the counted bigram: the line to beat">bigram</dt><dd data-run="baseline"></dd>
+      <dt>note</dt><dd class="wide" data-run="note"></dd>
+    </dl>
+    <p>The same run from the command line, and its log as <code>-csv</code> writes it
+      (<a href="/log.csv" download="log.csv">log.csv</a>):</p>
+    <pre data-run="command"></pre>
+  </div>
+</section>
+<section id="charts" class="model" hidden>
+  <h2>Charts</h2>
+  <div class="charts">
+    <img data-chart="loss" alt="the loss chart" width="720" height="450">
+    <img data-chart="norm" alt="the gradient norm chart" width="720" height="450">
+    <img data-chart="rate" alt="the learning rate chart" width="720" height="450">
+  </div>
+</section>
+</div>
+</main>
 </body>
 </html>

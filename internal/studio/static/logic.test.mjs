@@ -1,0 +1,197 @@
+// The tests of logic.mjs (D2 of tasks/05b-studio.md), for node --test:
+//
+//	node --test internal/studio/static/logic.test.mjs
+//
+// They read ../testdata/page.json, which TestPageData keeps equal to what the
+// server sends and decides: the fields of a recipe with their kinds, the
+// presets, a status in each state, and the states that each action needs. They also read index.html, whose elements
+// app.js fills from what logic.mjs returns.
+
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {
+  allows, chartURL, duration, failure, fields, float, formValues, grouped, nats, reads, recipe,
+  runText, sampleBody, whole,
+} from "./logic.mjs";
+
+const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+const page = JSON.parse(read("../testdata/page.json"));
+const {phase4, phase5} = page.presets;
+
+// The settings that only some optimizers or schedules read (D4).
+const settings = ["momentum", "beta2", "l2", "wd", "drop", "warmup"];
+
+test("the form's fields are those of recipe.Recipe, in its order, each of its kind", () => {
+  assert.deepEqual(Object.entries(fields), page.fields);
+});
+
+test("a recipe goes through the form and back unchanged", () => {
+  const edges = {
+    ...phase4, cut: 1000, "train-frac": 0.123456789012345678, gain: 1e-7, lr: 0.1 + 0.2, clip: 1e21,
+    residual: true, seed: Number.MAX_SAFE_INTEGER,
+  };
+  for (const r of [phase4, phase5, edges]) {
+    assert.deepEqual(Object.keys(r), Object.keys(fields));
+    assert.deepEqual(recipe(formValues(r)), r);
+  }
+});
+
+test("the form shows cmd/mlp's default in a field that its recipe does not read", () => {
+  const show = (r) => Object.fromEntries(settings.map((key) => [key, formValues(r)[key]]));
+  assert.deepEqual(show(phase4), {momentum: "0", beta2: "0.999", l2: "0", wd: "0", drop: "0.8", warmup: "0"});
+  assert.deepEqual(show(phase5), {momentum: "0", beta2: "0.999", l2: "0", wd: "0.01", drop: "0.8", warmup: "500"});
+  assert.equal(formValues(phase4).residual, false);
+  assert.equal(formValues(phase5).residual, true);
+  assert.equal(formValues(phase5).lr, "0.003");
+});
+
+test("each optimizer and schedule shows the fields it reads, and sends the others as 0", () => {
+  const typed = {momentum: "0.9", beta2: "0.95", l2: "1e-4", wd: " 0.01 ", drop: "0.5", warmup: "100"};
+  for (const [opt, sched, want] of [
+    ["sgd", "drop", {momentum: 0.9, beta2: 0, l2: 1e-4, wd: 0, drop: 0.5, warmup: 0}],
+    ["sgd", "cosine", {momentum: 0.9, beta2: 0, l2: 1e-4, wd: 0, drop: 0, warmup: 100}],
+    ["adam", "drop", {momentum: 0, beta2: 0.95, l2: 1e-4, wd: 0, drop: 0.5, warmup: 0}],
+    ["adam", "cosine", {momentum: 0, beta2: 0.95, l2: 1e-4, wd: 0, drop: 0, warmup: 100}],
+    ["adamw", "drop", {momentum: 0, beta2: 0.95, l2: 0, wd: 0.01, drop: 0.5, warmup: 0}],
+    ["adamw", "cosine", {momentum: 0, beta2: 0.95, l2: 0, wd: 0.01, drop: 0, warmup: 100}],
+  ]) {
+    const values = {...formValues(phase5), ...typed, opt, sched};
+    const name = `${opt}, ${sched}`;
+    assert.deepEqual(recipe(values), {...phase5, ...want, opt, sched}, name);
+    for (const key of Object.keys(fields)) {
+      assert.equal(reads(key, values), !settings.includes(key) || want[key] !== 0, `${name}: ${key}`);
+    }
+    // What the form holds in a field that is not read is not even parsed.
+    const hidden = Object.fromEntries(settings.filter((key) => want[key] === 0).map((key) => [key, "x"]));
+    assert.deepEqual(recipe({...values, ...hidden}), recipe(values), name);
+  }
+});
+
+test("whole and float take numbers as people type them", () => {
+  for (const [text, want] of [["0", 0], ["42", 42], [" 7 ", 7], ["+3", 3], ["007", 7], ["9007199254740991", 2 ** 53 - 1]]) {
+    assert.equal(whole("seed", text), want, text);
+  }
+  for (const text of ["", " ", "-1", "1.5", "1e3", "0x10", "1_000", "1 000", "9007199254740992", "abc"]) {
+    assert.throws(() => whole("seed", text), {message: `seed: want a whole number from 0 to 9007199254740991, not ${JSON.stringify(text)}`});
+  }
+  for (const [text, want] of [
+    ["0.3", 0.3], ["3e-3", 0.003], ["1E+3", 1000], [".5", 0.5], ["5.", 5], ["-2", -2], ["+0.25", 0.25], [" 1 ", 1],
+    ["0.30000000000000004", 0.1 + 0.2], ["1.7976931348623157e308", Number.MAX_VALUE],
+  ]) {
+    assert.equal(float("lr", text), want, text);
+  }
+  for (const text of ["", "1,5", "0x10", "1e", "e3", ".", "1.2.3", "Infinity", "NaN", "1e309", "3 e-3", "abc"]) {
+    assert.throws(() => float("lr", text), {message: `lr: want a number, not ${JSON.stringify(text)}`});
+  }
+});
+
+test("recipe parses each field as its kind, and names the field whose text is not one", () => {
+  for (const [key, kind] of Object.entries(fields)) {
+    const r = reads(key, phase5) ? phase5 : phase4; // a recipe that reads key
+    const values = formValues(r);
+    if (kind === "int") {
+      assert.equal(recipe({...values, [key]: "12"})[key], 12, key);
+      assert.throws(() => recipe({...values, [key]: "1.5"}), {message: new RegExp(`^${key}: want a whole number`)});
+    } else if (kind === "float") {
+      assert.equal(recipe({...values, [key]: "1.5"})[key], 1.5, key);
+      assert.throws(() => recipe({...values, [key]: "fast"}), {message: `${key}: want a number, not "fast"`});
+    } else {
+      assert.equal(recipe({...values, [key]: values[key]})[key], r[key], key);
+    }
+  }
+});
+
+test("a sample's body", () => {
+  assert.deepEqual(sampleBody({prompt: "<b>\n", n: "500", seed: "1"}), {prompt: "<b>\n", n: 500, seed: 1});
+  assert.deepEqual(sampleBody({prompt: "", n: "0", seed: "0"}), {prompt: "", n: 0, seed: 0});
+  assert.throws(() => sampleBody({prompt: "", n: "-1", seed: "1"}), {message: /^n: want a whole number/});
+  assert.throws(() => sampleBody({prompt: "", n: "1", seed: "1.5"}), {message: /^seed: want a whole number/});
+});
+
+test("the buttons that each state allows are those of the server's needs, and Stop while training", () => {
+  const states = new Set(Object.values(page.needs).flat());
+  assert.deepEqual([...states].sort(), ["done", "empty", "ready", "stopping", "training"]);
+  for (const state of states) {
+    for (const action of ["build", "train", "sample"]) {
+      assert.equal(allows(state, action), page.needs[action].includes(state), `${action} while ${state}`);
+    }
+    assert.equal(allows(state, "stop"), state === "training", `stop while ${state}`);
+  }
+  assert.equal(allows("unknown", "build"), false);
+});
+
+test("numbers as text", () => {
+  for (const [n, want] of [[0, "0"], [999, "999"], [1000, "1,000"], [50000, "50,000"], [150913, "150,913"], [1234567, "1,234,567"]]) {
+    assert.equal(grouped(n), want, String(n));
+  }
+  for (const [s, want] of [
+    [null, "–"], [0, "0.0 s"], [12.34, "12.3 s"], [59.94, "59.9 s"], [59.96, "1 min 00 s"], [245, "4 min 05 s"],
+    [414.95, "6 min 55 s"], [3599.4, "59 min 59 s"], [3599.6, "1 h 00 min"], [7620, "2 h 07 min"], [90000, "25 h 00 min"],
+  ]) {
+    assert.equal(duration(s), want, String(s));
+  }
+  assert.equal(nats(null), "–");
+  assert.equal(nats(1.49), "1.4900 nats = 2.150 bits");
+  assert.equal(nats(Math.LN2), "0.6931 nats = 1.000 bits");
+});
+
+test("the run panel of a status in each state", () => {
+  const dashes = {perSec: "–", elapsed: "–", left: "–", evaluating: "–", at: "–", train: "–", val: "–", note: "–"};
+  const {statuses} = page;
+  for (const [name, want] of [
+    ["empty", {...dashes, state: "no model yet: build one", steps: "–", params: "–", baseline: "–", command: "–"}],
+    ["ready", {
+      ...dashes, state: "built, not trained", steps: "0 of 50,000", params: "50,769",
+      baseline: "2.4547 nats = 3.541 bits", command: "go run ./cmd/mlp",
+    }],
+    ["training", {
+      state: "training", steps: "1,234 of 50,000", perSec: "117.5 steps/s", elapsed: "10.5 s", left: "6 min 55 s",
+      evaluating: "8.9%", at: "step 1,000", train: "1.6000 nats = 2.308 bits", val: "1.6500 nats = 2.380 bits",
+      params: "150,913", baseline: "2.4547 nats = 3.541 bits", command: statuses.training.command, note: "–",
+    }],
+    ["stopped", {
+      state: "done", steps: "1,234 of 50,000", perSec: "84.5 steps/s", elapsed: "14.6 s", left: "–",
+      evaluating: "25.3%", at: "step 1,234", train: "1.5500 nats = 2.236 bits", val: "1.6125 nats = 2.326 bits",
+      params: "150,913", baseline: "2.4547 nats = 3.541 bits", command: statuses.stopped.command,
+      note: statuses.stopped.note,
+    }],
+    ["diverged", {
+      ...dashes, state: "done", steps: "7 of 50,000", perSec: "140.0 steps/s", elapsed: "0.1 s", evaluating: "0.0%",
+      at: "step 7", params: "50,769", baseline: "2.4547 nats = 3.541 bits", command: "go run ./cmd/mlp -lr 30",
+      note: "diverged at step 7: the minibatch loss is not finite",
+    }],
+  ]) {
+    assert.deepEqual(runText(statuses[name]), want, name);
+  }
+  assert.equal(runText({...statuses.training, state: "stopping"}).state, "stopping: evaluating the last point");
+  assert.equal(runText({...statuses.empty, state: "paused"}).state, "paused"); // a state the page does not know
+});
+
+test("the message of an answer that failed", () => {
+  for (const [code, text, want] of [
+    [400, '{"error":"batch = 0, want ≥ 1"}\n', "batch = 0, want ≥ 1"],
+    [409, '{"error":"studio: not allowed in this state: train while empty (train needs ready)"}\n',
+      "studio: not allowed in this state: train while empty (train needs ready)"],
+    [415, "studio: a POST carries application/json\n", "studio: a POST carries application/json"],
+    [403, '{"error":1}', '{"error":1}'],
+    [500, "null", "null"],
+    [502, "", "HTTP 502"],
+  ]) {
+    assert.equal(failure(code, text), want, text);
+  }
+});
+
+test("the page has an element for each thing that logic.mjs gives app.js", () => {
+  const html = read("./index.html"), all = (re, text) => [...text.matchAll(re)].map((m) => m[1]);
+  const form = html.slice(html.indexOf('<form id="recipe">'), html.indexOf("</form>"));
+  assert.deepEqual(all(/name="([^"]+)"/g, form).sort(), Object.keys(fields).sort(), "the recipe form's inputs");
+  assert.deepEqual(all(/data-run="([^"]+)"/g, html).sort(), Object.keys(runText(page.statuses.training)).sort(),
+    "the run panel's elements");
+  assert.deepEqual(all(/data-action="([^"]+)"/g, html), ["build", "train", "stop", "sample"], "the buttons");
+});
+
+test("a chart's URL", () => {
+  assert.equal(chartURL("loss", 1), "/chart/loss.svg?v=1");
+  assert.equal(chartURL("rate", 12), "/chart/rate.svg?v=12");
+});
