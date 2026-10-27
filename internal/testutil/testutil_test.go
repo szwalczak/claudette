@@ -92,6 +92,43 @@ func TestSame(t *testing.T) {
 	}
 }
 
+// TestLarger: a larger number or the first NaN takes the place of the
+// largest, and nothing takes the place of a NaN; and over a set, the largest
+// is NaN wherever the NaN comes.
+func TestLarger(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	tests := []struct {
+		x, largest float64
+		want       bool
+	}{
+		{2, 1, true},
+		{1, 1, false},
+		{0, 1, false},
+		{inf, 1, true},
+		{nan, 1, true},
+		{nan, inf, true},
+		{nan, nan, false},
+		{inf, nan, false},
+		{1, nan, false},
+	}
+	for _, tt := range tests {
+		if got := Larger(tt.x, tt.largest); got != tt.want {
+			t.Errorf("Larger(%v, %v) = %v, want %v", tt.x, tt.largest, got, tt.want)
+		}
+	}
+	for _, xs := range [][]float64{{nan, 1, 2}, {1, nan, 2}, {1, 2, nan}} {
+		var largest float64
+		for _, x := range xs {
+			if Larger(x, largest) {
+				largest = x
+			}
+		}
+		if !math.IsNaN(largest) {
+			t.Errorf("the largest of %v is %v, want NaN", xs, largest)
+		}
+	}
+}
+
 // TestNormalMean: the moments of the standard normal, 1, 0, 1, 0, 3 and 15
 // for u⁰ … u⁴ and u⁶, and E[cos u] = e^{−1/2}, to 10⁻¹².
 func TestNormalMean(t *testing.T) {

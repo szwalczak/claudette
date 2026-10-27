@@ -90,10 +90,11 @@ func maxNormOf(p Point) float64 { return p.MaxNorm }
 
 // largestNorm returns the largest gradient norm of a run, the greatest MaxNorm
 // of its log, and the step of the point that has it, at the end of its
-// stretch.
+// stretch; NaN at the first point whose MaxNorm is NaN, if one is, so that a
+// bound on the norm fails on it (testutil.Larger).
 func largestNorm(log []Point) (norm float64, step int) {
 	for _, p := range log[1:] {
-		if p.MaxNorm > norm {
+		if testutil.Larger(p.MaxNorm, norm) {
 			norm, step = p.MaxNorm, p.Step
 		}
 	}
@@ -111,7 +112,8 @@ func clippedShare(log []Point) float64 {
 
 // TestNormSummaries: the column of the steps and the stretches of the norms
 // of a log of three points, its largest norm at the second, and a share of
-// 3 + 1 clipped steps of 20.
+// 3 + 1 clipped steps of 20; and with a NaN norm at the second point, the
+// largest norm is that NaN.
 func TestNormSummaries(t *testing.T) {
 	nan := math.NaN()
 	log := []Point{
@@ -130,6 +132,10 @@ func TestNormSummaries(t *testing.T) {
 	}
 	if got := clippedShare(log); got != 0.2 {
 		t.Errorf("clippedShare = %v, want 4/20", got)
+	}
+	log[1].MaxNorm = nan
+	if norm, step := largestNorm(log); !math.IsNaN(norm) || step != 10 {
+		t.Errorf("largestNorm with a NaN at step 10 = %v at step %d, want NaN at step 10", norm, step)
 	}
 }
 

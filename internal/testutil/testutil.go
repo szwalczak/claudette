@@ -5,7 +5,7 @@
 // (gradcheck.go). Only tests import it. The plans are in tasks/03-bigram.md,
 // in tasks/04-mlp.md for the gradient check and OneHot, which moved here from
 // the tests of bigram, and for LongExperiment, and in tasks/05-deep.md for
-// Same and NormalMean, which moved here from the tests of nn.
+// Same and NormalMean, which moved here from the tests of nn, and for Larger.
 package testutil
 
 import (
@@ -93,6 +93,13 @@ func IsZero(xs []float32) bool {
 // numbers that may be NaN on purpose, a log's missing values or a statistic of
 // a diverged layer.
 func Same(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) }
+
+// Larger reports whether x takes the place of largest, the largest of a set
+// so far: x is above it, or x is the first NaN. So a NaN, once seen, stays the
+// largest, as Go's max keeps it, and a tolerance check of the largest error,
+// !(largest <= tol), fails on it; with x > largest alone a NaN would be
+// passed over.
+func Larger(x, largest float64) bool { return x > largest || math.IsNaN(x) && !math.IsNaN(largest) }
 
 // NormalMean returns E[f(u)] for u ~ N(0, 1), the integral of
 // f(u)·e^{−u²/2}/√(2π), by Simpson's rule on [−12, 12] in 24,000 intervals.

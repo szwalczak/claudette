@@ -305,10 +305,10 @@ func TestGELUTanhForm(t *testing.T) {
 		v := float64(xi)
 		phi := 0.5 * (1 + math.Erf(v/math.Sqrt2))
 		pdf := math.Exp(-v*v/2) / math.Sqrt(2*math.Pi)
-		if d := math.Abs(float64(g.Data[i]) - v*phi); d > worst {
+		if d := math.Abs(float64(g.Data[i]) - v*phi); testutil.Larger(d, worst) {
 			worst, at = d, v
 		}
-		if d := math.Abs(float64(dg.Data[i]) - (phi + v*pdf)); d > worstD {
+		if d := math.Abs(float64(dg.Data[i]) - (phi + v*pdf)); testutil.Larger(d, worstD) {
 			worstD, atD = d, v
 		}
 	}

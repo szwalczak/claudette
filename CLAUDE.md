@@ -45,7 +45,11 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
   `testutil.GradCheck` with `testutil.GradStep` and `testutil.GradTol`. A forward pass that
   itself rounds to float32 has a higher floor: `testutil.GradStep32` and `GradTol32` (h = 5·10⁻³,
   tolerance 10⁻³; derivation 11 of `tasks/04-mlp.md`), or h = 1 for a layer that is linear in
-  what the check moves.
+  what the check moves. A deep network is more curved and rounds more:
+  `testutil.GradStepDeep` and `GradTolDeep` (h = 10⁻³, tolerance 3·10⁻³; D12 and derivation
+  14 of `tasks/05-deep.md`), on a small model at L = 3 and 4 hidden layers, since at L = 8 no
+  step keeps the error ten times below the tolerance; with BatchNorm, whose statistics move
+  with every entry of a small batch, `testutil.GradStepBatch` (h = 5·10⁻⁴) with `GradTolDeep`.
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.
 - Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.
@@ -57,7 +61,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ## Commands
 
 ```sh
-go test ./...                          # all tests, with the experiments (about a minute)
+go test ./...                          # all tests, with the experiments (under a minute and a half)
 go test -short ./...                   # skips the experiments
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
@@ -67,10 +71,12 @@ go run ./cmd/fetch                             # download datasets into data/
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
-go run ./cmd/mlp -layers 8 -hidden 128 -lr 0.1  # the deep MLP of phase 5
+go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 3e-3 \
+  -wd 0.01 -sched cosine -warmup 500 -clip 2   # phase 5's deep MLP and its recipe (4–5 min)
 go run ./cmd/plot -y 'loss (nats)' loss.csv    # CSV → loss.svg: the first column is x, one line per other column
-LLM_LONG=1 go test -timeout 0 ./internal/mlp   # also the experiments that run for minutes (about 18 in all)
-LLM_CHARTS=tasks/04-mlp go test ./internal/mlp # experiments also draw their charts into that directory
+go run ./cmd/plot -cols norm,max_norm -o norm.svg loss.csv  # only these columns: the gradient norms
+LLM_LONG=1 go test -timeout 0 ./internal/mlp   # also the experiments that run for minutes (about an hour and a half in all)
+LLM_CHARTS=tasks/05-deep go test ./internal/mlp # experiments also draw their charts into that directory
 go tool pprof cpu.prof
 ```
 
@@ -86,13 +92,13 @@ internal/         # library code, importable only from inside this module
   tensor/         # tensor, matmul, RNG (phase 1)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4
-  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phases 4–5)
+  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
   tokenizer/      # character-level and BPE (phases 3, 6)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4), batching (phases 3–4, 8)
-  testutil/       # helpers shared by tests: real corpora, the experiment gate, one-hot matrices, the gradient check (phases 3–4)
+  testutil/       # helpers shared by tests: real corpora, the experiment gates, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature (phases 3–5)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
