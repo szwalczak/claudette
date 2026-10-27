@@ -57,6 +57,35 @@ type Config struct {
 	Gain                            float64
 }
 
+// Check returns an error unless New can build a model of the shape cfg: V,
+// Emb, Hidden and Layers ≥ 1, 1 ≤ Context ≤ MaxContext, Act "tanh" or
+// "gelu", Norm "none", "layer" or "batch", and Gain a number from 0 to the
+// largest float32 (D5 of tasks/05b-studio.md). It names the first field that
+// fails as cmd/mlp's flags do, "context = 17, want 1 to 16", so that a
+// program can pass its message on. The depth of Residual and Gain is a
+// program's to check: with one layer they change nothing.
+func (cfg Config) Check() error {
+	switch {
+	case cfg.V < 1:
+		return fmt.Errorf("V = %d, want ≥ 1", cfg.V)
+	case cfg.Context < 1 || cfg.Context > MaxContext:
+		return fmt.Errorf("context = %d, want 1 to %d", cfg.Context, MaxContext)
+	case cfg.Emb < 1:
+		return fmt.Errorf("emb = %d, want ≥ 1", cfg.Emb)
+	case cfg.Hidden < 1:
+		return fmt.Errorf("hidden = %d, want ≥ 1", cfg.Hidden)
+	case cfg.Layers < 1:
+		return fmt.Errorf("layers = %d, want ≥ 1", cfg.Layers)
+	case cfg.Act != "tanh" && cfg.Act != "gelu":
+		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.Act)
+	case cfg.Norm != "none" && cfg.Norm != "layer" && cfg.Norm != "batch":
+		return fmt.Errorf("unknown normalization %q: want none, layer or batch", cfg.Norm)
+	case !(cfg.Gain >= 0 && cfg.Gain <= math.MaxFloat32): // NaN is neither
+		return fmt.Errorf("gain = %v, want a number from 0 to %g", cfg.Gain, math.MaxFloat32)
+	}
+	return nil
+}
+
 // Model is the deep MLP of derivation 1 of tasks/05-deep.md. The B positions
 // of a batch go through
 //
@@ -110,19 +139,17 @@ type identity struct{}
 func (identity) Forward(x *tensor.Tensor, _ bool) *tensor.Tensor { return x }
 func (identity) Backward(dy *tensor.Tensor) *tensor.Tensor       { return dy }
 
-// newNorm returns a new norm of the name for rows of h units: the identity
-// for "none", a LayerNorm for "layer" and a BatchNorm for "batch", with γ = 1
-// and β = 0 (D3). Panics for any other name.
+// newNorm returns a new norm of the name, which Check has accepted, for rows
+// of h units: a LayerNorm for "layer" and a BatchNorm for "batch", with γ = 1
+// and β = 0 (D3), and the identity for "none".
 func newNorm(name string, h int) norm {
 	switch name {
-	case "none":
-		return identity{}
 	case "layer":
 		return nn.NewLayerNorm(h)
 	case "batch":
 		return nn.NewBatchNorm(h)
 	}
-	panic(fmt.Sprintf("mlp: New: norm %q, want \"none\", \"layer\" or \"batch\"", name))
+	return identity{}
 }
 
 // normParams returns the parameters of n: γ and β of a LayerNorm or a
@@ -138,16 +165,14 @@ func normParams(n norm) []*nn.Param {
 	return nil
 }
 
-// newActivation returns a new layer of the activation name and its gain
-// (D3 of tasks/05-deep.md). Panics unless name is "tanh" or "gelu".
+// newActivation returns a new layer of the activation name, which Check has
+// accepted, and its gain (D3 of tasks/05-deep.md): GELU for "gelu", tanh for
+// "tanh".
 func newActivation(name string) (activation, float64) {
-	switch name {
-	case "tanh":
-		return &nn.Tanh{}, nn.TanhGain
-	case "gelu":
+	if name == "gelu" {
 		return &nn.GELU{}, nn.GELUGain
 	}
-	panic(fmt.Sprintf("mlp: New: activation %q, want \"tanh\" or \"gelu\"", name))
+	return &nn.Tanh{}, nn.TanhGain
 }
 
 // New returns a model of the shape cfg, initialized from rng by D5 of
@@ -164,19 +189,13 @@ func newActivation(name string) (activation, float64) {
 // tensor.Randn's, so a seed fixes the model, whatever its norm and its skips;
 // with Layers: 1 they are phase 4's, number for number.
 //
-// Panics unless V, Emb, Hidden and Layers are ≥ 1, 1 ≤ Context ≤ MaxContext,
-// Act is "tanh" or "gelu", Norm is "none", "layer" or "batch", and Gain is
-// finite and ≥ 0; all of it is checked before anything is drawn.
+// Panics with the error of cfg.Check, if any, before anything is drawn.
 func New(cfg Config, rng *tensor.RNG) *Model {
-	if cfg.V < 1 || cfg.Context < 1 || cfg.Context > MaxContext || cfg.Emb < 1 || cfg.Hidden < 1 || cfg.Layers < 1 {
-		panic(fmt.Sprintf("mlp: New: %+v, want V, Emb, Hidden, Layers ≥ 1 and 1 ≤ Context ≤ %d", cfg, MaxContext))
-	}
-	if !(cfg.Gain >= 0 && cfg.Gain <= math.MaxFloat32) { // NaN is neither
-		panic(fmt.Sprintf("mlp: New: gain %v, want a finite number ≥ 0", cfg.Gain))
+	if err := cfg.Check(); err != nil {
+		panic("mlp: New: " + err.Error())
 	}
 	// One norm and one activation per layer, since each keeps what its
-	// Backward needs; the first calls also check Norm and Act, before anything
-	// is drawn.
+	// Backward needs.
 	norms, acts := make([]norm, cfg.Layers), make([]activation, cfg.Layers)
 	var gain float64
 	for l := range acts {

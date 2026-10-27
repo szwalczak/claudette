@@ -35,7 +35,8 @@
 // the decoupled weight decay -wd, each on the weights and embeddings only. A
 // flag set for another optimizer than -opt, or for another schedule than
 // -sched, is an error, not ignored, and so is adam or adamw without -lr, whose
-// default is SGD's rate of phase 4.
+// default is SGD's rate of phase 4. The flags that fix a run are a recipe of
+// internal/recipe (D4 of tasks/05b-studio.md), which cmd/studio runs too.
 //
 // The program prints the size of the vocabulary V, the split, the baseline
 // (the counted bigram at the α that suits val best), the model and its number
@@ -73,35 +74,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
 	"os"
-	"slices"
 	"strings"
 
-	"llm/internal/bigram"
-	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/plot"
+	"llm/internal/recipe"
 	"llm/internal/tensor"
-	"llm/internal/tokenizer"
-)
-
-// The split of D1.
-const (
-	chunk             = 1000
-	valFrac, testFrac = 0.1, 0.1
-	splitSeed         = 1              // also of the train chunks that -train-frac keeps
-	firstTarget       = mlp.MaxContext // the positions below it are nobody's target
-)
-
-// sgdRate is -lr's default, phase 4's rate for SGD; Adam takes no default.
-// dropShare is -drop's default, phase 4's drop at 80% of the steps (its D7).
-const (
-	sgdRate   = 0.3
-	dropShare = 0.8
 )
 
 // config holds the flag values.
@@ -131,45 +113,70 @@ type config struct {
 }
 
 func main() {
-	var cfg config
-	flag.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
-	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "corpus: shakespeare or pan-tadeusz")
-	flag.IntVar(&cfg.cut, "cut", 0, "keep only the first cut characters of the corpus; 0: all")
-	flag.Float64Var(&cfg.trainFrac, "train-frac", 1, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
-	flag.BoolVar(&cfg.test, "test", false, "also print the test loss: read the test split once, for the model chosen on val")
-	flag.IntVar(&cfg.context, "context", 8, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
-	flag.IntVar(&cfg.emb, "emb", 16, "numbers per embedding d")
-	flag.IntVar(&cfg.hidden, "hidden", 256, "hidden units H per layer")
-	flag.IntVar(&cfg.layers, "layers", 1, "hidden layers L")
-	flag.BoolVar(&cfg.residual, "residual", false, "residual connections: every layer above the first adds its output into the stream (needs -layers ≥ 2)")
-	flag.Float64Var(&cfg.gain, "gain", 0, fmt.Sprintf("gain g of the weights of layers 2 … L, drawn from N(0, g²/H); 0: the activation's own (%v for tanh, %v for gelu)",
-		nn.TanhGain, nn.GELUGain))
-	flag.StringVar(&cfg.act, "act", "tanh", "activation of the hidden layers: tanh or gelu")
-	flag.StringVar(&cfg.norm, "norm", "none", "normalization of the input of every activation: none, layer (LayerNorm) or batch (BatchNorm)")
-	flag.IntVar(&cfg.batch, "batch", 64, "positions per minibatch B")
-	flag.Float64Var(&cfg.lr, "lr", sgdRate, "learning rate η; required with -opt adam or adamw")
-	flag.StringVar(&cfg.sched, "sched", "drop", "learning-rate schedule: drop (to η/10 after -drop of the steps) or cosine (after -warmup steps, to η/10 at the end)")
-	flag.Float64Var(&cfg.drop, "drop", dropShare, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop (-sched drop)")
-	flag.IntVar(&cfg.warmup, "warmup", 0, "steps of linear warmup to η before the cosine decay (-sched cosine)")
-	flag.Float64Var(&cfg.clip, "clip", 0, "clip the gradient of every step at this global norm; 0: never")
-	flag.StringVar(&cfg.opt, "opt", "sgd", "optimizer: sgd, adam or adamw")
-	flag.Float64Var(&cfg.momentum, "momentum", 0, "momentum μ of sgd, in [0, 1)")
-	flag.Float64Var(&cfg.beta2, "beta2", optim.AdamBeta2, fmt.Sprintf("β₂ of adam and adamw, in [0, 1); their β₁ is %v", optim.AdamBeta1))
-	flag.Float64Var(&cfg.l2, "l2", 0, "L2 regularization λ of sgd and adam, on the weights and embeddings")
-	flag.Float64Var(&cfg.wd, "wd", 0, "decoupled weight decay λ of adamw, on the weights and embeddings")
-	flag.IntVar(&cfg.steps, "steps", 50000, "number of training steps")
-	flag.IntVar(&cfg.every, "every", 2500, "steps between two lines of the log")
-	flag.Uint64Var(&cfg.seed, "seed", 1, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
-	flag.IntVar(&cfg.n, "n", 500, "number of characters to sample")
-	flag.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
-	flag.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
-	flag.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
-	flag.Parse()
-	cfg.lrGiven = given(flag.CommandLine, "lr")
+	cfg, err := parse(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		os.Exit(2) // parse has printed the error and the usage
+	}
 	if err := run(os.Stdout, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "mlp:", err)
 		os.Exit(2)
 	}
+}
+
+// parse returns the config of the command-line flags args, with lrGiven set
+// if -lr is among them. An error is the flag package's, which it has printed
+// to stderr with the usage; -h gives flag.ErrHelp. Arguments after the flags
+// are ignored.
+func parse(args []string) (config, error) {
+	var cfg config
+	fs := newFlags(&cfg)
+	err := fs.Parse(args)
+	cfg.lrGiven = given(fs, "lr")
+	return cfg, err
+}
+
+// newFlags returns cmd/mlp's flags, which parse into cfg, with phase 4's
+// recipe and cmd/mlp's own settings as their defaults. An error of Parse is
+// returned, not fatal.
+func newFlags(cfg *config) *flag.FlagSet {
+	def := recipe.Phase4()
+	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
+	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
+	fs.StringVar(&cfg.corpus, "corpus", def.Corpus, "corpus: shakespeare or pan-tadeusz")
+	fs.IntVar(&cfg.cut, "cut", def.Cut, "keep only the first cut characters of the corpus; 0: all")
+	fs.Float64Var(&cfg.trainFrac, "train-frac", def.TrainFrac, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
+	fs.BoolVar(&cfg.test, "test", false, "also print the test loss: read the test split once, for the model chosen on val")
+	fs.IntVar(&cfg.context, "context", def.Context, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
+	fs.IntVar(&cfg.emb, "emb", def.Emb, "numbers per embedding d")
+	fs.IntVar(&cfg.hidden, "hidden", def.Hidden, "hidden units H per layer")
+	fs.IntVar(&cfg.layers, "layers", def.Layers, "hidden layers L")
+	fs.BoolVar(&cfg.residual, "residual", def.Residual, "residual connections: every layer above the first adds its output into the stream (needs -layers ≥ 2)")
+	fs.Float64Var(&cfg.gain, "gain", def.Gain, fmt.Sprintf("gain g of the weights of layers 2 … L, drawn from N(0, g²/H); 0: the activation's own (%v for tanh, %v for gelu)",
+		nn.TanhGain, nn.GELUGain))
+	fs.StringVar(&cfg.act, "act", def.Act, "activation of the hidden layers: tanh or gelu")
+	fs.StringVar(&cfg.norm, "norm", def.Norm, "normalization of the input of every activation: none, layer (LayerNorm) or batch (BatchNorm)")
+	fs.IntVar(&cfg.batch, "batch", def.Batch, "positions per minibatch B")
+	fs.Float64Var(&cfg.lr, "lr", def.LR, "learning rate η; required with -opt adam or adamw")
+	fs.StringVar(&cfg.sched, "sched", def.Sched, "learning-rate schedule: drop (to η/10 after -drop of the steps) or cosine (after -warmup steps, to η/10 at the end)")
+	fs.Float64Var(&cfg.drop, "drop", def.Drop, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop (-sched drop)")
+	fs.IntVar(&cfg.warmup, "warmup", def.Warmup, "steps of linear warmup to η before the cosine decay (-sched cosine)")
+	fs.Float64Var(&cfg.clip, "clip", def.Clip, "clip the gradient of every step at this global norm; 0: never")
+	fs.StringVar(&cfg.opt, "opt", def.Opt, "optimizer: sgd, adam or adamw")
+	fs.Float64Var(&cfg.momentum, "momentum", def.Momentum, "momentum μ of sgd, in [0, 1)")
+	fs.Float64Var(&cfg.beta2, "beta2", optim.AdamBeta2, fmt.Sprintf("β₂ of adam and adamw, in [0, 1); their β₁ is %v", optim.AdamBeta1))
+	fs.Float64Var(&cfg.l2, "l2", def.L2, "L2 regularization λ of sgd and adam, on the weights and embeddings")
+	fs.Float64Var(&cfg.wd, "wd", def.WD, "decoupled weight decay λ of adamw, on the weights and embeddings")
+	fs.IntVar(&cfg.steps, "steps", def.Steps, "number of training steps")
+	fs.IntVar(&cfg.every, "every", def.Every, "steps between two lines of the log")
+	fs.Uint64Var(&cfg.seed, "seed", def.Seed, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
+	fs.IntVar(&cfg.n, "n", 500, "number of characters to sample")
+	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
+	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
+	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
+	return fs
 }
 
 // given reports whether the flag name was set when fs was parsed, even to
@@ -180,244 +187,105 @@ func given(fs *flag.FlagSet, name string) bool {
 	return set
 }
 
-// validate returns an error for flag values that the model or the training
-// cannot take.
-func validate(cfg config) error {
+// recipe returns the recipe of cfg's flags. A recipe has 0 for a setting
+// that its optimizer or schedule does not read, so -beta2 with sgd and -drop
+// with cosine become 0, whatever their values: their defaults are not 0, and
+// check refuses them if they were moved from there. The other such flags
+// default to 0, and are kept for Check to refuse.
+func (cfg config) recipe() recipe.Recipe {
+	r := recipe.Recipe{Corpus: cfg.corpus, Cut: cfg.cut, TrainFrac: cfg.trainFrac,
+		Context: cfg.context, Emb: cfg.emb, Layers: cfg.layers, Hidden: cfg.hidden, Norm: cfg.norm,
+		Residual: cfg.residual, Gain: cfg.gain, Act: cfg.act,
+		Opt: cfg.opt, LR: cfg.lr, Momentum: cfg.momentum, Beta2: cfg.beta2, L2: cfg.l2, WD: cfg.wd,
+		Sched: cfg.sched, Drop: cfg.drop, Warmup: cfg.warmup, Clip: cfg.clip,
+		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, Seed: cfg.seed}
+	if r.Opt == "sgd" {
+		r.Beta2 = 0
+	}
+	if r.Sched != "drop" {
+		r.Drop = 0
+	}
+	return r
+}
+
+// check returns an error for flag values that cmd/mlp cannot run: those whose
+// recipe fails Check, and those that only a command line can get wrong:
+// -beta2 with sgd or -drop with cosine moved from their defaults, which the
+// recipe has as 0 (with the messages that Check gives a recipe with them);
+// adam or adamw without -lr; and a negative -n.
+func check(cfg config) error {
+	if err := cfg.recipe().Check(); err != nil {
+		return err
+	}
 	switch {
-	case cfg.act != "tanh" && cfg.act != "gelu":
-		return fmt.Errorf("unknown activation %q: want tanh or gelu", cfg.act)
-	case cfg.norm != "none" && cfg.norm != "layer" && cfg.norm != "batch":
-		return fmt.Errorf("unknown normalization %q: want none, layer or batch", cfg.norm)
-	case cfg.opt != "sgd" && cfg.opt != "adam" && cfg.opt != "adamw":
-		return fmt.Errorf("unknown optimizer %q: want sgd, adam or adamw", cfg.opt)
-	case cfg.sched != "drop" && cfg.sched != "cosine":
-		return fmt.Errorf("unknown schedule %q: want drop or cosine", cfg.sched)
-	case cfg.context < 1 || cfg.context > mlp.MaxContext:
-		return fmt.Errorf("context = %d, want 1 to %d", cfg.context, mlp.MaxContext)
-	case cfg.emb < 1 || cfg.hidden < 1 || cfg.layers < 1 || cfg.batch < 1 || cfg.every < 1:
-		return fmt.Errorf("emb = %d, hidden = %d, layers = %d, batch = %d, every = %d: want each ≥ 1",
-			cfg.emb, cfg.hidden, cfg.layers, cfg.batch, cfg.every)
-	case !(cfg.gain >= 0 && cfg.gain <= math.MaxFloat32):
-		return fmt.Errorf("gain = %v, want a number from 0 to %g", cfg.gain, math.MaxFloat32)
-	case cfg.norm == "batch" && cfg.batch < 2:
-		return fmt.Errorf("batch = %d with BatchNorm, want ≥ 2: a batch of one has no variance", cfg.batch)
-	case cfg.gain > 0 && cfg.layers == 1:
-		return fmt.Errorf("gain = %v with layers = 1: the gain is that of layers 2 … L, and there are none", cfg.gain)
-	case cfg.residual && cfg.layers == 1:
-		return errors.New("residual with layers = 1: a network of one layer has no skip")
-	case cfg.steps < 0:
-		return fmt.Errorf("negative number of steps %d", cfg.steps)
-	case cfg.cut < 0 || cfg.n < 0:
-		return fmt.Errorf("cut = %d, n = %d: want each ≥ 0", cfg.cut, cfg.n)
-	case !(float32(cfg.lr)/10 > 0 && cfg.lr <= math.MaxFloat32): // both schedules end at lr/10 in float32
-		return fmt.Errorf("lr = %v, want a positive number up to %g whose tenth is above 0 in float32", cfg.lr, math.MaxFloat32)
-	case !(cfg.drop > 0 && cfg.drop <= 1):
-		return fmt.Errorf("drop = %v, want a share of the steps in (0, 1]", cfg.drop)
-	case !(cfg.trainFrac > 0 && cfg.trainFrac <= 1):
-		return fmt.Errorf("train-frac = %v, want a share of the train chunks in (0, 1]", cfg.trainFrac)
-	case !(cfg.l2 >= 0 && cfg.l2 <= math.MaxFloat32):
-		return fmt.Errorf("l2 = %v, want a number from 0 to %g", cfg.l2, math.MaxFloat32)
-	case !(cfg.wd >= 0 && cfg.wd <= math.MaxFloat32):
-		return fmt.Errorf("wd = %v, want a number from 0 to %g", cfg.wd, math.MaxFloat32)
-	case !(cfg.momentum >= 0 && float32(cfg.momentum) < 1): // SGD's μ is a float32
-		return fmt.Errorf("momentum = %v, want 0 ≤ μ < 1 in float32", cfg.momentum)
-	case !(cfg.beta2 >= 0 && cfg.beta2 < 1):
-		return fmt.Errorf("beta2 = %v, want 0 ≤ β₂ < 1", cfg.beta2)
-	case cfg.momentum != 0 && cfg.opt != "sgd":
-		return fmt.Errorf("momentum = %v with -opt %s: momentum is sgd's (Adam's β₁ is %v)", cfg.momentum, cfg.opt, optim.AdamBeta1)
-	case cfg.beta2 != optim.AdamBeta2 && cfg.opt == "sgd":
+	case cfg.opt == "sgd" && cfg.beta2 != optim.AdamBeta2:
 		return fmt.Errorf("beta2 = %v with -opt sgd: β₂ is adam's and adamw's", cfg.beta2)
-	case cfg.l2 != 0 && cfg.opt == "adamw":
-		return fmt.Errorf("l2 = %v with -opt adamw: adamw decays by -wd", cfg.l2)
-	case cfg.wd != 0 && cfg.opt != "adamw":
-		return fmt.Errorf("wd = %v with -opt %s: decoupled weight decay is adamw's; %s takes -l2", cfg.wd, cfg.opt, cfg.opt)
-	case !(cfg.clip >= 0 && cfg.clip <= math.MaxFloat64):
-		return fmt.Errorf("clip = %v, want a finite norm ≥ 0 (0: never)", cfg.clip)
-	case cfg.warmup < 0 || cfg.warmup > cfg.steps:
-		return fmt.Errorf("warmup = %d, want 0 to steps = %d", cfg.warmup, cfg.steps)
-	case cfg.drop != dropShare && cfg.sched != "drop":
+	case cfg.sched != "drop" && cfg.drop != recipe.Phase4().Drop:
 		return fmt.Errorf("drop = %v with -sched %s: the drop is -sched drop's", cfg.drop, cfg.sched)
-	case cfg.warmup != 0 && cfg.sched != "cosine":
-		return fmt.Errorf("warmup = %d with -sched %s: warmup is -sched cosine's", cfg.warmup, cfg.sched)
 	case cfg.opt != "sgd" && !cfg.lrGiven:
-		return fmt.Errorf("-opt %s without -lr: its default, %v, is sgd's, and would blow Adam up", cfg.opt, sgdRate)
+		return fmt.Errorf("-opt %s without -lr: its default, %v, is sgd's, and would blow Adam up", cfg.opt, recipe.Phase4().LR)
+	case cfg.n < 0:
+		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
 	}
 	return nil
 }
 
-// optimizer returns the optimizer of cfg over params (D8 of tasks/05-deep.md),
-// with its name and its regularization as the report gives them: the name
-// "momentum 0.9", "Adam, β₂ 0.999" or "AdamW, β₂ 0.999", and "" for SGD without
-// momentum, so that phase 4's report and chart stay as they were; and "l2 0.01"
-// or, for AdamW, "weight decay 0.01".
-func optimizer(cfg config, params []*nn.Param) (opt optim.Optimizer, name, decay string) {
-	switch cfg.opt {
-	case "adam":
-		return optim.NewAdam(params, optim.AdamBeta1, cfg.beta2, cfg.l2), fmt.Sprintf("Adam, β₂ %v", cfg.beta2), fmt.Sprintf("l2 %v", cfg.l2)
-	case "adamw":
-		return optim.NewAdamW(params, optim.AdamBeta1, cfg.beta2, cfg.wd), fmt.Sprintf("AdamW, β₂ %v", cfg.beta2), fmt.Sprintf("weight decay %v", cfg.wd)
-	}
-	if cfg.momentum != 0 {
-		name = fmt.Sprintf("momentum %v", cfg.momentum)
-	}
-	return optim.NewSGD(params, float32(cfg.momentum), float32(cfg.l2)), name, fmt.Sprintf("l2 %v", cfg.l2)
-}
-
-// schedule returns the schedule of cfg (D9 of tasks/05-deep.md), with what the
-// training line says of it after the rate. drop is -lr until step
-// round(drop·steps) and -lr/10 from it, ", lr/10 from step 40000", or nothing
-// if that step is 0 (which Drop takes as never) or the end; cosine is a warmup
-// over -warmup steps and a cosine decay to -lr/10 at the last step,
-// ", warmup 500 steps, cosine to lr/10 at step 50000", without the warmup's
-// part for -warmup 0.
-func schedule(cfg config) (sched optim.Schedule, when string) {
-	lr := float32(cfg.lr)
-	if cfg.sched == "cosine" {
-		when = fmt.Sprintf(", cosine to lr/10 at step %d", cfg.steps)
-		if cfg.warmup > 0 {
-			when = fmt.Sprintf(", warmup %d steps", cfg.warmup) + when
-		}
-		return optim.WarmupCosine(lr, lr/10, cfg.warmup, cfg.steps), when
-	}
-	at := int(math.Round(cfg.drop * float64(cfg.steps)))
-	if at > 0 && at < cfg.steps {
-		when = fmt.Sprintf(", lr/10 from step %d", at)
-	}
-	return optim.Drop(lr, at), when
-}
-
-// corpus is a cleaned text cut into character ids, with the split of D1.
-type corpus struct {
-	name  string // the corpus, and its cut if any
-	tok   *tokenizer.Char
-	ids   []int
-	bytes int // the length of the text in UTF-8 bytes
-	split dataset.Positions
-}
-
-// load reads and cleans the corpus name in dir, keeps its first cut
-// characters if cut > 0 (D12), and tokenizes and splits what is left; the
-// vocabulary is that of the text kept. A missing file gets a hint to run
-// cmd/fetch; a cut longer than the text and a text too short for a val split
-// are errors.
-func load(dir, name string, cut int) (*corpus, error) {
-	text, err := dataset.Load(dir, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		err = fmt.Errorf("%w (run go run ./cmd/fetch)", err)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if cut > 0 {
-		runes := []rune(text)
-		if cut > len(runes) {
-			return nil, fmt.Errorf("cut = %d, but %s has %d characters", cut, name, len(runes))
-		}
-		text = string(runes[:cut])
-		name = fmt.Sprintf("%s, its first %d characters", name, cut)
-	}
-	tok := tokenizer.NewChar(text)
-	ids, err := tok.Encode(text)
-	if err != nil {
-		return nil, err
-	}
-	split := dataset.ChunkSplit(len(ids), chunk, valFrac, testFrac, splitSeed).From(firstTarget)
-	if len(split.Val) == 0 {
-		return nil, fmt.Errorf("%s has %d characters, too few for a val split: D1 puts a tenth of its chunks of %d characters there",
-			name, len(ids), chunk)
-	}
-	return &corpus{name: name, tok: tok, ids: ids, bytes: len(text), split: split}, nil
-}
-
-// promptIDs returns the ids that a sample continues (D9): the prompt as ids of
-// tok, padded in front with the id of "\n" to n ids if it is shorter. It
-// returns an error for a character of the prompt outside the vocabulary, or
-// for a prompt that needs padding in a vocabulary without "\n".
-func promptIDs(tok *tokenizer.Char, prompt string, n int) ([]int, error) {
-	ids, err := tok.Encode(prompt)
-	if err != nil {
-		return nil, fmt.Errorf("prompt %q: %w", prompt, err)
-	}
-	if len(ids) >= n {
-		return ids, nil
-	}
-	newline, err := tok.Encode("\n")
-	if err != nil {
-		return nil, fmt.Errorf("prompt %q is shorter than the context of %d, and padding it needs \"\\n\": %w", prompt, n, err)
-	}
-	return append(slices.Repeat(newline, n-len(ids)), ids...), nil
-}
-
-// run trains the model that cfg describes on its corpus and writes the report
+// run trains the model of cfg's recipe on its corpus and writes the report
 // to w, the progress lines as training goes, and a sample at the end; with
 // -csv and -svg it also writes the log and its chart to those files. It
-// returns an error for an invalid cfg, a schedule that gives a step a rate
-// that is 0 in float32 (the first of a long warmup from a tiny -lr), a corpus
-// that cannot be loaded or is too short to split, a -train-frac that keeps no
-// train chunk, a prompt that the vocabulary cannot encode, or the first failed
-// write.
+// returns an error for flags that check refuses, a corpus that cannot be
+// loaded, is too short to split or keeps no train chunk (recipe.Load), a
+// prompt that the vocabulary cannot encode, or the first failed write.
 func run(w io.Writer, cfg config) error {
-	if err := validate(cfg); err != nil {
+	if err := check(cfg); err != nil {
 		return err
 	}
-	sched, when := schedule(cfg)
-	for s := range cfg.steps {
-		if lr := sched(s); !optim.ValidRate(lr) {
-			return fmt.Errorf("lr = %v gives step %d the rate %v in float32, want a positive one", cfg.lr, s, lr)
-		}
-	}
-	c, err := load(cfg.data, cfg.corpus, cfg.cut)
+	r := cfg.recipe()
+	c, err := recipe.Load(cfg.data, r)
 	if err != nil {
 		return err
-	}
-	v, s := c.tok.Size(), c.split
-	train := dataset.KeepChunks(s.Train, chunk, cfg.trainFrac, splitSeed)
-	if len(train) == 0 {
-		return fmt.Errorf("train-frac = %v keeps none of the train chunks of %s", cfg.trainFrac, c.name)
 	}
 	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
-	start, err := promptIDs(c.tok, prompt, cfg.context)
+	start, err := c.Prompt(prompt, r.Context)
 	if err != nil {
 		return err
 	}
-	baseline, alpha := bigram.Baseline(c.ids, train, s.Val, v)
-	m := mlp.New(mlp.Config{V: v, Context: cfg.context, Emb: cfg.emb, Hidden: cfg.hidden, Layers: cfg.layers,
-		Act: cfg.act, Norm: cfg.norm, Residual: cfg.residual, Gain: cfg.gain}, tensor.NewRNG(cfg.seed))
-	opt, name, decay := optimizer(cfg, m.Params())
+	baseline, alpha := c.Baseline()
+	x := recipe.New(r, c)
+	v, s := c.Tok.Size(), c.Split
 
 	out := &printer{w: w}
 	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
-		c.name, len(c.ids), c.bytes, v, math.Log(float64(v)))
+		c.Name, len(c.IDs), c.Bytes, v, math.Log(float64(v)))
 	out.printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
-		chunk, firstTarget, len(s.Train), len(s.Val), len(s.Test))
-	if cfg.trainFrac < 1 {
-		out.printf("train-frac %v: %d of the %d train positions, in whole chunks\n", cfg.trainFrac, len(train), len(s.Train))
+		recipe.Chunk, recipe.FirstTarget, len(s.Train), len(s.Val), len(s.Test))
+	if r.TrainFrac < 1 {
+		out.printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, len(c.Train), len(s.Train))
 	}
 	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
-	out.printf("model: %s: %d parameters\n", shape(cfg), m.NumParams())
-	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v%s", cfg.steps, cfg.batch,
-		float64(cfg.steps)*float64(cfg.batch)/float64(len(train)), cfg.lr, when)
+	out.printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
+	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v%s", r.Steps, r.Batch,
+		float64(r.Steps)*float64(r.Batch)/float64(len(c.Train)), r.LR, x.When)
+	name := x.Name
 	if name != "" {
 		name = ", " + name // as the training line and the chart's title name it
 	}
 	clip := ""
-	if cfg.clip > 0 {
-		clip = fmt.Sprintf(", clip at norm %v", cfg.clip)
+	if r.Clip > 0 {
+		clip = fmt.Sprintf(", clip at norm %v", r.Clip)
 	}
-	out.printf("%s, %s%s, seed %d\n", name, decay, clip, cfg.seed)
+	out.printf("%s, %s%s, seed %d\n", name, x.Decay, clip, r.Seed)
 
-	digits := len(fmt.Sprint(cfg.steps))
-	log := m.Train(c.ids, train, s.Val, opt, mlp.TrainConfig{
-		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every,
-		LR: sched, Clip: cfg.clip, Seed: cfg.seed + 1,
-		Report: func(p mlp.Point) {
-			line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
-			if cfg.clip > 0 {
-				line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
-			}
-			out.printf("%s\n", line)
-		},
-	})
+	digits := len(fmt.Sprint(r.Steps))
+	tc := x.TC
+	tc.Report = func(p mlp.Point) {
+		line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
+		if r.Clip > 0 {
+			line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
+		}
+		out.printf("%s\n", line)
+	}
+	log := x.Model.Train(c.IDs, c.Train, s.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	if last.Stopped() {
 		out.printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
@@ -428,25 +296,25 @@ func run(w io.Writer, cfg config) error {
 		note string
 	}
 	parts := []part{{"train", last.Train, fmt.Sprintf(" (a sample of %d positions)", len(s.Val))}, {"val", last.Val, ""}}
-	if len(train) <= len(s.Val) { // the sample is all of train (D7)
-		parts[0].note = fmt.Sprintf(" (all %d positions)", len(train))
+	if len(c.Train) <= len(s.Val) { // the sample is all of train (D7)
+		parts[0].note = fmt.Sprintf(" (all %d positions)", len(c.Train))
 	}
 	if cfg.test {
-		parts = append(parts, part{"test", m.Loss(c.ids, s.Test), ""})
+		parts = append(parts, part{"test", x.Model.Loss(c.IDs, s.Test), ""})
 	}
 	for _, p := range parts {
 		bits := p.nats / math.Ln2
 		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-			p.name, p.nats, bits, bits*float64(len(c.ids))/float64(c.bytes), p.note)
+			p.name, p.nats, bits, bits*float64(len(c.IDs))/float64(c.Bytes), p.note)
 	}
 	if last.Diverged() {
 		out.printf("\nno sample from a model that diverged\n")
 	} else {
-		sample, err := c.tok.Decode(m.Sample(tensor.NewRNG(cfg.seed+2), start, cfg.n))
+		sample, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(r.Seed+2), start, cfg.n))
 		if err != nil {
 			return err
 		}
-		out.printf("\nsample of %d characters after %q, seed %d:\n%s\n", cfg.n, prompt, cfg.seed+2, sample)
+		out.printf("\nsample of %d characters after %q, seed %d:\n%s\n", cfg.n, prompt, r.Seed+2, sample)
 	}
 	if out.err != nil {
 		return out.err
@@ -457,36 +325,10 @@ func run(w io.Writer, cfg config) error {
 		}
 	}
 	if cfg.svg != "" {
-		title := fmt.Sprintf("MLP on %s: %s%s, lr %v", c.name, shape(cfg), name, cfg.lr)
+		title := fmt.Sprintf("MLP on %s: %s%s, lr %v", c.Name, r.Shape(), name, r.LR)
 		return writeSVG(cfg.svg, title, log)
 	}
 	return nil
-}
-
-// shape describes the model of cfg as the report and the chart's title name
-// it: n, d and H; L, the skips, the gain and the norm only where they are not
-// phase 4's (one layer, no skip, the activation's own gain, no norm), so that
-// phase 4's report stays as it was; and the activation. For example "n = 8,
-// d = 16, H = 128, L = 8, residual, LayerNorm, tanh" or "…, L = 8, BatchNorm,
-// tanh".
-func shape(cfg config) string {
-	s := fmt.Sprintf("n = %d, d = %d, H = %d", cfg.context, cfg.emb, cfg.hidden)
-	if cfg.layers > 1 {
-		s += fmt.Sprintf(", L = %d", cfg.layers)
-	}
-	if cfg.residual {
-		s += ", residual"
-	}
-	if cfg.gain > 0 {
-		s += fmt.Sprintf(", gain %v", cfg.gain)
-	}
-	switch cfg.norm {
-	case "layer":
-		s += ", LayerNorm"
-	case "batch":
-		s += ", BatchNorm"
-	}
-	return s + ", " + cfg.act
 }
 
 // writeCSV writes log to the file path with mlp.WriteCSV, creating or

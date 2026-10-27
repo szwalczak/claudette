@@ -1071,6 +1071,55 @@ func sgd(m *Model, lr float32) {
 	}
 }
 
+// TestConfigCheck: Check names the first field that fails, as cmd/mlp's flags
+// do, at each bound of its range; the configurations that it accepts, at
+// the same bounds and of every activation and norm, New builds without a
+// panic (TestBadInputPanics: it panics on the others).
+func TestConfigCheck(t *testing.T) {
+	maxGain := math.MaxFloat32
+	tests := []struct {
+		change func(c *Config)
+		want   string // "": no error
+	}{
+		{func(c *Config) {}, ""},
+		{func(c *Config) { c.V = 1 }, ""},
+		{func(c *Config) { c.V = 0 }, "V = 0, want ≥ 1"},
+		{func(c *Config) { c.Context = 1 }, ""},
+		{func(c *Config) { c.Context = MaxContext }, ""},
+		{func(c *Config) { c.Context = 0 }, "context = 0, want 1 to 16"},
+		{func(c *Config) { c.Context = MaxContext + 1 }, "context = 17, want 1 to 16"},
+		{func(c *Config) { c.Emb = 1 }, ""},
+		{func(c *Config) { c.Emb = 0 }, "emb = 0, want ≥ 1"},
+		{func(c *Config) { c.Hidden = 1 }, ""},
+		{func(c *Config) { c.Hidden = -1 }, "hidden = -1, want ≥ 1"},
+		{func(c *Config) { c.Layers = 0 }, "layers = 0, want ≥ 1"},
+		{func(c *Config) { c.Act = "gelu" }, ""},
+		{func(c *Config) { c.Act = "relu" }, `unknown activation "relu": want tanh or gelu`},
+		{func(c *Config) { c.Norm = "layer" }, ""},
+		{func(c *Config) { c.Norm = "batch" }, ""},
+		{func(c *Config) { c.Norm = "" }, `unknown normalization "": want none, layer or batch`},
+		{func(c *Config) { c.Layers, c.Residual, c.Gain = 3, true, 1 }, ""},
+		{func(c *Config) { c.Layers, c.Gain = 2, maxGain }, ""},
+		{func(c *Config) { c.Gain = -0.5 }, "gain = -0.5, want a number from 0 to 3.4028234663852886e+38"},
+		{func(c *Config) { c.Gain = math.NaN() }, "gain = NaN, want"},
+		{func(c *Config) { c.Gain = math.Nextafter(maxGain, math.Inf(1)) }, "gain = 3.402823466385289e+38, want"},
+		{func(c *Config) { c.V, c.Emb = 0, 0 }, "V = 0, want"}, // the first that fails
+	}
+	for _, tt := range tests {
+		c := small("tanh")
+		tt.change(&c)
+		err := c.Check()
+		switch {
+		case tt.want == "" && err != nil:
+			t.Errorf("Check(%+v) = %v, want nil", c, err)
+		case tt.want == "":
+			New(c, tensor.NewRNG(1))
+		case err == nil || !strings.HasPrefix(err.Error(), tt.want):
+			t.Errorf("Check(%+v) = %v, want an error starting %q", c, err, tt.want)
+		}
+	}
+}
+
 // TestBadInputPanics: a bad configuration, before New draws anything from its
 // RNG; a position without a full context or without a target, no positions,
 // an id outside [0, V); Backward before any Forward or of the wrong shape;
@@ -1103,7 +1152,15 @@ func TestBadInputPanics(t *testing.T) {
 		c := good
 		bad.change(&c)
 		rng := tensor.NewRNG(1)
-		testutil.MustPanic(t, "New with "+bad.name, func() { New(c, rng) })
+		err := c.Check()
+		func() {
+			defer func() {
+				if r := recover(); err == nil || r != "mlp: New: "+err.Error() {
+					t.Errorf("New with %s: panic %v, want mlp: New: and Check's error %v", bad.name, r, err)
+				}
+			}()
+			New(c, rng)
+		}()
 		if rng.Float64() != tensor.NewRNG(1).Float64() {
 			t.Errorf("New with %s drew from its RNG before it panicked", bad.name)
 		}

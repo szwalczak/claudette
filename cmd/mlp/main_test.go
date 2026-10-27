@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"llm/internal/mlp"
 	"llm/internal/optim"
 	"llm/internal/plot"
+	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
@@ -345,28 +347,6 @@ func TestRunSample(t *testing.T) {
 	}
 }
 
-// TestPromptIDs: a prompt shorter than n is padded in front with "\n" to n
-// ids; one as long or longer is kept whole (Sample reads its last n). The
-// sample of TestRunSample barely tells front from back: 30 steps leave the
-// small model's next character nearly independent of the order of its context.
-func TestPromptIDs(t *testing.T) {
-	tests := []struct {
-		prompt string
-		want   []int
-	}{
-		{"", []int{0, 0, 0}},
-		{"b", []int{0, 0, 1}},
-		{"ąb", []int{0, 2, 1}},
-		{"bąb", []int{1, 2, 1}},
-		{"b\nąb", []int{1, 0, 2, 1}},
-	}
-	for _, tt := range tests {
-		if got, err := promptIDs(abTok, tt.prompt, 3); err != nil || !slices.Equal(got, tt.want) {
-			t.Errorf("promptIDs(%q, 3) = %v, %v; want %v", tt.prompt, got, err, tt.want)
-		}
-	}
-}
-
 // TestRunCut: -cut keeps the first characters of the text. 10,003 characters
 // of abText are 3,334 lines "ąb" and an ą, 13,338 bytes, and 11 chunks, one of
 // them in val; the report is that of the cut text, and the chart's title
@@ -571,7 +551,7 @@ func TestGiven(t *testing.T) {
 		{nil, false},
 	} {
 		fs := flag.NewFlagSet("mlp", flag.ContinueOnError)
-		fs.Float64("lr", sgdRate, "")
+		fs.Float64("lr", recipe.Phase4().LR, "")
 		fs.Float64("l2", 0, "")
 		fs.Int("steps", 0, "")
 		if err := fs.Parse(tt.args); err != nil {
@@ -625,6 +605,7 @@ func TestRunErrors(t *testing.T) {
 		{"negative warmup", func(c *config) { c.sched, c.warmup = "cosine", -1 }, "warmup = -1, want 0 to steps = 30"},
 		{"warmup beyond the steps", func(c *config) { c.sched, c.warmup = "cosine", 31 }, "warmup = 31, want 0 to steps = 30"},
 		{"drop with cosine", func(c *config) { c.sched, c.drop = "cosine", 0.5 }, "drop = 0.5 with -sched cosine"},
+		{"drop 0 with cosine", func(c *config) { c.sched, c.drop = "cosine", 0 }, "drop = 0 with -sched cosine"},
 		{"warmup with drop", func(c *config) { c.warmup = 10 }, "warmup = 10 with -sched drop"},
 		{"negative clip", func(c *config) { c.clip = -1 }, "clip = -1, want"},
 		{"NaN clip", func(c *config) { c.clip = math.NaN() }, "clip = NaN, want"},
@@ -653,6 +634,7 @@ func TestRunErrors(t *testing.T) {
 		{"momentum with adam", func(c *config) { c.opt, c.lrGiven, c.momentum = "adam", true, 0.9 }, "momentum = 0.9 with -opt adam"},
 		{"momentum with adamw", func(c *config) { c.opt, c.lrGiven, c.momentum = "adamw", true, 0.9 }, "momentum = 0.9 with -opt adamw"},
 		{"beta2 with sgd", func(c *config) { c.beta2 = 0.95 }, "beta2 = 0.95 with -opt sgd"},
+		{"beta2 0 with sgd", func(c *config) { c.beta2 = 0 }, "beta2 = 0 with -opt sgd"},
 		{"l2 with adamw", func(c *config) { c.opt, c.lrGiven, c.l2 = "adamw", true, 0.01 }, "l2 = 0.01 with -opt adamw"},
 		{"wd with sgd", func(c *config) { c.wd = 0.01 }, "wd = 0.01 with -opt sgd"},
 		{"wd with adam", func(c *config) { c.opt, c.lrGiven, c.wd = "adam", true, 0.01 }, "wd = 0.01 with -opt adam"},
@@ -800,6 +782,128 @@ func TestRunRealCorpora(t *testing.T) {
 				if !strings.Contains(out, want) {
 					t.Errorf("output lacks %q:\n%s", want, out)
 				}
+			}
+		})
+	}
+}
+
+// TestRecipeFlags: the flags of cmd/mlp that fix a run are the JSON keys of a
+// recipe, and the others are -data, -test and those of the sample and the
+// files (D4 of tasks/05b-studio.md); with no flag, the recipe is phase 4's,
+// which check accepts.
+func TestRecipeFlags(t *testing.T) {
+	b, err := json.Marshal(recipe.Recipe{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(b, &keys); err != nil {
+		t.Fatal(err)
+	}
+	own := map[string]bool{"data": true, "test": true, "n": true, "prompt": true, "csv": true, "svg": true}
+	var flags, fields []string
+	newFlags(&config{}).VisitAll(func(f *flag.Flag) {
+		if !own[f.Name] {
+			flags = append(flags, f.Name)
+		}
+	})
+	for k := range keys {
+		fields = append(fields, k)
+	}
+	slices.Sort(fields) // VisitAll goes in the order of the names
+	if !slices.Equal(flags, fields) {
+		t.Errorf("the flags that fix a run are %v, the recipe's keys %v", flags, fields)
+	}
+
+	cfg, err := parse(nil)
+	if err != nil || cfg.recipe() != recipe.Phase4() || check(cfg) != nil {
+		t.Errorf("no flags: %v, recipe %+v, check %v; want phase 4's recipe %+v", err, cfg.recipe(), check(cfg), recipe.Phase4())
+	}
+}
+
+// TestRecipeArgs: Args, parsed by cmd/mlp's flags, gives back the recipe,
+// which check accepts, for both presets and for values at the edges of what
+// Args writes: a float that needs 17 digits (the one after 0.3), a cut, a
+// train fraction, a seed beyond 2⁵³; adam at SGD's default rate, which needs
+// -lr all the same (without it parse leaves lrGiven unset, and check refuses
+// it), and with β₂ = 0, which needs -beta2, whose default is 0.999; a cosine
+// without warmup, no drop, and every other setting away from its default.
+// Phase 4's flags are none, and phase 5's command in CLAUDE.md gives
+// Phase5().
+func TestRecipeArgs(t *testing.T) {
+	sgd := recipe.Phase4()
+	sgd.Corpus, sgd.Cut, sgd.TrainFrac, sgd.Context, sgd.Emb = "pan-tadeusz", 10003, 0.03, mlp.MaxContext, 24
+	sgd.Layers, sgd.Hidden, sgd.Norm, sgd.Gain, sgd.Act = 3, 64, "batch", 1.5, "gelu"
+	sgd.LR, sgd.Momentum, sgd.L2, sgd.Drop = math.Nextafter(0.3, 1), 0.9, 1e-4, 1
+	sgd.Clip, sgd.Batch, sgd.Steps, sgd.Every, sgd.Seed = 0.5, 32, 7, 1, 1<<63+1
+	adam := recipe.Phase4()
+	adam.Opt, adam.LR, adam.Beta2, adam.L2, adam.Sched, adam.Drop = "adam", 0.3, 0, 0.01, "cosine", 0
+	adamw := recipe.Phase5()
+	adamw.Residual, adamw.Beta2, adamw.WD, adamw.Warmup = false, 0.95, 0, 0
+	for _, tt := range []struct {
+		name string
+		r    recipe.Recipe
+	}{{"phase 4", recipe.Phase4()}, {"phase 5", recipe.Phase5()}, {"sgd", sgd}, {"adam", adam}, {"adamw", adamw}} {
+		if err := tt.r.Check(); err != nil {
+			t.Fatalf("%s: Check = %v", tt.name, err)
+		}
+		cfg, err := parse(tt.r.Args())
+		if err != nil || cfg.recipe() != tt.r || check(cfg) != nil {
+			t.Errorf("%s: the flags %q parse to %+v (%v, check %v), want %+v", tt.name, tt.r.Args(), cfg.recipe(), err, check(cfg), tt.r)
+		}
+	}
+	if cfg, err := parse([]string{"-opt", "adam"}); err != nil || cfg.lrGiven || check(cfg) == nil {
+		t.Errorf("-opt adam: parse %v, lrGiven %v, check %v; want an error: adam needs -lr", err, cfg.lrGiven, check(cfg))
+	}
+	if args := recipe.Phase4().Args(); len(args) != 0 {
+		t.Errorf("Phase4().Args() = %q, want none: phase 4's recipe is cmd/mlp's defaults", args)
+	}
+	const phase5 = "-layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 3e-3 -wd 0.01 -sched cosine -warmup 500 -clip 2"
+	if cfg, err := parse(strings.Fields(phase5)); err != nil || cfg.recipe() != recipe.Phase5() {
+		t.Errorf("phase 5's command parses to %+v (%v), want Phase5() = %+v", cfg.recipe(), err, recipe.Phase5())
+	}
+}
+
+// TestRecipeCSV: the first link of done-when 2 of tasks/05b-studio.md. cmd/mlp
+// run with the flags of a recipe writes, byte for byte, the CSV of the log of
+// recipe.New on recipe.Load's corpus trained with its TC, which is what
+// cmd/studio will run. Both presets are shortened to 600 steps, past phase
+// 5's warmup of 500, with a point every 200 of them.
+func TestRecipeCSV(t *testing.T) {
+	dir := corpusDir(t, abText)
+	for _, tt := range []struct {
+		name string
+		r    recipe.Recipe
+	}{{"phase 4", recipe.Phase4()}, {"phase 5", recipe.Phase5()}} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.r
+			r.Steps, r.Every = 600, 200
+			path := filepath.Join(t.TempDir(), "loss.csv")
+			cfg, err := parse(append(r.Args(), "-data", dir, "-csv", path, "-n", "0"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := run(io.Discard, cfg); err != nil {
+				t.Fatal(err)
+			}
+			c, err := recipe.Load(dir, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := recipe.New(r, c)
+			var want bytes.Buffer
+			if err := mlp.WriteCSV(&want, x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want.Bytes()) {
+				t.Errorf("cmd/mlp %q wrote\n%s\nwant recipe.New's log:\n%s", r.Args(), got, want.Bytes())
+			}
+			if n := bytes.Count(got, []byte("\n")); n != 5 {
+				t.Errorf("the CSV has %d lines, want a header and the points at steps 0, 200, 400 and 600", n)
 			}
 		})
 	}
