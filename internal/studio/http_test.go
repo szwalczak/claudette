@@ -363,9 +363,9 @@ func TestScoreRoute(t *testing.T) {
 }
 
 // TestEvents: the stream of /api/events (D8). Its first event is the status
-// at once. While a run trains, each event comes at least eventGap after the
-// one before, here allowing half of it for the delivery, and its steps have
-// grown since the one before; once the run is stopped, the last event is the
+// at once. While a run trains, each event comes at least D8's 250 ms after
+// the one before (at most 4 a second), here allowing half of it for the
+// delivery, and its steps have grown since the one before; once the run is stopped, the last event is the
 // status of the run done. Every event is a consistent status. When the
 // client goes, the handler ends, and its subscription with it.
 func TestEvents(t *testing.T) {
@@ -411,8 +411,8 @@ func TestEvents(t *testing.T) {
 		if i == 0 {
 			continue
 		}
-		if gap := at[i].Sub(at[i-1]); gap < eventGap/2 {
-			t.Errorf("event %d: %v after the one before, want about %v", i, gap, eventGap)
+		if gap := at[i].Sub(at[i-1]); gap < 125*time.Millisecond {
+			t.Errorf("event %d: %v after the one before, want about 250ms", i, gap)
 		}
 		if prev := got[i-1]; st.Step < prev.Step || st.State == Training && prev.State == Training && st.Step == prev.Step {
 			t.Errorf("event %d: %s at step %d after %s at %d, want the steps grown", i, st.State, st.Step, prev.State, prev.Step)
@@ -639,8 +639,8 @@ func TestRender(t *testing.T) {
 // clients send the API's requests in a random order for a second while 2
 // more follow the events. Every answer is 200 or 409, and every status they
 // read, answered or streamed, is consistent. So that the test is not one of
-// refusals, at least one run has started and one sample has been drawn from
-// a model that has trained.
+// refusals, at least one run has started, and one sample has been drawn from
+// a model that has trained and one text scored by one.
 func TestHandlerRace(t *testing.T) {
 	s := newSession(t, testutil.CorpusDir(t, abText))
 	srv := serve(t, s)
@@ -648,12 +648,13 @@ func TestHandlerRace(t *testing.T) {
 	r.Steps, r.Every = 2000, 500
 	routes := []struct{ method, path, body string }{
 		{"POST", "/api/build", jsonOf(t, r)}, {"POST", "/api/train", ""}, {"POST", "/api/stop", ""},
-		{"POST", "/api/sample", `{"prompt":"ąb","n":20}`}, {"GET", "/api/status", ""},
+		{"POST", "/api/sample", `{"prompt":"ąb","n":20}`}, {"POST", "/api/score", `{"text":"ąb\n"}`}, {"GET", "/api/status", ""},
 		{"GET", "/chart/loss.svg", ""}, {"GET", "/chart/norm.svg", ""}, {"GET", "/chart/rate.svg", ""}, {"GET", "/log.csv", ""},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	var trains, samples, events atomic.Int64
+	var trains, samples, scores, events atomic.Int64
+	trained := map[string]*atomic.Int64{"/api/sample": &samples, "/api/score": &scores} // answers with the step
 	var wg sync.WaitGroup
 	for g := range 6 {
 		wg.Go(func() {
@@ -662,7 +663,7 @@ func TestHandlerRace(t *testing.T) {
 				q := routes[rng.IntN(len(routes))]
 				code, _, body, err := request(srv.Client(), q.method, srv.URL+q.path, q.body)
 				var st Status
-				var sample struct{ Step int }
+				var answer struct{ Step int }
 				switch {
 				case err != nil:
 				case code == 409:
@@ -676,9 +677,9 @@ func TestHandlerRace(t *testing.T) {
 					if err == nil && q.path == "/api/train" {
 						trains.Add(1)
 					}
-				case q.path == "/api/sample":
-					if err = json.Unmarshal([]byte(body), &sample); err == nil && sample.Step > 0 {
-						samples.Add(1)
+				case trained[q.path] != nil:
+					if err = json.Unmarshal([]byte(body), &answer); err == nil && answer.Step > 0 {
+						trained[q.path].Add(1)
 					}
 				}
 				if err != nil {
@@ -704,8 +705,9 @@ func TestHandlerRace(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	t.Logf("%d runs started, %d samples of a trained model, %d events", trains.Load(), samples.Load(), events.Load())
-	if trains.Load() == 0 || samples.Load() == 0 || events.Load() == 0 {
+	t.Logf("%d runs started, %d samples and %d scores of a trained model, %d events",
+		trains.Load(), samples.Load(), scores.Load(), events.Load())
+	if trains.Load() == 0 || samples.Load() == 0 || scores.Load() == 0 || events.Load() == 0 {
 		t.Error("want at least one of each")
 	}
 }

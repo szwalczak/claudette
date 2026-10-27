@@ -455,7 +455,7 @@ func TestSampleNotFinite(t *testing.T) {
 }
 
 // TestNote: why a run ended, from its last point (design note 3): done after
-// its steps; stopped before them, at step 0 too, with the rate it would have
+// its steps; stopped before them, at step 0 and one step short too, with the rate it would have
 // had next and its schedule's last; diverged, by its minibatch loss or by its
 // val loss, which comes before a stop.
 func TestNote(t *testing.T) {
@@ -467,6 +467,7 @@ func TestNote(t *testing.T) {
 	}{
 		{mlp.Point{Step: 100, Batch: 1, Val: 2}, "done: 100 steps"},
 		{mlp.Point{Step: 40, Batch: 1, Val: 2}, "stopped at step 40 of 100; the rate is still 0.0244, not the schedule's end, 0.01"},
+		{mlp.Point{Step: 99, Batch: 1, Val: 2}, "stopped at step 99 of 100; the rate is still 0.01, not the schedule's end, 0.01"},
 		{mlp.Point{Step: 0, Batch: nan, Val: 2}, "stopped at step 0 of 100; the rate is still 1, not the schedule's end, 0.01"},
 		{mlp.Point{Step: 7, Batch: inf, Val: 2}, "diverged at step 7: the minibatch loss is not finite"},
 		{mlp.Point{Step: 7, Batch: nan, Val: nan}, "diverged at step 7: the minibatch loss is not finite"},

@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 
+	"llm/internal/mlp"
 	"llm/internal/plot"
 )
 
@@ -81,6 +82,15 @@ func (s *Session) Chart(w io.Writer, name string) error {
 	return draw(w, m)
 }
 
+// points returns the steps, the train losses and the val losses of the
+// points of log, as the X and Ys of the series that draw them.
+func points(log []mlp.Point) (steps, train, val []float64) {
+	for _, p := range log {
+		steps, train, val = append(steps, float64(p.Step)), append(train, p.Train), append(val, p.Val)
+	}
+	return steps, train, val
+}
+
 // ends is the x of a constant line across a run of steps steps: a series of
 // two points (D9).
 func ends(steps int) []float64 { return []float64{0, float64(steps)} }
@@ -90,10 +100,7 @@ func ends(steps int) []float64 { return []float64{0, float64(steps)} }
 // bigram's val loss as the line to beat, across the planned steps.
 func lossChart(w io.Writer, m model) error {
 	x, means, _ := columns(buckets(len(m.ticks), func(i int) float64 { return m.ticks[i].Loss }))
-	var steps, train, val []float64
-	for _, p := range m.log {
-		steps, train, val = append(steps, float64(p.Step)), append(train, p.Train), append(val, p.Val)
-	}
+	steps, train, val := points(m.log)
 	return plot.Lines(w, "Loss", "step", "loss (nats)", nil, []plot.Series{
 		{Name: fmt.Sprintf("minibatch (k = %d)", bucketSize(len(m.ticks))), X: x, Y: means},
 		{Name: "train", X: steps, Y: train},
@@ -163,10 +170,7 @@ func (s *Session) Compare(w io.Writer, runs []int) error {
 		case slices.Contains(runs[:i], n):
 			return fmt.Errorf("studio: compare run %d twice", n)
 		}
-		var steps, val []float64
-		for _, p := range past[n-1].log {
-			steps, val = append(steps, float64(p.Step)), append(val, p.Val)
-		}
+		steps, _, val := points(past[n-1].log)
 		series[i] = plot.Series{Name: fmt.Sprintf("run %d", n), X: steps, Y: val}
 	}
 	return plot.Lines(w, "Val loss (a difference below 0.01 is noise)", "step", "val loss (nats)", nil, series)

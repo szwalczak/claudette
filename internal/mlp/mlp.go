@@ -8,7 +8,9 @@
 // derivations are in tasks/04-mlp.md, which has one hidden layer, and phase
 // 5's deep model in tasks/05-deep.md; the layers are internal/nn's, the
 // optimizers, the schedules of the rate and the clipping of the gradient
-// internal/optim's.
+// internal/optim's. The hooks by which a program watches a run and stops it
+// (Tick and Done) and the loss of each position (Losses) are phase 5b's,
+// tasks/05b-studio.md.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of

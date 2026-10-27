@@ -1,8 +1,9 @@
 // Package dataset loads a corpus from the data directory, cleans it, and splits
 // the cleaned text: contiguously into a training and a validation part
 // (tasks/03-bigram.md), or by chunks into the target positions of a training, a
-// validation and a test part (chunks.go, tasks/04-mlp.md). Batching comes in
-// phase 8.
+// validation and a test part (chunks.go, tasks/04-mlp.md). Corpora names the
+// corpora it knows, for the studio's form (tasks/05b-studio.md). Batching
+// comes in phase 8.
 //
 // Conventions:
 //   - fetch stores files verbatim; everything that changes the text happens

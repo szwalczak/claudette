@@ -1,7 +1,8 @@
 // Command studio serves the training studio of phase 5b (tasks/05b-studio.md):
 // a page on which one builds a model of any recipe that cmd/mlp runs, trains
-// it while its charts grow, stops it, and samples from it, before, during and
-// after its run.
+// it while its charts grow, stops it, samples from it and scores a text with
+// it, before, during and after its run, and compares the val losses of the
+// runs that have ended.
 //
 // Usage:
 //

@@ -66,7 +66,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ## Commands
 
 ```sh
-go test ./...                          # all tests, with the experiments (under a minute and a half)
+go test ./...                          # all tests, with the experiments (about a minute and a half)
 go test -short ./...                   # skips the experiments
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
@@ -80,7 +80,11 @@ go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adam
   -wd 0.01 -sched cosine -warmup 500 -clip 2   # phase 5's deep MLP and its recipe (4–5 min)
 go run ./cmd/plot -y 'loss (nats)' loss.csv    # CSV → loss.svg: the first column is x, one line per other column
 go run ./cmd/plot -cols norm,max_norm -o norm.svg loss.csv  # only these columns: the gradient norms
+go run ./cmd/studio                            # the training studio on 127.0.0.1:8080, opened in the browser (phase 5b)
+go run ./cmd/studio -addr 127.0.0.1:9000 -open=false  # another loopback port, no browser
+node --test internal/studio/static/logic.test.mjs  # the page's logic (Node 20+, no npm); go test runs it too
 LLM_LONG=1 go test -timeout 0 ./internal/mlp   # also the experiments that run for minutes (about an hour and a half in all)
+LLM_LONG=1 go test -run TestWatching ./internal/studio  # what watching a run costs (about 2 min)
 LLM_CHARTS=tasks/05-deep go test ./internal/mlp # experiments also draw their charts into that directory
 go tool pprof cpu.prof
 ```

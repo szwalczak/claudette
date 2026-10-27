@@ -211,7 +211,8 @@ func TestRun(t *testing.T) {
 
 // TestRunErrors: run refuses an address off loopback, or without a port,
 // before it listens, and returns the error of one it cannot listen on; it
-// opens nothing.
+// opens nothing. Its context ends after 10 s, so that a run that serves
+// instead of refusing returns, and fails the test, rather than hanging it.
 func TestRunErrors(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -224,10 +225,12 @@ func TestRunErrors(t *testing.T) {
 		{"127.0.0.1", "missing port"},
 		{taken.Addr().String(), "address already in use"},
 	} {
-		err := run(context.Background(), io.Discard, config{addr: c.addr, data: t.TempDir(), open: true}, func(url string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := run(ctx, io.Discard, config{addr: c.addr, data: t.TempDir(), open: true}, func(url string) error {
 			t.Errorf("%s: opened %s", c.addr, url)
 			return nil
 		})
+		cancel()
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("run(-addr %s) = %v, want an error with %q", c.addr, err, c.want)
 		}
