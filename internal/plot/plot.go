@@ -2,7 +2,8 @@
 // of a CSV log (the loss curves) and labelled scatter plots (the embeddings of
 // a d = 2 model). The output is plain SVG 1.1 with no scripts and no external
 // fonts, readable in any browser and in the IDE. Axes have round ticks
-// (derivation 12). See tasks/04-mlp.md, D10.
+// (derivation 12). See tasks/04-mlp.md, D10; a series with x values of its
+// own, for the studio's charts, is D9 of tasks/05b-studio.md.
 package plot
 
 import (
@@ -52,39 +53,49 @@ const (
 	axisColor = "#c3c2b7"
 )
 
-// Series is one line of a line chart: its name, for the legend, and a y
-// value per x.
+// Series is one line of a line chart: its name, for the legend, its x values,
+// and a y value per x. A nil X stands for the chart's x. A series with an X of
+// its own is drawn against it (D9 of tasks/05b-studio.md), so that one chart
+// can hold lines whose points are at different x: the ticks of a run, its
+// points, and a constant line of two points. An empty X that is not nil is a
+// series of no points.
 type Series struct {
 	Name string
+	X    []float64
 	Y    []float64
 }
 
-// Lines writes an SVG line chart to w: x against each series's Y, one color
-// per series in the order given, a legend when there are two series or more.
-// Every series has len(x) values. A point with an x or y that is NaN, ±Inf or
-// beyond ±maxValue is left out, and breaks its line there instead of
-// stretching the axis; a point between two such breaks is drawn as a dot.
-// Values that agree to 9 digits are drawn as a constant (span). title,
-// xLabel and yLabel may be empty, and are then left out. It returns an error
-// for a series of another length, more series than the palette has colors,
-// or a failed write to w (the chart is written in one Write).
+// Lines writes an SVG line chart to w: each series's Y against its X, or
+// against x if its X is nil, one color per series in the order given, a
+// legend when there are two series or more. A series has as many values as
+// its x. The x axis spans x and the X of every series. A point with an x or y
+// that is NaN, ±Inf or beyond ±maxValue is left out, and breaks its line
+// there instead of stretching the axis; a point between two such breaks is
+// drawn as a dot. Values that agree to 9 digits are drawn as a constant
+// (span). title, xLabel and yLabel may be empty, and are then left out. It
+// returns an error for a series of another length than its x, more series
+// than the palette has colors, or a failed write to w (the chart is written
+// in one Write).
 func Lines(w io.Writer, title, xLabel, yLabel string, x []float64, series []Series) error {
 	if len(series) > len(palette) {
 		return fmt.Errorf("plot: %d series, at most %d (one color each)", len(series), len(palette))
 	}
-	ys := make([][]float64, len(series))
+	xs, ys := make([][]float64, len(series)), make([][]float64, len(series)) // each series's x and y
 	for k, s := range series {
-		if len(s.Y) != len(x) {
-			return fmt.Errorf("plot: series %q has %d values for %d x values", s.Name, len(s.Y), len(x))
+		xs[k], ys[k] = s.X, s.Y
+		if s.X == nil {
+			xs[k] = x
 		}
-		ys[k] = s.Y
+		if len(s.Y) != len(xs[k]) {
+			return fmt.Errorf("plot: series %q has %d values for %d x values", s.Name, len(s.Y), len(xs[k]))
+		}
 	}
-	xlo, xhi := padded([][]float64{x})
+	xlo, xhi := padded(append(xs, x))
 	ylo, yhi := padded(ys)
 	c := newChart(title, xLabel, yLabel, newAxis(xlo, xhi, left, right, xTicks), newAxis(ylo, yhi, bottom, top, yTicks))
 	for k, s := range series {
 		c.add(`<path d="%s" fill="none" stroke="%s" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`,
-			c.path(x, s.Y), palette[k])
+			c.path(xs[k], s.Y), palette[k])
 	}
 	if len(series) >= 2 {
 		// The legend, in the top right corner: a row of 18 px per series, its

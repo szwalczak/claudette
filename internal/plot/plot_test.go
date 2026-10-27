@@ -258,7 +258,7 @@ var (
 // an empty label is left out.
 func TestLines(t *testing.T) {
 	odd := `a < b & "c" 'd' > e` + "\x00"
-	elems := parseSVG(t, drawLines(t, odd, "step", odd, goldenX, []Series{{odd, goldenTrain}, {"val", goldenVal}}))
+	elems := parseSVG(t, drawLines(t, odd, "step", odd, goldenX, []Series{{Name: odd, Y: goldenTrain}, {Name: "val", Y: goldenVal}}))
 	got := texts(elems)
 	want := strings.ReplaceAll(odd, "\x00", "�")
 	if n := slices.Index(got, want); n < 0 || !slices.Contains(got[n+1:], "step") {
@@ -278,7 +278,7 @@ func TestLines(t *testing.T) {
 		t.Errorf("series drawn in %v, want %v", strokes, palette[:2])
 	}
 
-	one := parseSVG(t, drawLines(t, "", "", "", goldenX, []Series{{"train", goldenTrain}}))
+	one := parseSVG(t, drawLines(t, "", "", "", goldenX, []Series{{Name: "train", Y: goldenTrain}}))
 	if got := texts(one); slices.Contains(got, "train") || len(lines(one)) != 1 {
 		t.Errorf("one series: texts %q and %d lines, want no legend and one line", got, len(lines(one)))
 	}
@@ -293,7 +293,7 @@ func TestLines(t *testing.T) {
 // beyond ±10³⁰⁰ does not stretch the axis: the chart is the same as with NaN
 // in its place.
 func TestLinesBreaks(t *testing.T) {
-	d := lines(parseSVG(t, drawLines(t, "", "", "", goldenX, []Series{{"val", goldenVal}})))[0].attrs["d"]
+	d := lines(parseSVG(t, drawLines(t, "", "", "", goldenX, []Series{{Name: "val", Y: goldenVal}})))[0].attrs["d"]
 	if m, dots := strings.Count(d, "M"), strings.Count(d, "l0 0"); m != 3 || dots != 1 {
 		t.Errorf("d = %q: %d segments and %d dots, want 3 (x = 0–400, 600, 800–900) and 1", d, m, dots)
 	}
@@ -303,16 +303,16 @@ func TestLinesBreaks(t *testing.T) {
 			withNaN[i] = nan
 		}
 	}
-	want := drawLines(t, "", "", "", goldenX, []Series{{"val", withNaN}})
+	want := drawLines(t, "", "", "", goldenX, []Series{{Name: "val", Y: withNaN}})
 	for _, v := range []float64{inf, -inf, 1e301, -math.MaxFloat64} {
 		y := slices.Clone(withNaN)
 		y[7], y[10] = v, v
-		if got := drawLines(t, "", "", "", goldenX, []Series{{"val", y}}); !bytes.Equal(got, want) {
+		if got := drawLines(t, "", "", "", goldenX, []Series{{Name: "val", Y: y}}); !bytes.Equal(got, want) {
 			t.Errorf("%v changed the chart, against NaN in its place", v)
 		}
 	}
 	// A NaN x breaks the line too, and a lone point at the end is a dot.
-	d = lines(parseSVG(t, drawLines(t, "", "", "", []float64{0, nan, 2}, []Series{{"y", []float64{1, 2, 3}}})))[0].attrs["d"]
+	d = lines(parseSVG(t, drawLines(t, "", "", "", []float64{0, nan, 2}, []Series{{Name: "y", Y: []float64{1, 2, 3}}})))[0].attrs["d"]
 	if strings.Count(d, "M") != 2 || strings.Count(d, "l0 0") != 2 {
 		t.Errorf("d = %q, want two dots", d)
 	}
@@ -324,11 +324,76 @@ func TestLinesBreaks(t *testing.T) {
 // …, 20, which no y tick can be mistaken for.)
 func TestLinesConstant(t *testing.T) {
 	for _, y := range [][]float64{{2.5, 2.5, 2.5}, {2.5, math.Nextafter(2.5, 3), 2.5}} {
-		got := texts(parseSVG(t, drawLines(t, "", "", "", []float64{0, 10, 20}, []Series{{"y", y}})))
+		got := texts(parseSVG(t, drawLines(t, "", "", "", []float64{0, 10, 20}, []Series{{Name: "y", Y: y}})))
 		for _, want := range []string{"1.5", "2.0", "2.5", "3.0", "3.5"} {
 			if !slices.Contains(got, want) {
 				t.Errorf("y = %v: ticks %q, want %s", y, got, want)
 			}
+		}
+	}
+}
+
+// TestLinesOwnX: a series drawn against an X of its own is the chart whose x
+// is that X, to the byte, its breaks included (D9 of tasks/05b-studio.md):
+// with every series's X given and no x, and with the first series's X given
+// and the others drawn against x. An empty X is a series of no points, not
+// the chart's x.
+func TestLinesOwnX(t *testing.T) {
+	tests := []struct {
+		x  []float64
+		ys [][]float64
+	}{
+		{goldenX, [][]float64{goldenTrain, goldenVal}},
+		{[]float64{0, nan, 2}, [][]float64{{1, 2, 3}, {3, 2, 1}}}, // a NaN x: two dots per line
+	}
+	for _, tt := range tests {
+		var shared, own []Series
+		for k, y := range tt.ys {
+			shared = append(shared, Series{Name: strconv.Itoa(k), Y: y})
+			own = append(own, Series{Name: strconv.Itoa(k), X: tt.x, Y: y})
+		}
+		mixed := slices.Clone(shared)
+		mixed[0].X = tt.x
+		want := drawLines(t, "title", "x", "y", tt.x, shared)
+		if got := drawLines(t, "title", "x", "y", nil, own); !bytes.Equal(got, want) {
+			t.Errorf("x = %v: every series against its own X, got\n%s\nwant\n%s", tt.x, got, want)
+		}
+		if got := drawLines(t, "title", "x", "y", tt.x, mixed); !bytes.Equal(got, want) {
+			t.Errorf("x = %v: the first series against its own X, got\n%s\nwant\n%s", tt.x, got, want)
+		}
+	}
+	ls := lines(parseSVG(t, drawLines(t, "", "", "", goldenX, []Series{{Name: "train", Y: goldenTrain}, {Name: "none", X: []float64{}}})))
+	if len(ls) != 2 || ls[1].attrs["d"] != "" {
+		t.Errorf("an empty X: lines %v, want 2, the last with no points", ls)
+	}
+}
+
+// TestLinesXSpan: the x axis spans x and the X of every series, so that no
+// series is cut off. Each row spans −5 … 20, whose ticks are 5 apart: the
+// ends come from the X of two series, from x and the X of a series, or from
+// an x that no series is drawn against.
+func TestLinesXSpan(t *testing.T) {
+	five, two := []float64{0, 5, 10, 15, 20}, []float64{-5, 3}
+	y5, y2 := []float64{2, 3, 4, 3, 2}, []float64{1, 5}
+	tests := []struct {
+		name   string
+		x      []float64
+		series []Series
+	}{
+		{"the X of two series", nil, []Series{{Name: "a", X: five, Y: y5}, {Name: "b", X: two, Y: y2}}},
+		{"x and the X of a series", five, []Series{{Name: "a", Y: y5}, {Name: "b", X: two, Y: y2}}},
+		{"an x that no series is drawn against", two, []Series{{Name: "a", X: five, Y: y5}}},
+	}
+	want := []string{"-5", "0", "5", "10", "15", "20"}
+	for _, tt := range tests {
+		var got []string
+		for _, e := range parseSVG(t, drawLines(t, "", "", "", tt.x, tt.series)) {
+			if e.name == "text" && e.attrs["y"] == strconv.Itoa(bottom+20) { // a label of the x axis
+				got = append(got, e.text)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: the x axis is labelled %q, want %q", tt.name, got, want)
 		}
 	}
 }
@@ -346,8 +411,10 @@ func TestLinesErrors(t *testing.T) {
 		series []Series
 		want   string // a substring of the error
 	}{
-		{"a short series", []Series{{"a", x}, {"b", []float64{1}}}, `"b" has 1 values for 2`},
-		{"more series than colors", slices.Repeat([]Series{{"a", x}}, len(palette)+1), "at most 8"},
+		{"a short series", []Series{{Name: "a", Y: x}, {Name: "b", Y: []float64{1}}}, `"b" has 1 values for 2`},
+		// b has as many values as x, but not as its own X.
+		{"an X of another length", []Series{{Name: "a", Y: x}, {Name: "b", X: []float64{0, 1, 2}, Y: x}}, `"b" has 2 values for 3 x values`},
+		{"more series than colors", slices.Repeat([]Series{{Name: "a", Y: x}}, len(palette)+1), "at most 8"},
 	}
 	for _, tt := range tests {
 		var b bytes.Buffer
@@ -355,7 +422,7 @@ func TestLinesErrors(t *testing.T) {
 			t.Errorf("%s: Lines = %v, wrote %d bytes; want an error containing %q and nothing written", tt.name, err, b.Len(), tt.want)
 		}
 	}
-	if err := Lines(failingWriter{}, "", "", "", x, []Series{{"a", x}}); !errors.Is(err, errWrite) {
+	if err := Lines(failingWriter{}, "", "", "", x, []Series{{Name: "a", Y: x}}); !errors.Is(err, errWrite) {
 		t.Errorf("Lines to a failing writer = %v, want its error", err)
 	}
 }
@@ -434,7 +501,7 @@ func TestGolden(t *testing.T) {
 	}{
 		{"lines.svg", func(w io.Writer) error {
 			return Lines(w, "A loss curve, broken by NaN and ±Inf", "step", "loss (nats)", goldenX,
-				[]Series{{"train", goldenTrain}, {"val", goldenVal}})
+				[]Series{{Name: "train", Y: goldenTrain}, {Name: "val", Y: goldenVal}})
 		}},
 		{"scatter.svg", func(w io.Writer) error { return Scatter(w, "Embeddings, d = 2", goldenPoints) }},
 	}
