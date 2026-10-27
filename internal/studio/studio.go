@@ -1,0 +1,516 @@
+// Package studio is the training studio of phase 5b (tasks/05b-studio.md): a
+// session that holds one model of internal/mlp at a time, built from a
+// recipe, trains it while others read its status, its log and its charts,
+// stops it, and samples from it before, during and after its run. One
+// goroutine, the owner, runs every use of the model (D7, design note 2); the
+// others send it commands, and read what it publishes under a mutex.
+package studio
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"llm/internal/mlp"
+	"llm/internal/optim"
+	"llm/internal/recipe"
+	"llm/internal/tensor"
+)
+
+// State is where a session is in the life of its model (D3): Empty before
+// the first Build, Ready with a model just built, Training and Stopping while
+// it trains, and Done once its run has ended, finished, stopped or diverged.
+// A model trains once: Done goes on to Ready only through Build.
+type State string
+
+const (
+	Empty    State = "empty"
+	Ready    State = "ready"
+	Training State = "training"
+	Stopping State = "stopping"
+	Done     State = "done"
+)
+
+// action is what a caller asks of a session, and needs the states in which
+// each is allowed (D3, D7). Stop is allowed in every state, and does nothing
+// unless the session is training. A model that diverged cannot be sampled.
+type action string
+
+const (
+	build  action = "build"
+	train  action = "train"
+	sample action = "sample"
+	chart  action = "chart"
+	csv    action = "csv"
+)
+
+var needs = map[action][]State{
+	build:  {Empty, Ready, Done},
+	train:  {Ready},
+	sample: {Ready, Training, Stopping, Done},
+	chart:  {Ready, Training, Stopping, Done},
+	csv:    {Ready, Training, Stopping, Done},
+}
+
+var (
+	// ErrState is wrapped by the error of an action that the session's state
+	// does not allow (409 in D10).
+	ErrState = errors.New("studio: not allowed in this state")
+	// ErrNoChart is wrapped by the error of Chart for a name it does not draw
+	// (404 in D10).
+	ErrNoChart = errors.New("studio: no such chart")
+)
+
+// The bounds of a sample (D10), so that one request cannot hold the owner
+// for long: 10,000 characters of a small model take about 0.6 s.
+const maxPrompt, maxSample = 10000, 10000
+
+// Status is a copy of what the page shows of a session (D12), taken at one
+// moment, so that its fields agree with each other.
+type Status struct {
+	State   State
+	Recipe  *recipe.Recipe // nil while Empty
+	Command string         // the command of cmd/mlp that runs Recipe: "go run ./cmd/mlp" and Recipe.Args (done-when 2)
+	Params  int            // the model's parameters
+	Step    int            // the steps done
+	Steps   int            // the recipe's steps
+	Last    *mlp.Point     // the last point of the log; nil before the first
+
+	// The run's times (D17), in seconds, its evaluations and the samples drawn
+	// in it included. Elapsed is the run's so far, or the whole run's once it
+	// has ended, and 0 before it starts; PerSec is Step/Elapsed, 0 before the
+	// first step; Left is the time to the last step at PerSec while training,
+	// NaN when unknown or not training; Evaluating is the share of Elapsed
+	// spent evaluating the points of the log.
+	Elapsed, PerSec, Left, Evaluating float64
+
+	Baseline float64 // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
+	Note     string  // why the run ended, once it has (note)
+	Err      string  // the message of the last action, if it failed: Build, Train or Sample
+}
+
+// Session is the studio's one session (D3): at most one model, its recipe,
+// its log and its ticks. Its methods may be called from any goroutine.
+//
+// The owner, a goroutine that NewSession starts, runs every use of the model:
+// Build, Train and Sample are commands that it takes from cmds. While it
+// trains, it takes one in every tick, between two steps, where the model is
+// consistent (design note 2): a sample is served there, and Build and Train
+// are refused. A command that the state does not allow is refused at once,
+// without waiting for the owner, and the owner checks again when it takes
+// it. Stop needs no owner: it closes the run's Done.
+//
+// What the others read is published under mu: the owner writes it there, and
+// every reader copies it out, so that no lock is held over a step and no
+// reader touches a tensor.
+type Session struct {
+	dataDir string
+	cmds    chan command  // to the owner
+	quit    chan struct{} // closed by Close: the owner returns
+	ended   chan struct{} // closed once the owner has returned
+
+	mu     sync.Mutex // guards the fields below, and those of m
+	state  State
+	m      *model // nil while Empty
+	err    string
+	closed bool
+	subs   map[chan struct{}]struct{} // Subscribe's channels
+}
+
+// model is a model built by Build, and what its run has published. The owner
+// writes its fields under the session's mutex, and only appends to ticks and
+// log, so that a reader that took them under the mutex may go on reading
+// them once it has released it: what it took is never written again
+// (snapshot).
+type model struct {
+	recipe   recipe.Recipe
+	command  string
+	corpus   *recipe.Corpus
+	run      *recipe.Run // its Model and Opt are the owner's alone
+	params   int
+	baseline float64
+
+	stop       chan struct{} // the run's Done, closed by Stop
+	ticks      []mlp.Tick
+	log        []mlp.Point
+	start, end time.Time     // of the run: zero before it starts, and end until it ends
+	evaluating time.Duration // the time spent evaluating the points logged so far (D17)
+	diverged   bool          // the run has ended on a point that Diverged, as cmd/mlp tests it
+	note       string
+}
+
+// command is an action that the owner runs. Its f gives the action's answer,
+// which do waits for, and then, if not nil, what the owner runs after
+// answering: a run, so that Train returns as soon as the run has started.
+type command struct {
+	f      func() (then func(), err error)
+	answer chan error // capacity 1, so that the owner never waits on it
+}
+
+// NewSession returns an Empty session that loads its corpora from dataDir,
+// and starts its owner. Close ends the owner.
+func NewSession(dataDir string) *Session {
+	s := &Session{dataDir: dataDir, cmds: make(chan command), quit: make(chan struct{}), ended: make(chan struct{}),
+		state: Empty, subs: map[chan struct{}]struct{}{}}
+	go s.own()
+	return s
+}
+
+// own is the owner: it serves commands one at a time until Close.
+func (s *Session) own() {
+	defer close(s.ended)
+	for {
+		select {
+		case c := <-s.cmds:
+			s.serve(c)
+		case <-s.quit:
+			return
+		}
+	}
+}
+
+// serve runs c in the owner, answers it, and then runs what c leaves to run.
+func (s *Session) serve(c command) {
+	then, err := c.f()
+	c.answer <- err
+	if then != nil {
+		then()
+	}
+}
+
+// do has the owner run f for the action a, if the state allows a, and
+// returns f's error: an error wrapping ErrState at once if the state does not
+// allow a, and again if it no longer does when the owner takes the command or
+// once the session is closed. It records the outcome in Err.
+func (s *Session) do(a action, f func() (then func(), err error)) error {
+	err := s.allowed(a)
+	if err == nil {
+		c := command{answer: make(chan error, 1), f: func() (func(), error) {
+			if err := s.allowed(a); err != nil {
+				return nil, err
+			}
+			return f()
+		}}
+		select {
+		case s.cmds <- c:
+			err = <-c.answer
+		case <-s.quit:
+			err = s.allowed(a) // closed: Close sets closed before it closes quit
+		}
+	}
+	s.record(err)
+	return err
+}
+
+// allowed returns nil if the session's state allows a, and otherwise an
+// error wrapping ErrState that says why.
+func (s *Session) allowed(a action) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allows(a)
+}
+
+// allows is allowed, with s.mu held.
+func (s *Session) allows(a action) error {
+	switch {
+	case s.closed:
+		return fmt.Errorf("%w: %s: the session is closed", ErrState, a)
+	case !slices.Contains(needs[a], s.state):
+		names := make([]string, len(needs[a]))
+		for i, st := range needs[a] {
+			names[i] = string(st)
+		}
+		return fmt.Errorf("%w: %s while %s (%s needs %s)", ErrState, a, s.state, a, strings.Join(names, ", "))
+	case a == sample && s.m.diverged:
+		return fmt.Errorf("%w: sample from a model that diverged at step %d", ErrState, len(s.m.ticks))
+	}
+	return nil
+}
+
+// record sets Err to the message of err, or to "" if err is nil, and
+// notifies the subscribers if that changes it.
+func (s *Session) record(err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != msg {
+		s.err = msg
+		s.notify()
+	}
+}
+
+// update changes the session with f under the mutex, and notifies the
+// subscribers.
+func (s *Session) update(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f()
+	s.notify()
+}
+
+// notify tells every subscriber of a change, with s.mu held, without waiting
+// for any (design note 4): a channel that already holds a notification keeps
+// it, and the subscriber reads the status after this change too.
+func (s *Session) notify() {
+	for ch := range s.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Build builds a fresh model from r (D3), in place of the session's model if
+// it has one: r passes Check, its corpus is loaded from the session's data
+// directory, and recipe.New builds its model, optimizer and schedule. It is
+// allowed while Empty, Ready or Done, and leaves the session Ready. It
+// returns Check's error or Load's, and leaves the session as it was, or an
+// error wrapping ErrState.
+func (s *Session) Build(r recipe.Recipe) error {
+	return s.do(build, func() (func(), error) {
+		if err := r.Check(); err != nil {
+			return nil, err
+		}
+		c, err := recipe.Load(s.dataDir, r)
+		if err != nil {
+			return nil, err
+		}
+		x := recipe.New(r, c)
+		baseline, _ := c.Baseline()
+		m := &model{recipe: r, command: strings.Join(append([]string{"go run ./cmd/mlp"}, r.Args()...), " "),
+			corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline}
+		s.update(func() { s.state, s.m = Ready, m })
+		return nil, nil
+	})
+}
+
+// Train starts training the model just built, for its recipe's steps, and
+// returns once the run has started (D3, D7): the run goes on in the owner.
+// It is allowed while Ready only, and leaves the session Training; the run
+// leaves it Done. It returns an error wrapping ErrState otherwise.
+func (s *Session) Train() error {
+	return s.do(train, func() (func(), error) {
+		var m *model
+		s.update(func() {
+			m = s.m
+			m.stop, m.start = make(chan struct{}), time.Now()
+			s.state = Training
+		})
+		return func() { s.run(m) }, nil
+	})
+}
+
+// run trains m in the owner with mlp.Train and its recipe's settings, with
+// the hooks of D6. Each tick is published, and then the owner serves at most
+// one command, so that a client that keeps asking cannot hold the run; each
+// point is published with the time of its evaluation, from the end of the
+// last tick to the point (D17). Once Train returns, the run is Done, with its
+// note, and its model has diverged if its last point has.
+func (s *Session) run(m *model) {
+	x, c := m.run, m.corpus
+	tc := x.TC
+	tc.Done = m.stop
+	mark := m.start // the end of the last tick
+	tc.Tick = func(k mlp.Tick) {
+		s.update(func() { m.ticks = append(m.ticks, k) })
+		select {
+		case cmd := <-s.cmds:
+			s.serve(cmd)
+		default:
+		}
+		mark = time.Now()
+	}
+	tc.Report = func(p mlp.Point) {
+		d := time.Since(mark)
+		s.update(func() {
+			m.log = append(m.log, p)
+			m.evaluating += d
+		})
+	}
+	log := x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, tc)
+	last := log[len(log)-1]
+	s.update(func() {
+		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()
+		s.state = Done
+	})
+}
+
+// note says why a run whose last point is last ended: it diverged (Point's
+// Stopped and Diverged), it was stopped before its steps were done, with the
+// rate it would have had next and the rate its schedule ends at (design note
+// 3: stopping is not shortening), or it is done.
+func note(last mlp.Point, steps int, lr optim.Schedule) string {
+	switch {
+	case last.Stopped():
+		return fmt.Sprintf("diverged at step %d: the minibatch loss is not finite", last.Step)
+	case last.Diverged():
+		return fmt.Sprintf("diverged at step %d: the val loss is not finite", last.Step)
+	case last.Step < steps:
+		return fmt.Sprintf("stopped at step %d of %d; the rate is still %.3g, not the schedule's end, %.3g",
+			last.Step, steps, lr(last.Step), lr(steps-1))
+	}
+	return fmt.Sprintf("done: %d steps", steps)
+}
+
+// Stop stops the run (D6, D7): it closes the run's Done, and leaves the
+// session Stopping until the run has logged its last point. It does nothing
+// unless the session is Training, and never waits.
+func (s *Session) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopRun()
+}
+
+// stopRun is Stop, with s.mu held.
+func (s *Session) stopRun() {
+	if s.state == Training {
+		s.state = Stopping
+		close(s.m.stop)
+		s.notify()
+	}
+}
+
+// Sample draws n characters after prompt from the session's model (D9 of
+// tasks/04-mlp.md), with the RNG of seed, and returns them with the steps
+// done when they were drawn. The prompt is padded as recipe.Corpus.Prompt
+// does. While Training it is served between two steps, and changes no number
+// of the run (design note 2). It returns an error for n outside 0 … 10,000,
+// a prompt of more than 10,000 characters or one that the vocabulary cannot
+// encode, and an error wrapping ErrState before the first Build or for a
+// model that diverged.
+func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step int, err error) {
+	if n < 0 || n > maxSample || utf8.RuneCountInString(prompt) > maxPrompt {
+		err = fmt.Errorf("studio: a sample of %d characters after a prompt of %d, want 0 to %d characters after at most %d",
+			n, utf8.RuneCountInString(prompt), maxSample, maxPrompt)
+		s.record(err)
+		return "", 0, err
+	}
+	err = s.do(sample, func() (func(), error) {
+		s.mu.Lock()
+		m, at := s.m, len(s.m.ticks)
+		s.mu.Unlock()
+		ids, err := m.corpus.Prompt(prompt, m.recipe.Context)
+		if err != nil {
+			return nil, err
+		}
+		out, err := drawSample(m.run.Model, tensor.NewRNG(seed), ids, n)
+		if err != nil {
+			return nil, err
+		}
+		text, err = m.corpus.Tok.Decode(out) // no error: Sample's ids are of the vocabulary
+		step = at
+		return nil, err
+	})
+	return text, step, err
+}
+
+// drawSample is m.Sample, with its one panic left as an error wrapping
+// ErrState: once the prompt and n are checked, it panics only for logits that
+// are not finite. A model may diverge before its run ends on a point that
+// shows it, in an update or in the step whose loss is not finite, and a panic
+// in the owner would end the program.
+func drawSample(m *mlp.Model, rng *tensor.RNG, prompt []int, n int) (ids []int, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("%w: sample: %v", ErrState, p)
+		}
+	}()
+	return m.Sample(rng, prompt, n), nil
+}
+
+// Status returns a copy of the session's status.
+func (s *Session) Status() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Status{State: s.state, Left: math.NaN(), Err: s.err}
+	m := s.m
+	if m == nil {
+		return st
+	}
+	r := m.recipe
+	st.Recipe, st.Command, st.Params, st.Baseline, st.Note = &r, m.command, m.params, m.baseline, m.note
+	st.Step, st.Steps = len(m.ticks), r.Steps
+	if n := len(m.log); n > 0 {
+		last := m.log[n-1]
+		st.Last = &last
+	}
+	var elapsed time.Duration
+	switch {
+	case !m.end.IsZero():
+		elapsed = m.end.Sub(m.start)
+	case !m.start.IsZero():
+		elapsed = time.Since(m.start)
+	}
+	if elapsed > 0 {
+		st.Elapsed = elapsed.Seconds()
+		st.PerSec = float64(st.Step) / st.Elapsed
+		st.Evaluating = m.evaluating.Seconds() / st.Elapsed
+	}
+	if s.state == Training && st.Step > 0 {
+		st.Left = float64(st.Steps-st.Step) / st.PerSec
+	}
+	return st
+}
+
+// Subscribe returns a channel of capacity 1 that receives a notification
+// after every change of the status, and only then, and the function that ends
+// the subscription. The session never waits for a subscriber (design note 4):
+// changes made before a notification is read merge into it, so a subscriber
+// that reads the status after each notification has seen the last change.
+func (s *Session) Subscribe() (changed <-chan struct{}, cancel func()) {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.subs[ch] = struct{}{}
+	s.mu.Unlock()
+	return ch, func() {
+		s.mu.Lock()
+		delete(s.subs, ch)
+		s.mu.Unlock()
+	}
+}
+
+// snapshot returns a copy of the session's model as it is, for a reader that
+// does not use the model itself, if the state allows a: a chart or the log.
+func (s *Session) snapshot(a action) (model, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.allows(a); err != nil {
+		return model{}, err
+	}
+	return *s.m, nil
+}
+
+// WriteCSV writes the log of the session's model as mlp.WriteCSV does, which
+// is cmd/mlp's -csv (done-when 2): the points logged so far, only the header
+// before training. It returns an error wrapping ErrState before the first
+// Build, or the first error of w.
+func (s *Session) WriteCSV(w io.Writer) error {
+	m, err := s.snapshot(csv)
+	if err != nil {
+		return err
+	}
+	return mlp.WriteCSV(w, m.log)
+}
+
+// Close stops a run, refuses every later action, the reads of Chart and
+// WriteCSV too, and returns once the owner has ended. Status and Subscribe
+// still work.
+func (s *Session) Close() {
+	s.mu.Lock()
+	s.stopRun()
+	if !s.closed {
+		s.closed = true
+		close(s.quit)
+	}
+	s.mu.Unlock()
+	<-s.ended
+}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -25,17 +24,6 @@ import (
 // ("\n" = 0, b = 1, ą = 2). Its 12 chunks of 1,000 put one in val, one in
 // test and ten in train, as cmd/mlp's tests have it.
 var abText = strings.Repeat("ąb\n", 4000)
-
-// corpusDir returns a data directory with text as the file of the corpus
-// "shakespeare", which the cleaning leaves as it is.
-func corpusDir(t *testing.T, text string) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "tinyshakespeare.txt"), []byte(text), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
 
 // small is phase 4's recipe at a size that trains in a moment.
 func small() Recipe {
@@ -215,7 +203,7 @@ func TestShape(t *testing.T) {
 // counted bigram's baseline on them; and Load's errors, of which only a
 // missing file has the hint to run cmd/fetch.
 func TestLoad(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	for _, tt := range []struct {
 		cut       int
 		trainFrac float64
@@ -257,7 +245,7 @@ func TestLoad(t *testing.T) {
 		{dir, func(r *Recipe) { r.Cut = 12001 }, "cut = 12001, but shakespeare has 12000 characters"},
 		{dir, func(r *Recipe) { r.Cut = 9000 }, "shakespeare, its first 9000 characters has 9000 characters, too few for a val split"},
 		{dir, func(r *Recipe) { r.TrainFrac = 0.09 }, "train-frac = 0.09 keeps none of the train chunks of shakespeare"},
-		{corpusDir(t, "ab\n\xff\n"), func(r *Recipe) {}, "not valid UTF-8"},
+		{testutil.CorpusDir(t, "ab\n\xff\n"), func(r *Recipe) {}, "not valid UTF-8"},
 	} {
 		r := small()
 		tt.change(&r)
@@ -318,7 +306,7 @@ func TestPrompt(t *testing.T) {
 // same model, and Train the same log; a recipe that fails Check panics with
 // its error.
 func TestNew(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	r := small()
 	r.Opt, r.LR, r.Beta2, r.WD, r.Clip, r.Seed = "adamw", 0.01, 0.95, 0.1, 0.5, 7
 	r.Sched, r.Drop, r.Warmup = "cosine", 0, 5

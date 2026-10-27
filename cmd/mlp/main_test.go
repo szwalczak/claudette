@@ -33,17 +33,6 @@ var abText = strings.Repeat("ąb\n", 4000)
 // corpusFile is the file of the corpus "shakespeare" in a data directory.
 const corpusFile = "tinyshakespeare.txt"
 
-// corpusDir returns a data directory with text as the file of the corpus
-// "shakespeare", which the cleaning leaves as it is.
-func corpusDir(t *testing.T, text string) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, corpusFile), []byte(text), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
-
 // smallConfig is a small model on the corpus in dir, trained for 30 steps
 // with the drop of D7 at step 24, and a sample of 20 characters after the
 // default prompt.
@@ -148,7 +137,7 @@ func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []int) string {
 // the context of 2, two newlines, with the seed + 2. The same flags give the
 // same output, and another seed another.
 func TestRun(t *testing.T) {
-	cfg := smallConfig(corpusDir(t, abText))
+	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	out := output(t, cfg)
 
 	ids, s := abSplit(t, abText, 0)
@@ -207,7 +196,7 @@ func TestRun(t *testing.T) {
 // some steps are above. Each is the log of Train with what run passes, and
 // none stops early.
 func TestRunVariants(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	tests := []struct {
 		name   string
 		change func(*config)
@@ -283,7 +272,7 @@ func TestRunVariants(t *testing.T) {
 // which no later minibatch loss was there to catch (2 steps at the same rate).
 func TestRunDiverging(t *testing.T) {
 	const noSample = "\nno sample from a model that diverged\n"
-	cfg := smallConfig(corpusDir(t, abText))
+	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	cfg.lr, cfg.steps, cfg.csv = 1e30, 50, filepath.Join(t.TempDir(), "loss.csv")
 	out := output(t, cfg)
 	_, log := trainByHand(t, cfg)
@@ -317,7 +306,7 @@ func TestRunDiverging(t *testing.T) {
 // the prompt as it is read. Each sample is Sample of the trained model with
 // the seed + 2, so another seed draws another one.
 func TestRunSample(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	tests := []struct {
 		prompt string
 		n      int
@@ -354,7 +343,7 @@ func TestRunSample(t *testing.T) {
 // abText followed by "xyz" cut to 12,000 (V = 3, not 6): the same report but
 // for the name.
 func TestRunCut(t *testing.T) {
-	cfg := smallConfig(corpusDir(t, abText))
+	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	cfg.cut, cfg.svg = 10003, filepath.Join(t.TempDir(), "loss.svg")
 	out := output(t, cfg)
 	m, log := trainByHand(t, cfg)
@@ -377,9 +366,9 @@ func TestRunCut(t *testing.T) {
 		t.Errorf("the chart's title does not name the cut (%v):\n%s", err, svg)
 	}
 
-	_, whole, _ := strings.Cut(output(t, smallConfig(corpusDir(t, abText))), "\n")
+	_, whole, _ := strings.Cut(output(t, smallConfig(testutil.CorpusDir(t, abText))), "\n")
 	for _, text := range []string{abText, abText + "xyz"} {
-		cfg = smallConfig(corpusDir(t, text))
+		cfg = smallConfig(testutil.CorpusDir(t, text))
 		cfg.cut = 12000
 		first, rest, _ := strings.Cut(output(t, cfg), "\n")
 		if want := "shakespeare, its first 12000 characters: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)"; first != want {
@@ -398,7 +387,7 @@ func TestRunCut(t *testing.T) {
 // train loss is on a sample as large as val; a tenth is one chunk, no more
 // than val, so it is on all of train (D7).
 func TestRunTrainFrac(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	ids, s := abSplit(t, abText, 0)
 	for _, tt := range []struct {
 		frac   float64
@@ -445,7 +434,7 @@ func TestRunTrainFrac(t *testing.T) {
 // val and test losses agree.
 func TestRunTest(t *testing.T) {
 	text := randomLines(12000, 1)
-	cfg := smallConfig(corpusDir(t, text))
+	cfg := smallConfig(testutil.CorpusDir(t, text))
 	cfg.test = true
 	out := output(t, cfg)
 	ids, s := abSplit(t, text, 0)
@@ -501,7 +490,7 @@ func checkCSV(t *testing.T, path string, log []mlp.Point) {
 // against the step, under the title of the run, which names the layers, the
 // skips, the gain and the norm of a deep model as the report does.
 func TestRunFiles(t *testing.T) {
-	cfg := smallConfig(corpusDir(t, abText))
+	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	dir := t.TempDir()
 	cfg.csv, cfg.svg = filepath.Join(dir, "loss.csv"), filepath.Join(dir, "loss.svg")
 	output(t, cfg)
@@ -567,7 +556,7 @@ func TestGiven(t *testing.T) {
 const fetchHint = "run go run ./cmd/fetch"
 
 func TestRunErrors(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	tests := []struct {
 		name   string
 		change func(*config)
@@ -667,17 +656,17 @@ func TestRunErrors(t *testing.T) {
 		"empty corpus file": "",
 		"nine chunks":       strings.Repeat("ąb\n", 3000),
 	} {
-		if err := run(io.Discard, smallConfig(corpusDir(t, text))); err == nil || strings.Contains(err.Error(), fetchHint) {
+		if err := run(io.Discard, smallConfig(testutil.CorpusDir(t, text))); err == nil || strings.Contains(err.Error(), fetchHint) {
 			t.Errorf("%s: run = %v, want an error without the hint", name, err)
 		}
 	}
-	if err := run(io.Discard, smallConfig(corpusDir(t, strings.Repeat("ąb\n", 3001)))); err != nil {
+	if err := run(io.Discard, smallConfig(testutil.CorpusDir(t, strings.Repeat("ąb\n", 3001)))); err != nil {
 		t.Errorf("ten chunks: run = %v, want a val split of one chunk", err)
 	}
 
 	// A text without "\n" cannot pad a prompt shorter than the context of 2,
 	// and needs no padding for one as long.
-	cfg := smallConfig(corpusDir(t, strings.Repeat("ab", 6000)))
+	cfg := smallConfig(testutil.CorpusDir(t, strings.Repeat("ab", 6000)))
 	cfg.prompt = "a"
 	if err := run(io.Discard, cfg); err == nil || !strings.Contains(err.Error(), `padding it needs "\n"`) {
 		t.Errorf("a prompt to pad without a newline: run = %v, want an error about the padding", err)
@@ -705,7 +694,7 @@ func (w *failAfter) Write(b []byte) (int, error) {
 // run returns, and nothing is written after it, though training goes on; no
 // file is written either.
 func TestRunWriteErrors(t *testing.T) {
-	cfg := smallConfig(corpusDir(t, abText))
+	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	var all failAfter
 	all.n = math.MaxInt
 	if err := run(&all, cfg); err != nil {
@@ -870,7 +859,7 @@ func TestRecipeArgs(t *testing.T) {
 // cmd/studio will run. Both presets are shortened to 600 steps, past phase
 // 5's warmup of 500, with a point every 200 of them.
 func TestRecipeCSV(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	for _, tt := range []struct {
 		name string
 		r    recipe.Recipe

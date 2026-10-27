@@ -23,17 +23,6 @@ import (
 // The 90/10 split cuts at 108 of 120 characters, so train is 36 lines and val 4.
 var abText = strings.Repeat("ąb\n", 40)
 
-// corpusDir returns a data directory with text as the file of the corpus
-// "shakespeare", which the cleaning leaves as it is.
-func corpusDir(t *testing.T, text string) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "tinyshakespeare.txt"), []byte(text), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
-
 // abConfig is the count model on the corpus in dir; lr and steps are for the
 // tests that switch to the neural model (lr 5 is below derivation 8's bound
 // 4/maxᵢ(Nᵢ/N) ≈ 12 for abText).
@@ -66,7 +55,7 @@ func output(t *testing.T, cfg config) string {
 // (ą → b → "\n" → ą), so every pair of train and val has probability 1 and both
 // losses are 0, and the sample, which starts from "\n", is "ąb\nąb\n…" exactly.
 func TestRunMLE(t *testing.T) {
-	cfg := abConfig(corpusDir(t, abText))
+	cfg := abConfig(testutil.CorpusDir(t, abText))
 	cfg.alpha, cfg.n = 0, 7
 	want := `shakespeare: 120 characters in 160 bytes, V = 3 distinct (ln V = 1.0986 nats)
 train: the first 108 characters, val: the last 12
@@ -90,7 +79,7 @@ sample of 7 characters, seed 1:
 // 36/38. Val has 11 pairs: ×4, ×4 and ×3 of the same three. A bit per
 // character is 120/160 bits per byte.
 func TestRunSmoothed(t *testing.T) {
-	cfg := abConfig(corpusDir(t, abText))
+	cfg := abConfig(testutil.CorpusDir(t, abText))
 	cfg.n = 200
 	out := output(t, cfg)
 
@@ -121,7 +110,7 @@ func TestRunSmoothed(t *testing.T) {
 }
 
 func TestRunBoundaryValues(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	for _, tt := range []struct {
 		name   string
 		change func(*config)
@@ -146,7 +135,7 @@ func TestRunBoundaryValues(t *testing.T) {
 // the final probabilities; the CSV holds every point, to the bit, as training
 // by hand gives them.
 func TestRunNeural(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	c, err := load(dir, "shakespeare")
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +210,7 @@ func checkCSV(t *testing.T, path string, log []bigram.Point) {
 const fetchHint = "run go run ./cmd/fetch"
 
 func TestRunErrors(t *testing.T) {
-	dir := corpusDir(t, abText)
+	dir := testutil.CorpusDir(t, abText)
 	tests := []struct {
 		name   string
 		change func(*config)
@@ -267,7 +256,7 @@ func TestRunErrors(t *testing.T) {
 		"no newline":        "abab",
 		"empty corpus file": "",
 	} {
-		err := run(io.Discard, abConfig(corpusDir(t, text)))
+		err := run(io.Discard, abConfig(testutil.CorpusDir(t, text)))
 		if err == nil || strings.Contains(err.Error(), fetchHint) {
 			t.Errorf("%s: run = %v, want an error without the hint", name, err)
 		}
@@ -291,7 +280,7 @@ func (w *failAfter) Write(b []byte) (int, error) {
 // run returns, and nothing is written after it; for either model.
 func TestRunWriteErrors(t *testing.T) {
 	for _, model := range []string{"count", "neural"} {
-		cfg := abConfig(corpusDir(t, abText))
+		cfg := abConfig(testutil.CorpusDir(t, abText))
 		cfg.model = model
 		var all failAfter
 		all.n = math.MaxInt

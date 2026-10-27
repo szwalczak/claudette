@@ -1,0 +1,726 @@
+package studio
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"llm/internal/mlp"
+	"llm/internal/recipe"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+)
+
+// abText is 4,000 lines "ąb", 12,000 characters; V = 3 ("\n" = 0, b = 1,
+// ą = 2). Its 12 chunks of 1,000 put one in val, one in test and ten in
+// train, as the tests of recipe and cmd/mlp have it.
+var abText = strings.Repeat("ąb\n", 4000)
+
+// small is phase 4's recipe at a size that trains in a moment: 30 steps of 8
+// positions, a point every 10.
+func small() recipe.Recipe {
+	r := recipe.Phase4()
+	r.Context, r.Emb, r.Hidden, r.Batch, r.Steps, r.Every = 2, 2, 4, 8, 30, 10
+	return r
+}
+
+// long is small for a million steps, with a cosine and the points at steps
+// 0 and 1,000,000 only: a run that lasts until a test stops it, about 2 s
+// at the least.
+func long() recipe.Recipe {
+	r := small()
+	r.Steps, r.Every, r.Sched, r.Drop = 1_000_000, 1_000_000, "cosine", 0
+	return r
+}
+
+// timeout is how long a test waits for a session before it fails: long
+// enough for the slowest run of these tests under -race.
+const timeout = 2 * time.Minute
+
+// newSession returns a session on the corpora in dir, closed when t ends.
+func newSession(t *testing.T, dir string) *Session {
+	t.Helper()
+	s := NewSession(dir)
+	t.Cleanup(s.Close)
+	return s
+}
+
+// built returns a session on abText with a model built from r, and the
+// data directory.
+func built(t *testing.T, r recipe.Recipe) (*Session, string) {
+	t.Helper()
+	dir := testutil.CorpusDir(t, abText)
+	s := newSession(t, dir)
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	return s, dir
+}
+
+// training returns a session whose model of r has started training.
+func training(t *testing.T, r recipe.Recipe) (*Session, string) {
+	t.Helper()
+	s, dir := built(t, r)
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	return s, dir
+}
+
+// wait returns the status of s once it is in the state want, and fails t if
+// that takes longer than timeout.
+func wait(t *testing.T, s *Session, want State) Status {
+	t.Helper()
+	changed, cancel := s.Subscribe()
+	defer cancel()
+	deadline := time.After(timeout)
+	for {
+		if st := s.Status(); st.State == want {
+			return st
+		}
+		select {
+		case <-changed:
+		case <-deadline:
+			t.Fatalf("still %s after %v, want %s", s.Status().State, timeout, want)
+		}
+	}
+}
+
+// hold has the owner of s run a command that waits, and returns once it
+// runs. While Training, the owner takes it in a tick, so that the run waits
+// between two steps and its state stays as it is, but for Stop. release ends
+// the wait, and is also called when t ends, before Close.
+func hold(t *testing.T, s *Session) (release func()) {
+	t.Helper()
+	held, free := make(chan struct{}), make(chan struct{})
+	go func() {
+		s.cmds <- command{answer: make(chan error, 1), f: func() (func(), error) {
+			close(held)
+			<-free
+			return nil, nil
+		}}
+	}()
+	<-held
+	var once sync.Once
+	release = func() { once.Do(func() { close(free) }) }
+	t.Cleanup(release)
+	return release
+}
+
+// consistent returns an error unless st is a status that its state allows:
+// a recipe exactly when not Empty, no step and no point before training, the
+// steps done within the recipe's and the last point at most at them, a note
+// exactly when Done, with the last point at the steps done, a time left only
+// while Training, and finite, and a share of evaluation in [0, 1].
+func consistent(st Status) error {
+	for _, c := range []struct {
+		ok   bool
+		want string
+	}{
+		{(st.Recipe == nil) == (st.State == Empty), "a recipe exactly when not empty"},
+		{st.State != Empty && st.State != Ready || st.Step == 0 && st.Last == nil && st.Elapsed == 0, "nothing of a run before it"},
+		{st.Step >= 0 && st.Step <= st.Steps || st.State == Empty, "steps done within the recipe's"},
+		{st.Last == nil || st.Last.Step <= st.Step, "the last point at most at the steps done"},
+		{(st.Note != "") == (st.State == Done), "a note exactly when done"},
+		{st.State != Done || st.Last != nil && st.Last.Step == st.Step, "a done run's last point at its steps"},
+		{math.IsNaN(st.Left) || st.State == Training && st.Left >= 0 && !math.IsInf(st.Left, 1), "a finite time left only while training"},
+		{st.Evaluating >= 0 && st.Evaluating <= 1, "a share of evaluation in [0, 1]"},
+	} {
+		if !c.ok {
+			return fmt.Errorf("status %+v (last %+v): want %s", st, st.Last, c.want)
+		}
+	}
+	return nil
+}
+
+// TestStates is the state machine of D3 and D7: every action in every state,
+// with the state it leaves and whether it is refused (its error wraps
+// ErrState). The model of the states Training and Stopping is held between
+// two steps (hold), so that they stay as they are: an action that is refused
+// there answers without waiting for the owner, and a Sample that is allowed
+// waits for it. A Sample while Stopping is served once the run has ended,
+// and so leaves the session Done.
+func TestStates(t *testing.T) {
+	type cell struct {
+		after   State
+		refused bool
+	}
+	ok := func(st State) cell { return cell{st, false} }
+	no := func(st State) cell { return cell{st, true} }
+	actions := []struct {
+		name  string
+		owner bool // run by the owner when allowed
+		do    func(s *Session) error
+	}{
+		{"Build", true, func(s *Session) error { return s.Build(small()) }},
+		{"Train", true, (*Session).Train},
+		{"Stop", false, func(s *Session) error { s.Stop(); return nil }},
+		{"Sample", true, func(s *Session) error { _, _, err := s.Sample("ąb", 5, 1); return err }},
+		{"Chart", false, func(s *Session) error { return s.Chart(io.Discard, "loss") }},
+		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
+	}
+	tests := []struct {
+		state State
+		setup func(t *testing.T, s *Session) (release func()) // nil: the session is not held
+		want  []cell                                          // per action
+	}{
+		{Empty, func(*testing.T, *Session) func() { return nil },
+			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty)}},
+		{Ready, func(t *testing.T, s *Session) func() {
+			if err := s.Build(long()); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready)}},
+		{Training, func(t *testing.T, s *Session) func() {
+			if err := s.Build(long()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Train(); err != nil {
+				t.Fatal(err)
+			}
+			return hold(t, s)
+		}, []cell{no(Training), no(Training), ok(Stopping), ok(Training), ok(Training), ok(Training)}},
+		{Stopping, func(t *testing.T, s *Session) func() {
+			if err := s.Build(long()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Train(); err != nil {
+				t.Fatal(err)
+			}
+			release := hold(t, s)
+			s.Stop()
+			return release
+		}, []cell{no(Stopping), no(Stopping), ok(Stopping), ok(Done), ok(Stopping), ok(Stopping)}},
+		{Done, func(t *testing.T, s *Session) func() {
+			if err := s.Build(small()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Train(); err != nil {
+				t.Fatal(err)
+			}
+			wait(t, s, Done)
+			return nil
+		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done)}},
+	}
+	for _, tt := range tests {
+		for i, a := range actions {
+			want := tt.want[i]
+			t.Run(fmt.Sprintf("%s/%s", tt.state, a.name), func(t *testing.T) {
+				s := newSession(t, testutil.CorpusDir(t, abText))
+				release := tt.setup(t, s)
+				if got := s.Status().State; got != tt.state {
+					t.Fatalf("set up %s, want %s", got, tt.state)
+				}
+				answer := make(chan error, 1)
+				go func() { answer <- a.do(s) }()
+				if release != nil && a.owner && !want.refused {
+					release() // the owner serves the action once free
+				}
+				var err error
+				select {
+				case err = <-answer:
+				case <-time.After(timeout):
+					t.Fatalf("no answer after %v", timeout)
+				}
+				if refused := errors.Is(err, ErrState); refused != want.refused || err != nil && !refused {
+					t.Errorf("error %v, want refused: %v", err, want.refused)
+				}
+				if want.refused && !strings.Contains(err.Error(), string(tt.state)) {
+					t.Errorf("error %q does not name the state %s", err, tt.state)
+				}
+				if got := s.Status().State; got != want.after {
+					t.Errorf("leaves %s, want %s", got, want.after)
+				}
+			})
+		}
+	}
+}
+
+// TestCheckedAgain is the owner's check of D7: an action that the state
+// allows when it is asked for, but no longer when the owner takes it, is
+// refused then. Of two Trains of one model that wait while the owner is
+// held, one starts the run, and the owner takes the other in a tick of that
+// run and refuses it.
+func TestCheckedAgain(t *testing.T) {
+	s, _ := built(t, long())
+	release := hold(t, s)
+	answers := make(chan error, 2)
+	for range 2 {
+		go func() { answers <- s.Train() }()
+	}
+	time.Sleep(10 * time.Millisecond) // for both to wait for the owner, which is held
+	release()
+	var started, refused int
+	for range 2 {
+		switch err := <-answers; {
+		case err == nil:
+			started++
+		case errors.Is(err, ErrState) && strings.Contains(err.Error(), "train while training"):
+			refused++
+		default:
+			t.Errorf("Train = %v", err)
+		}
+	}
+	if started != 1 || refused != 1 {
+		t.Errorf("%d runs started and %d refused, want 1 and 1", started, refused)
+	}
+}
+
+// TestSessionIsTrain is the second link of done-when 2, and done-when 3: a
+// run of the session has the log of recipe.New and Train, to the byte as
+// CSV, for phase 4's main model and for phase 5's recipe at short lengths,
+// although a subscriber draws a sample after every change it is told of. At
+// least one sample is drawn between two steps. The status at the end has the
+// run's steps, its last point and its note.
+func TestSessionIsTrain(t *testing.T) {
+	phase5 := recipe.Phase5()
+	phase5.Warmup = 20 // of the 60 steps below, as the 500 of phase 5's 50,000
+	for _, tt := range []struct {
+		name string
+		r    recipe.Recipe
+	}{{"phase 4", recipe.Phase4()}, {"phase 5", phase5}} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.r
+			r.Steps, r.Every = 60, 20 // short enough for -race
+			s, dir := built(t, r)
+			changed, cancel := s.Subscribe()
+			defer cancel()
+			sampled := make(chan []int)
+			go func() {
+				var steps []int // of the samples drawn while training
+				for range changed {
+					st := s.Status()
+					if st.State == Done {
+						break
+					}
+					if st.State != Training {
+						continue
+					}
+					text, step, err := s.Sample("ąb", 20, 3)
+					if err != nil || len([]rune(text)) != 20 {
+						t.Errorf("Sample = %q, %v; want 20 characters", text, err)
+					}
+					steps = append(steps, step)
+				}
+				sampled <- steps
+			}()
+			if err := s.Train(); err != nil {
+				t.Fatal(err)
+			}
+			var steps []int
+			select {
+			case steps = <-sampled:
+			case <-time.After(timeout):
+				t.Fatalf("not done after %v", timeout)
+			}
+
+			c, err := recipe.Load(dir, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := recipe.New(r, c)
+			var got, want bytes.Buffer
+			if err := s.WriteCSV(&got); err != nil {
+				t.Fatal(err)
+			}
+			if err := mlp.WriteCSV(&want, x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Errorf("the session logged\n%s\nwant recipe.New and Train's\n%s", got.Bytes(), want.Bytes())
+			}
+			if !slices.ContainsFunc(steps, func(k int) bool { return k > 0 && k < r.Steps }) {
+				t.Errorf("samples drawn at steps %v, want one between two steps", steps)
+			}
+			if st := s.Status(); st.Step != r.Steps || st.Last == nil || st.Last.Step != r.Steps || st.Note != "done: 60 steps" {
+				t.Errorf("status %+v, last %+v; want the end of a run of 60 steps", st, st.Last)
+			}
+		})
+	}
+}
+
+// TestStop: a run stopped between two steps is Stopping, which Stop
+// notifies, and ends Done after the steps it has done, with its last point
+// there and the note of design note 3, which gives the rate it would have
+// trained at next and the schedule's last.
+func TestStop(t *testing.T) {
+	r := long()
+	s, dir := training(t, r)
+	release := hold(t, s)
+	at := s.Status().Step
+	changed, cancel := s.Subscribe()
+	defer cancel()
+	s.Stop()
+	if got := s.Status().State; got != Stopping || len(changed) != 1 {
+		t.Errorf("after Stop: %s, %d notifications; want stopping, 1", got, len(changed))
+	}
+	release()
+	st := wait(t, s, Done)
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr := recipe.New(r, c).TC.LR
+	want := fmt.Sprintf("stopped at step %d of 1000000; the rate is still %.3g, not the schedule's end, %.3g", at, lr(at), lr(r.Steps-1))
+	if st.Step != at || st.Last == nil || st.Last.Step != at || st.Note != want {
+		t.Errorf("status %+v, last %+v; want the point of step %d and the note %q", st, st.Last, at, want)
+	}
+	if err := consistent(st); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestDiverged: a run that diverges ends Done with a note that says so, and
+// its model refuses Sample with an error wrapping ErrState that says so too,
+// and not only the one drawSample gives for logits that are not finite,
+// which the status shows; its charts and its log are still there.
+func TestDiverged(t *testing.T) {
+	r := small()
+	r.Act, r.LR = "gelu", 1000 // diverges at step 5
+	s, _ := training(t, r)
+	st := wait(t, s, Done)
+	if st.Last == nil || !st.Last.Stopped() || !strings.HasPrefix(st.Note, fmt.Sprintf("diverged at step %d:", st.Step)) {
+		t.Fatalf("status %+v, last %+v; want a run stopped by a loss that is not finite", st, st.Last)
+	}
+	_, _, err := s.Sample("ąb", 5, 1)
+	if want := fmt.Sprintf("diverged at step %d", st.Step); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) ||
+		s.Status().Err != err.Error() {
+		t.Errorf("Sample = %v, status error %q; want ErrState with %q in both", err, s.Status().Err, want)
+	}
+	for _, name := range []string{"loss", "norm", "rate"} {
+		if err := s.Chart(io.Discard, name); err != nil {
+			t.Errorf("Chart(%s) = %v", name, err)
+		}
+	}
+	if err := s.WriteCSV(io.Discard); err != nil {
+		t.Errorf("WriteCSV = %v", err)
+	}
+}
+
+// TestSampleNotFinite: a model whose logits are not finite, which an update
+// can leave between two ticks before any loss shows it, refuses Sample with
+// an error wrapping ErrState instead of the panic of mlp's Sample, and the
+// owner goes on serving: the next model built samples.
+func TestSampleNotFinite(t *testing.T) {
+	s, _ := built(t, small())
+	s.mu.Lock()
+	m := s.m.run.Model // the owner is idle while Ready
+	s.mu.Unlock()
+	for _, p := range m.Params() {
+		for i := range p.W.Data {
+			p.W.Data[i] = float32(math.NaN())
+		}
+	}
+	if _, _, err := s.Sample("ąb", 7, 1); !errors.Is(err, ErrState) {
+		t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
+	}
+	if err := s.Build(small()); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, err := s.Sample("ąb", 7, 1); err != nil || len([]rune(text)) != 7 {
+		t.Errorf("then a model built afresh: Sample = %q, %v; want 7 characters", text, err)
+	}
+}
+
+// TestNote: why a run ended, from its last point (design note 3): done after
+// its steps; stopped before them, at step 0 too, with the rate it would have
+// had next and its schedule's last; diverged, by its minibatch loss or by its
+// val loss, which comes before a stop.
+func TestNote(t *testing.T) {
+	lr := func(s int) float32 { return 1 / float32(s+1) } // 1/41 = 0.0244 and 1/100 = 0.01
+	nan, inf := math.NaN(), math.Inf(1)
+	for _, tt := range []struct {
+		last mlp.Point
+		want string
+	}{
+		{mlp.Point{Step: 100, Batch: 1, Val: 2}, "done: 100 steps"},
+		{mlp.Point{Step: 40, Batch: 1, Val: 2}, "stopped at step 40 of 100; the rate is still 0.0244, not the schedule's end, 0.01"},
+		{mlp.Point{Step: 0, Batch: nan, Val: 2}, "stopped at step 0 of 100; the rate is still 1, not the schedule's end, 0.01"},
+		{mlp.Point{Step: 7, Batch: inf, Val: 2}, "diverged at step 7: the minibatch loss is not finite"},
+		{mlp.Point{Step: 7, Batch: nan, Val: nan}, "diverged at step 7: the minibatch loss is not finite"},
+		{mlp.Point{Step: 100, Batch: 1, Val: inf}, "diverged at step 100: the val loss is not finite"},
+		{mlp.Point{Step: 40, Batch: 1, Val: nan}, "diverged at step 40: the val loss is not finite"},
+	} {
+		if got := note(tt.last, 100, lr); got != tt.want {
+			t.Errorf("note(%+v) = %q, want %q", tt.last, got, tt.want)
+		}
+	}
+}
+
+// TestClose: Close stops a run and returns once the owner has ended, even
+// while a caller waits for the owner: that caller, and every later action,
+// the reads of Chart and WriteCSV included, is refused with an error wrapping
+// ErrState, and Status still works.
+func TestClose(t *testing.T) {
+	s, _ := training(t, long())
+	release := hold(t, s)
+	waiting := make(chan error, 1)
+	go func() { _, _, err := s.Sample("ąb", 5, 1); waiting <- err }()
+	time.Sleep(10 * time.Millisecond) // for the Sample to wait for the owner, which is held
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	if err := <-waiting; !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "closed") {
+		t.Errorf("a Sample that waited for the owner = %v, want ErrState: closed", err)
+	}
+	release()
+	select {
+	case <-closed:
+	case <-time.After(timeout):
+		t.Fatalf("Close has not returned after %v", timeout)
+	}
+	st := s.Status()
+	if st.State != Done || !strings.HasPrefix(st.Note, "stopped at step") {
+		t.Errorf("after Close: %s, %q; want a stopped run", st.State, st.Note)
+	}
+	if err := s.Build(small()); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "closed") {
+		t.Errorf("Build after Close = %v, want ErrState: closed", err)
+	}
+	if err := s.Chart(io.Discard, "loss"); !errors.Is(err, ErrState) {
+		t.Errorf("Chart after Close = %v, want ErrState", err)
+	}
+	if err := s.WriteCSV(io.Discard); !errors.Is(err, ErrState) {
+		t.Errorf("WriteCSV after Close = %v, want ErrState", err)
+	}
+}
+
+// TestSampleErrors: a sample of n outside 0 … 10,000, a prompt of more than
+// 10,000 characters, or one with a character outside the vocabulary, is an
+// error that is not ErrState's (400 in D10), which the status shows until an
+// action succeeds; the bounds themselves are allowed, and a sample is the
+// same for the same seed, with the steps done at 0 before training.
+func TestSampleErrors(t *testing.T) {
+	s, _ := built(t, small())
+	for _, tt := range []struct {
+		prompt string
+		n      int
+		want   string // a substring of the error
+	}{
+		{"ąb", -1, "a sample of -1 characters"},
+		{"ąb", maxSample + 1, "a sample of 10001 characters"},
+		{strings.Repeat("a", maxPrompt+1), 1, "after a prompt of 10001"},
+		{"abc", 1, `prompt "abc"`},
+	} {
+		_, _, err := s.Sample(tt.prompt, tt.n, 1)
+		if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || s.Status().Err != err.Error() {
+			t.Errorf("Sample(%.10q…, %d) = %v, status error %q; want an error with %q in both", tt.prompt, tt.n, err, s.Status().Err, tt.want)
+		}
+	}
+	for _, tt := range []struct {
+		prompt string
+		n      int
+	}{{"ąb", 0}, {"ąb", maxSample}, {strings.Repeat("ąb", maxPrompt/2), 3}} {
+		text, step, err := s.Sample(tt.prompt, tt.n, 5)
+		again, _, _ := s.Sample(tt.prompt, tt.n, 5)
+		if err != nil || len([]rune(text)) != tt.n || step != 0 || again != text || s.Status().Err != "" {
+			t.Errorf("Sample(%.10q…, %d) = %d characters, step %d, %v; status error %q", tt.prompt, tt.n, len([]rune(text)), step, err, s.Status().Err)
+		}
+	}
+}
+
+// TestBuildErrors: a recipe that fails Check, or whose corpus cannot be
+// loaded, is an error that is not ErrState's, and leaves the session as it
+// was: Empty, or Ready with the model it had.
+func TestBuildErrors(t *testing.T) {
+	bad := small()
+	bad.Context = 0
+	missing := small()
+	missing.Corpus = "pan-tadeusz"
+	s := newSession(t, testutil.CorpusDir(t, abText))
+	for _, before := range []State{Empty, Ready} {
+		if before == Ready {
+			if err := s.Build(small()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tt := range []struct {
+			r    recipe.Recipe
+			want string
+		}{{bad, bad.Check().Error()}, {missing, "(run go run ./cmd/fetch)"}} {
+			err := s.Build(tt.r)
+			st := s.Status()
+			if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || st.Err != err.Error() {
+				t.Errorf("%s: Build = %v, want an error with %q", before, err, tt.want)
+			}
+			if st.State != before || before == Ready && *st.Recipe != small() {
+				t.Errorf("%s: Build of a bad recipe leaves %s with %+v", before, st.State, st.Recipe)
+			}
+		}
+	}
+}
+
+// TestStatus: the numbers of a status in each state: nothing but the state
+// while Empty; the recipe, its command, the model's parameters and the
+// baseline, but no time, once Ready; the steps per second and the time left
+// from the time so far while Training; and the run's time, frozen, once
+// Done. Every status is consistent.
+func TestStatus(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	s := newSession(t, dir)
+	if st := s.Status(); st.State != Empty || st.Recipe != nil || st.Params != 0 || !math.IsNaN(st.Left) || st.Err != "" {
+		t.Errorf("empty: %+v", st)
+	}
+	r := long()
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, _ := c.Baseline()
+	st := s.Status()
+	if st.State != Ready || *st.Recipe != r || st.Params != recipe.New(r, c).Model.NumParams() || st.Baseline != baseline ||
+		st.Command != "go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000" ||
+		st.Steps != r.Steps || st.Elapsed != 0 || st.PerSec != 0 || !math.IsNaN(st.Left) {
+		t.Errorf("ready: %+v", st)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	release := hold(t, s)
+	st = s.Status()
+	if st.Step < 1 || st.Last == nil || st.Last.Step != 0 || !(st.Elapsed > 0) || st.PerSec != float64(st.Step)/st.Elapsed ||
+		st.Left != float64(r.Steps-st.Step)/st.PerSec || !(st.Evaluating > 0 && st.Evaluating < 1) {
+		t.Errorf("training: %+v", st)
+	}
+	if err := consistent(st); err != nil {
+		t.Error(err)
+	}
+	s.Stop()
+	release()
+	st = wait(t, s, Done)
+	time.Sleep(time.Millisecond)
+	if again := s.Status(); again.Elapsed != st.Elapsed || !(st.Elapsed > 0) || !math.IsNaN(st.Left) || !(st.Evaluating > 0 && st.Evaluating < 1) {
+		t.Errorf("done: %+v, then %+v; want the run's time, frozen", st, again)
+	}
+	if err := consistent(st); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestSubscribe: a subscriber that never reads does not hold the run (design
+// note 4): the run ends, and its channel holds the one notification it has
+// room for. A subscription cancelled is told of no later change. Only a
+// change notifies: neither a Sample that leaves Err as it is, nor a Stop with
+// no run, nor a failure whose message Err already shows.
+func TestSubscribe(t *testing.T) {
+	s, _ := built(t, small())
+	never, _ := s.Subscribe()
+	gone, cancel := s.Subscribe()
+	cancel()
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s, Done)
+	if len(never) != 1 || cap(never) != 1 {
+		t.Errorf("a subscriber that never reads holds %d of %d notifications, want 1 of 1", len(never), cap(never))
+	}
+	if len(gone) != 0 {
+		t.Error("a cancelled subscription was notified")
+	}
+	changed, cancel := s.Subscribe()
+	defer cancel()
+	sample := func(prompt string) func() { return func() { s.Sample(prompt, 5, 1) } }
+	for _, tt := range []struct {
+		action string
+		do     func()
+		change bool
+	}{
+		{"a sample", sample("ąb"), false},
+		{"a stop with no run", s.Stop, false},
+		{"a failed sample", sample("abc"), true},
+		{"the same failure", sample("abc"), false},
+		{"a sample after it", sample("ąb"), true},
+	} {
+		tt.do()
+		select {
+		case <-changed:
+			if !tt.change {
+				t.Errorf("%s notified", tt.action)
+			}
+		default:
+			if tt.change {
+				t.Errorf("%s did not notify", tt.action)
+			}
+		}
+	}
+}
+
+// TestRace is done-when 4, under go test -race: 8 goroutines build, train,
+// stop, sample, subscribe and read the status, the charts and the log of one
+// session in a random order for 2 s. Every error is either nil or wraps
+// ErrState, and every status they read is consistent. So that the test is
+// not one of refusals, at least one run has started, one has been stopped,
+// and one sample has been drawn from a model that has trained.
+func TestRace(t *testing.T) {
+	s := newSession(t, testutil.CorpusDir(t, abText))
+	deadline := time.Now().Add(2 * time.Second)
+	var trains, stops, samples atomic.Int64
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			rng := tensor.NewRNG(uint64(g))
+			for time.Now().Before(deadline) {
+				var err error
+				switch rng.IntN(8) {
+				case 0:
+					r := small()
+					r.Steps, r.Every = 20+rng.IntN(200), 1+rng.IntN(50)
+					err = s.Build(r)
+				case 1:
+					if err = s.Train(); err == nil {
+						trains.Add(1)
+					}
+				case 2:
+					s.Stop()
+				case 3:
+					var step int
+					if _, step, err = s.Sample("ąb", 1+rng.IntN(50), uint64(g)); err == nil && step > 0 {
+						samples.Add(1)
+					}
+				case 4:
+					changed, cancel := s.Subscribe()
+					select {
+					case <-changed:
+					case <-time.After(time.Millisecond):
+					}
+					cancel()
+				case 5:
+					st := s.Status()
+					if err = consistent(st); strings.HasPrefix(st.Note, "stopped") {
+						stops.Add(1)
+					}
+				case 6:
+					err = s.Chart(io.Discard, []string{"loss", "norm", "rate"}[rng.IntN(3)])
+				case 7:
+					err = s.WriteCSV(io.Discard)
+				}
+				if err != nil && !errors.Is(err, ErrState) {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	s.Close()
+	t.Logf("%d runs started, %d statuses of a stopped run, %d samples of a trained model", trains.Load(), stops.Load(), samples.Load())
+	if trains.Load() == 0 || stops.Load() == 0 || samples.Load() == 0 {
+		t.Error("want at least one of each")
+	}
+	if err := consistent(s.Status()); err != nil {
+		t.Error(err)
+	}
+	if err := s.Build(small()); !errors.Is(err, ErrState) {
+		t.Errorf("Build after Close = %v, want ErrState", err)
+	}
+}

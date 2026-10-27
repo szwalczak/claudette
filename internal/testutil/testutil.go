@@ -1,11 +1,14 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora, one-hot matrices, comparisons of numbers, a mean over the standard
-// normal by quadrature, and the gradient check of float32 parameters
-// (gradcheck.go). Only tests import it. The plans are in tasks/03-bigram.md,
-// in tasks/04-mlp.md for the gradient check and OneHot, which moved here from
-// the tests of bigram, and for LongExperiment, and in tasks/05-deep.md for
-// Same and NormalMean, which moved here from the tests of nn, and for Larger.
+// corpora and a data directory with a small one, one-hot matrices,
+// comparisons of numbers, a mean over the standard normal by quadrature, and
+// the gradient check of float32 parameters (gradcheck.go). Only tests import
+// it. The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
+// gradient check and OneHot, which moved here from the tests of bigram, and
+// for LongExperiment, in tasks/05-deep.md for Same and NormalMean, which
+// moved here from the tests of nn, and for Larger, and in
+// tasks/05b-studio.md for CorpusDir, which moved here from the tests of
+// cmd/bigram, cmd/mlp and recipe.
 package testutil
 
 import (
@@ -13,10 +16,12 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"llm/internal/dataset"
+	"llm/internal/fetch"
 	"llm/internal/tensor"
 )
 
@@ -60,6 +65,19 @@ func Corpus(t testing.TB, name string) string {
 		t.Fatal(err)
 	}
 	return text
+}
+
+// CorpusDir returns a new data directory for t in which the file of the
+// corpus "shakespeare" is text, which its cleaning leaves as it is: a small
+// corpus for the tests of the programs, of recipe and of studio to train on.
+func CorpusDir(t testing.TB, text string) string {
+	t.Helper()
+	src, _ := fetch.Lookup("shakespeare")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, src.File), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // RuneCounts returns how many times every character occurs in s.
