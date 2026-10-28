@@ -95,7 +95,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b); later train, sample, tokenize
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6); later train, sample
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
@@ -107,13 +107,14 @@ internal/         # library code, importable only from inside this module
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
   recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b)
   studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b)
-  tokenizer/      # character-level and BPE (phases 3, 6)
-  dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4), batching (phases 3–4, 8)
+  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file (phases 3, 6)
+  dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
+  cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
   testutil/       # helpers shared by tests: real corpora, the experiment gates, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature (phases 3–5)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
-data/             # downloaded datasets, not in git
+data/             # downloaded datasets, and in data/tokens/ the tokenizers and token files made from them (phase 6), not in git
 checkpoints/      # saved weights, not in git
 ```
 
