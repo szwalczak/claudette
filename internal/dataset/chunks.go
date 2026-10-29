@@ -7,66 +7,165 @@ import (
 	"llm/internal/tensor"
 )
 
+// Phase 4's split (D1 of tasks/04-mlp.md), on which every model is compared:
+// a text is cut into chunks of Chunk characters, and Parts sends a tenth of
+// them to val and a tenth to test, drawn with SplitSeed. They moved here from
+// recipe in phase 6 (D12 of tasks/06-bpe.md), so that the tests of tokenizer
+// and cmd/tokenize can split a corpus without importing recipe, which imports
+// tokenizer.
+const (
+	Chunk             = 1000
+	ValFrac, TestFrac = 0.1, 0.1
+	SplitSeed         = 1
+)
+
 // Positions is a split of a text into the positions of its targets (D1 of
 // tasks/04-mlp.md): Train, Val and Test hold, in ascending order, the positions
-// t of the characters ids[t] that a model is trained, validated and tested on,
-// and no position is in two parts. A model that predicts ids[t] from the
-// characters before t may read characters of another part: what the parts
-// never share is a target.
+// t of the ids[t] (characters, or from phase 6 tokens) that a model is
+// trained, validated and tested on, and no position is in two parts. A model
+// that predicts ids[t] from the ids before t may read ids of another part:
+// what the parts never share is a target.
 type Positions struct{ Train, Val, Test []int }
 
 // ChunkSplit splits the positions [0, total) of a text by chunks (D1 of
-// tasks/04-mlp.md). The text is cut into K = ⌈total/chunk⌉ consecutive chunks,
-// chunk c being the positions [c·chunk, (c+1)·chunk) (the last one shorter if
-// chunk does not divide total); a shuffle (shuffle, with tensor.NewRNG(seed))
-// orders the chunks, and the first ⌊K·valFrac⌋ of that order go to Val, the
-// next ⌊K·testFrac⌋ to Test and the rest to Train.
+// tasks/04-mlp.md): it is SegmentSplit over K = ⌈total/chunk⌉ consecutive
+// chunks, chunk c being the positions [c·chunk, (c+1)·chunk) (the last one
+// shorter if chunk does not divide total).
 //
 // Contract:
 //   - every position of [0, total) is in exactly one part, every chunk lies
 //     whole in one part, and each part is ascending
-//   - the floors are exact for decimal fractions (floorFrac)
+//   - chunk c is in the part of Parts(K, valFrac, testFrac, seed) that holds c
 //   - the same arguments give the same split
 //   - total = 0 gives three empty parts
 //
-// Panics unless total ≥ 0, chunk > 0, valFrac ≥ 0, testFrac ≥ 0 and
-// valFrac + testFrac ≤ 1 (NaN included).
+// Panics unless total ≥ 0 and chunk > 0, and as Parts does.
 func ChunkSplit(total, chunk int, valFrac, testFrac float64, seed uint64) Positions {
 	if total < 0 || chunk <= 0 {
 		panic(fmt.Sprintf("dataset: ChunkSplit: total = %d, chunk = %d, want total ≥ 0 and chunk > 0", total, chunk))
 	}
-	if !(valFrac >= 0 && testFrac >= 0 && valFrac+testFrac <= 1) {
-		panic(fmt.Sprintf("dataset: ChunkSplit: valFrac = %v, testFrac = %v, want both ≥ 0 with a sum ≤ 1", valFrac, testFrac))
-	}
 	k := total / chunk // ⌈total/chunk⌉ without the overflow of (total+chunk−1)/chunk
 	if total%chunk != 0 {
 		k++
+	}
+	starts := make([]int, k)
+	for c := range starts {
+		starts[c] = c * chunk
+	}
+	return SegmentSplit(starts, total, valFrac, testFrac, seed)
+}
+
+// SegmentSplit splits the positions [0, total) of a sequence cut into
+// K = len(starts) consecutive segments (D12 of tasks/06-bpe.md): segment c
+// holds the positions [starts[c], starts[c+1]), the last one
+// [starts[K−1], total), and goes whole to the part of Parts(K, valFrac,
+// testFrac, seed) that holds c. Over chunks of equal length it is ChunkSplit.
+// Over the tokens of a text whose chunks were encoded one by one, segment c
+// being the tokens of chunk c, it puts in each part the tokens of the chunks
+// that ChunkSplit puts there.
+//
+// Contract:
+//   - every position of [0, total) is in exactly one part, every segment lies
+//     whole in one part, and each part is ascending
+//   - an empty segment (starts[c] = starts[c+1]) still counts among the K
+//     segments that Parts deals
+//   - the same arguments give the same split
+//
+// Panics unless starts begins at 0, never decreases and ends at most at
+// total, and is empty only if total = 0; and as Parts does.
+func SegmentSplit(starts []int, total int, valFrac, testFrac float64, seed uint64) Positions {
+	for c, s := range starts {
+		if c == 0 && s != 0 || c > 0 && s < starts[c-1] || s > total {
+			panic(fmt.Sprintf("dataset: SegmentSplit: starts[%d] = %d of a total of %d, want starts from 0, never decreasing, at most the total", c, s, total))
+		}
+	}
+	if len(starts) == 0 && total != 0 {
+		panic(fmt.Sprintf("dataset: SegmentSplit: no segments for a total of %d", total))
+	}
+	train, val, test := Parts(len(starts), valFrac, testFrac, seed)
+	positions := func(segs []int) []int {
+		var pos []int
+		for _, c := range segs {
+			end := total
+			if c+1 < len(starts) {
+				end = starts[c+1]
+			}
+			for t := starts[c]; t < end; t++ {
+				pos = append(pos, t)
+			}
+		}
+		return pos
+	}
+	return Positions{Train: positions(train), Val: positions(val), Test: positions(test)}
+}
+
+// Parts deals k chunks, numbered 0 … k−1, into a training, a validation and a
+// test part (D1 of tasks/04-mlp.md): a shuffle (shuffle, with
+// tensor.NewRNG(seed)) orders the chunks, and the first ⌊k·valFrac⌋ of that
+// order go to val, the next ⌊k·testFrac⌋ to test and the rest to train. Each
+// part is returned ascending.
+//
+// Contract:
+//   - every chunk of [0, k) is in exactly one part
+//   - the floors are exact for decimal fractions (floorFrac)
+//   - the same arguments give the same parts
+//   - the parts share one array, but appending to one cannot overwrite another
+//   - k = 0 gives three empty parts
+//
+// Panics unless k ≥ 0, valFrac ≥ 0, testFrac ≥ 0 and valFrac + testFrac ≤ 1
+// (NaN included).
+func Parts(k int, valFrac, testFrac float64, seed uint64) (train, val, test []int) {
+	if k < 0 {
+		panic(fmt.Sprintf("dataset: Parts: k = %d, want k ≥ 0", k))
+	}
+	if !(valFrac >= 0 && testFrac >= 0 && valFrac+testFrac <= 1) {
+		panic(fmt.Sprintf("dataset: Parts: valFrac = %v, testFrac = %v, want both ≥ 0 with a sum ≤ 1", valFrac, testFrac))
 	}
 	order := make([]int, k)
 	for c := range order {
 		order[c] = c
 	}
 	shuffle(order, tensor.NewRNG(seed))
+	v := floorFrac(k, valFrac)
+	vt := v + floorFrac(k, testFrac)
+	val, test, train = order[:v:v], order[v:vt:vt], order[vt:]
+	for _, part := range [][]int{train, val, test} {
+		slices.Sort(part)
+	}
+	return train, val, test
+}
 
-	var s Positions
-	nVal, nTest := floorFrac(k, valFrac), floorFrac(k, testFrac)
-	part := make([]*[]int, k) // the part that chunk c goes to
-	for r, c := range order {
-		switch {
-		case r < nVal:
-			part[c] = &s.Val
-		case r < nVal+nTest:
-			part[c] = &s.Test
-		default:
-			part[c] = &s.Train
-		}
+// Segments cuts text into consecutive segments of chunk characters, the last
+// one shorter if chunk does not divide the number of characters (D12 of
+// tasks/06-bpe.md). A character is a rune as for range reads it, so an
+// invalid byte is one. Segment c holds the characters of chunk c of
+// ChunkSplit over the text's characters, so a tokenizer that encodes each
+// segment on its own keeps every token inside one chunk.
+//
+// Contract:
+//   - the segments are slices of text, and they concatenate to text
+//   - every segment has chunk characters but the last, which has 1 to chunk:
+//     no character is cut, so the segments of valid UTF-8 are valid UTF-8
+//   - the empty text has no segments
+//
+// Panics unless chunk > 0.
+func Segments(text string, chunk int) []string {
+	if chunk <= 0 {
+		panic(fmt.Sprintf("dataset: Segments: chunk = %d, want chunk > 0", chunk))
 	}
-	for c, p := range part {
-		for t := c * chunk; t < min((c+1)*chunk, total); t++ {
-			*p = append(*p, t)
+	var segs []string
+	start, n := 0, 0 // the current segment begins at byte start and has n characters
+	for i := range text {
+		if n == chunk {
+			segs = append(segs, text[start:i])
+			start, n = i, 0
 		}
+		n++
 	}
-	return s
+	if start < len(text) {
+		segs = append(segs, text[start:])
+	}
+	return segs
 }
 
 // From returns s without the positions below t0, in all three parts: the
@@ -84,8 +183,8 @@ func (s Positions) From(t0 int) Positions {
 // KeepChunks returns the positions of pos that lie in a random ⌊frac·K⌋ of
 // the K chunks that pos touches: a smaller training part made of whole chunks
 // (step 10 of tasks/04-mlp.md). Chunks are numbered as in ChunkSplit; the K
-// chunks, in ascending order, are shuffled as there, with tensor.NewRNG(seed),
-// and the first ⌊frac·K⌋ are kept.
+// chunks, in ascending order, are shuffled as in Parts, with
+// tensor.NewRNG(seed), and the first ⌊frac·K⌋ are kept.
 //
 // Contract:
 //   - the result is ascending, and holds every position of pos in a kept chunk

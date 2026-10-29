@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"llm/internal/dataset"
 	"llm/internal/fetch"
 	"llm/internal/testutil"
 )
@@ -104,6 +105,26 @@ func TestRealCorpora(t *testing.T) {
 			}
 			if tt.name == "shakespeare" && text != string(raw) {
 				t.Error("Tiny Shakespeare was changed")
+			}
+		})
+	}
+}
+
+// TestCorpusSegments cuts both corpora into phase 4's chunks of 1,000
+// characters (D12 of tasks/06-bpe.md): 1,116 and 446 of them, the last of 394
+// and 642 characters, and none cuts a character.
+func TestCorpusSegments(t *testing.T) {
+	tests := []struct {
+		name       string
+		segs, last int
+	}{{"shakespeare", 1116, 394}, {"pan-tadeusz", 446, 642}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			text := testutil.Corpus(t, tt.name)
+			segs := dataset.Segments(text, dataset.Chunk)
+			checkSegments(t, segs, text, dataset.Chunk)
+			if last := utf8.RuneCountInString(segs[len(segs)-1]); len(segs) != tt.segs || last != tt.last {
+				t.Errorf("%d segments, the last of %d characters, want %d and %d", len(segs), last, tt.segs, tt.last)
 			}
 		})
 	}

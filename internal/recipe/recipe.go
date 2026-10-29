@@ -26,17 +26,13 @@ import (
 	"llm/internal/tokenizer"
 )
 
-// The split of D1 of tasks/04-mlp.md: the text is cut into chunks of Chunk
-// characters, and a tenth of them go to val and a tenth to test, drawn with
-// splitSeed, which also draws the train chunks that TrainFrac keeps. The
-// positions below FirstTarget are nobody's target, so that every model of
-// phase 4 and 5, whatever its context, is scored on the same characters.
-const (
-	Chunk             = 1000
-	valFrac, testFrac = 0.1, 0.1
-	splitSeed         = 1
-	FirstTarget       = mlp.MaxContext
-)
+// FirstTarget completes the split of D1 of tasks/04-mlp.md, whose constants
+// are dataset's: the text is cut into chunks of dataset.Chunk characters, and
+// a tenth of them go to val and a tenth to test, drawn with dataset.SplitSeed,
+// which also draws the train chunks that TrainFrac keeps. The positions below
+// FirstTarget are nobody's target, so that every model of phase 4 and 5,
+// whatever its context, is scored on the same characters.
+const FirstTarget = mlp.MaxContext
 
 // Recipe is what fixes a training run: one field per flag of cmd/mlp that
 // does, whose JSON key is the flag's name. A field that the chosen optimizer
@@ -345,12 +341,12 @@ func Load(dir string, r Recipe) (*Corpus, error) {
 	if err != nil {
 		return nil, err
 	}
-	split := dataset.ChunkSplit(len(ids), Chunk, valFrac, testFrac, splitSeed).From(FirstTarget)
+	split := dataset.ChunkSplit(len(ids), dataset.Chunk, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(FirstTarget)
 	if len(split.Val) == 0 {
 		return nil, fmt.Errorf("%s has %d characters, too few for a val split: D1 puts a tenth of its chunks of %d characters there",
-			name, len(ids), Chunk)
+			name, len(ids), dataset.Chunk)
 	}
-	train := dataset.KeepChunks(split.Train, Chunk, r.TrainFrac, splitSeed)
+	train := dataset.KeepChunks(split.Train, dataset.Chunk, r.TrainFrac, dataset.SplitSeed)
 	if len(train) == 0 {
 		return nil, fmt.Errorf("train-frac = %v keeps none of the train chunks of %s", r.TrainFrac, name)
 	}

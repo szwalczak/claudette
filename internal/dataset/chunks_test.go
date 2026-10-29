@@ -5,9 +5,12 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"llm/internal/dataset"
+	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
 
@@ -23,10 +26,10 @@ func numChunks(pos []int, chunk int) int {
 	return n
 }
 
-// checkChunks checks the contract of ChunkSplit on s: each part is strictly
-// ascending, together they hold every position of [0, total) once, every chunk
-// lies whole in one part, and Val and Test touch nVal and nTest chunks.
-func checkChunks(t *testing.T, s dataset.Positions, total, chunk, nVal, nTest int) {
+// partOf returns the part of every position of [0, total) in s (0: Train,
+// 1: Val, 2: Test), after checking that each part is strictly ascending and
+// that together they hold every position of [0, total) once.
+func partOf(t *testing.T, s dataset.Positions, total int) []int {
 	t.Helper()
 	part := make([]int, total) // 1 + the index of the part of every position; 0: in none
 	for p, pos := range [][]int{s.Train, s.Val, s.Test} {
@@ -42,10 +45,22 @@ func checkChunks(t *testing.T, s dataset.Positions, total, chunk, nVal, nTest in
 			part[x] = p + 1
 		}
 	}
-	for x, p := range part {
-		if p == 0 {
+	for x := range part {
+		if part[x] == 0 {
 			t.Fatalf("position %d is in no part", x)
 		}
+		part[x]--
+	}
+	return part
+}
+
+// checkChunks checks the contract of ChunkSplit on s: each part is strictly
+// ascending, together they hold every position of [0, total) once, every chunk
+// lies whole in one part, and Val and Test touch nVal and nTest chunks.
+func checkChunks(t *testing.T, s dataset.Positions, total, chunk, nVal, nTest int) {
+	t.Helper()
+	part := partOf(t, s, total)
+	for x, p := range part {
 		if x%chunk != 0 && p != part[x-1] {
 			t.Fatalf("chunk %d is cut at position %d", x/chunk, x)
 		}
@@ -290,5 +305,227 @@ func TestKeepChunksBadArgumentsPanic(t *testing.T) {
 	}
 	for _, tt := range tests {
 		testutil.MustPanic(t, fmt.Sprintf("KeepChunks%v", tt), func() { dataset.KeepChunks(tt.pos, tt.chunk, tt.frac, 1) })
+	}
+}
+
+func TestParts(t *testing.T) {
+	tests := []struct {
+		k                 int
+		valFrac, testFrac float64
+		nVal, nTest       int
+	}{
+		{1116, 0.1, 0.1, 111, 111}, // Tiny Shakespeare's chunks
+		{446, 0.1, 0.1, 44, 44},    // Pan Tadeusz's
+		{10, 0, 0, 0, 0},
+		{10, 1, 0, 10, 0},
+		{10, 0, 1, 0, 10},
+		{90, 0.3, 0.7, 27, 63}, // floors exact for decimal fractions
+		{1, 0.1, 0.1, 0, 0},
+		{0, 0.1, 0.1, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprint(tt.k, tt.valFrac, tt.testFrac), func(t *testing.T) {
+			train, val, test := dataset.Parts(tt.k, tt.valFrac, tt.testFrac, 1)
+			if len(val) != tt.nVal || len(test) != tt.nTest {
+				t.Errorf("%d chunks in val and %d in test, want %d and %d", len(val), len(test), tt.nVal, tt.nTest)
+			}
+			// The chunks of [0, k) are positions too: each part ascends, and holds each chunk once.
+			partOf(t, dataset.Positions{Train: train, Val: val, Test: test}, tt.k)
+		})
+	}
+}
+
+func TestPartsSeeds(t *testing.T) {
+	parts := func(seed uint64) [3][]int {
+		train, val, test := dataset.Parts(1116, 0.1, 0.1, seed)
+		return [3][]int{train, val, test}
+	}
+	if !reflect.DeepEqual(parts(1), parts(1)) {
+		t.Error("the same seed gives two different deals")
+	}
+	if a, b := parts(1), parts(2); slices.Equal(a[1], b[1]) || slices.Equal(a[2], b[2]) {
+		t.Error("seeds 1 and 2 give the same val or test part")
+	}
+}
+
+// TestPartsPinned pins the deal of seed 1, on which phase 4's split, and so
+// every number measured on it since, depend: a whole deal of 10 chunks, and
+// the first val and test chunks of both corpora (Tiny Shakespeare's chunk 0 in
+// test, as tasks/04-mlp.md found).
+func TestPartsPinned(t *testing.T) {
+	tests := []struct {
+		name      string
+		k         int
+		frac      float64 // valFrac and testFrac
+		val, test []int   // the first chunks of each
+	}{
+		{"10 chunks", 10, 0.2, []int{2, 5}, []int{1, 3}},
+		{"Tiny Shakespeare", 1116, 0.1, []int{4, 11, 13, 15, 18, 23}, []int{0, 25, 35, 48, 52, 63}},
+		{"Pan Tadeusz", 446, 0.1, []int{13, 14, 17, 18, 19, 20}, []int{28, 39, 46, 51, 53, 56}},
+	}
+	for _, tt := range tests {
+		_, val, test := dataset.Parts(tt.k, tt.frac, tt.frac, 1)
+		if !slices.Equal(val[:len(tt.val)], tt.val) || !slices.Equal(test[:len(tt.test)], tt.test) {
+			t.Errorf("%s: val begins %v and test %v, want %v and %v",
+				tt.name, val[:len(tt.val)], test[:len(tt.test)], tt.val, tt.test)
+		}
+	}
+}
+
+// TestPartsAppend: the parts share one array, val first, then test, then
+// train, so without a capacity at their ends, appending to val would
+// overwrite the first chunk of test, and appending to test that of train.
+func TestPartsAppend(t *testing.T) {
+	train, val, test := dataset.Parts(20, 0.25, 0.25, 1)
+	wantTrain, wantTest := slices.Clone(train), slices.Clone(test)
+	_ = append(val, -1)
+	_ = append(test, -1)
+	if !slices.Equal(train, wantTrain) || !slices.Equal(test, wantTest) {
+		t.Errorf("appending to val and test changed test to %v and train to %v", test, train)
+	}
+}
+
+func TestPartsBadArgumentsPanic(t *testing.T) {
+	tests := []struct {
+		k                 int
+		valFrac, testFrac float64
+	}{
+		{-1, 0.1, 0.1},
+		{10, -0.1, 0.1},
+		{10, 0.1, -0.1},
+		{10, math.NaN(), 0.1},
+		{10, 0.1, math.NaN()},
+		{10, math.Inf(1), 0},
+		{10, 0.6, 0.5},  // a sum above 1
+		{10, 0.55, 0.5}, // a sum above 1 whose floors, 5 + 5, still fit 10 chunks
+	}
+	for _, tt := range tests {
+		testutil.MustPanic(t, fmt.Sprintf("Parts%v", tt), func() { dataset.Parts(tt.k, tt.valFrac, tt.testFrac, 1) })
+	}
+}
+
+// TestSegmentSplit splits random segments of 0 to 5 positions, so that some
+// are empty, the last one included. Each part must hold whole segments: the
+// segment of position x, the last one that starts at or before x, is in the
+// part to which Parts deals it.
+func TestSegmentSplit(t *testing.T) {
+	for seed := range uint64(100) {
+		rng := tensor.NewRNG(seed)
+		starts := make([]int, rng.IntN(30))
+		total := 0
+		for c := range starts {
+			starts[c] = total
+			total += rng.IntN(6)
+		}
+		s := dataset.SegmentSplit(starts, total, 0.2, 0.3, seed)
+		train, val, test := dataset.Parts(len(starts), 0.2, 0.3, seed)
+		dealt := make([]int, len(starts)) // the part of each segment
+		for p, segs := range [][]int{train, val, test} {
+			for _, c := range segs {
+				dealt[c] = p
+			}
+		}
+		for x, p := range partOf(t, s, total) {
+			c, _ := slices.BinarySearch(starts, x+1) // the first segment that starts after x
+			c--
+			if p != dealt[c] {
+				t.Fatalf("seed %d, starts %v: position %d of segment %d is in part %d, and Parts deals the segment to part %d",
+					seed, starts, x, c, p, dealt[c])
+			}
+		}
+	}
+}
+
+// TestSegmentSplitOverChunks: over chunks of equal length, SegmentSplit is
+// ChunkSplit (D12 of tasks/06-bpe.md).
+func TestSegmentSplitOverChunks(t *testing.T) {
+	tests := []struct{ total, chunk int }{{1115394, 1000}, {445642, 1000}, {2500, 1000}, {10, 1000}, {50, 1}, {0, 1000}}
+	for _, tt := range tests {
+		var starts []int
+		for s := 0; s < tt.total; s += tt.chunk {
+			starts = append(starts, s)
+		}
+		for seed := range uint64(3) {
+			got := dataset.SegmentSplit(starts, tt.total, 0.1, 0.1, seed)
+			if want := dataset.ChunkSplit(tt.total, tt.chunk, 0.1, 0.1, seed); !reflect.DeepEqual(got, want) {
+				t.Errorf("total %d, chunk %d, seed %d: SegmentSplit is not ChunkSplit", tt.total, tt.chunk, seed)
+			}
+		}
+	}
+}
+
+func TestSegmentSplitBadArgumentsPanic(t *testing.T) {
+	tests := []struct {
+		name              string
+		starts            []int
+		total             int
+		valFrac, testFrac float64
+	}{
+		{"not from 0", []int{1, 5}, 10, 0.1, 0.1},
+		{"decreasing", []int{0, 5, 3}, 10, 0.1, 0.1},
+		{"beyond the total", []int{0, 11}, 10, 0.1, 0.1},
+		{"positions without a segment", nil, 10, 0.1, 0.1},
+		{"a negative total", []int{0}, -1, 0.1, 0.1},
+		{"a negative total without a segment", nil, -1, 0.1, 0.1},
+		{"fractions with a sum above 1", []int{0, 5}, 10, 0.6, 0.5},
+	}
+	for _, tt := range tests {
+		testutil.MustPanic(t, "SegmentSplit: "+tt.name, func() {
+			dataset.SegmentSplit(tt.starts, tt.total, tt.valFrac, tt.testFrac, 1)
+		})
+	}
+}
+
+// checkSegments checks the contract of Segments(text, chunk) on segs: they
+// concatenate to text, there are ⌈n/chunk⌉ of them for n characters, every
+// one has chunk characters but the last, which has 1 to chunk, and none cuts
+// a character of a valid text.
+func checkSegments(t *testing.T, segs []string, text string, chunk int) {
+	t.Helper()
+	if got := strings.Join(segs, ""); got != text {
+		t.Errorf("the segments concatenate to %d bytes, not to the text's %d", len(got), len(text))
+	}
+	n := utf8.RuneCountInString(text)
+	if want := (n + chunk - 1) / chunk; len(segs) != want {
+		t.Errorf("%d segments of %d characters, want %d", len(segs), n, want)
+	}
+	for i, s := range segs {
+		if got := utf8.RuneCountInString(s); got > chunk || got < 1 || i < len(segs)-1 && got != chunk {
+			t.Errorf("segment %d of %d has %d characters", i, len(segs), got)
+		}
+		if utf8.ValidString(text) && !utf8.ValidString(s) {
+			t.Errorf("segment %d cuts a character: %q", i, s)
+		}
+	}
+}
+
+func TestSegments(t *testing.T) {
+	tests := []struct {
+		name  string
+		text  string
+		chunk int
+		want  []string
+	}{
+		{"empty text: no segments", "", 3, nil},
+		{"a short last segment", "abcdefg", 3, []string{"abc", "def", "g"}},
+		{"no empty last segment", "abcdef", 3, []string{"abc", "def"}},
+		{"a text shorter than a chunk", "ab", 5, []string{"ab"}},
+		{"chunks of one character", "abc", 1, []string{"a", "b", "c"}},
+		// Cut by bytes, chunks of 2 would cut ż (C5 BC) and ł (C5 82).
+		{"Polish letters, 2 bytes each", "zażółć", 2, []string{"za", "żó", "łć"}},
+		{"4-byte characters", "a🙂b🙂", 3, []string{"a🙂b", "🙂"}},
+		{"an invalid byte is one character", "a\xffb\xc5", 2, []string{"a\xff", "b\xc5"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := dataset.Segments(tt.text, tt.chunk)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Segments(%q, %d) = %q, want %q", tt.text, tt.chunk, got, tt.want)
+			}
+			checkSegments(t, got, tt.text, tt.chunk)
+		})
+	}
+	for _, chunk := range []int{0, -1} {
+		testutil.MustPanic(t, fmt.Sprintf("Segments with a chunk of %d", chunk), func() { dataset.Segments("abc", chunk) })
 	}
 }

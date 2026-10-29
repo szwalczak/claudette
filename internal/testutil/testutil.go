@@ -6,9 +6,9 @@
 // it. The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
 // for LongExperiment, in tasks/05-deep.md for Same and NormalMean, which
-// moved here from the tests of nn, and for Larger, and in
-// tasks/05b-studio.md for CorpusDir, which moved here from the tests of
-// cmd/bigram, cmd/mlp and recipe.
+// moved here from the tests of nn, and for Larger, in tasks/05b-studio.md for
+// CorpusDir, which moved here from the tests of cmd/bigram, cmd/mlp and
+// recipe, and in tasks/06-bpe.md for Chunks.
 package testutil
 
 import (
@@ -65,6 +65,18 @@ func Corpus(t testing.TB, name string) string {
 		t.Fatal(err)
 	}
 	return text
+}
+
+// Chunks returns the real corpus name cut into its chunks of dataset.Chunk
+// characters (dataset.Segments), with the indices of its train and val chunks
+// under phase 4's split (dataset.Parts with dataset.ValFrac, TestFrac and
+// SplitSeed), or skips t as Corpus does. The test chunks are left out: no
+// experiment reads them (D17 of tasks/06-bpe.md).
+func Chunks(t testing.TB, name string) (segs []string, train, val []int) {
+	t.Helper()
+	segs = dataset.Segments(Corpus(t, name), dataset.Chunk)
+	train, val, _ = dataset.Parts(len(segs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
+	return segs, train, val
 }
 
 // CorpusDir returns a new data directory for t in which the file of the

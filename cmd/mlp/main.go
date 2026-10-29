@@ -78,6 +78,7 @@ import (
 	"os"
 	"strings"
 
+	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/nn"
 	"llm/internal/optim"
@@ -258,7 +259,7 @@ func run(w io.Writer, cfg config) error {
 	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
 		c.Name, len(c.IDs), c.Bytes, v, math.Log(float64(v)))
 	out.printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
-		recipe.Chunk, recipe.FirstTarget, len(s.Train), len(s.Val), len(s.Test))
+		dataset.Chunk, recipe.FirstTarget, len(s.Train), len(s.Val), len(s.Test))
 	if r.TrainFrac < 1 {
 		out.printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, len(c.Train), len(s.Train))
 	}

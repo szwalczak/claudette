@@ -5,7 +5,10 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"testing"
+
+	"llm/internal/dataset"
 )
 
 func TestRuneCounts(t *testing.T) {
@@ -31,6 +34,38 @@ func TestRuneCounts(t *testing.T) {
 func TestCorpus(t *testing.T) {
 	if text := Corpus(t, "shakespeare"); len(text) != 1115394 {
 		t.Errorf("Tiny Shakespeare has %d bytes, want 1115394", len(text))
+	}
+}
+
+// TestChunks: the chunks of a corpus and their parts are phase 4's split. The
+// characters of its train chunks, in order, are those of the train positions
+// of ChunkSplit with phase 4's values (chunks of 1,000, a tenth each in val
+// and test, seed 1), and so for val.
+func TestChunks(t *testing.T) {
+	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
+		t.Run(name, func(t *testing.T) {
+			segs, train, val := Chunks(t, name)
+			runes := []rune(Corpus(t, name))
+			s := dataset.ChunkSplit(len(runes), 1000, 0.1, 0.1, 1)
+			for _, part := range []struct {
+				name string
+				segs []int
+				pos  []int
+			}{{"train", train, s.Train}, {"val", val, s.Val}} {
+				var got strings.Builder
+				for _, c := range part.segs {
+					got.WriteString(segs[c])
+				}
+				want := make([]rune, len(part.pos))
+				for i, p := range part.pos {
+					want[i] = runes[p]
+				}
+				if got.String() != string(want) {
+					t.Errorf("%s: the %d chunks hold %d bytes, not the %d characters of ChunkSplit's positions",
+						part.name, len(part.segs), got.Len(), len(part.pos))
+				}
+			}
+		})
 	}
 }
 
