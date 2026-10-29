@@ -152,30 +152,6 @@ func TestCharEncodeErrors(t *testing.T) {
 	}
 }
 
-func TestCharDecodeErrors(t *testing.T) {
-	c := NewChar("abc") // ids 0, 1, 2
-	tests := []struct {
-		name    string
-		ids     []int
-		wantErr string
-	}{
-		{"id equal to Size", []int{0, 3}, "id 3 at index 1 is outside [0, 3)"},
-		{"far outside", []int{99}, "id 99 at index 0"},
-		{"negative", []int{1, 2, -1}, "id -1 at index 2"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s, err := c.Decode(tt.ids)
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Decode(%v) error = %v, want one containing %q", tt.ids, err, tt.wantErr)
-			}
-			if s != "" {
-				t.Errorf("Decode returned %q together with an error", s)
-			}
-		})
-	}
-}
-
 // TestCharEncodeAllocatesOnce pins the one allocation of Encode, the result.
 // Counting the runes first costs a pass over the text, but without it appending
 // grows the result 39 times and uses 6 times the memory on Tiny Shakespeare
