@@ -17,7 +17,13 @@ import (
 // one piece (SplitNone) added with weight 1, and fails t if training fails.
 func trainOn(t *testing.T, merges int, texts ...string) (*BPE, []int64) {
 	t.Helper()
-	w := NewWords(SplitNone)
+	return trainWith(t, SplitNone, merges, texts...)
+}
+
+// trainWith is trainOn with the texts cut by split.
+func trainWith(t *testing.T, split string, merges int, texts ...string) (*BPE, []int64) {
+	t.Helper()
+	w := NewWords(split)
 	for _, s := range texts {
 		w.Add(s, 1)
 	}
@@ -119,19 +125,17 @@ func TestWords(t *testing.T) {
 		t.Errorf("Words = %q %v, want %q %v", w.Split, w.Count, SplitNone, want)
 	}
 
-	// SplitNone: a text is one piece, spaces and newlines included.
-	for _, s := range []string{"a", "hello world", " a\n\tb ", "\xff"} {
-		if got := pieces(SplitNone, s); !slices.Equal(got, []string{s}) {
-			t.Errorf("pieces(%q) = %q, want the text as one piece", s, got)
-		}
-	}
-	if got := pieces(SplitNone, ""); got != nil {
-		t.Errorf(`pieces("") = %q, want none`, got)
+	// SplitGPT2 counts the words, each with the space before it.
+	g := NewWords(SplitGPT2)
+	g.Add("Hello world, hello world!", 2)
+	g.Add("world", 1)
+	if want := map[string]int64{"Hello": 2, " world": 4, ",": 2, " hello": 2, "!": 2, "world": 1}; g.Split != SplitGPT2 || !maps.Equal(g.Count, want) {
+		t.Errorf("Words = %q %v, want %q %v", g.Split, g.Count, SplitGPT2, want)
 	}
 }
 
 func TestBPEPanics(t *testing.T) {
-	for _, split := range []string{"", "None", "words"} {
+	for _, split := range []string{"", "None", "GPT2", "words"} {
 		testutil.MustPanic(t, fmt.Sprintf("NewWords(%q)", split), func() { NewWords(split) })
 		testutil.MustPanic(t, fmt.Sprintf("pieces(%q)", split), func() { pieces(split, "a") })
 		w := &Words{Split: split, Count: map[string]int64{"ab": 1}}
@@ -242,30 +246,33 @@ func TestTrainTies(t *testing.T) {
 }
 
 // TestTrainRandom trains on random texts over a small alphabet, where ties
-// and runs are common. Go reads a map in a random order, so training each
-// one five times checks that the result depends on the counts alone.
+// and runs are common, under each split. Go reads a map in a random order, so
+// training each one five times checks that the result depends on the counts
+// alone. Under SplitGPT2 the map holds dozens of pieces, not four texts.
 func TestTrainRandom(t *testing.T) {
-	for seed := range uint64(20) {
-		rng := tensor.NewRNG(seed)
-		texts := make([]string, 4)
-		for i := range texts {
-			buf := make([]byte, 50)
-			for j := range buf {
-				buf[j] = "ab c"[rng.IntN(4)]
+	for _, split := range []string{SplitNone, SplitGPT2} {
+		for seed := range uint64(20) {
+			rng := tensor.NewRNG(seed)
+			texts := make([]string, 4)
+			for i := range texts {
+				buf := make([]byte, 50)
+				for j := range buf {
+					buf[j] = "ab c"[rng.IntN(4)]
+				}
+				texts[i] = string(buf)
 			}
-			texts[i] = string(buf)
-		}
-		b, counts := trainOn(t, 20, texts...)
-		checkMerges(t, b, counts)
-		for range 5 {
-			again, againCounts := trainOn(t, 20, texts...)
-			if !slices.Equal(again.merges, b.merges) || !slices.Equal(againCounts, counts) {
-				t.Fatalf("seed %d: merges %v counted %v, then %v counted %v", seed, b.merges, counts, again.merges, againCounts)
+			b, counts := trainWith(t, split, 20, texts...)
+			checkMerges(t, b, counts)
+			for range 5 {
+				again, againCounts := trainWith(t, split, 20, texts...)
+				if !slices.Equal(again.merges, b.merges) || !slices.Equal(againCounts, counts) {
+					t.Fatalf("%s, seed %d: merges %v counted %v, then %v counted %v", split, seed, b.merges, counts, again.merges, againCounts)
+				}
 			}
-		}
-		for _, s := range texts {
-			if back, err := b.Decode(encode(t, b, s)); err != nil || back != s {
-				t.Errorf("seed %d: Decode(Encode(%q)) = %q, %v", seed, s, back, err)
+			for _, s := range texts {
+				if back, err := b.Decode(encode(t, b, s)); err != nil || back != s {
+					t.Errorf("%s, seed %d: Decode(Encode(%q)) = %q, %v", split, seed, s, back, err)
+				}
 			}
 		}
 	}
@@ -427,18 +434,21 @@ func TestSavings(t *testing.T) {
 }
 
 // TestRoundTrip checks that Decode(Encode(s)) == s, byte for byte (derivation
-// 3 and D5), for hard strings under three tokenizers: the bytes; one whose
+// 3 and D5), for hard strings under four tokenizers: the bytes; one whose
 // first token is half a character, (0x82, 'a') of "ła", which ties with ł =
 // (0xC5, 0x82) and comes first; and one of 40 merges of a text that mixes
-// Polish, English, typography, emoji and whitespace.
+// Polish, English, typography, emoji and whitespace, under each split.
 func TestRoundTrip(t *testing.T) {
 	bytesOnly, _ := trainOn(t, 0)
 	half, _ := trainOn(t, 3, "ła ła ła ła")
 	if merged(half)[0] != "\x82a" {
 		t.Fatalf("the first token is %q, want the second byte of ł followed by a", merged(half)[0])
 	}
-	mixed, counts := trainOn(t, 40, "Zażółć gęślą jaźń — ła, ła… the cat sat on the mat 🙂🙂🙂\r\n\t2024  1812")
+	const text = "Zażółć gęślą jaźń — ła, ła… the cat sat on the mat 🙂🙂🙂\r\n\t2024  1812"
+	mixed, counts := trainOn(t, 40, text)
 	checkMerges(t, mixed, counts)
+	mixedGPT2, counts := trainWith(t, SplitGPT2, 40, text)
+	checkMerges(t, mixedGPT2, counts)
 
 	var all strings.Builder // every byte, so invalid UTF-8 too
 	for i := range 256 {
@@ -464,8 +474,8 @@ func TestRoundTrip(t *testing.T) {
 		"ła\xc5ła", // ł cut short between two whole ones
 		all.String(),
 	}
-	for _, b := range []*BPE{bytesOnly, half, mixed} {
-		t.Run(fmt.Sprintf("%d merges", len(b.merges)), func(t *testing.T) {
+	for _, b := range []*BPE{bytesOnly, half, mixed, mixedGPT2} {
+		t.Run(fmt.Sprintf("%s, %d merges", b.Split(), len(b.merges)), func(t *testing.T) {
 			for _, s := range hard {
 				ids := encode(t, b, s)
 				if back, err := b.Decode(ids); err != nil || back != s {
@@ -481,22 +491,24 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRoundTripCorpora encodes each whole corpus, as one piece, with 64
-// merges trained on its first 100,000 bytes, and decodes it back.
+// TestRoundTripCorpora encodes each whole corpus with 64 merges trained on its
+// first 100,000 bytes, under each split, and decodes it back.
 func TestRoundTripCorpora(t *testing.T) {
 	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
-		t.Run(name, func(t *testing.T) {
-			text := testutil.Corpus(t, name)
-			b, counts := trainOn(t, 64, text[:100000])
-			checkMerges(t, b, counts)
-			ids := encode(t, b, text)
-			if back, err := b.Decode(ids); err != nil || back != text {
-				t.Errorf("the round trip changes the text (err = %v)", err)
-			}
-			if len(ids) >= len(text) {
-				t.Errorf("%d tokens for %d bytes", len(ids), len(text))
-			}
-		})
+		for _, split := range []string{SplitNone, SplitGPT2} {
+			t.Run(name+"/"+split, func(t *testing.T) {
+				text := testutil.Corpus(t, name)
+				b, counts := trainWith(t, split, 64, text[:100000])
+				checkMerges(t, b, counts)
+				ids := encode(t, b, text)
+				if back, err := b.Decode(ids); err != nil || back != text {
+					t.Errorf("the round trip changes the text (err = %v)", err)
+				}
+				if len(ids) >= len(text) {
+					t.Errorf("%d tokens for %d bytes", len(ids), len(text))
+				}
+			})
+		}
 	}
 }
 

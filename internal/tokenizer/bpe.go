@@ -5,16 +5,13 @@ import (
 	"strings"
 )
 
-// SplitNone is the split that takes each text as one piece, so that merges
-// may cross spaces (D3 of tasks/06-bpe.md).
-const SplitNone = "none"
-
 // Words is a training text as the multiset of its pieces (D2 of
 // tasks/06-bpe.md): Count[w] is the summed weight of the occurrences of the
 // piece w in the texts added. Training counts no pair across two pieces, so
 // the pieces do not interact, and their counts are all the trainer needs.
 // Split names how a text is cut into pieces (D3); the tokenizer trained on
-// the counts cuts the texts it encodes the same way.
+// the counts cuts the texts it encodes the same way. The keys of Count are
+// slices of the texts added, so a Words keeps those texts in memory.
 type Words struct {
 	Split string
 	Count map[string]int64
@@ -22,7 +19,7 @@ type Words struct {
 
 // NewWords returns Words without pieces that cut texts by split.
 //
-// Panics unless split is SplitNone.
+// Panics unless split is SplitGPT2 or SplitNone.
 func NewWords(split string) *Words {
 	if !knownSplit(split) {
 		panic(fmt.Sprintf("tokenizer: NewWords: unknown split %q", split))
@@ -43,28 +40,6 @@ func (w *Words) Add(text string, weight int64) {
 	for _, p := range pieces(w.Split, text) {
 		w.Count[p] += weight
 	}
-}
-
-// knownSplit reports whether split names a way of this package to cut a text
-// into pieces (D3 of tasks/06-bpe.md).
-func knownSplit(split string) bool { return split == SplitNone }
-
-// pieces cuts s into the pieces that training counts and encoding encodes one
-// by one (D3 of tasks/06-bpe.md). Under SplitNone, s is one piece.
-//
-// Contract:
-//   - the pieces are slices of s, none is empty, and they concatenate to s
-//   - the empty string has no pieces
-//
-// Panics for a split that knownSplit does not know.
-func pieces(split, s string) []string {
-	if !knownSplit(split) {
-		panic(fmt.Sprintf("tokenizer: pieces: unknown split %q", split))
-	}
-	if s == "" {
-		return nil
-	}
-	return []string{s}
 }
 
 // pair is two adjacent tokens, a followed by b: what a merge joins (D1).
