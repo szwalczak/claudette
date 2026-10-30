@@ -3,6 +3,7 @@ package tokenizer
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -34,6 +35,46 @@ func trainWith(t *testing.T, split string, merges int, texts ...string) (*BPE, [
 	return b, counts
 }
 
+// trainChunks returns the train chunks of a real corpus, by phase 4's split:
+// what a tokenizer is trained on (D4 of tasks/06-bpe.md).
+func trainChunks(t testing.TB, name string) []string {
+	t.Helper()
+	segs, train, _ := testutil.Chunks(t, name)
+	chunks := make([]string, len(train))
+	for i, c := range train {
+		chunks[i] = segs[c]
+	}
+	return chunks
+}
+
+// addAll adds each text to w with the given weight, and returns their bytes.
+func addAll(w *Words, texts []string, weight int64) int64 {
+	var n int64
+	for _, s := range texts {
+		w.Add(s, weight)
+		n += int64(len(s))
+	}
+	return n
+}
+
+// wordsD15 returns the pieces of the four tokenizers of D15 of
+// tasks/06-bpe.md, cut by GPT-2's split, by name: English, Shakespeare's train
+// chunks; Polish, the poem's; both, the two added; and both balanced, each
+// corpus weighted by the other's train bytes, so that the two weigh the same.
+func wordsD15(t testing.TB) map[string]*Words {
+	en, pl := trainChunks(t, "shakespeare"), trainChunks(t, "pan-tadeusz")
+	ws := map[string]*Words{}
+	for _, name := range []string{"English", "Polish", "both", "both, balanced"} {
+		ws[name] = NewWords(SplitGPT2)
+	}
+	enBytes, plBytes := addAll(ws["English"], en, 1), addAll(ws["Polish"], pl, 1)
+	addAll(ws["both"], en, 1)
+	addAll(ws["both"], pl, 1)
+	addAll(ws["both, balanced"], en, plBytes)
+	addAll(ws["both, balanced"], pl, enBytes)
+	return ws
+}
+
 // encode returns b.Encode(s), failing t on the error that Encode never returns.
 func encode(t *testing.T, b *BPE, s string) []int {
 	t.Helper()
@@ -48,9 +89,7 @@ func encode(t *testing.T, b *BPE, s string) []int {
 func merged(b *BPE) []string { return b.tokens[256:] }
 
 // prefix returns the tokenizer of the first k merges of b.
-func prefix(b *BPE, k int) *BPE {
-	return &BPE{split: b.split, merges: b.merges[:k], tokens: b.tokens[:256+k]}
-}
+func prefix(b *BPE, k int) *BPE { return newBPE(b.split, b.merges[:k]) }
 
 // checkMerges checks what every trained tokenizer satisfies (D1 of
 // tasks/06-bpe.md, and TrainBPE's contract): 256 + K tokens, one count per
@@ -433,8 +472,58 @@ func TestSavings(t *testing.T) {
 	}
 }
 
+// hardStrings are the hard strings of done-when item 1 of tasks/06-bpe.md,
+// which every tokenizer must give back byte for byte: Polish letters, emoji
+// and a ZWJ sequence, a combining accent, CRLF, a tab, a no-break space, runs
+// of spaces, digits, the special token's name as text, invalid UTF-8, and
+// every byte.
+var hardStrings = []string{
+	"",
+	"a",
+	"zażółć gęślą jaźń",
+	"Litwo! Ojczyzno moja!",
+	"🙂",
+	"\U0001F469\u200D\U0001F4BB", // 👩‍💻: woman, zero-width joiner, laptop
+	"e\u0301te",                  // é decomposed (NFD): e and a combining acute accent
+	"a\r\nb",
+	"\tif x",
+	"a\u00A0b", // a no-break space
+	"a   b    ",
+	"x 2024 3.14",
+	"<|endoftext|>",
+	"\xff\xfe",
+	"\xc5",     // the first byte of ł alone
+	"\x82a",    // the second byte of ł, then a
+	"ła\xc5ła", // ł cut short between two whole ones
+	allBytes(),
+}
+
+// allBytes returns the 256 byte values in order, invalid UTF-8 from 0x80 on.
+func allBytes() string {
+	var all strings.Builder
+	for i := range 256 {
+		all.WriteByte(byte(i))
+	}
+	return all.String()
+}
+
+// roundTrip checks that b gives s back, byte for byte (derivation 3 and D5),
+// and encodes it to ids in [0, Size()).
+func roundTrip(t *testing.T, b *BPE, s string) {
+	t.Helper()
+	ids := encode(t, b, s)
+	if back, err := b.Decode(ids); err != nil || back != s {
+		t.Errorf("Decode(Encode(%.40q)) = %.40q, %v", s, back, err)
+	}
+	for _, id := range ids {
+		if id < 0 || id >= b.Size() {
+			t.Fatalf("Encode(%.40q) gives the id %d of %d", s, id, b.Size())
+		}
+	}
+}
+
 // TestRoundTrip checks that Decode(Encode(s)) == s, byte for byte (derivation
-// 3 and D5), for hard strings under four tokenizers: the bytes; one whose
+// 3 and D5), for the hard strings under four tokenizers: the bytes; one whose
 // first token is half a character, (0x82, 'a') of "ła", which ties with ł =
 // (0xC5, 0x82) and comes first; and one of 40 merges of a text that mixes
 // Polish, English, typography, emoji and whitespace, under each split.
@@ -449,43 +538,112 @@ func TestRoundTrip(t *testing.T) {
 	checkMerges(t, mixed, counts)
 	mixedGPT2, counts := trainWith(t, SplitGPT2, 40, text)
 	checkMerges(t, mixedGPT2, counts)
-
-	var all strings.Builder // every byte, so invalid UTF-8 too
-	for i := range 256 {
-		all.WriteByte(byte(i))
-	}
-	hard := []string{
-		"",
-		"a",
-		"zażółć gęślą jaźń",
-		"Litwo! Ojczyzno moja!",
-		"🙂",
-		"\U0001F469\u200D\U0001F4BB", // 👩‍💻: woman, zero-width joiner, laptop
-		"e\u0301te",                  // é decomposed (NFD): e and a combining acute accent
-		"a\r\nb",
-		"\tif x",
-		"a\u00A0b", // a no-break space
-		"a   b    ",
-		"x 2024 3.14",
-		"<|endoftext|>",
-		"\xff\xfe",
-		"\xc5",     // the first byte of ł alone
-		"\x82a",    // the second byte of ł, then a
-		"ła\xc5ła", // ł cut short between two whole ones
-		all.String(),
-	}
 	for _, b := range []*BPE{bytesOnly, half, mixed, mixedGPT2} {
 		t.Run(fmt.Sprintf("%s, %d merges", b.Split(), len(b.merges)), func(t *testing.T) {
-			for _, s := range hard {
-				ids := encode(t, b, s)
-				if back, err := b.Decode(ids); err != nil || back != s {
-					t.Errorf("Decode(Encode(%q)) = %q, %v", s, back, err)
+			for _, s := range hardStrings {
+				roundTrip(t, b, s)
+			}
+		})
+	}
+}
+
+// TestRoundTripSweep is done-when item 1 of tasks/06-bpe.md on the corpora:
+// each whole corpus, and the hard strings, come back byte for byte under each
+// of the four tokenizers of D15 at each V of the sweep, 256 … 8192, each
+// trained on its own: 48 round trips of a corpus. They take a few seconds, so
+// the test skips under -short, where TestRoundTripCorpora encodes the corpora
+// under smaller tokenizers.
+func TestRoundTripSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("encodes the corpora 48 times; run without -short")
+	}
+	texts := []string{testutil.Corpus(t, "shakespeare"), testutil.Corpus(t, "pan-tadeusz")}
+	ws := wordsD15(t)
+	for _, name := range slices.Sorted(maps.Keys(ws)) {
+		for _, v := range []int{256, 512, 1024, 2048, 4096, 8192} {
+			t.Run(fmt.Sprintf("%s, V = %d", name, v), func(t *testing.T) {
+				b, counts, err := TrainBPE(ws[name], v-256)
+				if err != nil {
+					t.Fatal(err)
 				}
-				for _, id := range ids {
-					if id < 0 || id >= b.Size() {
-						t.Errorf("Encode(%q) gives the id %d of %d", s, id, b.Size())
-					}
+				checkMerges(t, b, counts)
+				for _, s := range append(texts, hardStrings...) {
+					roundTrip(t, b, s)
 				}
+			})
+		}
+	}
+}
+
+// FuzzRoundTrip checks that any bytes, valid UTF-8 or not, come back byte for
+// byte (done-when item 1 of tasks/06-bpe.md), and that Encode gives the ids of
+// encodeNaive (D8), under two tokenizers trained once: 500 merges on the train
+// chunks of both corpora with GPT-2's split, and 64 merges on the first
+// 100,000 bytes of each corpus without a split, whose tokens cross spaces.
+// The seeds are the hard strings.
+func FuzzRoundTrip(f *testing.F) {
+	gpt2, _, err := TrainBPE(wordsD15(f)["both"], 500)
+	if err != nil {
+		f.Fatal(err)
+	}
+	w := NewWords(SplitNone)
+	w.Add(testutil.Corpus(f, "shakespeare")[:100000], 1)
+	w.Add(testutil.Corpus(f, "pan-tadeusz")[:100000], 1)
+	none, _, err := TrainBPE(w, 64)
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, s := range hardStrings {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		for _, b := range []*BPE{gpt2, none} {
+			roundTrip(t, b, s)
+			if got, want := encode(t, b, s), b.encodeNaive(s); !slices.Equal(got, want) {
+				t.Errorf("%s: Encode(%q) = %v, encodeNaive %v", b.Split(), s, got, want)
+			}
+		}
+	})
+}
+
+// TestTrainPrefix checks that training is greedy (D15 of tasks/06-bpe.md):
+// the merges of K₁ = 1,000, with their counts, are the first of K₂ = 7,936
+// (V = 8192), on the train chunks of each corpus with GPT-2's split. K₂ is
+// trained three times, which checks once more that the result does not depend
+// on the order of a map, and the fastest of the three must take under 0.2 s
+// (done-when item 2; simulation: 25 ms for Shakespeare, 39 ms for the poem).
+func TestTrainPrefix(t *testing.T) {
+	const k1, k2 = 1000, 7936
+	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
+		t.Run(name, func(t *testing.T) {
+			w := NewWords(SplitGPT2)
+			addAll(w, trainChunks(t, name), 1)
+			b1, counts1, err := TrainBPE(w, k1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var b2 *BPE
+			var counts2 []int64
+			fastest := time.Duration(math.MaxInt64)
+			for range 3 {
+				start := time.Now()
+				b, counts, err := TrainBPE(w, k2)
+				fastest = min(fastest, time.Since(start))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b2 != nil && (!slices.Equal(b.merges, b2.merges) || !slices.Equal(counts, counts2)) {
+					t.Fatalf("two trainings of %d merges disagree", k2)
+				}
+				b2, counts2 = b, counts
+			}
+			checkMerges(t, b2, counts2)
+			if !slices.Equal(b2.merges[:k1], b1.merges) || !slices.Equal(counts2[:k1], counts1) {
+				t.Errorf("the first %d of %d merges, or their counts, are not those of %d merges trained on their own", k1, k2, k1)
+			}
+			t.Logf("%d merges in %v, the last counted %d", k2, fastest.Round(100*time.Microsecond), counts2[k2-1])
+			if !(fastest < 200*time.Millisecond) {
+				t.Errorf("%d merges in %v, want under 0.2 s", k2, fastest)
 			}
 		})
 	}
@@ -531,14 +689,14 @@ func TestEncodeDecodedIDs(t *testing.T) {
 	}
 }
 
-// TestFirstMergesWithoutSplit trains 24 merges, the naive way, on the train
-// chunks of each corpus, each chunk one piece (SplitNone), and logs them with
-// their counts and the time of one merge (simulation: 4.9 ms for Shakespeare's
-// 893,394 bytes, 2.2 ms for the poem's). Without pre-tokenization merges cross
-// spaces: Shakespeare's first ones include "e ", "t " and ", ", which end one
-// word and lead into the next. A pair inside a word is counted as with
-// pre-tokenization, unless an earlier merge took one of its tokens, so some
-// counts are the simulation's with GPT-2's split.
+// TestFirstMergesWithoutSplit trains 24 merges the naive way (trainNaive) on
+// the train chunks of each corpus, each chunk one piece (SplitNone), and logs
+// them with their counts and the time of one merge (simulation: 4.9 ms for
+// Shakespeare's 893,394 bytes, 2.2 ms for the poem's). Without pre-tokenization
+// merges cross spaces: Shakespeare's first ones include "e ", "t " and ", ",
+// which end one word and lead into the next. A pair inside a word is counted as
+// with pre-tokenization, unless an earlier merge took one of its tokens, so
+// some counts are the simulation's with GPT-2's split.
 func TestFirstMergesWithoutSplit(t *testing.T) {
 	testutil.Experiment(t)
 	const merges = 24
@@ -552,29 +710,22 @@ func TestFirstMergesWithoutSplit(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			segs, train, _ := testutil.Chunks(t, tt.name)
+			chunks := trainChunks(t, tt.name)
 			w := NewWords(SplitNone)
-			n := 0
-			for _, c := range train {
-				w.Add(segs[c], 1)
-				n += len(segs[c])
-			}
+			n := int(addAll(w, chunks, 1))
 			start := time.Now()
-			b, counts, err := TrainBPE(w, merges)
+			b, counts := trainNaive(w, merges)
 			elapsed := time.Since(start)
-			if err != nil {
-				t.Fatal(err)
-			}
 			checkMerges(t, b, counts)
 			tokens := 0
-			for _, c := range train {
-				tokens += len(encode(t, b, segs[c]))
+			for _, c := range chunks {
+				tokens += len(encode(t, b, c))
 			}
 			var counted int64
 			for _, c := range counts {
 				counted += c
 			}
-			t.Logf("%d train chunks, %d bytes: %d merges in %v, %v per merge", len(train), n, merges,
+			t.Logf("%d train chunks, %d bytes: %d merges in %v, %v per merge", len(chunks), n, merges,
 				elapsed.Round(time.Millisecond), (elapsed / merges).Round(10*time.Microsecond))
 			t.Logf("%d tokens after them (%.3f bytes per token): %d saved, %d counted", tokens, float64(n)/float64(tokens), n-tokens, counted)
 			for k, tok := range merged(b) {

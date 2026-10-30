@@ -227,14 +227,14 @@ func crossesSpace(tok string) bool {
 
 // TestPreTokenization measures GPT-2's split on both corpora (D3): the pieces
 // of the whole text and of the train chunks, and a tokenizer of 768 merges
-// (V = 1024) trained on the train chunks, the naive way, with the split and
-// without it. The simulation implemented D2 and D3 on its own, so its numbers
-// are asserted to the digit: the pieces, the first merges and their counts,
-// the count of the last merge, and bytes per token on the val chunks, each
-// chunk encoded on its own (D4). Of the tokens that cross whitespace, the
-// simulation counted those that do not start with it; the others are words
-// with a space on each side, such as " the ". The oracle, gpt2Pattern, cuts
-// each whole text as pieces does.
+// (V = 1024) trained on the train chunks the naive way (trainNaive), with the
+// split and without it. The simulation implemented D2 and D3 on its own, so its
+// numbers are asserted to the digit: the pieces, the first merges and their
+// counts, the count of the last merge, and bytes per token on the val chunks,
+// each chunk encoded on its own (D4). Of the tokens that cross whitespace, the
+// simulation counted those that do not start with it; the others are words with
+// a space on each side, such as " the ". The oracle, gpt2Pattern, cuts each
+// whole text as pieces does.
 func TestPreTokenization(t *testing.T) {
 	testutil.Experiment(t)
 	const merges = 768
@@ -300,11 +300,8 @@ func TestPreTokenization(t *testing.T) {
 
 			for _, split := range []string{SplitGPT2, SplitNone} {
 				start := time.Now()
-				b, counts, err := TrainBPE(words[split], merges)
+				b, counts := trainNaive(words[split], merges)
 				trained := time.Since(start)
-				if err != nil {
-					t.Fatal(err)
-				}
 				checkMerges(t, b, counts)
 				var crossing []string
 				notLed := 0
