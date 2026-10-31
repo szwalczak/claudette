@@ -13,7 +13,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
-  allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, reads,
+  allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, perByte, reads,
   recipe, runRow, runText, sampleBody, scoreChars, whole,
 } from "./logic.mjs";
 
@@ -136,6 +136,9 @@ test("numbers as text", () => {
   assert.equal(nats(null), "–");
   assert.equal(nats(1.49), "1.4900 nats = 2.150 bits");
   assert.equal(nats(Math.LN2), "0.6931 nats = 1.000 bits");
+  assert.equal(perByte(null, 1.5), "–");
+  assert.equal(perByte(1.5, 1.5), "1.5000 nats = 2.250 bits per byte");
+  assert.equal(perByte(Math.LN2, 1 / Math.LN2), "0.6931 nats = 1.000 bits per byte");
 });
 
 test("the run panel of a status in each state", () => {
@@ -145,22 +148,22 @@ test("the run panel of a status in each state", () => {
     ["empty", {...dashes, state: "no model yet: build one", steps: "–", params: "–", baseline: "–", command: "–"}],
     ["ready", {
       ...dashes, state: "built, not trained", steps: "0 of 50,000", params: "50,769",
-      baseline: "2.4547 nats = 3.541 bits", command: "go run ./cmd/mlp",
+      baseline: "2.4547 nats = 3.682 bits per byte", command: "go run ./cmd/mlp",
     }],
     ["training", {
       state: "training", steps: "1,234 of 50,000", perSec: "117.5 steps/s", elapsed: "10.5 s", left: "6 min 55 s",
-      evaluating: "8.9%", at: "step 1,000", train: "1.6000 nats = 2.308 bits", val: "1.6500 nats = 2.380 bits",
-      params: "150,913", baseline: "2.4547 nats = 3.541 bits", command: statuses.training.command, note: "–",
+      evaluating: "8.9%", at: "step 1,000", train: "1.6000 nats = 2.000 bits per byte", val: "1.6500 nats = 2.475 bits per byte",
+      params: "150,913", baseline: "2.4547 nats = 3.682 bits per byte", command: statuses.training.command, note: "–",
     }],
     ["stopped", {
       state: "done", steps: "1,234 of 50,000", perSec: "84.5 steps/s", elapsed: "14.6 s", left: "–",
-      evaluating: "25.3%", at: "step 1,234", train: "1.5500 nats = 2.236 bits", val: "1.6125 nats = 2.326 bits",
-      params: "150,913", baseline: "2.4547 nats = 3.541 bits", command: statuses.stopped.command,
+      evaluating: "25.3%", at: "step 1,234", train: "1.5500 nats = 1.938 bits per byte", val: "1.6125 nats = 2.419 bits per byte",
+      params: "150,913", baseline: "2.4547 nats = 3.682 bits per byte", command: statuses.stopped.command,
       note: statuses.stopped.note,
     }],
     ["diverged", {
       ...dashes, state: "done", steps: "7 of 50,000", perSec: "140.0 steps/s", elapsed: "0.1 s", evaluating: "0.0%",
-      at: "step 7", params: "50,769", baseline: "2.4547 nats = 3.541 bits", command: "go run ./cmd/mlp -lr 30",
+      at: "step 7", params: "50,769", baseline: "2.4547 nats = 3.682 bits per byte", command: "go run ./cmd/mlp -lr 30",
       note: "diverged at step 7: the minibatch loss is not finite",
     }],
   ]) {

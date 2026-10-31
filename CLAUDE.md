@@ -68,6 +68,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ```sh
 go test ./...                          # all tests, with the experiments (about a minute and a half)
 go test -short ./...                   # skips the experiments
+go test -race -short ./...                     # the race detector over the fast tests (about 3.5 min)
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
 benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
@@ -86,6 +87,10 @@ node --test internal/studio/static/logic.test.mjs  # the page's logic (Node 20+,
 LLM_LONG=1 go test -timeout 0 ./internal/mlp   # also the experiments that run for minutes (about an hour and a half in all)
 LLM_LONG=1 go test -run TestWatching ./internal/studio  # what watching a run costs (about 2 min)
 LLM_CHARTS=tasks/05-deep go test ./internal/mlp # experiments also draw their charts into that directory
+go run ./cmd/tokenize -vocab 1024 -out data/tokens  # train a BPE tokenizer on Tiny Shakespeare, write it and the tokens (phase 6)
+go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096 -show 20  # both corpora, weighing the same; the first merges
+go run ./cmd/tokenize -corpus pan-tadeusz -text 'Zażółć gęślą jaźń'  # the tokens of a text
+go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 10m ./internal/tokenizer  # fuzz one target; also FuzzPieces and FuzzReadBPE here, FuzzReadTokens in ./internal/dataset; under a few minutes add -fuzzminimizetime 10x, or minimizing takes the run
 go tool pprof cpu.prof
 ```
 
@@ -107,7 +112,7 @@ internal/         # library code, importable only from inside this module
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
   recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b)
   studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b)
-  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file (phases 3, 6)
+  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
   testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, the writer of an experiment's chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature (phases 3–6)

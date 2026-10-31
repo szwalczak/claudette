@@ -152,6 +152,10 @@ func TestPageData(t *testing.T) {
 			Runs: []RunSummary{run(1, fast, diverged, 7, nan)}},
 	}
 	for name, st := range statuses {
+		if st.Recipe != nil {
+			st.TrainBits, st.ValBits = 1.25, 1.5
+			statuses[name] = st
+		}
 		if err := consistent(st); err != nil {
 			t.Errorf("the status %s: %v", name, err)
 		}

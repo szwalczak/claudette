@@ -265,6 +265,33 @@ func fmtErr(err error) string {
 	return err.Error()
 }
 
+// TestBitsPerNat: derivation 6 of tasks/06-bpe.md by hand, on abText, whose
+// lines hold ą, of two bytes, then b and "\n", of one. 1 nat is 1/ln 2 bits per
+// position, over the bytes of the positions given.
+func TestBitsPerNat(t *testing.T) {
+	c, err := Load(testutil.CorpusDir(t, abText), small())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perPosition = 1 / math.Ln2
+	tests := []struct {
+		name string
+		pos  []int
+		want float64
+	}{
+		{"a letter of two bytes", []int{0}, perPosition / 2},
+		{"a letter of one byte", []int{1}, perPosition},
+		{"a whole line", []int{0, 1, 2}, perPosition * 3 / 4},
+		{"a position listed twice", []int{0, 0, 1}, perPosition * 3 / 5},
+		{"another line", []int{1200, 1201, 1202}, perPosition * 3 / 4},
+	}
+	for _, tt := range tests {
+		if got := c.BitsPerNat(tt.pos); !(math.Abs(got-tt.want) <= 1e-12) {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 // TestPrompt: a prompt shorter than n is padded in front with "\n" to n ids;
 // one as long or longer is kept whole (Sample reads its last n). A character
 // outside the vocabulary is an error, and so is a prompt to pad in a

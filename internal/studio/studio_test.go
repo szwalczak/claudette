@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
@@ -113,6 +114,45 @@ func hold(t *testing.T, s *Session) (release func()) {
 	release = func() { once.Do(func() { close(free) }) }
 	t.Cleanup(release)
 	return release
+}
+
+// TestStatusBits: what 1 nat is in bits per byte, on a text whose val chunks
+// hold one byte per character, its train chunks 1.9 and its test chunks 1.5. So
+// val's is 1/ln 2, train's about 10/19 of that, on the sample that the log's
+// train loss scores, and neither is the ratio of the whole text or of test.
+func TestStatusBits(t *testing.T) {
+	_, val, test := dataset.Parts(12, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
+	var text strings.Builder
+	for k := range 12 {
+		line := "ąąąąąąąąą\n"
+		switch {
+		case slices.Contains(val, k):
+			line = "bbbbbbbbb\n"
+		case slices.Contains(test, k):
+			line = "ąąąąąbbbb\n"
+		}
+		text.WriteString(strings.Repeat(line, 100))
+	}
+	dir := testutil.CorpusDir(t, text.String())
+	s := newSession(t, dir)
+	r := small()
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	st := s.Status()
+	if want := 1 / math.Ln2; !(math.Abs(st.ValBits-want) <= 1e-12) {
+		t.Errorf("ValBits = %v, want %v", st.ValBits, want)
+	}
+	if want := 10.0 / 19 / math.Ln2; !(math.Abs(st.TrainBits-want) <= 0.02) {
+		t.Errorf("TrainBits = %v, want about %v", st.TrainBits, want)
+	}
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := c.BitsPerNat(recipe.New(r, c).TC.Sample(c.Train, c.Split.Val)); st.TrainBits != want {
+		t.Errorf("TrainBits = %v, the report's %v", st.TrainBits, want)
+	}
 }
 
 // consistent returns an error unless st is a status that its state allows:

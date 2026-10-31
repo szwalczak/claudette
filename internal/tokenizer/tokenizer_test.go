@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,6 +60,39 @@ func TestTokenizers(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+// TestConcurrentUse holds what the comments of Char and BPE promise, and phase
+// 8's parallel encoding rests on: goroutines that share a tokenizer get what
+// one goroutine gets. Under go test -race it also finds a write to shared state.
+func TestConcurrentUse(t *testing.T) {
+	const s = "zażółć gęślą jaźń, zażółć gęślą jaźń"
+	b, _ := trainWith(t, SplitGPT2, 10, s)
+	for _, tok := range []Tokenizer{NewChar(s), b} {
+		t.Run(fmt.Sprintf("%T", tok), func(t *testing.T) {
+			want, err := tok.Encode(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					for range 200 {
+						ids, err := tok.Encode(s)
+						if err != nil || !slices.Equal(ids, want) {
+							t.Errorf("Encode = %v, %v, want %v", ids, err, want)
+							return
+						}
+						if back, err := tok.Decode(ids); err != nil || back != s {
+							t.Errorf("Decode = %q, %v, want %q", back, err, s)
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
 		})
 	}
 }

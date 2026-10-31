@@ -154,9 +154,9 @@ func FuzzPieces(f *testing.F) {
 // TestPiecesLinear checks that cutting takes linear time (derivation 5): 1 MB
 // of letters, of spaces and of punctuation, and of two inputs with many pieces
 // or a long run before a letter, each cut in under 50 ms. The best of three
-// runs counts, so that a busy machine does not fail it. A quadratic scanner,
-// one that read the rest of a run again for each of its runes, would take
-// minutes on these inputs.
+// runs counts, so that a busy machine does not fail it, and the race detector
+// leaves the limit out. A quadratic scanner, one that read the rest of a run
+// again for each of its runes, would take minutes on these inputs.
 func TestPiecesLinear(t *testing.T) {
 	const mb = 1 << 20
 	tests := []struct {
@@ -178,7 +178,7 @@ func TestPiecesLinear(t *testing.T) {
 			best = min(best, time.Since(start))
 		}
 		t.Logf("%-22s %7d pieces in %v", tt.name, n, best)
-		if best > 50*time.Millisecond {
+		if !raceDetector && best > 50*time.Millisecond {
 			t.Errorf("%s: %d bytes cut in %v, want under 50 ms", tt.name, len(tt.s), best)
 		}
 	}

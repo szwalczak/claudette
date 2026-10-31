@@ -178,7 +178,9 @@ func TestRoutes(t *testing.T) {
 		{"build, from a body of 1 MB", "POST", "/api/build", full, 200, "application/json", `"state":"ready"`, ""},
 		{"the status while ready", "GET", "/api/status", "", 200, "application/json",
 			`"command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000",` +
-				`"params":41,"step":0,"steps":1000000,"note":"","err":"","runs":[],"last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
+				`"params":41,"step":0,"steps":1000000,"trainBits":`, ""},
+		{"the end of that status", "GET", "/api/status", "", 200, "application/json",
+			`"note":"","err":"","runs":[],"last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
 		{"a sample at step 0", "POST", "/api/sample", `{"prompt":"ą","n":5,"seed":1}`, 200, "application/json", `"step":0}`, ""},
 		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 characters", ""},
 		{"a prompt outside the vocabulary", "POST", "/api/sample", `{"prompt":"x","n":1}`, 400, "application/json", `'x' (U+0078) at byte 0 is not in the vocabulary`, ""},

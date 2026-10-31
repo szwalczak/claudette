@@ -6,7 +6,8 @@
 // run with New, so that the same recipe gives the same log in both; Args is
 // the command line of cmd/mlp that runs it. The split and the baseline are
 // those of D1 and step 1 of tasks/04-mlp.md, the optimizers and schedules
-// those of tasks/05-deep.md.
+// those of tasks/05-deep.md, and bits per byte, in which both programs report
+// a loss, those of tasks/06-bpe.md.
 package recipe
 
 import (
@@ -374,6 +375,21 @@ func (c *Corpus) Prompt(text string, n int) ([]int, error) {
 // the model has to beat.
 func (c *Corpus) Baseline() (val, alpha float64) {
 	return bigram.Baseline(c.IDs, c.Train, c.Split.Val, c.Tok.Size())
+}
+
+// BitsPerNat returns what a mean loss of 1 nat at the positions pos of c's ids
+// is in bits per byte of text, so that a report multiplies a loss in nats by
+// it (tokenizer.BitsPerByte, derivation 6 of tasks/06-bpe.md). It counts the
+// bytes of those positions, so each set of positions has its own: the poem's
+// val has 1.07789 bytes per character, and the whole poem 1.07975 (D16).
+//
+// Panics if pos is outside c's ids.
+func (c *Corpus) BitsPerNat(pos []int) float64 {
+	bits, err := tokenizer.BitsPerByte(c.Tok, c.IDs, pos, 1)
+	if err != nil {
+		panic("recipe: BitsPerNat: " + err.Error()) // it cannot be: c's ids are of c's vocabulary
+	}
+	return bits
 }
 
 // Run is a recipe built: a fresh model, its optimizer, and the settings of

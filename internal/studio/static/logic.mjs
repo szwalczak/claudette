@@ -162,10 +162,18 @@ export function duration(s) {
   return `${Math.floor(min / 60)} h ${pad(min % 60)} min`;
 }
 
-// nats returns a loss of x nats per character with its bits, as cmd/mlp's
-// report writes them: "1.4900 nats = 2.150 bits"; a dash for null.
+// nats returns a loss of x nats per character with its bits per character:
+// "1.4900 nats = 2.150 bits"; a dash for null.
 export function nats(x) {
   return x === null ? dash : `${x.toFixed(4)} nats = ${(x / Math.LN2).toFixed(3)} bits`;
+}
+
+// perByte returns a loss of x nats per character with its bits per byte, as
+// cmd/mlp's report writes them, the one loss that compares across tokenizers
+// (D16 of tasks/06-bpe.md): "1.7931 nats = 2.400 bits per byte"; a dash for
+// null. bits is what Go says 1 nat is at the positions of x (Status.ValBits).
+export function perByte(x, bits) {
+  return x === null ? dash : `${x.toFixed(4)} nats = ${(x * bits).toFixed(3)} bits per byte`;
 }
 
 // states says what each state of a session means (D3), for the run panel.
@@ -194,10 +202,10 @@ export function runText(st) {
     left: duration(st.left),
     evaluating: known(started, () => `${(100 * st.evaluating).toFixed(1)}%`),
     at: known(st.last !== null, () => `step ${grouped(last.step)}`),
-    train: nats(last.train ?? null),
-    val: nats(last.val ?? null),
+    train: perByte(last.train ?? null, st.trainBits),
+    val: perByte(last.val ?? null, st.valBits),
     params: known(model, () => grouped(st.params)),
-    baseline: known(model, () => nats(st.baseline)),
+    baseline: known(model, () => perByte(st.baseline, st.valBits)),
     command: st.command || dash,
     note: st.note || dash,
   };

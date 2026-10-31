@@ -87,7 +87,6 @@ import (
 	"llm/internal/plot"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
-	"llm/internal/tokenizer"
 )
 
 // config holds the flag values.
@@ -309,12 +308,8 @@ func run(w io.Writer, cfg config) error {
 		parts = append(parts, part{"test", x.Model.Loss(c.IDs, s.Test), s.Test, ""})
 	}
 	for _, p := range parts {
-		perByte, err := tokenizer.BitsPerByte(c.Tok, c.IDs, p.pos, p.nats)
-		if err != nil {
-			return err
-		}
 		out.Printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-			p.name, p.nats, p.nats/math.Ln2, perByte, p.note)
+			p.name, p.nats, p.nats/math.Ln2, p.nats*c.BitsPerNat(p.pos), p.note)
 	}
 	if last.Diverged() {
 		out.Printf("\nno sample from a model that diverged\n")

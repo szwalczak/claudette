@@ -179,9 +179,9 @@ func Segments(text string, chunk int) []string {
 }
 
 // From returns s without the positions below t0, in all three parts: the
-// targets with at least t0 characters before them. With t0 the longest context
-// of the phase, every model is scored on the same characters (D1 of
-// tasks/04-mlp.md). The parts share memory with those of s.
+// targets with at least t0 ids before them. With t0 the longest context of the
+// phase, every model is scored on the same targets (D1 of tasks/04-mlp.md). The
+// parts share memory with those of s.
 func (s Positions) From(t0 int) Positions {
 	from := func(pos []int) []int {
 		i, _ := slices.BinarySearch(pos, t0)

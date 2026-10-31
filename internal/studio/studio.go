@@ -4,7 +4,8 @@
 // stops it, and samples from it and scores a text with it before, during and
 // after its run. One goroutine, the owner, runs every use of the model (D7,
 // design note 2); the others send it commands, and read what it publishes
-// under a mutex.
+// under a mutex. A run's losses reach the page in nats, with what turns them
+// into bits per byte (tasks/06-bpe.md), the unit that cmd/mlp also reports.
 package studio
 
 import (
@@ -105,9 +106,16 @@ type Status struct {
 	// spent evaluating the points of the log.
 	Elapsed, PerSec, Left, Evaluating float64 `json:"-"`
 
-	Baseline float64 `json:"-"`    // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
-	Note     string  `json:"note"` // why the run ended, once it has (note)
-	Err      string  `json:"err"`  // the message of the last action, if it failed: Build, Train, Sample or Score
+	Baseline float64 `json:"-"` // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
+
+	// What 1 nat is in bits per byte (recipe.Corpus.BitsPerNat), at the
+	// positions of Last.Train, and at those of Last.Val and Baseline. So the
+	// page shows what cmd/mlp's report shows.
+	TrainBits float64 `json:"trainBits"`
+	ValBits   float64 `json:"valBits"`
+
+	Note string `json:"note"` // why the run ended, once it has (note)
+	Err  string `json:"err"`  // the message of the last action, if it failed: Build, Train, Sample or Score
 
 	// The runs of the session that have ended, numbered from 1 in the order
 	// they ended (D15). A run joins them in the change that leaves it Done,
@@ -199,6 +207,8 @@ type model struct {
 	run      *recipe.Run // its Model and Opt are the owner's alone
 	params   int
 	baseline float64
+
+	trainBits, valBits float64 // Status.TrainBits and ValBits
 
 	stop       chan struct{} // the run's Done, closed by Stop
 	ticks      []mlp.Tick
@@ -350,7 +360,8 @@ func (s *Session) Build(r recipe.Recipe) error {
 		}
 		x := recipe.New(r, c)
 		baseline, _ := c.Baseline()
-		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline}
+		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline,
+			trainBits: c.BitsPerNat(x.TC.Sample(c.Train, c.Split.Val)), valBits: c.BitsPerNat(c.Split.Val)}
 		s.update(func() { s.state, s.m = Ready, m })
 		return nil, nil
 	})
@@ -560,6 +571,7 @@ func (s *Session) Status() Status {
 	}
 	r := m.recipe
 	st.Recipe, st.Command, st.Params, st.Baseline, st.Note = &r, m.command, m.params, m.baseline, m.note
+	st.TrainBits, st.ValBits = m.trainBits, m.valBits
 	st.Step, st.Steps = len(m.ticks), r.Steps
 	if n := len(m.log); n > 0 {
 		last := m.log[n-1]
