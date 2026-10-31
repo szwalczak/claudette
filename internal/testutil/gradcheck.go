@@ -42,6 +42,9 @@ const (
 // so its rounding is larger), five times below the tolerance. A bug that
 // leaves a term of the gradient out fails by the size of that term: 0.31 to
 // 1.20 for the planted bugs of TestModelGradCheckCatchesBugs at L = 3.
+// One head of attention uses the pair too (tasks/07-gpt.md): it is little
+// curved, and TestAttendGradCheckStep in internal/nn finds up to 2.4·10⁻⁴ at the
+// size of its check, all of it rounding.
 const (
 	GradStepDeep = 1e-3
 	GradTolDeep  = 3e-3

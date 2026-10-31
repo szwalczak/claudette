@@ -1,8 +1,9 @@
 // Package nn is the machinery of the neural models from phase 4 on: trainable
 // parameters, layers with a Forward and a hand-derived Backward, softmax with
 // cross-entropy, and the draw of a sample from a distribution. The plan and
-// derivations are in tasks/04-mlp.md, and those of the gains, LayerNorm and
-// BatchNorm (phase 5) in tasks/05-deep.md. Softmax, cross-entropy and the
+// derivations are in tasks/04-mlp.md, those of the gains, LayerNorm and
+// BatchNorm (phase 5) in tasks/05-deep.md, and those of attention (phase 7) in
+// tasks/07-gpt.md. Softmax, cross-entropy and the
 // draw were written and derived for the bigram model of phase 3
 // (tasks/03-bigram.md, derivations 4–6), and moved here when the MLP became
 // their second user.
@@ -46,7 +47,7 @@ func (p *Param) ZeroGrad() {
 
 // checkedDY returns the data of dy, contiguous, for the Backward of the layer
 // named layer, whose last Forward kept the tensor kept (nil if none came) of
-// the shape of its output: Tanh, GELU, LayerNorm and BatchNorm. Panics,
+// the shape of its output: Tanh, GELU, LayerNorm, BatchNorm and attend. Panics,
 // naming the layer, if kept is nil or unless dy has the shape of kept.
 //
 // Only the check is shared; each pass writes out its own loop, with the

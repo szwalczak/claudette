@@ -425,3 +425,102 @@ func BenchmarkLinear(b *testing.B) {
 		})
 	}
 }
+
+// The experiments of phase 7 (tasks/07-gpt.md).
+
+// TestAttendGradCheckStep is the measurement of step 1: the error of the
+// gradient check of one head through the probe loss against the step h, the
+// largest over Q, K and V and the seeds, at the size of TestAttendGradCheck
+// with Q and K at three scales, and at two larger sizes. Predicted: truncation
+// at large steps and rounding at small ones, as for a whole model (derivation
+// 11).
+//
+// The prediction failed: it is rounding alone, and over these steps the error
+// only falls as h grows. One head is little curved, and the float32 rounding
+// of O, of the order of 2⁻²⁵·√(T·d_h) in the probe, divided by h, is all that
+// shows. So the error grows with the size of the head and hardly moves with
+// the scale of Q and K.
+func TestAttendGradCheckStep(t *testing.T) {
+	testutil.Experiment(t)
+	steps := []float64{5e-3, 3e-3, 1e-3, 5e-4, 3e-4, 1e-4}
+	at := func(h float64) int { return slices.Index(steps, h) }
+	for _, tt := range []struct {
+		n, dh int
+		scale float32
+		seeds uint64
+	}{
+		{5, 4, 0.02, 20}, {5, 4, 1, 20}, {5, 4, 3, 20}, {16, 8, 1, 20}, {64, 32, 1, 1},
+	} {
+		name := fmt.Sprintf("T = %d, d_h = %d, Q and K at scale %v", tt.n, tt.dh, tt.scale)
+		worst := make([]float64, len(steps))
+		for seed := range tt.seeds {
+			q, k, v, r := attendInputs(seed+100, tt.n, tt.dh)
+			q, k = q.Scale(tt.scale), k.Scale(tt.scale)
+			var h attend
+			checks := attendGrads(&h, q, k, v, r)
+			f := func() float64 { return probe(r, h.forward(q, k, v)) }
+			for i, step := range steps {
+				for _, p := range checks {
+					worst[i] = max(worst[i], testutil.GradCheck(f, p.x, p.g, step))
+				}
+			}
+		}
+		for i, step := range steps {
+			t.Logf("%s, h = %.0e: largest error %.1e", name, step, worst[i])
+		}
+		if ratio := worst[at(1e-4)] / worst[at(1e-3)]; !(ratio >= 3) {
+			t.Errorf("%s: from h = 10⁻³ to 10⁻⁴ the error grows %.1f times, want several (1/h)", name, ratio)
+		}
+		limit := testutil.GradTolDeep
+		if tt.n == 5 && tt.scale == 1 { // what TestAttendGradCheck runs
+			limit /= 10
+		}
+		if e := worst[at(testutil.GradStepDeep)]; !(e <= limit) {
+			t.Errorf("%s: error %v at the step of the check, want ≤ %v", name, e, limit)
+		}
+	}
+}
+
+// TestScoreScale measures derivation 2's reason for the √d_h. With Q and K of
+// unit variance, Q_i·K_j has variance d_h, and c = 1/√d_h brings it back to 1
+// at every head size. Since ln A_ij = S_ij − ln Σ_l exp(S_il), the standard
+// deviation of ln A over a row is that of S, so it can be read off A, after the
+// whole forward pass. With c undone, by multiplying Q by √d_h, it grows as √d_h
+// and the softmax leans on one entry. Each number is the mean over 20 seeds of
+// the last row, T = 64, where all of the row is in the prefix.
+func TestScoreScale(t *testing.T) {
+	testutil.Experiment(t)
+	const n, seeds = 64, 20
+	for _, dh := range []int{1, 4, 32, 128} {
+		root := math.Sqrt(float64(dh))
+		for _, undone := range []bool{false, true} {
+			var spread, largest float64
+			for seed := range uint64(seeds) {
+				q, k, v, _ := attendInputs(seed+1, n, dh)
+				if undone {
+					q = q.Scale(float32(root))
+				}
+				var h attend
+				h.forward(q, k, v)
+				var sum, sq, top float64
+				for _, x := range h.a.Data[(n-1)*n:] {
+					l := math.Log(float64(x))
+					sum, sq, top = sum+l, sq+l*l, max(top, float64(x))
+				}
+				spread += math.Sqrt(sq/n-sum*sum/(n*n)) / seeds
+				largest += top / seeds
+			}
+			want := 1.0
+			if undone {
+				want = root
+			}
+			t.Logf("d_h = %d, c undone: %v: standard deviation of the scores %.3f, largest weight %.3f", dh, undone, spread, largest)
+			if !(math.Abs(spread/want-1) <= 0.25) {
+				t.Errorf("d_h = %d, c undone: %v: standard deviation %v, want about %v", dh, undone, spread, want)
+			}
+			if !undone && !(largest <= 0.2) || undone && dh >= 32 && !(largest >= 0.5) {
+				t.Errorf("d_h = %d, c undone: %v: largest weight %v", dh, undone, largest)
+			}
+		}
+	}
+}
