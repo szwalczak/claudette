@@ -263,6 +263,16 @@ func trainSample(rng *tensor.RNG, train []int, n int) []int {
 	return s
 }
 
+// Sample returns the train sample of a Train with tc over train and val: the
+// positions on which it computes the Train of every Point (D7), for a report
+// that has to say what they hold (D16 of tasks/06-bpe.md). It makes the first
+// draws of Train, from a generator of its own, so calling it changes no run.
+// Like trainSample it returns train itself if val is not smaller, so the
+// result is not to be changed.
+func (tc TrainConfig) Sample(train, val []int) []int {
+	return trainSample(tensor.NewRNG(tc.Seed), train, len(val))
+}
+
 // WriteCSV writes a training log as CSV: the header
 // step,batch,train,val,norm,max_norm,clipped (D10 of tasks/05-deep.md), then
 // one row per point, the losses and norms in the shortest form that reads

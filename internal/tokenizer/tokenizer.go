@@ -13,7 +13,10 @@
 //     encodes every text, since its first 256 ids are the byte values.
 package tokenizer
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Tokenizer is what code that takes either tokenizer uses (D10 of
 // tasks/06-bpe.md).
@@ -61,4 +64,34 @@ func EncodeSegments(tok Tokenizer, segs []string) (ids, starts []int, err error)
 		ids = append(ids, seg...)
 	}
 	return ids, starts, nil
+}
+
+// BitsPerByte returns a mean loss per token in bits per byte of text
+// (derivation 6 of tasks/06-bpe.md): nats is the mean loss of the tokens at the
+// positions pos of ids, and B the bytes that those tokens decode to, so that
+//
+//	bpb = Σ_t ℓ_t / (ln 2 · B) = nats · len(pos) / (ln 2 · B)
+//
+// It is the one loss that compares models over different tokenizers, since
+// every tokenizer spells the same bytes.
+//
+// Contract:
+//   - characters of one byte each give nats / ln 2, bits per character
+//   - a position listed twice counts its token's bytes twice, as the mean
+//     counted its loss twice
+//   - a special token counts the bytes of its name, which is what it decodes to
+//   - NaN and ±Inf in nats stay there; NaN if pos is empty (a mean of nothing)
+//
+// Errors, with a NaN: an id at pos that tok cannot decode. Panics if a position
+// is outside ids.
+func BitsPerByte(tok Tokenizer, ids, pos []int, nats float64) (float64, error) {
+	at := make([]int, len(pos))
+	for i, t := range pos {
+		at[i] = ids[t]
+	}
+	text, err := tok.Decode(at)
+	if err != nil {
+		return math.NaN(), fmt.Errorf("tokenizer: BitsPerByte: %w", err)
+	}
+	return nats * float64(len(pos)) / (math.Ln2 * float64(len(text))), nil
 }

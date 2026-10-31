@@ -68,6 +68,24 @@ func abSplit(t *testing.T, text string, cut int) ([]int, dataset.Positions) {
 	return ids, dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(mlp.MaxContext)
 }
 
+// bitsPerByte returns the bits per byte that run should print for a loss of
+// nats on the positions pos of ids, ids of abTok: ą (id 2) takes two bytes, the
+// others one, and only the positions scored count (D16 of tasks/06-bpe.md).
+func bitsPerByte(nats float64, ids, pos []int) float64 {
+	n := len(pos)
+	for _, t := range pos {
+		if ids[t] == 2 {
+			n++
+		}
+	}
+	return nats / math.Ln2 * float64(len(pos)) / float64(n)
+}
+
+// sampleOf returns the positions of the train loss of a run of cfg.
+func sampleOf(cfg config, train, val []int) []int {
+	return mlp.TrainConfig{Seed: cfg.seed + 1}.Sample(train, val)
+}
+
 // randomLines returns n characters of lines of an ą, then 1 to 3 b's drawn
 // with seed, then a newline. Unlike abText's, its chunks are different texts.
 func randomLines(n int, seed uint64) string {
@@ -132,10 +150,10 @@ func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []int) string {
 // are dataset's and bigram's; the parameters are V·d + n·d·H + H + H·V + V =
 // 6 + 16 + 4 + 12 + 3 = 41; the progress lines are the log of Train, with the
 // seeds and the drop that run passes, to the 4 decimals printed; the final
-// losses are the last point's, a bit per character being 12,000/16,000 bits
-// per byte; the sample is the trained model's after the prompt "\n" padded to
-// the context of 2, two newlines, with the seed + 2. The same flags give the
-// same output, and another seed another.
+// losses are the last point's, in bits per byte over the bytes of the train
+// sample and of val; the sample is the trained model's after the prompt "\n"
+// padded to the context of 2, two newlines, with the seed + 2. The same flags
+// give the same output, and another seed another.
 func TestRun(t *testing.T) {
 	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	out := output(t, cfg)
@@ -157,10 +175,11 @@ func TestRun(t *testing.T) {
 	for _, part := range []struct {
 		name string
 		nats float64
+		pos  []int
 		note string
-	}{{"train", end.Train, fmt.Sprintf(" (a sample of %d positions)", len(s.Val))}, {"val  ", end.Val, ""}} {
+	}{{"train", end.Train, sampleOf(cfg, s.Train, s.Val), fmt.Sprintf(" (a sample of %d positions)", len(s.Val))}, {"val  ", end.Val, s.Val, ""}} {
 		want = append(want, fmt.Sprintf("%s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-			part.name, part.nats, part.nats/math.Ln2, part.nats/math.Ln2*12000/16000, part.note))
+			part.name, part.nats, part.nats/math.Ln2, bitsPerByte(part.nats, ids, part.pos), part.note))
 	}
 	want = append(want, "\nsample of 20 characters after \"\\n\", seed 3:\n"+sampleByHand(t, cfg, m, []int{0, 0})+"\n")
 	if got := strings.Join(want, ""); out != got {
@@ -414,7 +433,7 @@ func TestRunTrainFrac(t *testing.T) {
 				fmt.Sprintf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline),
 				fmt.Sprintf("training: 30 steps of 8 positions (%.2f epochs), lr 0.3, lr/10 from step 24", 240/float64(len(kept))),
 				fmt.Sprintf("train loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-					end.Train, end.Train/math.Ln2, end.Train/math.Ln2*12000/16000, note),
+					end.Train, end.Train/math.Ln2, bitsPerByte(end.Train, ids, sampleOf(cfg, kept, s.Val)), note),
 			}
 			for _, p := range log {
 				want = append(want, fmt.Sprintf("step %2d  batch %6.4f  train %.4f  val %.4f\n", p.Step, p.Batch, p.Train, p.Val))
@@ -447,12 +466,48 @@ func TestRunTest(t *testing.T) {
 	for _, part := range []struct {
 		name string
 		nats float64
-	}{{"val  ", val}, {"test ", test}} {
+		pos  []int
+	}{{"val  ", val, s.Val}, {"test ", test, s.Test}} {
 		fmt.Fprintf(&want, "%s loss %.4f nats = %.3f bits per character = %.3f bits per byte\n",
-			part.name, part.nats, part.nats/math.Ln2, part.nats/math.Ln2*12000/float64(len(text)))
+			part.name, part.nats, part.nats/math.Ln2, bitsPerByte(part.nats, ids, part.pos))
 	}
 	if !strings.Contains(out, want.String()+"\nsample of") {
 		t.Errorf("output lacks %q before the sample:\n%s", want.String(), out)
+	}
+}
+
+// TestRunBytesOfEachPart: bits per byte count the bytes of the positions that
+// each loss scored, not the whole text's bytes per character (D16 of
+// tasks/06-bpe.md). In this text the chunks of val and test are b's and
+// newlines, one byte each, and those of train are mostly ą's, two bytes each:
+// 21,000 bytes in 12,000 characters. So val's and test's bits per byte are
+// their bits per character, not 12/21 of them, and train's are a little over
+// half of its bits per character.
+func TestRunBytesOfEachPart(t *testing.T) {
+	_, val, test := dataset.Parts(12, 0.1, 0.1, 1)
+	var text strings.Builder
+	for c := range 12 {
+		line := "ąąąąąąąąą\n"
+		if slices.Contains(val, c) || slices.Contains(test, c) {
+			line = "bbbbbbbbb\n"
+		}
+		text.WriteString(strings.Repeat(line, 100))
+	}
+	cfg := smallConfig(testutil.CorpusDir(t, text.String()))
+	cfg.test = true
+	out := output(t, cfg)
+	ids, s := abSplit(t, text.String(), 0)
+	m, log := trainByHand(t, cfg)
+	end := log[len(log)-1]
+	for _, line := range []string{
+		fmt.Sprintf("val   loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", end.Val, end.Val/math.Ln2),
+		fmt.Sprintf("test  loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", m.Loss(ids, s.Test), m.Loss(ids, s.Test)/math.Ln2),
+		fmt.Sprintf("train loss %.4f nats = %.3f bits per character = %.3f bits per byte (a sample of %d positions)\n", end.Train, end.Train/math.Ln2,
+			bitsPerByte(end.Train, ids, sampleOf(cfg, s.Train, s.Val)), len(s.Val)),
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
 	}
 }
 
@@ -709,7 +764,10 @@ func TestRunWriteErrors(t *testing.T) {
 // has Pan Tadeusz's split, which depends only on the number of chunks and the
 // seed, and 63 of the 65 characters. 3% of Shakespeare's 894 train chunks are
 // 26 (step 10), none of them the first, partial one; with -test, the test
-// loss at step 0 is ln V too.
+// loss at step 0 is ln V too. On the poem the two ways of counting bytes differ
+// (D16 of tasks/06-bpe.md): 6.443 bits per character are 5.977 per byte of val's
+// 47,427 bytes in 44,000 characters, 5.973 of test's 47,461, and 5.967 by the
+// bytes per character of the whole text.
 func TestRunRealCorpora(t *testing.T) {
 	tests := []struct {
 		corpus    string
@@ -744,6 +802,8 @@ func TestRunRealCorpora(t *testing.T) {
 			"baseline: the counted bigram, alpha = 0.03: val 2.5531",
 			"model: n = 8, d = 16, H = 256, tanh: 56775 parameters",
 			"step 0  batch    NaN  train 4.4659  val 4.4659",
+			"val   loss 4.4659 nats = 6.443 bits per character = 5.977 bits per byte",
+			"test  loss 4.4659 nats = 6.443 bits per character = 5.973 bits per byte",
 		}},
 	}
 	for _, tt := range tests {

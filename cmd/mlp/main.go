@@ -46,11 +46,12 @@
 // the largest gradient norm of the steps since the last line, before
 // clipping, and how many of them were clipped. At the end it prints the train
 // (sample) and val loss in nats, bits per character and bits per byte of
-// UTF-8, and -n characters sampled from the model with the seed -seed + 2
-// after -prompt (D9), in which \n stands for a newline; a prompt shorter than
-// the context is padded with newlines in front. A minibatch loss that is not
-// finite stops training, and is reported; a model that stopped, or whose val
-// loss is not finite, gives no sample. -csv writes the log as
+// UTF-8, the latter over the bytes of the positions that each loss scored (D16
+// of tasks/06-bpe.md), and -n characters sampled from the model with the seed
+// -seed + 2 after -prompt (D9), in which \n stands for a newline; a prompt
+// shorter than the context is padded with newlines in front. A minibatch loss
+// that is not finite stops training, and is reported; a model that stopped, or
+// whose val loss is not finite, gives no sample. -csv writes the log as
 // step,batch,train,val,norm,max_norm,clipped, whatever -clip, and -svg draws
 // its losses (cmd/plot -cols draws the other columns). The test split is read
 // only with -test, which also prints the test loss: once, for a model chosen
@@ -86,6 +87,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
+	"llm/internal/tokenizer"
 )
 
 // config holds the flag values.
@@ -295,19 +297,24 @@ func run(w io.Writer, cfg config) error {
 	type part struct {
 		name string
 		nats float64
+		pos  []int // the positions that nats scored
 		note string
 	}
-	parts := []part{{"train", last.Train, fmt.Sprintf(" (a sample of %d positions)", len(s.Val))}, {"val", last.Val, ""}}
+	parts := []part{{"train", last.Train, tc.Sample(c.Train, s.Val), fmt.Sprintf(" (a sample of %d positions)", len(s.Val))},
+		{"val", last.Val, s.Val, ""}}
 	if len(c.Train) <= len(s.Val) { // the sample is all of train (D7)
 		parts[0].note = fmt.Sprintf(" (all %d positions)", len(c.Train))
 	}
 	if cfg.test {
-		parts = append(parts, part{"test", x.Model.Loss(c.IDs, s.Test), ""})
+		parts = append(parts, part{"test", x.Model.Loss(c.IDs, s.Test), s.Test, ""})
 	}
 	for _, p := range parts {
-		bits := p.nats / math.Ln2
+		perByte, err := tokenizer.BitsPerByte(c.Tok, c.IDs, p.pos, p.nats)
+		if err != nil {
+			return err
+		}
 		out.Printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-			p.name, p.nats, bits, bits*float64(len(c.IDs))/float64(c.Bytes), p.note)
+			p.name, p.nats, p.nats/math.Ln2, perByte, p.note)
 	}
 	if last.Diverged() {
 		out.Printf("\nno sample from a model that diverged\n")

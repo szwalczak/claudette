@@ -513,6 +513,46 @@ func TestTrainSample(t *testing.T) {
 	}
 }
 
+// TestTrainConfigSample: Sample gives the positions of Train's own sample, in
+// both of its cases. Its train loss after a few steps is the loss on them, to
+// the bit, and not the loss on the sample of the next seed; at step 0 it could
+// not tell, since every position then has the loss ln V (D5 of
+// tasks/04-mlp.md). With val as large as train it is all of train, as Train
+// scores it.
+func TestTrainConfigSample(t *testing.T) {
+	ids := randomText(tensor.NewRNG(7), 300, 7)
+	tests := []struct {
+		name       string
+		train, val []int
+		seed       uint64
+		whole      bool // whether the sample is all of train
+	}{
+		{"a sample", span(3, 250), span(250, 300), 1, false},
+		{"another seed", span(3, 250), span(250, 300), 2, false},
+		{"val as large as train", span(3, 50), span(50, 97), 1, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := New(smallDeep("gelu", 2), tensor.NewRNG(8))
+			tc := TrainConfig{Batch: 8, Steps: 5, Every: 5, LR: optim.Constant(0.01), Seed: tt.seed}
+			log := m.Train(ids, tt.train, tt.val, optim.NewSGD(m.Params(), 0, 0), tc)
+			got := log[len(log)-1].Train
+
+			sample := tc.Sample(tt.train, tt.val)
+			if want := m.Loss(ids, sample); got != want {
+				t.Errorf("Train's train loss is %v, the loss on Sample %v", got, want)
+			}
+			if slices.Equal(sample, tt.train) != tt.whole || !tt.whole && len(sample) != len(tt.val) {
+				t.Errorf("a sample of %d of %d positions, want all of them: %v", len(sample), len(tt.train), tt.whole)
+			}
+			next := TrainConfig{Seed: tt.seed + 1}.Sample(tt.train, tt.val)
+			if !tt.whole && m.Loss(ids, next) == got {
+				t.Errorf("the sample of seed %d has the train loss of seed %d: the test cannot tell them apart", tt.seed+1, tt.seed)
+			}
+		})
+	}
+}
+
 // TestBatchGradientIsUnbiased (derivation 6): the mean of the gradients of
 // many batches drawn as Train draws them approaches the gradient of the mean
 // loss over train, within 5 standard errors in every entry (plus 10⁻⁶ for the

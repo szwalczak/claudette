@@ -10,7 +10,8 @@
 // optimizers, the schedules of the rate and the clipping of the gradient
 // internal/optim's. The hooks by which a program watches a run and stops it
 // (Tick and Done) and the loss of each position (Losses) are phase 5b's,
-// tasks/05b-studio.md.
+// tasks/05b-studio.md, and TrainConfig.Sample, which tells a report what a
+// train loss scored, phase 6's, tasks/06-bpe.md.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of
