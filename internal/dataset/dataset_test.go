@@ -105,7 +105,7 @@ func TestLoad(t *testing.T) {
 			content: "First Citizen:\nBefore we proceed\n", want: "First Citizen:\nBefore we proceed\n"},
 		{name: "pan tadeusz is cleaned", corpus: "pan-tadeusz", file: panTadeusz.File,
 			content: "ISBN\r\nKsięga pierwsza\r\nLitwo!\r\n-----\r\nlicense\r\n", want: "Księga pierwsza\nLitwo!\n"},
-		{name: "file not fetched", corpus: "shakespeare", wantErr: "dataset: open", wantIs: fs.ErrNotExist},
+		{name: "file not fetched", corpus: "shakespeare", wantErr: "(run go run ./cmd/fetch)", wantIs: fs.ErrNotExist},
 		{name: "not a fetch source", corpus: "no-such-corpus", wantErr: "is not a fetch source"},
 		{name: "fetch source without a rule", corpus: "no-rule", file: "no-rule.txt", content: "x", wantErr: "no cleaning rule"},
 		{name: "invalid UTF-8", corpus: "shakespeare", file: shakespeare.File, content: "a\xffb", wantErr: "not valid UTF-8"},
@@ -134,7 +134,24 @@ func TestLoad(t *testing.T) {
 			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
 				t.Errorf("Load error = %v, want one wrapping %v", err, tt.wantIs)
 			}
+			if hint := strings.Contains(err.Error(), "cmd/fetch"); hint != (tt.wantIs != nil) {
+				t.Errorf("Load error = %v, want the hint only for a file not fetched", err)
+			}
 		})
+	}
+}
+
+// TestLoadReadError: a file that exists and cannot be read is an error of its
+// own, without the hint to fetch it. A directory in its place makes it so.
+func TestLoadReadError(t *testing.T) {
+	src, _ := fetch.Lookup("shakespeare")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, src.File), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := dataset.Load(dir, "shakespeare")
+	if err == nil || errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "cmd/fetch") {
+		t.Errorf("Load error = %v, want a read error without the hint", err)
 	}
 }
 

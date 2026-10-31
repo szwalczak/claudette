@@ -74,13 +74,8 @@ func ChunkSplit(total, chunk int, valFrac, testFrac float64, seed uint64) Positi
 // Panics unless starts begins at 0, never decreases and ends at most at
 // total, and is empty only if total = 0; and as Parts does.
 func SegmentSplit(starts []int, total int, valFrac, testFrac float64, seed uint64) Positions {
-	for c, s := range starts {
-		if c == 0 && s != 0 || c > 0 && s < starts[c-1] || s > total {
-			panic(fmt.Sprintf("dataset: SegmentSplit: starts[%d] = %d of a total of %d, want starts from 0, never decreasing, at most the total", c, s, total))
-		}
-	}
-	if len(starts) == 0 && total != 0 {
-		panic(fmt.Sprintf("dataset: SegmentSplit: no segments for a total of %d", total))
+	if err := checkStarts(starts, total); err != nil {
+		panic("dataset: SegmentSplit: " + err.Error())
 	}
 	train, val, test := Parts(len(starts), valFrac, testFrac, seed)
 	positions := func(segs []int) []int {
@@ -97,6 +92,21 @@ func SegmentSplit(starts []int, total int, valFrac, testFrac float64, seed uint6
 		return pos
 	}
 	return Positions{Train: positions(train), Val: positions(val), Test: positions(test)}
+}
+
+// checkStarts returns an error unless starts cuts [0, total) into consecutive
+// segments, some of them perhaps empty: it begins at 0, never decreases and
+// ends at most at total, and it is empty only if total = 0.
+func checkStarts(starts []int, total int) error {
+	for c, s := range starts {
+		if c == 0 && s != 0 || c > 0 && s < starts[c-1] || s > total {
+			return fmt.Errorf("starts[%d] = %d of a total of %d, want starts from 0, never decreasing, at most the total", c, s, total)
+		}
+	}
+	if len(starts) == 0 && total != 0 {
+		return fmt.Errorf("no segments for a total of %d", total)
+	}
+	return nil
 }
 
 // Parts deals k chunks, numbered 0 … k−1, into a training, a validation and a

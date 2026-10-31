@@ -1,14 +1,16 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora and a data directory with a small one, one-hot matrices,
-// comparisons of numbers, a mean over the standard normal by quadrature, and
-// the gradient check of float32 parameters (gradcheck.go). Only tests import
+// corpora and a data directory with a small one, a writer that fails, one-hot
+// matrices, comparisons of numbers, a mean over the standard normal by
+// quadrature, and the gradient check of float32 parameters (gradcheck.go). Only
+// tests import
 // it. The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
 // for LongExperiment, in tasks/05-deep.md for Same and NormalMean, which
 // moved here from the tests of nn, and for Larger, in tasks/05b-studio.md for
 // CorpusDir, which moved here from the tests of cmd/bigram, cmd/mlp and
-// recipe, and in tasks/06-bpe.md for Chunks.
+// recipe, and in tasks/06-bpe.md for Chunks and FailAfter, which moved here from
+// the tests of the programs.
 package testutil
 
 import (
@@ -59,7 +61,7 @@ func Corpus(t testing.TB, name string) string {
 	t.Helper()
 	text, err := dataset.Load(DataDir, name)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("%v; run go run ./cmd/fetch", err)
+		t.Skip(err)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +92,23 @@ func CorpusDir(t testing.TB, text string) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+// ErrWrite is the error of a FailAfter.
+var ErrWrite = errors.New("write failed")
+
+// FailAfter is an io.Writer whose first N writes succeed, keeping nothing, and
+// every later one fails with ErrWrite. Calls counts the writes, the failed ones
+// too, so a test can check that a program stopped at its first failed write.
+// The zero value fails at once.
+type FailAfter struct{ N, Calls int }
+
+func (w *FailAfter) Write(b []byte) (int, error) {
+	w.Calls++
+	if w.Calls > w.N {
+		return 0, ErrWrite
+	}
+	return len(b), nil
 }
 
 // RuneCounts returns how many times every character occurs in s.

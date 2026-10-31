@@ -13,6 +13,8 @@
 //     encodes every text, since its first 256 ids are the byte values.
 package tokenizer
 
+import "fmt"
+
 // Tokenizer is what code that takes either tokenizer uses (D10 of
 // tasks/06-bpe.md).
 //
@@ -27,4 +29,36 @@ type Tokenizer interface {
 	Size() int
 	Encode(s string) ([]int, error)
 	Decode(ids []int) (string, error)
+}
+
+// EncodeSegments encodes each of segs on its own and returns all their ids in a
+// row, with starts[k] the index of the first token of segment k (D12 of
+// tasks/06-bpe.md). So every token lies inside one segment: over phase 4's
+// chunks, dataset.SegmentSplit of starts puts in train, val and test the tokens
+// of the chunks that dataset.ChunkSplit puts there, and a loss on tokens is
+// scored on exactly the bytes of phase 4's val chunks. The price is that a word
+// cut by a boundary is encoded in two parts.
+//
+// It lives here and not in dataset because the tests of this package import
+// testutil, which imports dataset.
+//
+// Contract:
+//   - len(starts) = len(segs), starts[0] = 0, and starts never decreases
+//   - segment k's ids, from starts[k] up to starts[k+1] or to the end, are
+//     tok.Encode(segs[k])
+//   - no segments give no ids and no starts
+//
+// Errors, with nil ids and starts: the first segment tok cannot encode, by its
+// index.
+func EncodeSegments(tok Tokenizer, segs []string) (ids, starts []int, err error) {
+	starts = make([]int, len(segs))
+	for k, s := range segs {
+		seg, err := tok.Encode(s)
+		if err != nil {
+			return nil, nil, fmt.Errorf("tokenizer: EncodeSegments: segment %d: %w", k, err)
+		}
+		starts[k] = len(ids)
+		ids = append(ids, seg...)
+	}
+	return ids, starts, nil
 }

@@ -33,11 +33,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
 	"os"
 
 	"llm/internal/bigram"
+	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/tensor"
 	"llm/internal/tokenizer"
@@ -116,13 +116,9 @@ type corpus struct {
 	train, val   []int
 }
 
-// load reads, cleans and tokenizes the corpus name in dir. A missing file gets
-// a hint to run cmd/fetch.
+// load reads, cleans and tokenizes the corpus name in dir.
 func load(dir, name string) (*corpus, error) {
 	text, err := dataset.Load(dir, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		err = fmt.Errorf("%w (run go run ./cmd/fetch)", err)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -174,22 +170,22 @@ func run(w io.Writer, cfg config) error {
 		return err
 	}
 
-	out := &printer{w: w}
-	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
+	out := cli.NewPrinter(w)
+	out.Printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
 		cfg.corpus, c.chars, c.bytes, v, math.Log(float64(v)))
-	out.printf("train: the first %d characters, val: the last %d\n", len(c.train), len(c.val))
+	out.Printf("train: the first %d characters, val: the last %d\n", len(c.train), len(c.val))
 	if cfg.model == "count" {
-		out.printf("count model, alpha = %v\n", cfg.alpha)
+		out.Printf("count model, alpha = %v\n", cfg.alpha)
 	} else {
-		out.printf("neural model: %d steps of gradient descent from W = 0, lr = %v\n", cfg.steps, cfg.lr)
+		out.Printf("neural model: %d steps of gradient descent from W = 0, lr = %v\n", cfg.steps, cfg.lr)
 		digits := len(fmt.Sprint(cfg.steps))
 		for k, point := range log {
 			if k%10 == 0 || k == len(log)-1 {
-				out.printf("step %*d  train %.4f  val %.4f\n", digits, point.Step, point.Train, point.Val)
+				out.Printf("step %*d  train %.4f  val %.4f\n", digits, point.Step, point.Train, point.Val)
 			}
 		}
 		minimum := bigram.NLL(counts.Probs(0), c.train)
-		out.printf("the minimum, the count model with alpha = 0: train %.4f\n", minimum)
+		out.Printf("the minimum, the count model with alpha = 0: train %.4f\n", minimum)
 	}
 	for _, part := range []struct {
 		name string
@@ -197,12 +193,12 @@ func run(w io.Writer, cfg config) error {
 	}{{"train", c.train}, {"val", c.val}} {
 		nats := bigram.NLL(p, part.ids)
 		bits := nats / math.Ln2
-		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte\n",
+		out.Printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte\n",
 			part.name, nats, bits, bits*float64(c.chars)/float64(c.bytes))
 	}
-	out.printf("\nsample of %d characters, seed %d:\n%s\n", cfg.n, cfg.seed, sample)
-	if out.err != nil {
-		return out.err
+	out.Printf("\nsample of %d characters, seed %d:\n%s\n", cfg.n, cfg.seed, sample)
+	if err := out.Err(); err != nil {
+		return err
 	}
 	if cfg.csv != "" {
 		return writeCSV(cfg.csv, log)
@@ -213,22 +209,5 @@ func run(w io.Writer, cfg config) error {
 // writeCSV writes log to the file path with bigram.WriteCSV, creating or
 // truncating it. It returns the errors of writing and of closing the file.
 func writeCSV(path string, log []bigram.Point) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(bigram.WriteCSV(f, log), f.Close())
-}
-
-// printer writes formatted text to w. After the first failed write it writes
-// nothing more, and err keeps that error, so that run can check it once.
-type printer struct {
-	w   io.Writer
-	err error
-}
-
-func (p *printer) printf(format string, args ...any) {
-	if p.err == nil {
-		_, p.err = fmt.Fprintf(p.w, format, args...)
-	}
+	return cli.WriteFile(path, func(w io.Writer) error { return bigram.WriteCSV(w, log) })
 }

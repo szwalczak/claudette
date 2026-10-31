@@ -10,6 +10,7 @@ import (
 
 	"llm/internal/micrograd"
 	"llm/internal/tensor"
+	"llm/internal/testutil"
 )
 
 // TestParseWidths checks the -hidden values: positive integers separated by
@@ -175,20 +176,6 @@ func TestRunInvalid(t *testing.T) {
 	}
 }
 
-// failWriter is an io.Writer whose first ok writes succeed and every later
-// one fails with errWrite. It counts the writes.
-type failWriter struct{ ok, writes int }
-
-func (f *failWriter) Write(p []byte) (int, error) {
-	f.writes++
-	if f.writes > f.ok {
-		return 0, errWrite
-	}
-	return len(p), nil
-}
-
-var errWrite = errors.New("write failed")
-
 // TestRunWriteError checks that a failed write, of the header, a progress
 // line or the drawing, makes run return the error, and that run does not
 // write again after it. With 1 step, run writes the header, the lines for
@@ -197,9 +184,9 @@ func TestRunWriteError(t *testing.T) {
 	cfg := xorConfig
 	cfg.steps = 1
 	for _, ok := range []int{0, 1, 3} {
-		w := &failWriter{ok: ok}
-		if err := run(w, cfg); !errors.Is(err, errWrite) || w.writes != ok+1 {
-			t.Errorf("write %d fails: error %v after %d writes, want %v after %d", ok+1, err, w.writes, errWrite, ok+1)
+		w := &testutil.FailAfter{N: ok}
+		if err := run(w, cfg); !errors.Is(err, testutil.ErrWrite) || w.Calls != ok+1 {
+			t.Errorf("write %d fails: error %v after %d writes, want %v after %d", ok+1, err, w.Calls, testutil.ErrWrite, ok+1)
 		}
 	}
 }

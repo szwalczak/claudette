@@ -78,6 +78,7 @@ import (
 	"os"
 	"strings"
 
+	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/nn"
@@ -255,17 +256,17 @@ func run(w io.Writer, cfg config) error {
 	x := recipe.New(r, c)
 	v, s := c.Tok.Size(), c.Split
 
-	out := &printer{w: w}
-	out.printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
+	out := cli.NewPrinter(w)
+	out.Printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
 		c.Name, len(c.IDs), c.Bytes, v, math.Log(float64(v)))
-	out.printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
+	out.Printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
 		dataset.Chunk, recipe.FirstTarget, len(s.Train), len(s.Val), len(s.Test))
 	if r.TrainFrac < 1 {
-		out.printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, len(c.Train), len(s.Train))
+		out.Printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, len(c.Train), len(s.Train))
 	}
-	out.printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
-	out.printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
-	out.printf("training: %d steps of %d positions (%.2f epochs), lr %v%s", r.Steps, r.Batch,
+	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
+	out.Printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
+	out.Printf("training: %d steps of %d positions (%.2f epochs), lr %v%s", r.Steps, r.Batch,
 		float64(r.Steps)*float64(r.Batch)/float64(len(c.Train)), r.LR, x.When)
 	name := x.Name
 	if name != "" {
@@ -275,7 +276,7 @@ func run(w io.Writer, cfg config) error {
 	if r.Clip > 0 {
 		clip = fmt.Sprintf(", clip at norm %v", r.Clip)
 	}
-	out.printf("%s, %s%s, seed %d\n", name, x.Decay, clip, r.Seed)
+	out.Printf("%s, %s%s, seed %d\n", name, x.Decay, clip, r.Seed)
 
 	digits := len(fmt.Sprint(r.Steps))
 	tc := x.TC
@@ -284,12 +285,12 @@ func run(w io.Writer, cfg config) error {
 		if r.Clip > 0 {
 			line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
 		}
-		out.printf("%s\n", line)
+		out.Printf("%s\n", line)
 	}
 	log := x.Model.Train(c.IDs, c.Train, s.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	if last.Stopped() {
-		out.printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
+		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
 	}
 	type part struct {
 		name string
@@ -305,20 +306,20 @@ func run(w io.Writer, cfg config) error {
 	}
 	for _, p := range parts {
 		bits := p.nats / math.Ln2
-		out.printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
+		out.Printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
 			p.name, p.nats, bits, bits*float64(len(c.IDs))/float64(c.Bytes), p.note)
 	}
 	if last.Diverged() {
-		out.printf("\nno sample from a model that diverged\n")
+		out.Printf("\nno sample from a model that diverged\n")
 	} else {
 		sample, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(r.Seed+2), start, cfg.n))
 		if err != nil {
 			return err
 		}
-		out.printf("\nsample of %d characters after %q, seed %d:\n%s\n", cfg.n, prompt, r.Seed+2, sample)
+		out.Printf("\nsample of %d characters after %q, seed %d:\n%s\n", cfg.n, prompt, r.Seed+2, sample)
 	}
-	if out.err != nil {
-		return out.err
+	if err := out.Err(); err != nil {
+		return err
 	}
 	if cfg.csv != "" {
 		if err := writeCSV(cfg.csv, log); err != nil {
@@ -335,11 +336,7 @@ func run(w io.Writer, cfg config) error {
 // writeCSV writes log to the file path with mlp.WriteCSV, creating or
 // truncating it. It returns the errors of writing and of closing the file.
 func writeCSV(path string, log []mlp.Point) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(mlp.WriteCSV(f, log), f.Close())
+	return cli.WriteFile(path, func(w io.Writer) error { return mlp.WriteCSV(w, log) })
 }
 
 // writeSVG draws log with plot.Lines into the file path, creating or
@@ -351,23 +348,6 @@ func writeSVG(path, title string, log []mlp.Point) error {
 	for k, p := range log {
 		x[k], batch[k], train[k], val[k] = float64(p.Step), p.Batch, p.Train, p.Val
 	}
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
 	series := []plot.Series{{Name: "batch", Y: batch}, {Name: "train", Y: train}, {Name: "val", Y: val}}
-	return errors.Join(plot.Lines(f, title, "step", "loss (nats)", x, series), f.Close())
-}
-
-// printer writes formatted text to w. After the first failed write it writes
-// nothing more, and err keeps that error, so that run can check it once.
-type printer struct {
-	w   io.Writer
-	err error
-}
-
-func (p *printer) printf(format string, args ...any) {
-	if p.err == nil {
-		_, p.err = fmt.Fprintf(p.w, format, args...)
-	}
+	return cli.WriteFile(path, func(w io.Writer) error { return plot.Lines(w, title, "step", "loss (nats)", x, series) })
 }

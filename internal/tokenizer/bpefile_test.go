@@ -93,17 +93,10 @@ specials 0
 
 // TestWriteBPEError checks that WriteTo returns the writer's error.
 func TestWriteBPEError(t *testing.T) {
-	if _, err := smallBPE().WriteTo(failWriter{}); !errors.Is(err, errWrite) {
-		t.Errorf("WriteTo returned %v, want %v", err, errWrite)
+	if _, err := smallBPE().WriteTo(&testutil.FailAfter{}); !errors.Is(err, testutil.ErrWrite) {
+		t.Errorf("WriteTo returned %v, want %v", err, testutil.ErrWrite)
 	}
 }
-
-var errWrite = errors.New("write failed")
-
-// failWriter is an io.Writer whose every write fails.
-type failWriter struct{}
-
-func (failWriter) Write([]byte) (int, error) { return 0, errWrite }
 
 // checkFile writes b, reads it back and writes it again, and checks that the
 // file reads back as the same tokenizer (done-when item 4 of tasks/06-bpe.md):

@@ -3,9 +3,9 @@
 // (tasks/03-bigram.md), or by chunks into the target positions of a training, a
 // validation and a test part (chunks.go, tasks/04-mlp.md). A text cut into
 // segments, phase 4's chunks, splits by segments in the same way, so that its
-// chunks keep their parts once each is encoded into tokens (tasks/06-bpe.md).
-// Corpora names the corpora it knows, for the studio's form
-// (tasks/05b-studio.md). Batching comes in phase 8.
+// chunks keep their parts once each is encoded into tokens, and a token file
+// holds those tokens (tokens.go, tasks/06-bpe.md). Corpora names the corpora it
+// knows, for the studio's form (tasks/05b-studio.md). Batching comes in phase 8.
 //
 // Conventions:
 //   - fetch stores files verbatim; everything that changes the text happens
@@ -14,7 +14,9 @@
 package dataset
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math"
 	"os"
@@ -44,8 +46,8 @@ const (
 // Contract:
 //   - returns Clean(name, text), where text is the file fetch.Source.File in dir
 //   - errors: name is not a fetch source, or has no cleaning rule; the file
-//     cannot be read (errors.Is(err, fs.ErrNotExist) if cmd/fetch has not run);
-//     the file is not valid UTF-8
+//     cannot be read (errors.Is(err, fs.ErrNotExist) if cmd/fetch has not run,
+//     and the error then says to run it); the file is not valid UTF-8
 //   - no network access and no checksum check: that is fetch.Ensure's job
 func Load(dir, name string) (string, error) {
 	src, ok := fetch.Lookup(name)
@@ -56,6 +58,9 @@ func Load(dir, name string) (string, error) {
 		return "", fmt.Errorf("dataset: no cleaning rule for %q", name)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, src.File))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("dataset: %w (run go run ./cmd/fetch)", err)
+	}
 	if err != nil {
 		return "", fmt.Errorf("dataset: %w", err)
 	}

@@ -12,7 +12,6 @@ package recipe
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"slices"
 	"strconv"
@@ -322,9 +321,6 @@ type Corpus struct {
 func Load(dir string, r Recipe) (*Corpus, error) {
 	name := r.Corpus
 	text, err := dataset.Load(dir, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		err = fmt.Errorf("%w (run go run ./cmd/fetch)", err)
-	}
 	if err != nil {
 		return nil, err
 	}

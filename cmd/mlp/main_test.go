@@ -677,41 +677,27 @@ func TestRunErrors(t *testing.T) {
 	}
 }
 
-var errBoom = errors.New("boom")
-
-// failAfter is a writer whose (n+1)th Write fails, and which counts the calls.
-type failAfter struct{ n, calls int }
-
-func (w *failAfter) Write(b []byte) (int, error) {
-	w.calls++
-	if w.calls > w.n {
-		return 0, errBoom
-	}
-	return len(b), nil
-}
-
 // TestRunWriteErrors: a failed write, whichever one it is, is the error that
 // run returns, and nothing is written after it, though training goes on; no
 // file is written either.
 func TestRunWriteErrors(t *testing.T) {
 	cfg := smallConfig(testutil.CorpusDir(t, abText))
-	var all failAfter
-	all.n = math.MaxInt
+	all := testutil.FailAfter{N: math.MaxInt}
 	if err := run(&all, cfg); err != nil {
 		t.Fatal(err)
 	}
-	for n := range all.calls {
+	for n := range all.Calls {
 		files := t.TempDir()
 		cfg.csv, cfg.svg = filepath.Join(files, "loss.csv"), filepath.Join(files, "loss.svg")
-		w := &failAfter{n: n}
-		if err := run(w, cfg); !errors.Is(err, errBoom) {
-			t.Errorf("write %d of %d fails: run = %v, want the write error", n+1, all.calls, err)
+		w := &testutil.FailAfter{N: n}
+		if err := run(w, cfg); !errors.Is(err, testutil.ErrWrite) {
+			t.Errorf("write %d of %d fails: run = %v, want the write error", n+1, all.Calls, err)
 		}
-		if w.calls != n+1 {
-			t.Errorf("write %d of %d fails: run made %d writes, want it to stop at once", n+1, all.calls, w.calls)
+		if w.Calls != n+1 {
+			t.Errorf("write %d of %d fails: run made %d writes, want it to stop at once", n+1, all.Calls, w.Calls)
 		}
 		if entries, _ := os.ReadDir(files); len(entries) != 0 {
-			t.Errorf("write %d of %d fails: run wrote %v", n+1, all.calls, entries)
+			t.Errorf("write %d of %d fails: run wrote %v", n+1, all.Calls, entries)
 		}
 	}
 }

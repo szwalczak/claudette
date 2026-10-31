@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -10,6 +11,27 @@ import (
 
 	"llm/internal/dataset"
 )
+
+// TestFailAfter: the first N writes succeed and report all their bytes, and from
+// then on every write fails and is counted.
+func TestFailAfter(t *testing.T) {
+	w := &FailAfter{N: 2}
+	for call := 1; call <= 4; call++ {
+		n, err := w.Write([]byte("abc"))
+		if call <= 2 && (n != 3 || err != nil) {
+			t.Errorf("write %d = %d, %v, want 3, nil", call, n, err)
+		}
+		if call > 2 && (n != 0 || !errors.Is(err, ErrWrite)) {
+			t.Errorf("write %d = %d, %v, want 0, %v", call, n, err, ErrWrite)
+		}
+		if w.Calls != call {
+			t.Errorf("after write %d, Calls = %d", call, w.Calls)
+		}
+	}
+	if _, err := new(FailAfter).Write(nil); !errors.Is(err, ErrWrite) {
+		t.Errorf("the zero value: %v, want %v", err, ErrWrite)
+	}
+}
 
 func TestRuneCounts(t *testing.T) {
 	tests := []struct {

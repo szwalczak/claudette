@@ -263,40 +263,26 @@ func TestRunErrors(t *testing.T) {
 	}
 }
 
-var errBoom = errors.New("boom")
-
-// failAfter is a writer whose (n+1)th Write fails, and which counts the calls.
-type failAfter struct{ n, calls int }
-
-func (w *failAfter) Write(b []byte) (int, error) {
-	w.calls++
-	if w.calls > w.n {
-		return 0, errBoom
-	}
-	return len(b), nil
-}
-
 // TestRunWriteErrors: a failed write, whichever one it is, is the error that
 // run returns, and nothing is written after it; for either model.
 func TestRunWriteErrors(t *testing.T) {
 	for _, model := range []string{"count", "neural"} {
 		cfg := abConfig(testutil.CorpusDir(t, abText))
 		cfg.model = model
-		var all failAfter
-		all.n = math.MaxInt
+		all := testutil.FailAfter{N: math.MaxInt}
 		if err := run(&all, cfg); err != nil {
 			t.Fatal(err)
 		}
-		if all.calls < 2 {
-			t.Fatalf("%s: run made %d writes, the test needs several", model, all.calls)
+		if all.Calls < 2 {
+			t.Fatalf("%s: run made %d writes, the test needs several", model, all.Calls)
 		}
-		for n := range all.calls {
-			w := &failAfter{n: n}
-			if err := run(w, cfg); !errors.Is(err, errBoom) {
-				t.Errorf("%s, write %d of %d fails: run = %v, want the write error", model, n+1, all.calls, err)
+		for n := range all.Calls {
+			w := &testutil.FailAfter{N: n}
+			if err := run(w, cfg); !errors.Is(err, testutil.ErrWrite) {
+				t.Errorf("%s, write %d of %d fails: run = %v, want the write error", model, n+1, all.Calls, err)
 			}
-			if w.calls != n+1 {
-				t.Errorf("%s, write %d of %d fails: run made %d writes, want it to stop at once", model, n+1, all.calls, w.calls)
+			if w.Calls != n+1 {
+				t.Errorf("%s, write %d of %d fails: run made %d writes, want it to stop at once", model, n+1, all.Calls, w.Calls)
 			}
 		}
 	}
