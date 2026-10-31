@@ -3,8 +3,12 @@ package testutil
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -216,7 +220,14 @@ type recorder struct {
 }
 
 func (r *recorder) Helper()               {}
+func (r *recorder) Logf(string, ...any)   {}
 func (r *recorder) Errorf(string, ...any) { r.failed = true }
+
+// Fatal records the failure and then panics, as the real one stops the test.
+func (r *recorder) Fatal(...any) {
+	r.failed = true
+	panic("fatal")
+}
 
 func TestMustPanic(t *testing.T) {
 	var r recorder
@@ -227,6 +238,64 @@ func TestMustPanic(t *testing.T) {
 	MustPanic(&r, "no panic", func() {})
 	if !r.failed {
 		t.Error("MustPanic did not fail a function that returns normally")
+	}
+}
+
+// TestDrawChart: without LLM_CHARTS nothing is drawn; with it, the chart lands
+// in that directory, absolute or relative to the root of the repository; a
+// chart that cannot be drawn, or a directory that does not exist, fails the test.
+func TestDrawChart(t *testing.T) {
+	const svg = "<svg/>"
+	draw := func(w io.Writer) error {
+		_, err := io.WriteString(w, svg)
+		return err
+	}
+	t.Run("off", func(t *testing.T) {
+		t.Setenv("LLM_CHARTS", "")
+		DrawChart(t, "chart", func(io.Writer) error {
+			t.Error("drew a chart without LLM_CHARTS")
+			return nil
+		})
+	})
+
+	// The relative directory lies in this package's, so that the path from the
+	// root does not depend on where the temporary directories are.
+	abs := t.TempDir()
+	rel, err := os.MkdirTemp(".", "charts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(rel) })
+	for _, tt := range []struct{ env, dir string }{{abs, abs}, {filepath.Join("internal", "testutil", rel), rel}} {
+		t.Run(tt.env, func(t *testing.T) {
+			t.Setenv("LLM_CHARTS", tt.env)
+			DrawChart(t, "chart", draw)
+			got, err := os.ReadFile(filepath.Join(tt.dir, "chart.svg"))
+			if err != nil || string(got) != svg {
+				t.Errorf("the chart holds %q, %v, want %q", got, err, svg)
+			}
+		})
+	}
+
+	failures := []struct {
+		name, dir string
+		draw      func(io.Writer) error
+	}{
+		{"a chart that fails", abs, func(io.Writer) error { return ErrWrite }},
+		{"no such directory", filepath.Join(abs, "missing"), draw},
+	}
+	for _, tt := range failures {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LLM_CHARTS", tt.dir)
+			var r recorder
+			MustPanic(t, tt.name, func() { DrawChart(&r, "failed", tt.draw) })
+			if !r.failed {
+				t.Error("DrawChart did not fail the test")
+			}
+			if _, err := os.Stat(filepath.Join(abs, "failed.svg")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a chart was written (%v)", err)
+			}
+		})
 	}
 }
 

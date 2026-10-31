@@ -3,7 +3,8 @@
 // a d = 2 model). The output is plain SVG 1.1 with no scripts and no external
 // fonts, readable in any browser and in the IDE. Axes have round ticks
 // (derivation 12). See tasks/04-mlp.md, D10; a series with x values of its
-// own, for the studio's charts, is D9 of tasks/05b-studio.md.
+// own, for the studio's charts, is D9 of tasks/05b-studio.md, and a chart of
+// lines that rise is step 7 of tasks/06-bpe.md.
 package plot
 
 import (
@@ -67,16 +68,29 @@ type Series struct {
 
 // Lines writes an SVG line chart to w: each series's Y against its X, or
 // against x if its X is nil, one color per series in the order given, a
-// legend when there are two series or more. A series has as many values as
-// its x. The x axis spans x and the X of every series. A point with an x or y
-// that is NaN, ±Inf or beyond ±maxValue is left out, and breaks its line
-// there instead of stretching the axis; a point between two such breaks is
-// drawn as a dot. Values that agree to 9 digits are drawn as a constant
-// (span). title, xLabel and yLabel may be empty, and are then left out. It
-// returns an error for a series of another length than its x, more series
-// than the palette has colors, or a failed write to w (the chart is written
-// in one Write).
+// legend in the top right corner when there are two series or more. A series
+// has as many values as its x. The x axis spans x and the X of every series. A
+// point with an x or y that is NaN, ±Inf or beyond ±maxValue is left out, and
+// breaks its line there instead of stretching the axis; a point between two
+// such breaks is drawn as a dot. Values that agree to 9 digits are drawn as a
+// constant (span). title, xLabel and yLabel may be empty, and are then left
+// out. It returns an error for a series of another length than its x, more
+// series than the palette has colors, or a failed write to w (the chart is
+// written in one Write).
 func Lines(w io.Writer, title, xLabel, yLabel string, x []float64, series []Series) error {
+	return lineChart(w, false, title, xLabel, yLabel, x, series)
+}
+
+// LinesRising is Lines with the legend in the top left corner, for lines that
+// rise: they end where Lines has its legend, and leave this corner free, as a
+// falling loss leaves the other. The corner is chosen by the caller and not from
+// the data, so that it stays put on a chart redrawn as a run goes on.
+func LinesRising(w io.Writer, title, xLabel, yLabel string, x []float64, series []Series) error {
+	return lineChart(w, true, title, xLabel, yLabel, x, series)
+}
+
+// lineChart writes the chart of Lines, its legend at the left if legendLeft.
+func lineChart(w io.Writer, legendLeft bool, title, xLabel, yLabel string, x []float64, series []Series) error {
 	if len(series) > len(palette) {
 		return fmt.Errorf("plot: %d series, at most %d (one color each)", len(series), len(palette))
 	}
@@ -98,13 +112,17 @@ func Lines(w io.Writer, title, xLabel, yLabel string, x []float64, series []Seri
 			c.path(xs[k], s.Y), palette[k])
 	}
 	if len(series) >= 2 {
-		// The legend, in the top right corner: a row of 18 px per series, its
-		// name and then a 20 px stroke of its color, at the right edge.
+		// The legend, in a top corner: a row of 18 px per series, a 20 px stroke
+		// of its color at the edge of the plot, and its name inside of that.
+		strokeX, nameX, anchor := right-28, right-36, "end"
+		if legendLeft {
+			strokeX, nameX, anchor = left+8, left+36, "start"
+		}
 		for k, s := range series {
 			y := top + 14 + 18*k
 			c.add(`<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-width="2" stroke-linecap="round"/>`,
-				right-28, y-4, right-8, y-4, palette[k])
-			c.add(`<text x="%d" y="%d" text-anchor="end" fill="%s">%s</text>`, right-36, y, ink, escape(s.Name))
+				strokeX, y-4, strokeX+20, y-4, palette[k])
+			c.add(`<text x="%d" y="%d" text-anchor="%s" fill="%s">%s</text>`, nameX, y, anchor, ink, escape(s.Name))
 		}
 	}
 	return c.end(w)

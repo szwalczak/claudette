@@ -309,7 +309,7 @@ func TestEmbeddings(t *testing.T) {
 			}
 			t.Logf("  %-21s spread %.2f: %s", g.name, spread(group)/all, labels.String())
 		}
-		drawChart(t, "embedding-2d-"+c.name, func(w io.Writer) error {
+		testutil.DrawChart(t, "embedding-2d-"+c.name, func(w io.Writer) error {
 			return plot.Scatter(w, fmt.Sprintf("The embeddings of a d = 2 model on %s (val %.4f)", c.name, ends[i].Val), points)
 		})
 

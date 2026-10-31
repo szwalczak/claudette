@@ -110,7 +110,7 @@ internal/         # library code, importable only from inside this module
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file (phases 3, 6)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
-  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature (phases 3–5)
+  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, the writer of an experiment's chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature (phases 3–6)
   gpt/            # transformer model (phase 7+)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

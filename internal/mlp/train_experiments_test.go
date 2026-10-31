@@ -1,13 +1,10 @@
 package mlp
 
 import (
-	"bytes"
 	"cmp"
 	"fmt"
 	"io"
 	"math"
-	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -33,34 +30,10 @@ func shakespeare(t *testing.T) (ids []int, v int, s dataset.Positions) {
 }
 
 // chart draws an experiment's curves with plot.Lines into $LLM_CHARTS/name.svg
-// (drawChart).
+// (testutil.DrawChart).
 func chart(t *testing.T, name, title, xLabel, yLabel string, x []float64, series []plot.Series) {
 	t.Helper()
-	drawChart(t, name, func(w io.Writer) error { return plot.Lines(w, title, xLabel, yLabel, x, series) })
-}
-
-// drawChart writes the chart that draw draws into $LLM_CHARTS/name.svg when
-// the environment variable LLM_CHARTS names a directory, relative to the root
-// of the repository unless it is absolute (the charts of the phase are kept
-// in tasks/04-mlp/, D10), and does nothing otherwise.
-func drawChart(t *testing.T, name string, draw func(io.Writer) error) {
-	t.Helper()
-	dir := os.Getenv("LLM_CHARTS")
-	if dir == "" {
-		return
-	}
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join("..", "..", dir) // a test runs in its package's directory
-	}
-	var b bytes.Buffer
-	if err := draw(&b); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, name+".svg")
-	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("drew %s", path)
+	testutil.DrawChart(t, name, func(w io.Writer) error { return plot.Lines(w, title, xLabel, yLabel, x, series) })
 }
 
 // clone returns a model of m's shape with a copy of its parameters. A

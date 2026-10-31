@@ -334,7 +334,7 @@ func TestPreTokenization(t *testing.T) {
 					t.Errorf("%s: %d tokens cross whitespace, %d of them not starting with it; want %d, %d",
 						split, len(crossing), notLed, wantCrossing, wantNotLed)
 				}
-				if !(math.Abs(bpt-wantBPT) <= 0.0005) {
+				if !near(bpt, wantBPT) {
 					t.Errorf("%s: %.4f bytes per token on val, want %.3f", split, bpt, wantBPT)
 				}
 				if split != SplitGPT2 {

@@ -48,16 +48,32 @@ func trainSpecial(t *testing.T, split string, merges int, text string, special .
 	return b, counts
 }
 
+// trainV trains a tokenizer of v tokens, no special ones among them, on w, and
+// fails t if training fails.
+func trainV(t *testing.T, w *Words, v int) (*BPE, []int64) {
+	t.Helper()
+	b, counts, err := TrainBPE(w, v-256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, counts
+}
+
+// chunksAt returns the segments at the given indices.
+func chunksAt(segs []string, at []int) []string {
+	chunks := make([]string, len(at))
+	for i, c := range at {
+		chunks[i] = segs[c]
+	}
+	return chunks
+}
+
 // trainChunks returns the train chunks of a real corpus, by phase 4's split:
 // what a tokenizer is trained on (D4 of tasks/06-bpe.md).
 func trainChunks(t testing.TB, name string) []string {
 	t.Helper()
 	segs, train, _ := testutil.Chunks(t, name)
-	chunks := make([]string, len(train))
-	for i, c := range train {
-		chunks[i] = segs[c]
-	}
-	return chunks
+	return chunksAt(segs, train)
 }
 
 // addAll adds each text to w with the given weight, and returns their bytes.
@@ -79,6 +95,13 @@ func chunkWords(t testing.TB, name, split string) *Words {
 	return w
 }
 
+// The sweep of D15 of tasks/06-bpe.md: its four tokenizers, by name, and its
+// six sizes.
+var (
+	tokenizersD15 = []string{"English", "Polish", "both", "both, balanced"}
+	vocabSizes    = []int{256, 512, 1024, 2048, 4096, 8192}
+)
+
 // wordsD15 returns the pieces of the four tokenizers of D15 of
 // tasks/06-bpe.md, cut by GPT-2's split, by name: English, Shakespeare's train
 // chunks; Polish, the poem's; both, the two added; and both balanced, each
@@ -86,7 +109,7 @@ func chunkWords(t testing.TB, name, split string) *Words {
 func wordsD15(t testing.TB) map[string]*Words {
 	en, pl := trainChunks(t, "shakespeare"), trainChunks(t, "pan-tadeusz")
 	ws := map[string]*Words{}
-	for _, name := range []string{"English", "Polish", "both", "both, balanced"} {
+	for _, name := range tokenizersD15 {
 		ws[name] = NewWords(SplitGPT2)
 	}
 	enBytes, plBytes := addAll(ws["English"], en, 1), addAll(ws["Polish"], pl, 1)
@@ -681,13 +704,10 @@ func TestRoundTripSweep(t *testing.T) {
 	}
 	texts := []string{testutil.Corpus(t, "shakespeare"), testutil.Corpus(t, "pan-tadeusz")}
 	ws := wordsD15(t)
-	for _, name := range slices.Sorted(maps.Keys(ws)) {
-		for _, v := range []int{256, 512, 1024, 2048, 4096, 8192} {
+	for _, name := range tokenizersD15 {
+		for _, v := range vocabSizes {
 			t.Run(fmt.Sprintf("%s, V = %d", name, v), func(t *testing.T) {
-				b, counts, err := TrainBPE(ws[name], v-256)
-				if err != nil {
-					t.Fatal(err)
-				}
+				b, counts := trainV(t, ws[name], v)
 				checkMerges(t, b, counts)
 				for _, s := range append(texts, hardStrings...) {
 					roundTrip(t, b, s)

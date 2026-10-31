@@ -1,20 +1,23 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora and a data directory with a small one, a writer that fails, one-hot
-// matrices, comparisons of numbers, a mean over the standard normal by
-// quadrature, and the gradient check of float32 parameters (gradcheck.go). Only
-// tests import
-// it. The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
+// corpora and a data directory with a small one, a writer that fails, the
+// writer of an experiment's chart, one-hot matrices, comparisons of numbers, a
+// mean over the standard normal by quadrature, and the gradient check of
+// float32 parameters (gradcheck.go). Only tests import it.
+//
+// The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
 // for LongExperiment, in tasks/05-deep.md for Same and NormalMean, which
 // moved here from the tests of nn, and for Larger, in tasks/05b-studio.md for
 // CorpusDir, which moved here from the tests of cmd/bigram, cmd/mlp and
 // recipe, and in tasks/06-bpe.md for Chunks and FailAfter, which moved here from
-// the tests of the programs.
+// the tests of the programs, and for DrawChart, from the tests of mlp.
 package testutil
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -109,6 +112,31 @@ func (w *FailAfter) Write(b []byte) (int, error) {
 		return 0, ErrWrite
 	}
 	return len(b), nil
+}
+
+// DrawChart writes the chart that draw draws into $LLM_CHARTS/name.svg when
+// the environment variable LLM_CHARTS names a directory that exists, relative
+// to the root of the repository unless it is absolute (a phase keeps its charts
+// in tasks/NN-name/), and does nothing otherwise. A chart that cannot be drawn
+// or written fails t.
+func DrawChart(t testing.TB, name string, draw func(io.Writer) error) {
+	t.Helper()
+	dir := os.Getenv("LLM_CHARTS")
+	if dir == "" {
+		return
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join("..", "..", dir) // a test runs in its package's directory
+	}
+	var b bytes.Buffer
+	if err := draw(&b); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name+".svg")
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("drew %s", path)
 }
 
 // RuneCounts returns how many times every character occurs in s.

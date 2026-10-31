@@ -185,10 +185,7 @@ func TestSegmentSplitOfCorpora(t *testing.T) {
 	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
 		t.Run(name, func(t *testing.T) {
 			text := testutil.Corpus(t, name)
-			b, _, err := TrainBPE(chunkWords(t, name, SplitGPT2), 768)
-			if err != nil {
-				t.Fatal(err)
-			}
+			b, _ := trainV(t, chunkWords(t, name, SplitGPT2), 1024)
 			checkSegmentSplit(t, b, text)
 		})
 	}
@@ -213,10 +210,7 @@ func TestTokenFileCosts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s/V=%d", tt.name, tt.v), func(t *testing.T) {
 			segs := dataset.Segments(testutil.Corpus(t, tt.name), dataset.Chunk)
-			b, _, err := TrainBPE(chunkWords(t, tt.name, SplitGPT2), tt.v-256)
-			if err != nil {
-				t.Fatal(err)
-			}
+			b, _ := trainV(t, chunkWords(t, tt.name, SplitGPT2), tt.v)
 			start := time.Now()
 			ids, starts, err := EncodeSegments(b, segs)
 			if err != nil {

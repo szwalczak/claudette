@@ -159,10 +159,7 @@ func TestEncodeNaive(t *testing.T) {
 			if testing.Short() {
 				text = text[:100000]
 			}
-			b, _, err := TrainBPE(chunkWords(t, name, SplitGPT2), 768)
-			if err != nil {
-				t.Fatal(err)
-			}
+			b, _ := trainV(t, chunkWords(t, name, SplitGPT2), 1024)
 			ids := encode(t, b, text)
 			if naive := b.encodeNaive(text); !slices.Equal(ids, naive) {
 				i := 0

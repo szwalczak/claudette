@@ -133,7 +133,7 @@ func formatRow(format string, xs []float64) string {
 
 // histogramChart draws the densities of the tensors xs, one line each, named
 // by names, over bins bins of [lo, hi] (diag.Histogram, whose end bins hold
-// what lies beyond them), into $LLM_CHARTS/name.svg (drawChart).
+// what lies beyond them), into $LLM_CHARTS/name.svg (testutil.DrawChart).
 func histogramChart(t *testing.T, name, title, xLabel string, lo, hi float64, bins int, names []string, xs []*tensor.Tensor) {
 	t.Helper()
 	var centres []float64
@@ -149,8 +149,8 @@ func histogramChart(t *testing.T, name, title, xLabel string, lo, hi float64, bi
 }
 
 // updatesChart draws log₁₀ r of every matrix of u against the step into
-// $LLM_CHARTS/name.svg (drawChart); the values that are not finite are left
-// out.
+// $LLM_CHARTS/name.svg (testutil.DrawChart); the values that are not finite are
+// left out.
 func updatesChart(t *testing.T, name, title string, u *diag.Updates) {
 	t.Helper()
 	x := make([]float64, len(u.Steps))

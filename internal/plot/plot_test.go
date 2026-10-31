@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -285,6 +286,63 @@ func TestLines(t *testing.T) {
 	empty := parseSVG(t, drawLines(t, "", "", "", nil, nil))
 	if len(lines(empty)) != 0 {
 		t.Errorf("no series: %d lines", len(lines(empty)))
+	}
+}
+
+// TestLinesRising: the chart of Lines, but for the place of its legend, which
+// starts at the left edge of the plot, in the order of the series. With one
+// series there is no legend, so the two charts are the same.
+func TestLinesRising(t *testing.T) {
+	series := []Series{{Name: "train", Y: goldenTrain}, {Name: "val", Y: goldenVal}}
+	var rising bytes.Buffer
+	if err := LinesRising(&rising, "title", "step", "loss", goldenX, series); err != nil {
+		t.Fatal(err)
+	}
+	got, want := parseSVG(t, rising.Bytes()), parseSVG(t, drawLines(t, "title", "step", "loss", goldenX, series))
+	if len(got) != len(want) {
+		t.Fatalf("%d elements, want the %d of Lines", len(got), len(want))
+	}
+	legend := 0
+	for i := 0; i < len(got); i++ {
+		e := got[i]
+		if e.name != "line" || !slices.Contains(palette[:], e.attrs["stroke"]) {
+			if !reflect.DeepEqual(e, want[i]) {
+				t.Errorf("element %d is %v, want %v", i, e, want[i])
+			}
+			continue
+		}
+		// A row of the legend: its stroke, and then its name.
+		if e.attrs["x1"] != strconv.Itoa(left+8) || e.attrs["x2"] != strconv.Itoa(left+28) {
+			t.Errorf("the stroke of row %d spans x = %s … %s, want %d … %d", legend, e.attrs["x1"], e.attrs["x2"], left+8, left+28)
+		}
+		if e.attrs["y1"] != want[i].attrs["y1"] || e.attrs["stroke"] != want[i].attrs["stroke"] {
+			t.Errorf("row %d is the stroke %v, want the height and the color of %v", legend, e, want[i])
+		}
+		i++
+		name := got[i]
+		if name.attrs["x"] != strconv.Itoa(left+36) || name.attrs["text-anchor"] != "start" {
+			t.Errorf("the name of row %d is %v, want it to start at x = %d", legend, name, left+36)
+		}
+		if name.attrs["y"] != want[i].attrs["y"] || name.text != series[legend].Name {
+			t.Errorf("the name of row %d is %v, want %q at the height of %v", legend, name, series[legend].Name, want[i])
+		}
+		legend++
+	}
+	if legend != len(series) {
+		t.Errorf("%d rows in the legend, want %d", legend, len(series))
+	}
+
+	one := series[:1]
+	var b bytes.Buffer
+	if err := LinesRising(&b, "", "", "", goldenX, one); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b.Bytes(), drawLines(t, "", "", "", goldenX, one)) {
+		t.Error("with one series, LinesRising differs from Lines")
+	}
+	tooMany := make([]Series, len(palette)+1)
+	if err := LinesRising(&b, "", "", "", nil, tooMany); err == nil {
+		t.Error("LinesRising accepts more series than the palette has colors")
 	}
 }
 
