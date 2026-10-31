@@ -6,7 +6,8 @@
 // Conventions:
 //   - Ids are dense: a tokenizer with Size() = V decodes exactly the ids
 //     0 … V−1. (A BPE token may still never come out of Encode: a merge can
-//     use up every occurrence of an earlier token.)
+//     use up every occurrence of an earlier token, and a special token never
+//     does.)
 //   - Text that cannot be encoded and ids that cannot be decoded are errors,
 //     never panics: they come from data, not from a bug in the caller. BPE
 //     encodes every text, since its first 256 ids are the byte values.

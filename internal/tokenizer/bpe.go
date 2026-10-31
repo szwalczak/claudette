@@ -2,9 +2,15 @@ package tokenizer
 
 import (
 	"container/heap"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
+
+// EndOfText is the name of GPT-2's special token, the end of a document (D9
+// of tasks/06-bpe.md). Phase 8 puts its id between the stories of TinyStories.
+const EndOfText = "<|endoftext|>"
 
 // Words is a training text as the multiset of its pieces (D2 of
 // tasks/06-bpe.md): Count[w] is the summed weight of the occurrences of the
@@ -54,7 +60,8 @@ func (p pair) before(q pair) bool { return p.a < q.a || p.a == q.a && p.b < q.b 
 // The ids 0 … 255 are the bytes, each id equal to its byte's value. Merge k,
 // counted from 0, joins two tokens a and b, both below 256 + k, into the token
 // 256 + k, whose bytes are those of a followed by those of b; k is the
-// merge's rank. So Size() = 256 + K for K merges, and the merges fix the
+// merge's rank. Special token i is the id 256 + K + i (D9). So Size() =
+// 256 + K + S for K merges and S special tokens, and the merges fix the
 // vocabulary. A text is cut into pieces by the split the tokenizer was
 // trained with (D3), and no token crosses two pieces.
 //
@@ -63,20 +70,45 @@ type BPE struct {
 	split  string
 	merges []pair       // merges[k] joins merges[k].a and merges[k].b into the token 256 + k
 	rank   map[pair]int // rank[merges[k]] = k
-	tokens []string     // tokens[id] holds the bytes of id
+	tokens []string     // tokens[id] holds the bytes of id; a special token's are its name
 }
 
-// newBPE returns the tokenizer of the given merges, which cuts texts by split.
-// The merges must satisfy D1 of tasks/06-bpe.md: merge k joins two tokens
-// below 256 + k, and no pair twice. It keeps merges, and derives from them the
-// bytes of every token and the rank of every merged pair.
-func newBPE(split string, merges []pair) *BPE {
-	t := &BPE{split: split, merges: merges, rank: make(map[pair]int, len(merges)), tokens: byteTokens()}
-	for k, m := range merges {
-		t.rank[m] = k
-		t.tokens = append(t.tokens, t.tokens[m.a]+t.tokens[m.b])
+// newBPE returns the tokenizer of the given merges and special tokens, which
+// cuts texts by split. The merges must satisfy D1 of tasks/06-bpe.md: merge k
+// joins two tokens below 256 + k, and no pair twice. The names must pass
+// checkSpecial. It derives from the merges the bytes of every token and the
+// rank of every merged pair.
+func newBPE(split string, merges []pair, special ...string) *BPE {
+	t := &BPE{split: split, rank: make(map[pair]int, len(merges)), tokens: byteTokens()}
+	for _, m := range merges {
+		t.addMerge(m)
 	}
+	t.tokens = append(t.tokens, special...)
 	return t
+}
+
+// addMerge makes m the next merge of a tokenizer that is still being made and
+// has no special tokens yet. Only newBPE and bpeFile.parse call it.
+func (t *BPE) addMerge(m pair) {
+	t.rank[m] = len(t.merges)
+	t.merges = append(t.merges, m)
+	t.tokens = append(t.tokens, t.tokens[m.a]+t.tokens[m.b])
+}
+
+// checkSpecial returns an error if name cannot be a special token after the
+// names before it. A name is not empty, fits on one line of the tokenizer's
+// file (D11 of tasks/06-bpe.md), and is given once, since Special finds a
+// token by it.
+func checkSpecial(name string, before []string) error {
+	switch {
+	case name == "":
+		return errors.New("a special token has an empty name")
+	case strings.Contains(name, "\n"):
+		return fmt.Errorf("the special token %q holds a newline", name)
+	case slices.Contains(before, name):
+		return fmt.Errorf("the special token %q is given twice", name)
+	}
+	return nil
 }
 
 // TrainBPE learns K = merges merges from the pieces of w by D2 of
@@ -89,7 +121,8 @@ func newBPE(split string, merges []pair) *BPE {
 // going to the pair that comes first by a, then by b (pair.before). It merges
 // every occurrence in every piece, from left to right (merge). It returns the
 // tokenizer, which cuts texts by w.Split, and counts[k], the count of merge k
-// when it was chosen.
+// when it was chosen. The special tokens take no part in training: the i-th
+// name of special gets the id 256 + K + i (D9).
 //
 // It does not recount at each merge (D7, derivation 4). It keeps three things
 // from one merge to the next:
@@ -109,7 +142,8 @@ func newBPE(split string, merges []pair) *BPE {
 // pushes its new count. A merge costs the lengths of the pieces it visits.
 //
 // Contract:
-//   - Size() = 256 + merges, and merge k joins two tokens below 256 + k
+//   - Size() = 256 + merges + len(special), and merge k joins two tokens below
+//     256 + k
 //   - counts[k] > 0, and the counts never increase. A merge creates no
 //     adjacency of two old tokens, so no old pair gains, and a pair that holds
 //     the new token occurs at most as often as the new token, at most
@@ -125,16 +159,22 @@ func newBPE(split string, merges []pair) *BPE {
 //   - training is greedy: the merges of K₁ < K₂ are the first K₁ of K₂
 //   - multiplying every count by m multiplies every counts[k] by m and changes
 //     no merge
+//   - special tokens change no merge and no count
 //   - merges = 0 gives the byte tokenizer, and w is not changed
 //
 // Errors, with nil results: no pair is left before the K-th merge, since every
 // piece has become one token. The text is too small for K merges.
 //
-// Panics unless merges ≥ 0, w.Split is known (NewWords) and every count of w
-// is positive (as Add makes them).
-func TrainBPE(w *Words, merges int) (*BPE, []int64, error) {
+// Panics unless merges ≥ 0, w.Split is known (NewWords), every count of w is
+// positive (as Add makes them), and each name of special passes checkSpecial.
+func TrainBPE(w *Words, merges int, special ...string) (*BPE, []int64, error) {
 	if merges < 0 || !knownSplit(w.Split) {
 		panic(fmt.Sprintf("tokenizer: TrainBPE: merges = %d, split %q, want merges ≥ 0 and a known split", merges, w.Split))
+	}
+	for i, name := range special {
+		if err := checkSpecial(name, special[:i]); err != nil {
+			panic("tokenizer: TrainBPE: " + err.Error())
+		}
 	}
 	type piece struct {
 		ids []int // the piece's tokens so far
@@ -210,7 +250,7 @@ func TrainBPE(w *Words, merges int) (*BPE, []int64, error) {
 		chosen = append(chosen, p)
 		counts = append(counts, best.c)
 	}
-	return newBPE(w.Split, chosen), counts, nil
+	return newBPE(w.Split, chosen, special...), counts, nil
 }
 
 // pairCount is an entry of pairHeap: a pair q with a count c.
@@ -237,12 +277,27 @@ func (h *pairHeap) Pop() any {
 	return e
 }
 
-// Size returns the vocabulary size V = 256 + K; the ids are 0 … V−1.
+// Size returns the vocabulary size V = 256 + K + S; the ids are 0 … V−1.
 func (t *BPE) Size() int { return len(t.tokens) }
 
 // Split returns the split by which the tokenizer cuts texts, the one it was
 // trained with (D3 of tasks/06-bpe.md).
 func (t *BPE) Split() string { return t.split }
+
+// specials returns the names of the special tokens, in the order of their ids.
+func (t *BPE) specials() []string { return t.tokens[256+len(t.merges):] }
+
+// Special returns the id of the special token called name, 256 + K + i for the
+// i-th name given to TrainBPE, and whether there is one. It is the only way to
+// that id (D9 of tasks/06-bpe.md): Encode reads the name in a text as ordinary
+// text, so a caller who wants the token inserts its id.
+func (t *BPE) Special(name string) (id int, ok bool) {
+	i := slices.Index(t.specials(), name)
+	if i < 0 {
+		return 0, false
+	}
+	return 256 + len(t.merges) + i, true
+}
 
 // Encode cuts s into pieces by the tokenizer's split and encodes the bytes of
 // each piece lowest rank first (D8 of tasks/06-bpe.md): of the adjacent pairs
@@ -261,6 +316,8 @@ func (t *BPE) Split() string { return t.split }
 //     (D5): it is there for Tokenizer
 //   - Decode(Encode(s)) == s, byte for byte (derivation 3)
 //   - with no merges the ids are the bytes of s, and Encode("") is empty
+//   - no id is a special token's, even where s holds its name (D9): a text
+//     cannot inject a control token
 //   - a piece of the training text encodes as the trainer cut it after its last
 //     merge (derivation 3)
 func (t *BPE) Encode(s string) ([]int, error) {
@@ -284,11 +341,12 @@ func (t *BPE) Encode(s string) ([]int, error) {
 	return ids, nil
 }
 
-// Decode returns the bytes of the tokens ids, concatenated. The result may be
-// invalid UTF-8, since a token can be half a character (D5): a model may emit
-// the first byte of "ł" and then "a". Whoever displays the text replaces what
-// is invalid. Decode(nil) is "". Encode(Decode(ids)) need not be ids: [104,
-// 101] decodes to "he", which encodes as one token once "he" is one (D10).
+// Decode returns the bytes of the tokens ids, concatenated, a special token
+// written as its name (D9 of tasks/06-bpe.md). The result may be invalid
+// UTF-8, since a token can be half a character (D5): a model may emit the
+// first byte of "ł" and then "a". Whoever displays the text replaces what is
+// invalid. Decode(nil) is "". Encode(Decode(ids)) need not be ids: [104, 101]
+// decodes to "he", which encodes as one token once "he" is one (D10).
 //
 // Errors, with an empty result and no panic: an id outside [0, Size()).
 func (t *BPE) Decode(ids []int) (string, error) {

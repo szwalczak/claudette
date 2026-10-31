@@ -35,6 +35,19 @@ func trainWith(t *testing.T, split string, merges int, texts ...string) (*BPE, [
 	return b, counts
 }
 
+// trainSpecial trains a tokenizer of the given number of merges on one text cut
+// by split, with the given special tokens, and fails t if training fails.
+func trainSpecial(t *testing.T, split string, merges int, text string, special ...string) (*BPE, []int64) {
+	t.Helper()
+	w := NewWords(split)
+	w.Add(text, 1)
+	b, counts, err := TrainBPE(w, merges, special...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, counts
+}
+
 // trainChunks returns the train chunks of a real corpus, by phase 4's split:
 // what a tokenizer is trained on (D4 of tasks/06-bpe.md).
 func trainChunks(t testing.TB, name string) []string {
@@ -95,19 +108,19 @@ func encode(t *testing.T, b *BPE, s string) []int {
 }
 
 // merged returns the bytes of the merged tokens of b, in rank order.
-func merged(b *BPE) []string { return b.tokens[256:] }
+func merged(b *BPE) []string { return b.tokens[256 : 256+len(b.merges)] }
 
 // prefix returns the tokenizer of the first k merges of b.
 func prefix(b *BPE, k int) *BPE { return newBPE(b.split, b.merges[:k]) }
 
 // checkMerges checks what every trained tokenizer satisfies (D1 of
-// tasks/06-bpe.md, and TrainBPE's contract): 256 + K tokens, one count per
+// tasks/06-bpe.md, and TrainBPE's contract): 256 + K + S tokens, one count per
 // merge; merge k joins two tokens below 256 + k into one that holds their
 // bytes; no pair is merged twice; the counts are positive and never increase.
 func checkMerges(t *testing.T, b *BPE, counts []int64) {
 	t.Helper()
-	if b.Size() != 256+len(b.merges) || len(counts) != len(b.merges) {
-		t.Fatalf("Size %d, %d merges, %d counts; want Size = 256 + merges and one count per merge", b.Size(), len(b.merges), len(counts))
+	if s := len(b.specials()); b.Size() != 256+len(b.merges)+s || len(counts) != len(b.merges) {
+		t.Fatalf("Size %d, %d merges, %d special tokens, %d counts; want Size = 256 + merges + specials and one count per merge", b.Size(), len(b.merges), s, len(counts))
 	}
 	seen := map[pair]bool{}
 	for k, m := range b.merges {
@@ -196,6 +209,9 @@ func TestBPEPanics(t *testing.T) {
 		testutil.MustPanic(t, fmt.Sprintf("TrainBPE of a count %d", weight), func() { TrainBPE(w, 1) })
 	}
 	testutil.MustPanic(t, "TrainBPE of −1 merges", func() { TrainBPE(NewWords(SplitNone), -1) })
+	for _, names := range [][]string{{""}, {"a\nb"}, {EndOfText, "<|pad|>", EndOfText}} {
+		testutil.MustPanic(t, fmt.Sprintf("TrainBPE with the special tokens %q", names), func() { TrainBPE(NewWords(SplitNone), 0, names...) })
+	}
 }
 
 // TestTrainWikipedia is derivation 2's table: Wikipedia's "aaabdaaabac",
@@ -404,6 +420,103 @@ func TestTrainOutOfPairs(t *testing.T) {
 	}
 }
 
+// TestSpecial checks D9 of tasks/06-bpe.md: the i-th special token is the id
+// 256 + K + i, right after the merges, whether there are merges or not; it
+// changes no merge and no count, and no id of a text; Decode writes it as its
+// name; and Special finds it by that name and nothing else.
+func TestSpecial(t *testing.T) {
+	const text = "the cat sat on the mat, the rat sat on the hat"
+	for _, merges := range []int{0, 5} {
+		t.Run(fmt.Sprintf("%d merges", merges), func(t *testing.T) {
+			plain, plainCounts := trainOn(t, merges, text)
+			b, counts := trainSpecial(t, SplitNone, merges, text, EndOfText, "<|pad|>")
+			checkMerges(t, b, counts)
+			eot, pad := 256+merges, 256+merges+1
+			if b.Size() != pad+1 {
+				t.Errorf("Size %d, want %d", b.Size(), pad+1)
+			}
+			if !slices.Equal(b.merges, plain.merges) || !slices.Equal(counts, plainCounts) {
+				t.Errorf("merges %v counted %v, without special tokens %v counted %v", b.merges, counts, plain.merges, plainCounts)
+			}
+			if got, want := encode(t, b, text), encode(t, plain, text); !slices.Equal(got, want) {
+				t.Errorf("Encode(%q) = %v, without special tokens %v", text, got, want)
+			}
+
+			lookups := []struct {
+				name string
+				id   int
+				ok   bool
+			}{
+				{EndOfText, eot, true},
+				{"<|pad|>", pad, true},
+				{"<|unknown|>", 0, false},
+				{"", 0, false},
+				{"t", 0, false}, // a token, but not a special one
+			}
+			for _, tt := range lookups {
+				if id, ok := b.Special(tt.name); id != tt.id || ok != tt.ok {
+					t.Errorf("Special(%q) = %d, %v, want %d, %v", tt.name, id, ok, tt.id, tt.ok)
+				}
+			}
+
+			decodes := []struct {
+				ids  []int
+				want string
+			}{
+				{[]int{eot}, EndOfText},
+				{[]int{pad}, "<|pad|>"},
+				{[]int{'a', eot, 'b', pad, pad}, "a<|endoftext|>b<|pad|><|pad|>"},
+			}
+			for _, tt := range decodes {
+				if got, err := b.Decode(tt.ids); err != nil || got != tt.want {
+					t.Errorf("Decode(%v) = %q, %v, want %q", tt.ids, got, err, tt.want)
+				}
+			}
+			if _, err := b.Decode([]int{pad + 1}); err == nil {
+				t.Errorf("Decode of %d, past the last special token, gave no error", pad+1)
+			}
+		})
+	}
+}
+
+// TestSpecialNotFromText checks that a text cannot inject a control token (D9
+// of tasks/06-bpe.md): the name of a special token inside a text encodes as
+// the same text does under a tokenizer without special tokens, under each
+// split, with merges or without, and with none the ids are the name's bytes.
+// Not even a merged token that holds the name's bytes is the special token.
+func TestSpecialNotFromText(t *testing.T) {
+	const text = "the end<|endoftext|>the end"
+	for _, split := range []string{SplitNone, SplitGPT2} {
+		for _, merges := range []int{0, 10} {
+			t.Run(fmt.Sprintf("%s, %d merges", split, merges), func(t *testing.T) {
+				plain, _ := trainWith(t, split, merges, text)
+				b, _ := trainSpecial(t, split, merges, text, EndOfText)
+				for _, s := range []string{EndOfText, text} {
+					if got, want := encode(t, b, s), encode(t, plain, s); !slices.Equal(got, want) {
+						t.Errorf("Encode(%q) = %v, without the special token %v", s, got, want)
+					}
+					roundTrip(t, b, s)
+				}
+			})
+		}
+	}
+
+	bytesOnly, _ := trainSpecial(t, SplitGPT2, 0, "", EndOfText)
+	if got, want := encode(t, bytesOnly, EndOfText), byteIDs(EndOfText); !slices.Equal(got, want) {
+		t.Errorf("Encode(%q) = %v, want its bytes %v", EndOfText, got, want)
+	}
+
+	// A text of the name alone: its 13 bytes merge into one token in 12 merges.
+	b, _ := trainSpecial(t, SplitNone, 12, EndOfText, EndOfText)
+	learned, special := 256+11, 256+12
+	if id, _ := b.Special(EndOfText); id != special || b.tokens[learned] != EndOfText {
+		t.Fatalf("Special is %d, token %d is %q; want %d, and the name", id, learned, b.tokens[learned], special)
+	}
+	if got := encode(t, b, EndOfText); !slices.Equal(got, []int{learned}) {
+		t.Errorf("Encode(%q) = %v, want the merged token [%d], not the special %d", EndOfText, got, learned, special)
+	}
+}
+
 // TestByteTokenizer checks the tokenizer of 0 merges: 256 tokens, each byte
 // encodes as its value and decodes back, and a text encodes to its bytes.
 func TestByteTokenizer(t *testing.T) {
@@ -517,7 +630,7 @@ func allBytes() string {
 }
 
 // roundTrip checks that b gives s back, byte for byte (derivation 3 and D5),
-// and encodes it to ids in [0, Size()).
+// and encodes it to ids of bytes and merged tokens, never a special one (D9).
 func roundTrip(t *testing.T, b *BPE, s string) {
 	t.Helper()
 	ids := encode(t, b, s)
@@ -525,8 +638,8 @@ func roundTrip(t *testing.T, b *BPE, s string) {
 		t.Errorf("Decode(Encode(%.40q)) = %.40q, %v", s, back, err)
 	}
 	for _, id := range ids {
-		if id < 0 || id >= b.Size() {
-			t.Fatalf("Encode(%.40q) gives the id %d of %d", s, id, b.Size())
+		if id < 0 || id >= 256+len(b.merges) {
+			t.Fatalf("Encode(%.40q) gives the id %d, want one in [0, 256 + %d)", s, id, len(b.merges))
 		}
 	}
 }
@@ -587,11 +700,11 @@ func TestRoundTripSweep(t *testing.T) {
 // FuzzRoundTrip checks that any bytes, valid UTF-8 or not, come back byte for
 // byte (done-when item 1 of tasks/06-bpe.md), and that Encode gives the ids of
 // encodeNaive (D8), under two tokenizers trained once: 500 merges on the train
-// chunks of both corpora with GPT-2's split, and 64 merges on the first
-// 100,000 bytes of each corpus without a split, whose tokens cross spaces.
-// The seeds are the hard strings.
+// chunks of both corpora with GPT-2's split and a special token, which no text
+// may reach (D9), and 64 merges on the first 100,000 bytes of each corpus
+// without a split, whose tokens cross spaces. The seeds are the hard strings.
 func FuzzRoundTrip(f *testing.F) {
-	gpt2, _, err := TrainBPE(wordsD15(f)["both"], 500)
+	gpt2, _, err := TrainBPE(wordsD15(f)["both"], 500, EndOfText)
 	if err != nil {
 		f.Fatal(err)
 	}
