@@ -250,8 +250,11 @@ func (t *BPE) Split() string { return t.split }
 // it, from left to right, into the token 256 + k, and repeats until no adjacent
 // pair is a merge. That gives the tokens of replaying every merge in rank order
 // (derivation 3). Fewer merges apply than the piece has bytes, each after a
-// scan of the piece, so a piece of m bytes costs O(m²), not K passes. There is
-// no cache (D8).
+// scan of the piece, so a piece of m bytes costs O(m²), not K passes. That
+// bargain is for words. On a piece of a thousand bytes nearly every merge
+// applies, so there are about K scans here too, each with a map lookup per
+// pair where replay compares two ints, and replay is faster (derivation 3).
+// There is no cache (D8).
 //
 // Contract:
 //   - every string encodes, valid UTF-8 or not, and the error is always nil

@@ -74,11 +74,11 @@ func (t *BPE) encodeNaive(s string) []int {
 // that trainNaive does (D7 of tasks/06-bpe.md), and that Encode gives the ids
 // of encodeNaive (D8).
 //
-// First on random texts of 300 bytes over a small alphabet, where ties, runs
-// and stale entries of the index and the heap are common, under each split,
-// with random weights. Each is trained until no pair is left, so TrainBPE
-// must also run out of pairs exactly where trainNaive does. The texts and a
-// text that was not trained on are encoded both ways.
+// First on three random texts of 100 bytes over a small alphabet, where ties,
+// runs and stale entries of the index and the heap are common, under each
+// split, with random weights. Each set is trained until no pair is left, so
+// TrainBPE must also run out of pairs exactly where trainNaive does. The texts
+// and a text that was not trained on are encoded both ways.
 //
 // Then on the train chunks of both corpora: 768 merges with GPT-2's split, and
 // 64 without, whose pieces are the chunks. Under -short, on 100 of the chunks.
@@ -159,9 +159,7 @@ func TestEncodeNaive(t *testing.T) {
 			if testing.Short() {
 				text = text[:100000]
 			}
-			w := NewWords(SplitGPT2)
-			addAll(w, trainChunks(t, name), 1)
-			b, _, err := TrainBPE(w, 768)
+			b, _, err := TrainBPE(chunkWords(t, name, SplitGPT2), 768)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -177,22 +175,31 @@ func TestEncodeNaive(t *testing.T) {
 	}
 }
 
-// BenchmarkTrain trains on Shakespeare's train chunks, cut by GPT-2's split:
-// 768 merges the naive way and the efficient way (simulation: 0.68 s against
-// 14 ms), and 7,936 the efficient way (25 ms; done-when item 2 of
-// tasks/06-bpe.md asks for under 0.2 s).
+// BenchmarkTrain trains on Shakespeare's train chunks, the naive way and the
+// efficient way (simulation: 0.68 s against 14 ms for 768 merges with GPT-2's
+// split, and 25 ms for 7,936, where done-when item 2 of tasks/06-bpe.md asks
+// for under 0.2 s). Without a split the pieces are the chunks, nearly every
+// early merge touches nearly all of them, and the index does not help
+// (derivation 4; simulation: 2.3 s).
 func BenchmarkTrain(b *testing.B) {
-	w := NewWords(SplitGPT2)
-	addAll(w, trainChunks(b, "shakespeare"), 1)
-	b.Run("naive/768", func(b *testing.B) {
-		for b.Loop() {
-			trainNaive(w, 768)
-		}
-	})
-	for _, merges := range []int{768, 7936} {
-		b.Run(fmt.Sprintf("efficient/%d", merges), func(b *testing.B) {
+	tests := []struct {
+		split  string
+		merges int
+	}{
+		{SplitGPT2, 768},
+		{SplitGPT2, 7936},
+		{SplitNone, 768},
+	}
+	for _, tt := range tests {
+		w := chunkWords(b, "shakespeare", tt.split)
+		b.Run(fmt.Sprintf("%s/%d/naive", tt.split, tt.merges), func(b *testing.B) {
 			for b.Loop() {
-				if _, _, err := TrainBPE(w, merges); err != nil {
+				trainNaive(w, tt.merges)
+			}
+		})
+		b.Run(fmt.Sprintf("%s/%d/efficient", tt.split, tt.merges), func(b *testing.B) {
+			for b.Loop() {
+				if _, _, err := TrainBPE(w, tt.merges); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -200,25 +207,31 @@ func BenchmarkTrain(b *testing.B) {
 	}
 }
 
-// BenchmarkEncode encodes the whole of Shakespeare at V = 1024, under a
-// tokenizer trained on its train chunks with GPT-2's split, the naive way and
-// the efficient way (simulation: 1.95 s against 44 ms).
+// BenchmarkEncode encodes Shakespeare at V = 1024 in its segments (D12 of
+// tasks/06-bpe.md), under a tokenizer trained on its train chunks, the naive
+// way and the efficient way (simulation, with GPT-2's split: 1.95 s against
+// 44 ms). Without a split a segment is one piece of 1,000 bytes, and the
+// efficient way is the slower one (derivation 3).
 func BenchmarkEncode(b *testing.B) {
-	text := testutil.Corpus(b, "shakespeare")
-	w := NewWords(SplitGPT2)
-	addAll(w, trainChunks(b, "shakespeare"), 1)
-	t, _, err := TrainBPE(w, 768)
-	if err != nil {
-		b.Fatal(err)
+	segs, _, _ := testutil.Chunks(b, "shakespeare")
+	for _, split := range []string{SplitGPT2, SplitNone} {
+		tok, _, err := TrainBPE(chunkWords(b, "shakespeare", split), 768)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(split+"/naive", func(b *testing.B) {
+			for b.Loop() {
+				for _, s := range segs {
+					tok.encodeNaive(s)
+				}
+			}
+		})
+		b.Run(split+"/efficient", func(b *testing.B) {
+			for b.Loop() {
+				for _, s := range segs {
+					tok.Encode(s)
+				}
+			}
+		})
 	}
-	b.Run("naive", func(b *testing.B) {
-		for b.Loop() {
-			t.encodeNaive(text)
-		}
-	})
-	b.Run("efficient", func(b *testing.B) {
-		for b.Loop() {
-			t.Encode(text)
-		}
-	})
 }

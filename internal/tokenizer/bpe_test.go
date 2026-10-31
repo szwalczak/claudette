@@ -57,6 +57,15 @@ func addAll(w *Words, texts []string, weight int64) int64 {
 	return n
 }
 
+// chunkWords returns the train chunks of a real corpus cut by split, each with
+// weight 1: what a tokenizer of that corpus alone is trained on.
+func chunkWords(t testing.TB, name, split string) *Words {
+	t.Helper()
+	w := NewWords(split)
+	addAll(w, trainChunks(t, name), 1)
+	return w
+}
+
 // wordsD15 returns the pieces of the four tokenizers of D15 of
 // tasks/06-bpe.md, cut by GPT-2's split, by name: English, Shakespeare's train
 // chunks; Polish, the poem's; both, the two added; and both balanced, each
@@ -616,8 +625,7 @@ func TestTrainPrefix(t *testing.T) {
 	const k1, k2 = 1000, 7936
 	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
 		t.Run(name, func(t *testing.T) {
-			w := NewWords(SplitGPT2)
-			addAll(w, trainChunks(t, name), 1)
+			w := chunkWords(t, name, SplitGPT2)
 			b1, counts1, err := TrainBPE(w, k1)
 			if err != nil {
 				t.Fatal(err)
