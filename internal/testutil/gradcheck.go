@@ -44,7 +44,8 @@ const (
 // 1.20 for the planted bugs of TestModelGradCheckCatchesBugs at L = 3.
 // One head of attention uses the pair too (tasks/07-gpt.md): it is little
 // curved, and TestAttendGradCheckStep in internal/nn finds up to 2.4·10⁻⁴ at the
-// size of its check, all of it rounding.
+// size of its check, all of it rounding. So does nn.Attention, where
+// TestAttentionGradCheck finds up to 6.0·10⁻⁴.
 const (
 	GradStepDeep = 1e-3
 	GradTolDeep  = 3e-3

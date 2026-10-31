@@ -524,3 +524,37 @@ func TestScoreScale(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkAttention times one Attention at the size of D12's main model: B =
+// 32, T = 64, d = 128, h = 4. forward and backward are the layer's passes, and
+// linears are Proj and Out alone, so the heads take about the difference. GFLOPS
+// come from the count of derivation 10: 4·B·T²·d and 8·B·T²·d for the heads,
+// 8·B·T·d² and 16·B·T·d² for the Linears.
+//
+//	go test -run '^$' -bench Attention ./internal/nn
+func BenchmarkAttention(b *testing.B) {
+	const batch, n, d = 32, 64, 128
+	rng := tensor.NewRNG(1)
+	a := NewAttention(d, 4, 0.02, 0.02, rng)
+	x, o, dy := tensor.Randn(rng, batch*n, d), tensor.Randn(rng, batch*n, d), tensor.Randn(rng, batch*n, d)
+	dz := tensor.Randn(rng, batch*n, 3*d)
+	heads, linears := float64(batch*n*n*d), float64(batch*n*d*d)
+	for _, pass := range []struct {
+		name  string
+		flops float64
+		run   func()
+	}{
+		{"forward", 4*heads + 8*linears, func() { a.Forward(x, n) }},
+		{"backward", 8*heads + 16*linears, func() { a.Backward(dy) }},
+		{"linears/forward", 8 * linears, func() { a.Proj.Forward(x); a.Out.Forward(o) }},
+		{"linears/backward", 16 * linears, func() { a.Out.Backward(dy); a.Proj.Backward(dz) }},
+	} {
+		b.Run(pass.name, func(b *testing.B) {
+			a.Forward(x, n)
+			for b.Loop() {
+				pass.run()
+			}
+			b.ReportMetric(pass.flops*float64(b.N)/b.Elapsed().Seconds()/1e9, "GFLOPS")
+		})
+	}
+}

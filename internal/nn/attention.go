@@ -8,6 +8,145 @@ import (
 	"llm/internal/tensor"
 )
 
+// Attention is multi-head self-attention, in GPT-2's form (D1 and derivation 5
+// of tasks/07-gpt.md). A batch is B windows of T rows of d columns, one matrix
+// X with row b·T + i for window b and position i, and with d_h = d/Heads
+//
+//	Z       = Proj(X)                                   ((B·T)×3d)
+//	Q, K, V = columns [0, d), [d, 2d) and [2d, 3d) of Z
+//	Q⁽ᵇʰ⁾   = the rows of window b in columns [h·d_h, (h+1)·d_h) of Q, and so
+//	          K⁽ᵇʰ⁾ and V⁽ᵇʰ⁾                           (T×d_h)
+//	O⁽ᵇʰ⁾   = attend(Q⁽ᵇʰ⁾, K⁽ᵇʰ⁾, V⁽ᵇʰ⁾)               (T×d_h)
+//	O       = each O⁽ᵇʰ⁾ in the place its Q⁽ᵇʰ⁾ had in Q ((B·T)×d)
+//	Y       = Out(O)                                    ((B·T)×d)
+//
+// and, given dY = ∂L/∂Y ((B·T)×d), backward runs the same way in reverse:
+//
+//	dO = Out.Backward(dY)                               ((B·T)×d)
+//	dQ⁽ᵇʰ⁾, dK⁽ᵇʰ⁾, dV⁽ᵇʰ⁾ = attend.backward(dO⁽ᵇʰ⁾)
+//	dZ = each of those in the place it has in Q, K or V ((B·T)×3d)
+//	dX = Proj.Backward(dZ)                              ((B·T)×d)
+//
+// Contract:
+//   - windows do not mix: row i of window b of Y reads only window b of X
+//   - causality: for a finite X, that row reads rows ≤ i of the window, to the
+//     bit. A NaN in a row of X reaches every row of its window, by way of V
+//     (see attend), and no other window
+//   - no order: swapping rows of X before row i changes row i by rounding only
+//   - only Forward knows T, so T and B may change from one call to the next
+//
+// The heads run in plain loops on one goroutine (D1). They cost 12·B·T²·d FLOPs
+// per forward and backward pass, and Proj and Out 24·B·T·d² (derivation 10).
+type Attention struct {
+	Proj, Out *Linear // d → 3d (GPT-2's c_attn), d → d (c_proj)
+	Heads     int
+
+	t       int      // T of the last Forward
+	attends []attend // one per (window, head) of the last Forward: see head
+}
+
+// NewAttention returns a layer of d columns and the given number of heads. Proj
+// is drawn with std and then Out with outStd, from rng, as NewLinear draws them.
+//
+// Panics unless heads ≥ 1 and heads divides d, and as NewLinear does.
+func NewAttention(d, heads int, std, outStd float32, rng *tensor.RNG) *Attention {
+	if heads < 1 || d%heads != 0 {
+		panic(fmt.Sprintf("nn: NewAttention: d = %d, heads = %d; want heads ≥ 1 dividing d", d, heads))
+	}
+	return &Attention{Proj: NewLinear(d, 3*d, std, rng), Out: NewLinear(d, d, outStd, rng), Heads: heads}
+}
+
+// Params returns the weights and biases of Proj and of Out, in that order.
+func (a *Attention) Params() []*Param {
+	return []*Param{a.Proj.W, a.Proj.B, a.Out.W, a.Out.B}
+}
+
+// Forward returns Y ((B·t)×d) for x ((B·t)×d), windows of t rows, a new tensor.
+// It keeps x, not a copy, for Backward: x must not change until then. A view
+// is read through MatMul.
+//
+// Panics unless x is a matrix of d columns and B·t rows, with B ≥ 1 and t ≥ 1.
+func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
+	if t < 1 || len(x.Shape) != 2 || x.Shape[0] < 1 || x.Shape[0]%t != 0 {
+		panic(fmt.Sprintf("nn: Attention.Forward: x has shape %v, want (B·t)×d with B ≥ 1, for t = %d", x.Shape, t))
+	}
+	z := a.Proj.Forward(x)
+	d, windows := x.Shape[1], x.Shape[0]/t
+	dh := d / a.Heads
+	a.t, a.attends = t, make([]attend, windows*a.Heads)
+	o := tensor.New(x.Shape[0], d)
+	for b := range windows {
+		for h := range a.Heads {
+			r, c := b*t, h*dh
+			q := cut(z, r, c, t, dh)
+			k := cut(z, r, d+c, t, dh)
+			v := cut(z, r, 2*d+c, t, dh)
+			paste(o, r, c, a.head(b, h).forward(q, k, v))
+		}
+	}
+	return a.Out.Forward(o)
+}
+
+// Backward takes dy = ∂L/∂Y ((B·T)×d) for the input of the last Forward, adds
+// into the gradients of Proj and Out, and returns dX ((B·T)×d), a new tensor.
+// Gradients accumulate: two calls with the same dy add twice, exactly. A view
+// is read through Contiguous.
+//
+// Panics, in Out, with nothing added, if no Forward came before, or unless dy
+// has the shape of Y.
+func (a *Attention) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	do := a.Out.Backward(dy)
+	d, t := do.Shape[1], a.t
+	dh := d / a.Heads
+	dz := tensor.New(do.Shape[0], 3*d)
+	for b := range len(a.attends) / a.Heads {
+		for h := range a.Heads {
+			r, c := b*t, h*dh
+			dq, dk, dv := a.head(b, h).backward(cut(do, r, c, t, dh))
+			paste(dz, r, c, dq)
+			paste(dz, r, d+c, dk)
+			paste(dz, r, 2*d+c, dv)
+		}
+	}
+	return a.Proj.Backward(dz)
+}
+
+// Weights returns A (T×T) of window b and head h from the last Forward (D15).
+// It is the tensor that Backward reads, not a copy, so it must not change.
+//
+// Panics unless the last Forward has that window and the layer that head, so
+// also if no Forward came before.
+func (a *Attention) Weights(b, h int) *tensor.Tensor {
+	windows := len(a.attends) / a.Heads
+	if b < 0 || b >= windows || h < 0 || h >= a.Heads {
+		panic(fmt.Sprintf("nn: Attention.Weights: window %d and head %d, of %d windows and %d heads", b, h, windows, a.Heads))
+	}
+	return a.head(b, h).a
+}
+
+// head returns the attend of window b and head h.
+func (a *Attention) head(b, h int) *attend { return &a.attends[b*a.Heads+h] }
+
+// cut returns rows r … r+t−1 of columns c … c+w−1 of z (contiguous), a new t×w
+// tensor.
+func cut(z *tensor.Tensor, r, c, t, w int) *tensor.Tensor {
+	y, n := tensor.New(t, w), z.Shape[1]
+	for i := range t {
+		first := (r+i)*n + c
+		copy(y.Data[i*w:(i+1)*w], z.Data[first:first+w])
+	}
+	return y
+}
+
+// paste writes y (t×w, contiguous) into z (contiguous) at row r and column c:
+// the reverse of cut.
+func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
+	t, w, n := y.Shape[0], y.Shape[1], z.Shape[1]
+	for i := range t {
+		copy(z.Data[(r+i)*n+c:], y.Data[i*w:(i+1)*w])
+	}
+}
+
 // attend is one head of attention on one sequence (D3 of tasks/07-gpt.md). Its
 // queries Q, keys K and values V are T×d_h, a row per position, and position i
 // gets a weighted average of the values of positions j ≤ i, with weights

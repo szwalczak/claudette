@@ -482,3 +482,417 @@ func TestAttendBadShapesPanic(t *testing.T) {
 		})
 	}
 }
+
+// attentionStd is the σ of the weights of most tests of Attention: at d = 12
+// the entries of Z are then about 1.
+const attentionStd = 0.3
+
+// newTestAttention returns a layer of d columns with weights from N(0, std²)
+// and biases from N(0, 1), and a batch x of b windows of n rows and a probe r,
+// both from N(0, 1), all from seed.
+func newTestAttention(seed uint64, b, n, d, heads int, std float32) (a *Attention, x, r *tensor.Tensor) {
+	rng := tensor.NewRNG(seed)
+	a = NewAttention(d, heads, std, std, rng)
+	copy(a.Proj.B.W.Data, tensor.Randn(rng, 3*d).Data)
+	copy(a.Out.B.W.Data, tensor.Randn(rng, d).Data)
+	return a, tensor.Randn(rng, b*n, d), tensor.Randn(rng, b*n, d)
+}
+
+// TestNewAttention: Proj and then Out are what NewLinear draws from the same
+// RNG, each with its own σ, and Params lists their four tensors. Both σ = 0
+// draw nothing, so rng may be nil.
+func TestNewAttention(t *testing.T) {
+	const d, heads = 12, 3
+	rng := tensor.NewRNG(1)
+	a := NewAttention(d, heads, 0.5, 2, rng)
+	rng = tensor.NewRNG(1)
+	proj, out := NewLinear(d, 3*d, 0.5, rng), NewLinear(d, d, 2, rng)
+	if a.Heads != heads {
+		t.Errorf("Heads = %d, want %d", a.Heads, heads)
+	}
+	params := a.Params()
+	if len(params) != 4 {
+		t.Fatalf("%d parameters, want 4", len(params))
+	}
+	for i, wantP := range []*Param{proj.W, proj.B, out.W, out.B} {
+		if !slices.Equal(params[i].W.Shape, wantP.W.Shape) || !slices.Equal(params[i].W.Data, wantP.W.Data) {
+			t.Errorf("parameter %d = %v, want %v", i, params[i].W, wantP.W)
+		}
+	}
+	for i, p := range []*Param{a.Proj.W, a.Proj.B, a.Out.W, a.Out.B} {
+		if params[i] != p {
+			t.Errorf("parameter %d is not the layer's own", i)
+		}
+	}
+	if z := NewAttention(d, heads, 0, 0, nil); !testutil.IsZero(z.Proj.W.W.Data) || !testutil.IsZero(z.Out.W.W.Data) {
+		t.Errorf("σ = 0 gave weights %v and %v", z.Proj.W.W, z.Out.W.W)
+	}
+}
+
+// TestAttentionShapes: at several sizes, Y and dX are (B·T)×d, and Weights is
+// T×T, whatever the batch.
+func TestAttentionShapes(t *testing.T) {
+	for _, tt := range []struct{ b, n, d, heads int }{
+		{1, 1, 1, 1}, {3, 1, 4, 2}, {1, 7, 4, 4}, {2, 5, 12, 3}, {4, 3, 12, 12},
+	} {
+		a, x, r := newTestAttention(2, tt.b, tt.n, tt.d, tt.heads, attentionStd)
+		y := a.Forward(x, tt.n)
+		dx := a.Backward(r)
+		want := []int{tt.b * tt.n, tt.d}
+		if !slices.Equal(y.Shape, want) || !slices.Equal(dx.Shape, want) {
+			t.Errorf("%+v: Y has shape %v and dX %v, want %v", tt, y.Shape, dx.Shape, want)
+		}
+		if got := a.Weights(tt.b-1, tt.heads-1).Shape; !slices.Equal(got, []int{tt.n, tt.n}) {
+			t.Errorf("%+v: Weights has shape %v, want %d×%d", tt, got, tt.n, tt.n)
+		}
+	}
+}
+
+// TestAttentionOneRow: at T = 1 every A is (1), so O = V, to the bit, and Q and
+// K count for nothing: their columns of Proj get a gradient of exactly 0, and
+// the V columns do not.
+func TestAttentionOneRow(t *testing.T) {
+	const windows, d, heads = 3, 8, 2
+	a, x, r := newTestAttention(3, windows, 1, d, heads, attentionStd)
+	y := a.Forward(x, 1)
+	a.Backward(r)
+	z := a.Proj.Forward(x)
+	v := tensor.New(windows, d)
+	for i := range windows {
+		copy(v.Data[i*d:(i+1)*d], z.Data[i*3*d+2*d:(i+1)*3*d])
+	}
+	if want := a.Out.Forward(v); !slices.Equal(y.Data, want.Data) {
+		t.Errorf("Y = %v, want Out(V) = %v", y, want)
+	}
+	dw, db := a.Proj.W.Grad.Data, a.Proj.B.Grad.Data
+	if !testutil.IsZero(db[:2*d]) {
+		t.Errorf("the biases of Q and K have gradient %v, want 0", db[:2*d])
+	}
+	if testutil.IsZero(db[2*d:]) {
+		t.Error("the biases of V have gradient 0")
+	}
+	for i := range d {
+		row := dw[i*3*d : (i+1)*3*d]
+		if !testutil.IsZero(row[:2*d]) {
+			t.Errorf("row %d of Proj's W: the columns of Q and K have gradient %v, want 0", i, row[:2*d])
+		}
+		if testutil.IsZero(row[2*d:]) {
+			t.Errorf("row %d of Proj's W: the columns of V have gradient 0", i)
+		}
+	}
+}
+
+// TestAttentionIsItsHeads: with an Out that hands O over as it is, each (window,
+// head) of Y is what attend gives on its own rows and columns of Z, to the bit,
+// in the order of GPT-2's split: Q, K, V, and then head 0, 1, …. The columns
+// are read here entry by entry, not with cut. One head is attend on all of each
+// third of Z, and heads = d is the smallest head there is.
+func TestAttentionIsItsHeads(t *testing.T) {
+	const windows, n, d = 2, 5, 12
+	for _, heads := range []int{1, 2, 3, 12} {
+		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
+		clear(a.Out.W.W.Data)
+		clear(a.Out.B.W.Data)
+		for i := range d {
+			a.Out.W.W.Set(1, i, i)
+		}
+		y := a.Forward(x, n)
+		z := a.Proj.Forward(x)
+		dh := d / heads
+		for b := range windows {
+			for h := range heads {
+				part := func(third int) *tensor.Tensor {
+					m := tensor.New(n, dh)
+					for i := range n {
+						for j := range dh {
+							m.Set(z.At(b*n+i, third*d+h*dh+j), i, j)
+						}
+					}
+					return m
+				}
+				var one attend
+				o := one.forward(part(0), part(1), part(2))
+				for i := range n {
+					for j := range dh {
+						if got, want := y.At(b*n+i, h*dh+j), o.At(i, j); got != want {
+							t.Errorf("heads = %d, window %d, head %d: O[%d][%d] = %v, want %v", heads, b, h, i, j, got, want)
+						}
+					}
+				}
+				if got := a.Weights(b, h); !slices.Equal(got.Data, one.a.Data) {
+					t.Errorf("heads = %d: Weights(%d, %d) = %v, want %v", heads, b, h, got, one.a)
+				}
+			}
+		}
+	}
+}
+
+// TestAttentionWindowsDoNotMix: changing a window changes every row of it, and
+// leaves the rows of every other window alone, to the bit.
+func TestAttentionWindowsDoNotMix(t *testing.T) {
+	const windows, n, d, heads = 3, 4, 6, 2
+	a, x, _ := newTestAttention(4, windows, n, d, heads, attentionStd)
+	want := a.Forward(x, n)
+	for b := range windows {
+		changed := clone(x)
+		for i := b * n * d; i < (b+1)*n*d; i++ {
+			changed.Data[i]++
+		}
+		got := a.Forward(changed, n)
+		for r := range windows * n {
+			same := slices.Equal(got.Data[r*d:(r+1)*d], want.Data[r*d:(r+1)*d])
+			if inside := r/n == b; same == inside {
+				t.Errorf("window %d changed: row %d: same = %t", b, r, same)
+			}
+		}
+	}
+}
+
+// TestAttentionNaN: a NaN in one entry of x makes every entry of its window of
+// Y NaN, the rows before it too (the contract of attend), and no other window
+// changes by a bit.
+func TestAttentionNaN(t *testing.T) {
+	const windows, n, d, heads = 3, 5, 6, 2
+	a, x, _ := newTestAttention(5, windows, n, d, heads, attentionStd)
+	want := a.Forward(x, n)
+	x.Set(float32(math.NaN()), 1*n+3, 2)
+	got := a.Forward(x, n)
+	for r := range windows * n {
+		row := got.Data[r*d : (r+1)*d]
+		if r/n == 1 {
+			if slices.ContainsFunc(row, func(y float32) bool { return !math.IsNaN(float64(y)) }) {
+				t.Errorf("row %d of the window of the NaN = %v, want NaN", r, row)
+			}
+		} else if !slices.Equal(row, want.Data[r*d:(r+1)*d]) {
+			t.Errorf("row %d of another window = %v, want %v", r, row, want.Data[r*d:(r+1)*d])
+		}
+	}
+}
+
+// TestAttentionCausal: through the whole layer, changing rows ≥ i of a window
+// changes no row before i, to the bit, and does change row i. The change is
+// large, so that a weight that leaked would show.
+func TestAttentionCausal(t *testing.T) {
+	const windows, n, d = 2, 6, 12
+	for _, heads := range []int{1, 3} {
+		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
+		want := a.Forward(x, n)
+		for b := range windows {
+			for i := range n {
+				changed := clone(x)
+				for j := (b*n + i) * d; j < (b+1)*n*d; j++ {
+					changed.Data[j] += 1000
+				}
+				got := a.Forward(changed, n)
+				first := b * n * d
+				if end := (b*n + i) * d; !slices.Equal(got.Data[first:end], want.Data[first:end]) {
+					t.Errorf("heads = %d, window %d: changing rows ≥ %d changed an earlier row", heads, b, i)
+				}
+				row := (b*n + i) * d
+				if slices.Equal(got.Data[row:row+d], want.Data[row:row+d]) {
+					t.Errorf("heads = %d, window %d: changing rows ≥ %d left row %d alone", heads, b, i, i)
+				}
+			}
+		}
+	}
+}
+
+// TestAttentionHasNoOrder is the order argument of derivation 2: swapping rows
+// 0 and 1 of every window of x changes no row ≥ 2 of the output beyond
+// rounding, as such a row sums the same terms in another order. The tolerance
+// is ten times the largest move measured. Rows 0 and 1 do change: each of them
+// sees one row of the two.
+func TestAttentionHasNoOrder(t *testing.T) {
+	const windows, n, d, heads, tol = 3, 6, 12, 3, 5e-6
+	for seed := range uint64(4) {
+		a, x, _ := newTestAttention(seed, windows, n, d, heads, attentionStd)
+		want := a.Forward(x, n)
+		swapped := clone(x)
+		for b := range windows {
+			row0, row1 := swapped.Data[b*n*d:(b*n+1)*d], swapped.Data[(b*n+1)*d:(b*n+2)*d]
+			for j := range d {
+				row0[j], row1[j] = row1[j], row0[j]
+			}
+		}
+		got := a.Forward(swapped, n)
+		var worst float64
+		for r := range windows * n {
+			var largest float64
+			for j := range d {
+				largest = math.Max(largest, math.Abs(float64(got.At(r, j))-float64(want.At(r, j))))
+			}
+			if r%n >= 2 {
+				worst = math.Max(worst, largest)
+				if !(largest <= tol) {
+					t.Errorf("seed %d: row %d moved by %v, want ≤ %v", seed, r, largest, tol)
+				}
+			} else if !(largest > 100*tol) {
+				t.Errorf("seed %d: row %d moved by %v, want it to change", seed, r, largest)
+			}
+		}
+		t.Logf("seed %d: rows ≥ 2 moved by at most %.1e", seed, worst)
+	}
+}
+
+// TestAttentionGradCheck: Backward against finite differences, over x and every
+// parameter, at D6's σ = 0.02 and at a larger one, with one window and several,
+// one head and several, down to heads of one column, and at T = 1.
+func TestAttentionGradCheck(t *testing.T) {
+	names := []string{"Proj's W", "Proj's b", "Out's W", "Out's b"}
+	for _, tt := range []struct {
+		b, n, d, heads int
+		std            float32
+	}{
+		{1, 1, 4, 1, attentionStd},
+		{2, 1, 4, 2, attentionStd},
+		{1, 2, 4, 2, attentionStd},
+		{2, 3, 4, 2, attentionStd},
+		{2, 3, 4, 4, attentionStd},
+		{2, 5, 8, 4, attentionStd},
+		{3, 4, 12, 3, attentionStd},
+		{2, 5, 8, 4, 0.02},
+		{3, 4, 12, 3, 0.02},
+	} {
+		a, x, r := newTestAttention(uint64(tt.b+10*tt.n+100*tt.heads), tt.b, tt.n, tt.d, tt.heads, tt.std)
+		a.Forward(x, tt.n)
+		checks := []checked{{"x", x.Data, a.Backward(r).Data}}
+		for i, p := range a.Params() {
+			checks = append(checks, checked{names[i], p.W.Data, p.Grad.Data})
+		}
+		f := func() float64 { return probe(r, a.Forward(x, tt.n)) }
+		for _, p := range checks {
+			err := testutil.GradCheck(f, p.x, p.g, testutil.GradStepDeep)
+			t.Logf("%+v, d%s: largest error %.1e", tt, p.name, err)
+			if !(err <= testutil.GradTolDeep) {
+				t.Errorf("%+v, d%s: largest error %v, want ≤ %v", tt, p.name, err, testutil.GradTolDeep)
+			}
+			if testutil.IsZero(p.g) {
+				t.Errorf("%+v, d%s = 0", tt, p.name)
+			}
+		}
+	}
+}
+
+// TestAttentionAccumulates: two Backward calls return the same dX and add
+// twice, exactly, as Linear's do.
+func TestAttentionAccumulates(t *testing.T) {
+	a, x, r := newTestAttention(6, 2, 4, 8, 2, attentionStd)
+	a.Forward(x, 4)
+	dx := a.Backward(r)
+	once := make([]*tensor.Tensor, 4)
+	for i, p := range a.Params() {
+		once[i] = clone(p.Grad)
+	}
+	if again := a.Backward(r); !slices.Equal(again.Data, dx.Data) {
+		t.Errorf("a second Backward gave dX = %v, want %v", again, dx)
+	}
+	for i, p := range a.Params() {
+		for j, g := range p.Grad.Data {
+			if want := 2 * once[i].Data[j]; g != want {
+				t.Errorf("parameter %d, entry %d: gradient %v, want %v", i, j, g, want)
+			}
+		}
+	}
+}
+
+// TestAttentionReuse: a layer that ran on another T and B gives what a fresh
+// layer gives, in both passes, for t below the T of the earlier call, as
+// sampling will, and above it.
+func TestAttentionReuse(t *testing.T) {
+	const d, heads = 8, 2
+	for _, tt := range []struct{ b, n, earlierB, earlierN int }{{2, 3, 4, 5}, {4, 5, 2, 3}, {1, 1, 2, 7}} {
+		used, x, r := newTestAttention(7, tt.b, tt.n, d, heads, attentionStd)
+		fresh, _, _ := newTestAttention(7, tt.b, tt.n, d, heads, attentionStd)
+		used.Forward(tensor.Randn(tensor.NewRNG(8), tt.earlierB*tt.earlierN, d), tt.earlierN)
+		got, want := used.Forward(x, tt.n), fresh.Forward(x, tt.n)
+		if !slices.Equal(got.Data, want.Data) {
+			t.Errorf("%+v: Y = %v, want %v", tt, got, want)
+		}
+		if gotDX, wantDX := used.Backward(r), fresh.Backward(r); !slices.Equal(gotDX.Data, wantDX.Data) {
+			t.Errorf("%+v: dX = %v, want %v", tt, gotDX, wantDX)
+		}
+		if got := used.Weights(tt.b-1, heads-1); !slices.Equal(got.Data, fresh.Weights(tt.b-1, heads-1).Data) {
+			t.Errorf("%+v: Weights = %v", tt, got)
+		}
+	}
+}
+
+// TestAttentionReadsViews: x and dY may be views, and neither they nor the
+// tensors under them change.
+func TestAttentionReadsViews(t *testing.T) {
+	const windows, n, d, heads = 2, 3, 4, 2
+	a, _, _ := newTestAttention(9, windows, n, d, heads, attentionStd)
+	rng := tensor.NewRNG(10)
+	x, r := tensor.Randn(rng, d, windows*n).Transpose(0, 1), tensor.Randn(rng, d, windows*n).Transpose(0, 1)
+	if x.IsContiguous() || r.IsContiguous() {
+		t.Fatal("the transpose is contiguous; the test needs a view")
+	}
+	savedX, savedR := slices.Clone(x.Data), slices.Clone(r.Data)
+	gotY := a.Forward(x, n)
+	gotDX := a.Backward(r)
+	wantY := a.Forward(x.Contiguous(), n)
+	wantDX := a.Backward(r.Contiguous())
+	if !slices.Equal(gotY.Data, wantY.Data) || !slices.Equal(gotDX.Data, wantDX.Data) {
+		t.Errorf("views give Y = %v and dX = %v, their copies %v and %v", gotY, gotDX, wantY, wantDX)
+	}
+	if !slices.Equal(x.Data, savedX) || !slices.Equal(r.Data, savedR) {
+		t.Error("an input changed")
+	}
+}
+
+// TestAttentionBadInputPanics: every way the layer can be misused panics.
+// Weights(0, heads) and Weights(1, −1) matter most: the index b·heads + h is
+// then in range, and names a head of the next window or of the one before.
+func TestAttentionBadInputPanics(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		d, heads int
+	}{{"no heads", 4, 0}, {"negative heads", 4, -2}, {"heads not dividing d", 6, 4}, {"no columns", 0, 2}} {
+		testutil.MustPanic(t, tt.name, func() { NewAttention(tt.d, tt.heads, 0, 0, nil) })
+	}
+	testutil.MustPanic(t, "a negative σ", func() { NewAttention(4, 2, -1, 0, nil) })
+
+	const windows, n, d, heads = 2, 3, 4, 2
+	newLayer := func() (*Attention, *tensor.Tensor) {
+		a, x, _ := newTestAttention(11, windows, n, d, heads, attentionStd)
+		return a, x
+	}
+	for _, tt := range []struct {
+		name string
+		x    *tensor.Tensor
+		t    int
+	}{
+		{"rows not a multiple of t", tensor.New(7, d), n},
+		{"fewer rows than t", tensor.New(2, d), n},
+		{"no rows", tensor.New(0, d), n},
+		{"t = 0", tensor.New(6, d), 0},
+		{"negative t", tensor.New(6, d), -3},
+		{"x not a matrix", tensor.New(6), n},
+		{"other columns", tensor.New(6, d+1), n},
+	} {
+		testutil.MustPanic(t, tt.name, func() {
+			a, _ := newLayer()
+			a.Forward(tt.x, tt.t)
+		})
+	}
+	testutil.MustPanic(t, "Backward before Forward", func() {
+		a, _ := newLayer()
+		a.Backward(tensor.New(windows*n, d))
+	})
+	testutil.MustPanic(t, "Backward with another shape", func() {
+		a, x := newLayer()
+		a.Forward(x, n)
+		a.Backward(tensor.New(windows*n, d+1))
+	})
+	testutil.MustPanic(t, "Weights before Forward", func() {
+		a, _ := newLayer()
+		a.Weights(0, 0)
+	})
+	for _, pair := range [][2]int{{-1, 0}, {windows, 0}, {0, -1}, {1, -1}, {0, heads}} {
+		testutil.MustPanic(t, fmt.Sprintf("Weights(%d, %d)", pair[0], pair[1]), func() {
+			a, x := newLayer()
+			a.Forward(x, n)
+			a.Weights(pair[0], pair[1])
+		})
+	}
+}
