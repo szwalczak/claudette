@@ -9,8 +9,11 @@
 //     one list of B·t ids, window b at ids[b·t : (b+1)·t], and every matrix has
 //     one row per (window, position): row b·t + i, for position i of window b
 //     (D1).
+//   - A position p is a target: the id ids[p], predicted from what comes before
+//     it, so 1 ≤ p < len(ids). Evaluation takes positions (D8).
 //   - A training window has an end e: its inputs are ids[e−T : e] and its
-//     targets ids[e−T+1 : e+1], read from the whole text (D7).
+//     targets ids[e−T+1 : e+1], read from the whole text (D7). Training takes
+//     ends, the positions of Windows.
 //   - Losses are negative log-likelihoods in nats, the mean over the rows of a
 //     batch.
 //   - Gradients accumulate, as in internal/nn: LossGrad adds into the Grad of
@@ -180,6 +183,13 @@ func (m *Model) ZeroGrad() {
 // Panics unless 1 ≤ t ≤ T, ids holds B ≥ 1 windows of t, and every id is in
 // [0, V).
 func (m *Model) Forward(ids []int, t int) *tensor.Tensor {
+	return tensor.MatMul(m.stream(ids, t), m.Head.W.Transpose(0, 1))
+}
+
+// stream returns Y ((B·t)×d) of the B windows of t ids in ids, and keeps it for
+// Backward: all of Forward but the head, which an evaluation and a sample run
+// only on the rows they read (logits). Panics as Forward does.
+func (m *Model) stream(ids []int, t int) *tensor.Tensor {
 	if t < 1 || t > m.Config.T || len(ids) == 0 || len(ids)%t != 0 {
 		panic(fmt.Sprintf("gpt: Forward: %d ids in windows of t = %d, want B ≥ 1 windows and 1 ≤ t ≤ %d", len(ids), t, m.Config.T))
 	}
@@ -192,7 +202,19 @@ func (m *Model) Forward(ids []int, t int) *tensor.Tensor {
 		x = b.Forward(x, t)
 	}
 	m.y = m.Norm.Forward(x, true) // LayerNorm ignores the mode
-	return tensor.MatMul(m.y, m.Head.W.Transpose(0, 1))
+	return m.y
+}
+
+// logits returns Z of the given rows of y, a new len(rows)×V tensor: row k is
+// y[rows[k]]·Hᵀ. Forward's last line on fewer rows, whose logits are the same
+// (D8).
+func (m *Model) logits(y *tensor.Tensor, rows []int) *tensor.Tensor {
+	d := m.Config.D
+	picked := make([]float32, 0, len(rows)*d)
+	for _, r := range rows {
+		picked = append(picked, y.Data[r*d:(r+1)*d]...) // LayerNorm's, a new contiguous matrix
+	}
+	return tensor.MatMul(tensor.FromSlice(picked, len(rows), d), m.Head.W.Transpose(0, 1))
 }
 
 // Backward takes dZ = ∂L/∂Z ((B·t)×V) for the last Forward and adds the gradient
@@ -239,7 +261,7 @@ func (m *Model) Backward(dz *tensor.Tensor) {
 // added. A model that diverged gives a loss that is not finite, without a panic,
 // which is what stops trainer.Run.
 func (m *Model) LossGrad(ids, ends []int) float64 {
-	x, y := m.windows(ids, ends)
+	x, y := m.cut(ids, ends)
 	z := m.Forward(x, m.Config.T)
 	dz := tensor.New(z.Shape...)
 	loss := nn.SoftmaxCrossEntropy(z, y, nil, dz)
@@ -247,10 +269,10 @@ func (m *Model) LossGrad(ids, ends []int) float64 {
 	return loss
 }
 
-// windows returns the inputs and the targets of the windows that end at ends,
+// cut returns the inputs and the targets of the windows that end at ends,
 // one window after the other: ids[e−T : e] and ids[e−T+1 : e+1] for each end e
 // (D7). Panics unless T ≤ e < len(ids).
-func (m *Model) windows(ids, ends []int) (x, y []int) {
+func (m *Model) cut(ids, ends []int) (x, y []int) {
 	t := m.Config.T
 	x, y = make([]int, 0, len(ends)*t), make([]int, 0, len(ends)*t)
 	for k, e := range ends {

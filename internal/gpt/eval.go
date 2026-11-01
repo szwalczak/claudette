@@ -1,0 +1,233 @@
+package gpt
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"llm/internal/nn"
+	"llm/internal/tensor"
+)
+
+// lossBatch is how many windows of an evaluation run at once (D8 of
+// tasks/07-gpt.md): as many as a training batch.
+const lossBatch = 32
+
+// Windows returns the ends of the windows whose t targets are all in pos,
+// ascending (D7 of tasks/07-gpt.md): every e ≥ t with e−t+1 … e in pos. They are
+// the positions of LossGrad, so trainer.Run's uniform draw over them trains on
+// pos alone. e ≥ t is the start of the text: the window's inputs begin at
+// ids[e−t], and no earlier end has t ids before it. A pos with no such run gives
+// none.
+//
+// Panics unless t ≥ 1 and pos is strictly ascending, as every part of a
+// dataset.Positions is.
+func Windows(pos []int, t int) []int {
+	if t < 1 {
+		panic(fmt.Sprintf("gpt: Windows: t = %d, want ≥ 1", t))
+	}
+	var ends []int
+	run := 0 // how many positions in a row end at the current one
+	for k, p := range pos {
+		switch {
+		case k > 0 && p <= pos[k-1]:
+			panic(fmt.Sprintf("gpt: Windows: position %d at index %d follows %d, want strictly ascending positions", p, k, pos[k-1]))
+		case k > 0 && p == pos[k-1]+1:
+			run++
+		default:
+			run = 1
+		}
+		if run >= t && p >= t {
+			ends = append(ends, p)
+		}
+	}
+	return ends
+}
+
+// Runs returns the train column's positions of a log (D9 of tasks/07-gpt.md): it
+// draws window ends from ends, without replacement, and takes the last s targets
+// of each, e−s+1 … e, until it holds n distinct positions, or all that the runs
+// of ends hold if that is fewer. With ends from Windows(train, t) and s ≤ t every
+// position is in train, and at Loss's stride a run costs one window, as a
+// stretch of val does. The last run may stop short of s, keeping its latest
+// positions.
+//
+// Contract:
+//   - the result is ascending, without repeats
+//   - the same arguments give the same result
+//   - the draws are the first of a Fisher–Yates shuffle of a copy of ends, from
+//     tensor.NewRNG(seed), so ends is left as it is
+//
+// ends is ascending, as Windows returns it. Panics unless s, n ≥ 1 and ends holds
+// an end, the first at s or later: an end below s would run to position 0, which
+// has no context.
+func Runs(ends []int, s, n int, seed uint64) []int {
+	if s < 1 || n < 1 || len(ends) == 0 || ends[0] < s {
+		panic(fmt.Sprintf("gpt: Runs: s = %d, n = %d and %d ends, want s, n ≥ 1 and ends from s on", s, n, len(ends)))
+	}
+	rng := tensor.NewRNG(seed)
+	drawn := slices.Clone(ends)
+	seen := make(map[int]bool)
+	for i := 0; i < len(drawn) && len(seen) < n; i++ {
+		j := i + rng.IntN(len(drawn)-i)
+		drawn[i], drawn[j] = drawn[j], drawn[i]
+		e := drawn[i]
+		for p := e; p > e-s && len(seen) < n; p-- {
+			seen[p] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// window is one window of an evaluation: it ends at e and scores pos[from:to].
+type window struct{ e, from, to int }
+
+// walk returns the windows of t rows that score each position of pos once at the
+// stride s, in a text of n ids (D8 of tasks/07-gpt.md). For the first position p
+// not scored yet, the window ends at
+//
+//	e = max(min(p + s − 1, n − 1), t)
+//
+// and scores every position of pos up to e. Its row for a position q reads a
+// context of q − e + t ids, so at least t − s + 1, and exactly t at s = 1. The one
+// exception is the first window, at e = t, whose row for q has the context q.
+//
+// pos is ascending within [1, n), 1 ≤ s ≤ T, and t = min(T, n − 1), as scored
+// checks and sets. That keeps every p inside its window, whichever clamp holds: at
+// the first min, s ≤ T makes p at least e − t + 1, and t = n − 1 at a short text
+// leaves only e = t, which starts at 1.
+func walk(pos []int, n, t, s int) []window {
+	var ws []window
+	for from := 0; from < len(pos); {
+		e := max(min(pos[from]+s-1, n-1), t)
+		to, _ := slices.BinarySearch(pos, e+1) // the first position past e
+		ws = append(ws, window{e, from, to})
+		from = to
+	}
+	return ws
+}
+
+// scored runs the windows of walk forward, lossBatch at a time, in evaluation
+// mode, and calls score with the logits z (R×V) of the R rows each batch scores
+// and their R targets, the positions in the order of pos. Only those rows go
+// through the head (D8). It panics as LossAt does, but on an empty pos it calls
+// nothing.
+func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
+	if s < 1 || s > m.Config.T {
+		panic(fmt.Sprintf("gpt: evaluation: stride %d, want 1 ≤ S ≤ T = %d", s, m.Config.T))
+	}
+	if !slices.IsSorted(pos) {
+		panic("gpt: evaluation: positions out of order, want them ascending")
+	}
+	if len(pos) > 0 && (pos[0] < 1 || pos[len(pos)-1] >= len(ids)) {
+		panic(fmt.Sprintf("gpt: evaluation: positions from %d to %d in a text of %d ids, want 1 ≤ p < %d",
+			pos[0], pos[len(pos)-1], len(ids), len(ids)))
+	}
+	t := min(m.Config.T, len(ids)-1)
+	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
+		x := make([]int, 0, len(batch)*t)
+		var rows, y []int
+		for b, w := range batch {
+			x = append(x, ids[w.e-t:w.e]...)
+			for _, p := range pos[w.from:w.to] {
+				rows = append(rows, b*t+p-(w.e-t+1))
+				y = append(y, ids[p])
+			}
+		}
+		score(m.logits(m.stream(x, t), rows), y)
+	}
+}
+
+// LossAt returns the mean cross-entropy of the positions pos, each scored once,
+// from the windows of walk at the stride s (D8 of tasks/07-gpt.md), forward only:
+// the batches' means are combined as Σ (rows · batch mean) / len(pos), in float64.
+// The positions of a window share its pass, so an evaluation of n positions costs
+// about (n/s)·T tokens, and a position's context is T − s + 1 … T (derivation 9).
+// It leaves every Grad as it is. The layers and the model keep the last batch, so
+// a Backward after it would give that batch's gradient: evaluate only after the
+// update, as in internal/mlp. Positions may repeat, and count each time.
+//
+// A row of a position p < T is the row of a window cut at p, by causality, with a
+// context of p. A text shorter than T has one window of its own length.
+//
+// Panics unless pos is not empty, ascending and within [1, len(ids)), and
+// 1 ≤ s ≤ T, or as Forward does for an id outside [0, V), or
+// nn.SoftmaxCrossEntropy for such a target.
+func (m *Model) LossAt(ids, pos []int, s int) float64 {
+	if len(pos) == 0 {
+		panic("gpt: LossAt: no positions, so the mean loss is undefined")
+	}
+	var sum float64
+	m.scored(ids, pos, s, func(z *tensor.Tensor, y []int) {
+		sum += float64(len(y)) * nn.SoftmaxCrossEntropy(z, y, nil, nil)
+	})
+	return sum / float64(len(pos))
+}
+
+// Loss returns the loss of the log, LossAt at S = T/2, or 1 at T = 1: 2·|pos|
+// tokens through the network, at contexts of T/2 + 1 … T (D8 of tasks/07-gpt.md).
+// Panics as LossAt does.
+func (m *Model) Loss(ids, pos []int) float64 {
+	return m.LossAt(ids, pos, max(m.Config.T/2, 1))
+}
+
+// Losses returns the loss of every position of pos, in order, at S = 1 (D8 of
+// tasks/07-gpt.md): the cross-entropy of its target, read from the T ids before
+// it, or from all of them below T,
+//
+//	ℓ_p = −ln p(ids[p] | ids[p−T : p]) = LSE(Z_p) − Z_p,ids[p]   (nats)
+//
+// Each ℓ_p is nn.SoftmaxCrossEntropy of its row alone.
+//
+// Contract:
+//   - a position's loss does not depend on the others of pos, to the bit: its
+//     window is its own at S = 1, or the first, and nothing else of a batch
+//     reaches a row
+//   - the mean of the losses is LossAt at S = 1, up to the order of the sums
+//   - finite logits give a finite ℓ_p ≥ 0; logits that are not finite give NaN or
+//     +Inf, without a panic
+//   - no positions give none
+//   - like LossAt, it leaves every Grad as it is, and the last batch is kept
+//
+// Panics as LossAt does, but for an empty pos.
+func (m *Model) Losses(ids, pos []int) []float64 {
+	v, losses := m.Config.V, make([]float64, 0, len(pos))
+	m.scored(ids, pos, 1, func(z *tensor.Tensor, y []int) {
+		for k, target := range y { // z is MatMul's, contiguous
+			row := tensor.FromSlice(z.Data[k*v:(k+1)*v], 1, v)
+			losses = append(losses, nn.SoftmaxCrossEntropy(row, []int{target}, nil, nil))
+		}
+	})
+	return losses
+}
+
+// Sample continues the text prompt by n ids drawn from the model (D14 of
+// tasks/07-gpt.md), and returns them without the prompt. Each id is drawn by
+// nn.Draw from the softmax, computed in float64 (nn.Softmax), of the last row of
+// the window of the last min(T, length so far) ids, and then joins them. Only that
+// row goes through the head. A prompt shorter than T needs no padding, since the
+// positions run from 0 in every pass.
+//
+// Contract:
+//   - only the last T ids of prompt matter, and prompt is left as it is
+//   - the same model, prompt, seed and n give the same sample; the draws consume
+//     n values of rng.Float64, one per id
+//   - n = 0 gives an empty sample
+//   - like Loss, it runs forward, so the last window is kept
+//
+// Panics unless prompt holds at least one id and n ≥ 0, as Forward does for an id
+// outside [0, V), or if the logits of a window are NaN or +Inf, as a model that
+// diverged (trainer.Point.Diverged) may give: their softmax has no positive probability
+// to draw.
+func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
+	if len(prompt) == 0 || n < 0 {
+		panic(fmt.Sprintf("gpt: Sample: a prompt of %d ids and n = %d, want at least 1 id and n ≥ 0", len(prompt), n))
+	}
+	text := slices.Clone(prompt)
+	for range n {
+		x := text[max(len(text)-m.Config.T, 0):]
+		p := nn.Softmax(m.logits(m.stream(x, len(x)), []int{len(x) - 1}))
+		text = append(text, nn.Draw(p.Data, rng.Float64()))
+	}
+	return text[len(prompt):]
+}

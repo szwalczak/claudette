@@ -37,7 +37,7 @@ func batch(seed uint64, c Config, b int) (ids, ends []int) {
 // lossOf is LossGrad's loss without its gradient, for a gradient check, which
 // must not add to the Grad it reads.
 func lossOf(m *Model, ids, ends []int) float64 {
-	x, y := m.windows(ids, ends)
+	x, y := m.cut(ids, ends)
 	return nn.SoftmaxCrossEntropy(m.Forward(x, m.Config.T), y, nil, nil)
 }
 

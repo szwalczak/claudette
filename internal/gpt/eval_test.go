@@ -1,0 +1,686 @@
+package gpt
+
+import (
+	"math"
+	"slices"
+	"testing"
+	"time"
+
+	"llm/internal/dataset"
+	"llm/internal/mlp"
+	"llm/internal/nn"
+	"llm/internal/optim"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+	"llm/internal/tokenizer"
+	"llm/internal/trainer"
+)
+
+// A model trains by trainer.Run, which gpt itself does not import.
+var _ trainer.Model = (*Model)(nil)
+
+func TestWindows(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		pos  []int
+		t    int
+		want []int
+	}{
+		{"a stretch", testutil.Span(1, 7), 3, []int{3, 4, 5, 6}},
+		{"the text's start needs t ids before an end", testutil.Span(0, 6), 3, []int{3, 4, 5}},
+		{"t = 1", []int{0, 1, 2, 5}, 1, []int{1, 2, 5}},
+		{"a gap starts the run again", []int{1, 2, 3, 4, 6, 7, 9, 10, 11}, 3, []int{3, 4, 11}},
+		{"a run that starts late", []int{10, 11, 12}, 3, []int{12}},
+		{"T above the longest run", []int{1, 2, 3, 5, 6}, 4, nil},
+		{"no positions", nil, 3, nil},
+	} {
+		if got := Windows(tt.pos, tt.t); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: Windows(%v, %d) = %v, want %v", tt.name, tt.pos, tt.t, got, tt.want)
+		}
+	}
+}
+
+// TestWindowsDefinition compares Windows with its definition on random positions.
+func TestWindowsDefinition(t *testing.T) {
+	rng := tensor.NewRNG(1)
+	for range 50 {
+		var pos []int
+		in := make(map[int]bool)
+		for p := range 120 {
+			if rng.Float64() < 0.8 {
+				pos = append(pos, p)
+				in[p] = true
+			}
+		}
+		for w := 1; w <= 9; w++ {
+			var want []int
+			for e := w; e < 120; e++ {
+				whole := true
+				for p := e - w + 1; p <= e; p++ {
+					whole = whole && in[p]
+				}
+				if whole {
+					want = append(want, e)
+				}
+			}
+			if got := Windows(pos, w); !slices.Equal(got, want) {
+				t.Fatalf("Windows(%v, %d) = %v, want %v", pos, w, got, want)
+			}
+		}
+	}
+}
+
+func TestRuns(t *testing.T) {
+	const window = 16
+	train := slices.Concat(testutil.Span(1, 100), testutil.Span(130, 300), testutil.Span(340, 600))
+	ends := Windows(train, window)
+	before := slices.Clone(ends)
+	in := make(map[int]bool)
+	for _, p := range train {
+		in[p] = true
+	}
+	for _, tt := range []struct{ s, n int }{{1, 40}, {8, 40}, {16, 40}, {16, 47}, {8, 300}, {16, 1}} {
+		reach := make(map[int]bool) // the targets the runs of ends hold
+		for _, e := range ends {
+			for p := e - tt.s + 1; p <= e; p++ {
+				if !in[p] {
+					t.Fatalf("s = %d: position %d of the run of %d is not in train", tt.s, p, e)
+				}
+				reach[p] = true
+			}
+		}
+		got := Runs(ends, tt.s, tt.n, 1)
+		if len(got) != tt.n {
+			t.Errorf("s = %d: %d positions, want %d", tt.s, len(got), tt.n)
+		}
+		runs, windows, length := 0, 0, 0 // whole runs, what they cost, the length of this one
+		for k, p := range got {
+			if k > 0 && p <= got[k-1] {
+				t.Errorf("s = %d: position %d follows %d", tt.s, p, got[k-1])
+			}
+			if !reach[p] {
+				t.Errorf("s = %d: position %d is in no end's run", tt.s, p)
+			}
+			length++
+			if k == len(got)-1 || got[k+1] != p+1 {
+				runs++
+				windows += (length + tt.s - 1) / tt.s
+				length = 0
+			}
+		}
+		// Only the last draw can stop short of s, so every whole run but one holds s or more.
+		if most := (tt.n + tt.s - 1) / tt.s; runs > most {
+			t.Errorf("s = %d: %d runs in %d positions, want at most %d", tt.s, runs, tt.n, most)
+		}
+		// Draws that overlap join into a longer run, which costs a window per s, and
+		// one window can reach over a small gap into the next run.
+		if ws := len(walk(got, 600, window, tt.s)); ws > windows {
+			t.Errorf("s = %d: %d windows at the stride of the runs, want at most %d", tt.s, ws, windows)
+		}
+		if again := Runs(ends, tt.s, tt.n, 1); !slices.Equal(got, again) {
+			t.Errorf("s = %d: one seed gave %v and %v", tt.s, got, again)
+		}
+		if other := Runs(ends, tt.s, tt.n, 2); tt.n > 1 && slices.Equal(got, other) {
+			t.Errorf("s = %d: seeds 1 and 2 both gave %v", tt.s, got)
+		}
+	}
+	if !slices.Equal(ends, before) {
+		t.Error("Runs changed ends")
+	}
+}
+
+// TestRunsAll: n above all the runs hold gives them all: every target of a whole
+// window at s = t, and no run shorter than t.
+func TestRunsAll(t *testing.T) {
+	const window = 4
+	train := slices.Concat(testutil.Span(5, 12), testutil.Span(20, 23), testutil.Span(30, 34))
+	want := slices.Concat(testutil.Span(5, 12), testutil.Span(30, 34)) // 20 … 22 is too short
+	if got := Runs(Windows(train, window), window, 1000, 1); !slices.Equal(got, want) {
+		t.Errorf("Runs = %v, want %v", got, want)
+	}
+}
+
+// TestRunsCut: the last run stops at n, keeping its latest positions, the ones
+// next to its end.
+func TestRunsCut(t *testing.T) {
+	if got, want := Runs([]int{9}, 4, 3, 1), []int{7, 8, 9}; !slices.Equal(got, want) {
+		t.Errorf("Runs = %v, want %v", got, want)
+	}
+}
+
+// walks are the windows of D8, by hand, on a model of T = 5, in a text of n ids.
+var walks = []struct {
+	name string
+	n    int
+	pos  []int
+	s    int
+	want []window
+}{
+	{"none", 40, nil, 5, nil},
+	{"S = 1", 40, []int{6, 7, 8}, 1, []window{{6, 0, 1}, {7, 1, 2}, {8, 2, 3}}},
+	{"S = T/2", 40, []int{6, 7, 8, 9, 10}, 2, []window{{7, 0, 2}, {9, 2, 4}, {11, 4, 5}}},
+	{"S = T, with gaps", 40, []int{6, 7, 8, 12, 20, 21, 22, 23, 24, 25, 30, 39}, 5,
+		[]window{{10, 0, 3}, {16, 3, 4}, {24, 4, 9}, {29, 9, 10}, {34, 10, 11}, {39, 11, 12}}},
+	{"below T, S = 1", 40, []int{1, 2, 3, 4, 5, 6}, 1, []window{{5, 0, 5}, {6, 5, 6}}},
+	{"below T, S = T", 40, []int{2, 4, 9, 10}, 5, []window{{6, 0, 2}, {13, 2, 4}}},
+	{"the last position", 40, []int{38, 39}, 5, []window{{39, 0, 2}}},
+	{"the last position alone", 40, []int{39}, 2, []window{{39, 0, 1}}},
+	{"a text shorter than T, S = T", 4, []int{1, 2, 3}, 5, []window{{3, 0, 3}}},
+	{"a text shorter than T, S = 1", 4, []int{1, 2, 3}, 1, []window{{3, 0, 3}}},
+	{"a text of 2 ids", 2, []int{1}, 3, []window{{1, 0, 1}}},
+	{"a repeated position counts twice", 40, []int{7, 7, 8}, 1, []window{{7, 0, 2}, {8, 2, 3}}},
+}
+
+func TestWalk(t *testing.T) {
+	for _, tt := range walks {
+		if got := walk(tt.pos, tt.n, min(5, tt.n-1), tt.s); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestWalkContexts: on random positions with gaps, the windows cover pos once and
+// in order, each inside the text and holding its positions, with the contexts of
+// D8.
+func TestWalkContexts(t *testing.T) {
+	rng := tensor.NewRNG(1)
+	for _, c := range []struct{ t, n int }{{1, 60}, {2, 60}, {5, 60}, {8, 60}, {64, 500}, {8, 6}, {8, 2}} {
+		for _, s := range []int{1, max(c.t/2, 1), c.t} {
+			var pos []int
+			for p := 1; p < c.n; p++ {
+				if rng.Float64() < 0.4 {
+					pos = append(pos, p)
+				}
+			}
+			w := min(c.t, c.n-1)
+			from := 0
+			for _, win := range walk(pos, c.n, w, s) {
+				if win.from != from || win.to <= from {
+					t.Fatalf("T = %d, S = %d: window %+v after index %d", c.t, s, win, from)
+				}
+				from = win.to
+				if win.e < w || win.e >= c.n {
+					t.Errorf("T = %d, S = %d: end %d in a text of %d", c.t, s, win.e, c.n)
+				}
+				for _, p := range pos[win.from:win.to] {
+					context := p - win.e + w
+					if context < 1 || p > win.e {
+						t.Errorf("T = %d, S = %d: position %d in the window that ends at %d", c.t, s, p, win.e)
+					}
+					// The first window has a position's whole past; the others at least T − S + 1.
+					if context != p && context < w-s+1 || context > w {
+						t.Errorf("T = %d, S = %d: position %d has a context of %d", c.t, s, p, context)
+					}
+					if s == 1 && context != min(p, w) {
+						t.Errorf("T = %d, S = 1: position %d has a context of %d, want %d", c.t, p, context, min(p, w))
+					}
+				}
+			}
+			if from != len(pos) {
+				t.Errorf("T = %d, S = %d: %d of %d positions scored", c.t, s, from, len(pos))
+			}
+		}
+	}
+}
+
+// oneRow scores position p by hand: the loss of its row in the window of t ids
+// that ends at e, alone, through the whole head.
+func oneRow(m *Model, ids []int, p, e, t int) float64 {
+	z, v := m.Forward(ids[e-t:e], t), m.Config.V
+	row := p - (e - t + 1)
+	return nn.SoftmaxCrossEntropy(tensor.FromSlice(z.Data[row*v:(row+1)*v], 1, v), []int{ids[p]}, nil, nil)
+}
+
+// meanByHand is the mean over positions of one row each, from the windows ws.
+func meanByHand(m *Model, ids, pos []int, ws []window) float64 {
+	t := min(m.Config.T, len(ids)-1)
+	var sum float64
+	for _, w := range ws {
+		for _, p := range pos[w.from:w.to] {
+			sum += oneRow(m, ids, p, w.e, t)
+		}
+	}
+	return sum / float64(len(pos))
+}
+
+// TestLossAtByHand: the loss of the table of D8's windows is the mean over its
+// positions of one row each.
+func TestLossAtByHand(t *testing.T) {
+	c := small(2)
+	m := New(c, tensor.NewRNG(1))
+	for _, tt := range walks {
+		if len(tt.pos) == 0 {
+			continue
+		}
+		ids := testutil.RandomText(tensor.NewRNG(2), tt.n, c.V)
+		got, want := m.LossAt(ids, tt.pos, tt.s), meanByHand(m, ids, tt.pos, tt.want)
+		if !(math.Abs(got-want) <= 1e-12) {
+			t.Errorf("%s: LossAt = %v, by hand %v", tt.name, got, want)
+		}
+	}
+}
+
+// TestLossAtWeighsRows: batches that score different numbers of rows count by their
+// rows: 33 windows of one position, so one batch of 32 rows, then one batch of 2
+// windows with 6 rows.
+func TestLossAtWeighsRows(t *testing.T) {
+	c := small(1)
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(2), 400, c.V)
+	var pos []int
+	var ws []window
+	for k := range 33 {
+		p := 6 + 10*k
+		pos = append(pos, p)
+		ws = append(ws, window{p + 4, k, k + 1})
+	}
+	pos = append(pos, testutil.Span(350, 355)...)
+	ws = append(ws, window{354, 33, 38})
+	got, want := m.LossAt(ids, pos, c.T), meanByHand(m, ids, pos, ws)
+	if !(math.Abs(got-want) <= 1e-12) {
+		t.Errorf("LossAt = %v, by hand %v", got, want)
+	}
+}
+
+// TestShortContexts: a position below T is read from the first window, and its row
+// is the row of a window cut at p, by causality.
+func TestShortContexts(t *testing.T) {
+	c := small(2)
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(2), 30, c.V)
+	for p := 1; p < c.T; p++ {
+		got, want := m.Losses(ids, []int{p})[0], oneRow(m, ids, p, p, p)
+		if got != want {
+			t.Errorf("position %d: %v, and %v from a window cut there", p, got, want)
+		}
+	}
+}
+
+// TestLosses: at S = 1 the mean of the losses is LossAt's, a position's loss does
+// not depend on the others, to the bit, and a text shorter than T is scored whole.
+func TestLosses(t *testing.T) {
+	c := small(2)
+	m := New(c, tensor.NewRNG(1))
+	for _, n := range []int{100, c.T + 1, c.T, 2} {
+		ids := testutil.RandomText(tensor.NewRNG(uint64(n)), n, c.V)
+		pos := testutil.Span(1, n)
+		losses := m.Losses(ids, pos)
+		if len(losses) != len(pos) {
+			t.Fatalf("n = %d: %d losses for %d positions", n, len(losses), len(pos))
+		}
+		var sum float64
+		for k, p := range pos {
+			sum += losses[k]
+			if !(losses[k] > 0) {
+				t.Errorf("n = %d: position %d has the loss %v", n, p, losses[k])
+			}
+			if alone := m.Losses(ids, []int{p})[0]; alone != losses[k] {
+				t.Errorf("n = %d: position %d has %v among the others and %v alone", n, p, losses[k], alone)
+			}
+		}
+		if got, want := m.LossAt(ids, pos, 1), sum/float64(len(pos)); !(math.Abs(got-want) <= 1e-12) {
+			t.Errorf("n = %d: LossAt at S = 1 is %v, the mean of Losses %v", n, got, want)
+		}
+	}
+	if got := m.Losses([]int{1, 2}, nil); len(got) != 0 {
+		t.Errorf("no positions gave %v", got)
+	}
+}
+
+// TestLossStride: Loss is LossAt at T/2, and at 1 when T/2 is 0.
+func TestLossStride(t *testing.T) {
+	for _, tt := range []struct{ t, s int }{{1, 1}, {2, 1}, {5, 2}, {8, 4}} {
+		c := Config{V: 7, T: tt.t, D: 12, Heads: 3, L: 1}
+		m := New(c, tensor.NewRNG(1))
+		ids := testutil.RandomText(tensor.NewRNG(2), 60, c.V)
+		pos := slices.DeleteFunc(testutil.Span(1, 60), func(p int) bool { return p%7 == 3 })
+		if got, want := m.Loss(ids, pos), m.LossAt(ids, pos, tt.s); got != want {
+			t.Errorf("T = %d: Loss = %v, LossAt at S = %d is %v", tt.t, got, tt.s, want)
+		}
+	}
+}
+
+// TestLossDraws: Loss draws no random numbers from the generator that built the
+// model, gives the same bits twice, and evaluating leaves every Grad as it is,
+// which trainer.Model asks.
+func TestLossDraws(t *testing.T) {
+	c := small(1)
+	rng, same := tensor.NewRNG(1), tensor.NewRNG(1)
+	m := New(c, rng)
+	New(c, same)
+	ids, ends := batch(2, c, 3)
+	pos := testutil.Span(1, len(ids))
+	m.LossGrad(ids, ends)
+	before := grads(m)
+	if a, b := m.Loss(ids, pos), m.Loss(ids, pos); a != b {
+		t.Errorf("Loss gave %v and %v", a, b)
+	}
+	m.Losses(ids, pos)
+	m.Sample(tensor.NewRNG(3), ids[:2], 2)
+	if a, b := rng.Float64(), same.Float64(); a != b {
+		t.Errorf("the generator moved: %v, want %v", a, b)
+	}
+	for i, g := range grads(m) {
+		if !slices.Equal(g, before[i]) {
+			t.Errorf("evaluating changed the gradient of parameter %d", i)
+		}
+	}
+}
+
+// fullHead is LossAt with every row through the head, tied or not, and the scored
+// rows picked out of Z afterwards.
+func fullHead(m *Model, ids, pos []int, s int) float64 {
+	t, v := min(m.Config.T, len(ids)-1), m.Config.V
+	var sum float64
+	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
+		var x, y []int
+		for _, w := range batch {
+			x = append(x, ids[w.e-t:w.e]...)
+		}
+		z := m.Forward(x, t)
+		var picked []float32
+		for b, w := range batch {
+			for _, p := range pos[w.from:w.to] {
+				r := b*t + p - (w.e - t + 1)
+				picked = append(picked, z.Data[r*v:(r+1)*v]...)
+				y = append(y, ids[p])
+			}
+		}
+		sum += float64(len(y)) * nn.SoftmaxCrossEntropy(tensor.FromSlice(picked, len(y), v), y, nil, nil)
+	}
+	return sum / float64(len(pos))
+}
+
+// TestScoredRows: only the scored rows pass the head, and the number is the same,
+// to the bit, with every row through it.
+func TestScoredRows(t *testing.T) {
+	for _, c := range []Config{small(2), untied(small(2))} {
+		m := New(c, tensor.NewRNG(1))
+		ids := testutil.RandomText(tensor.NewRNG(2), 300, c.V)
+		pos := slices.DeleteFunc(testutil.Span(1, 300), func(p int) bool { return p%11 < 3 })
+		for _, s := range []int{1, c.T / 2, c.T} {
+			if got, want := m.LossAt(ids, pos, s), fullHead(m, ids, pos, s); got != want {
+				t.Errorf("untied = %v, S = %d: %v with the scored rows, %v with all", c.Untied, s, got, want)
+			}
+		}
+	}
+}
+
+// TestDivergedEvaluation: a model that diverged gives a loss that is not finite
+// and no panic, which trainer.Point.Diverged reads, and Sample panics.
+func TestDivergedEvaluation(t *testing.T) {
+	c := small(1)
+	ids := testutil.RandomText(tensor.NewRNG(2), 30, c.V)
+	finite := func(x float64) bool { return !math.IsNaN(x) && !math.IsInf(x, 0) }
+	for _, bad := range []float64{math.NaN(), math.Inf(1)} {
+		m := New(c, tensor.NewRNG(1))
+		m.Head.W.Data[0] = float32(bad)
+		if loss := m.Loss(ids, []int{6, 7}); finite(loss) {
+			t.Errorf("%v in the head: Loss = %v", bad, loss)
+		}
+		if l := m.Losses(ids, []int{6}); finite(l[0]) {
+			t.Errorf("%v in the head: Losses = %v", bad, l)
+		}
+		panicsWith(t, "Sample", "nn: Draw", func() { m.Sample(tensor.NewRNG(3), []int{1, 2}, 1) })
+	}
+}
+
+func TestEvaluationPanics(t *testing.T) {
+	c := small(1)
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(2), 30, c.V)
+	outside := slices.Clone(ids)
+	outside[8] = c.V
+	last := slices.Clone(ids)
+	last[29] = c.V // a target, and no window's input
+	const check = "gpt: evaluation"
+	for _, tt := range []struct {
+		name   string
+		ids    []int
+		pos    []int
+		prefix string
+	}{
+		{"position 0", ids, []int{0, 1}, check},
+		{"a position past the text", ids, []int{29, 30}, check},
+		{"out of order", ids, []int{8, 7}, check},
+		{"an id outside [0, V)", outside, []int{10}, "nn: "},
+		{"a target outside [0, V)", last, []int{29}, "nn: "},
+	} {
+		panicsWith(t, "LossAt: "+tt.name, tt.prefix, func() { m.LossAt(tt.ids, tt.pos, 1) })
+		panicsWith(t, "Losses: "+tt.name, tt.prefix, func() { m.Losses(tt.ids, tt.pos) })
+	}
+	for _, s := range []int{-1, 0, c.T + 1} {
+		panicsWith(t, "stride", check, func() { m.LossAt(ids, []int{7}, s) })
+	}
+	panicsWith(t, "no positions", "gpt: LossAt", func() { m.LossAt(ids, nil, 1) })
+	panicsWith(t, "Loss, no positions", "gpt: LossAt", func() { m.Loss(ids, nil) })
+}
+
+func TestWindowsAndRunsPanics(t *testing.T) {
+	panicsWith(t, "t = 0", "gpt: Windows", func() { Windows([]int{1, 2}, 0) })
+	panicsWith(t, "out of order", "gpt: Windows", func() { Windows([]int{3, 2}, 1) })
+	panicsWith(t, "a repeat", "gpt: Windows", func() { Windows([]int{3, 3}, 1) })
+	panicsWith(t, "s = 0", "gpt: Runs", func() { Runs([]int{5}, 0, 1, 1) })
+	panicsWith(t, "n = 0", "gpt: Runs", func() { Runs([]int{5}, 1, 0, 1) })
+	panicsWith(t, "no ends", "gpt: Runs", func() { Runs(nil, 1, 1, 1) })
+	panicsWith(t, "a run to position 0", "gpt: Runs", func() { Runs([]int{3, 9}, 4, 1, 1) })
+}
+
+// sampleByHand is Sample through Forward and every row of the head, from the
+// definition of D14.
+func sampleByHand(m *Model, rng *tensor.RNG, prompt []int, n int) []int {
+	v := m.Config.V
+	text := slices.Clone(prompt)
+	for range n {
+		start := max(len(text)-m.Config.T, 0)
+		x := text[start:]
+		z := m.Forward(x, len(x))
+		last := tensor.FromSlice(z.Data[(len(x)-1)*v:], 1, v)
+		text = append(text, nn.Draw(nn.Softmax(last).Data, rng.Float64()))
+	}
+	return text[len(prompt):]
+}
+
+// sharp is small(l) at σ = 1, where every id of a window moves the next draw. At
+// σ = 0.02 a model is near uniform, and comparing the ids it draws sees neither a
+// wrong row nor a window one id short.
+func sharp(l int) Config {
+	c := small(l)
+	c.Std = 1
+	return c
+}
+
+// TestSampleByHand follows the text as it grows past T, from prompts shorter than
+// T, of T and longer.
+func TestSampleByHand(t *testing.T) {
+	for _, c := range []Config{small(2), untied(small(2)), sharp(2), untied(sharp(2))} {
+		m := New(c, tensor.NewRNG(1))
+		text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
+		for _, l := range []int{1, 2, c.T, 2 * c.T} {
+			got := m.Sample(tensor.NewRNG(3), text[:l], 3*c.T)
+			want := sampleByHand(m, tensor.NewRNG(3), text[:l], 3*c.T)
+			if !slices.Equal(got, want) {
+				t.Errorf("a prompt of %d: %v, by hand %v", l, got, want)
+			}
+		}
+	}
+}
+
+// TestSampleContract: a seed fixes a sample, the last T ids of the prompt matter
+// and no others, n values are drawn, and the prompt stays as it was.
+func TestSampleContract(t *testing.T) {
+	c := sharp(1)
+	m := New(c, tensor.NewRNG(1))
+	const n = 40
+	prompt := append(make([]int, 0, 100), testutil.RandomText(tensor.NewRNG(2), 9, c.V)...)
+	backing := slices.Clone(prompt[:100])
+	got := m.Sample(tensor.NewRNG(3), prompt, n)
+	if len(got) != n {
+		t.Fatalf("%d ids, want %d", len(got), n)
+	}
+	if !slices.Equal(prompt[:100], backing) {
+		t.Error("Sample changed the prompt, or what is past its end")
+	}
+	if again := m.Sample(tensor.NewRNG(3), prompt, n); !slices.Equal(got, again) {
+		t.Errorf("one seed gave %v and %v", got, again)
+	}
+	if other := m.Sample(tensor.NewRNG(4), prompt, n); slices.Equal(got, other) {
+		t.Errorf("seeds 3 and 4 both gave %v", got)
+	}
+	changed := slices.Clone(prompt)
+	changed[len(prompt)-c.T-1] = (changed[len(prompt)-c.T-1] + 1) % c.V
+	if same := m.Sample(tensor.NewRNG(3), changed, n); !slices.Equal(got, same) {
+		t.Errorf("an id before the last T changed the sample: %v, want %v", same, got)
+	}
+	// The oldest of the last T reaches only the first draw, and it does reach it.
+	changed = slices.Clone(prompt)
+	changed[len(prompt)-c.T] = (changed[len(prompt)-c.T] + 1) % c.V
+	reached := false
+	for seed := range uint64(20) {
+		a, b := m.Sample(tensor.NewRNG(seed), prompt, 1), m.Sample(tensor.NewRNG(seed), changed, 1)
+		reached = reached || a[0] != b[0]
+	}
+	if !reached {
+		t.Errorf("id %d of the prompt, the oldest of the last T, changed no first draw of 20", len(prompt)-c.T)
+	}
+
+	rng, same := tensor.NewRNG(5), tensor.NewRNG(5)
+	m.Sample(rng, prompt, n)
+	for range n {
+		same.Float64()
+	}
+	if a, b := rng.Float64(), same.Float64(); a != b {
+		t.Errorf("after the sample the generator gives %v, want %v: not n draws", a, b)
+	}
+	rng = tensor.NewRNG(5)
+	if none := m.Sample(rng, prompt, 0); len(none) != 0 {
+		t.Errorf("n = 0 gave %v", none)
+	}
+	if a, b := rng.Float64(), tensor.NewRNG(5).Float64(); a != b {
+		t.Error("n = 0 drew a number")
+	}
+}
+
+func TestSamplePanics(t *testing.T) {
+	c := small(1)
+	m := New(c, tensor.NewRNG(1))
+	panicsWith(t, "no prompt", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), nil, 1) })
+	panicsWith(t, "n < 0", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), []int{1}, -1) })
+	panicsWith(t, "an id outside [0, V)", "nn: ", func() { m.Sample(tensor.NewRNG(1), []int{c.V}, 1) })
+}
+
+// TestLoop trains a model by trainer.Run, on the ends of Windows, with its train
+// column from Runs, on a text of 5 letters in a loop: it must reproduce the loop
+// from one letter. All of step 5 in one run.
+func TestLoop(t *testing.T) {
+	const period, n = 5, 500
+	c := Config{V: period, T: 8, D: 16, Heads: 2, L: 1}
+	ids := make([]int, n)
+	for i := range ids {
+		ids[i] = i % period
+	}
+	m := New(c, tensor.NewRNG(1))
+	train, val := testutil.Span(1, 400), testutil.Span(400, n)
+	ends := Windows(train, c.T)
+	log := trainer.Run(m, ids, ends, val, optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0), trainer.Config{
+		Batch: 8, Steps: 800, Every: 800, LR: optim.Constant(3e-3), Seed: 2,
+		TrainSample: Runs(ends, c.T/2, len(val), 3),
+	})
+	first, last := log[0], log[len(log)-1]
+	t.Logf("val %.4f → %.4f, train %.4f → %.4f", first.Val, last.Val, first.Train, last.Train)
+	if !(last.Val < 0.001) {
+		t.Errorf("val %v after training, want below 0.001", last.Val)
+	}
+	for _, start := range []int{0, 2, 4} {
+		for k, id := range m.Sample(tensor.NewRNG(4), []int{start}, 3*c.T) {
+			if want := (start + k + 1) % period; id != want {
+				t.Errorf("from %d: id %d of the sample is %d, want %d", start, k, id, want)
+			}
+		}
+	}
+}
+
+// TestStrideContexts is the experiment of step 5 of tasks/07-gpt.md: the contexts
+// of a stride against derivation 9, on the val split of Shakespeare at T = 64, the
+// windows of a pass, D7's share of whole windows, D9's cost of a random train
+// sample against Runs, and the time of a pass of the main model of D12. It reads
+// the private walk, so it stays in the package: nothing here needs recipe, which
+// is why D16 moves the experiments out.
+func TestStrideContexts(t *testing.T) {
+	testutil.Experiment(t)
+	text := testutil.Corpus(t, "shakespeare")
+	tok := tokenizer.NewChar(text)
+	ids, err := tok.Encode(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	split := dataset.ChunkSplit(len(ids), dataset.Chunk, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(mlp.MaxContext)
+	c := mainModel(tok.Size())
+	val := split.Val
+
+	ends := Windows(split.Train, c.T)
+	t.Logf("D7: %d window ends of %d train positions (%.1f%%)", len(ends), len(split.Train),
+		100*float64(len(ends))/float64(len(split.Train)))
+	if len(ends) != 881928 || len(split.Train) != 893394 {
+		t.Errorf("%d ends of %d positions, D7 says 881,928 of 893,394", len(ends), len(split.Train))
+	}
+
+	n := float64(len(val))
+	t.Logf("%d val positions, from %d", len(val), val[0])
+	t.Log("  S | least | mean context (derivation) | windows (n/S) | tokens/n")
+	for _, s := range []int{c.T, c.T / 2, c.T / 4, 1} {
+		ws := walk(val, len(ids), c.T, s)
+		least, sum := c.T, 0
+		for _, w := range ws {
+			for _, p := range val[w.from:w.to] {
+				context := p - w.e + c.T
+				least = min(least, context)
+				sum += context
+			}
+		}
+		mean, predicted := float64(sum)/n, float64(c.T)-float64(s-1)/2
+		t.Logf(" %2d | %5d | %6.2f (%.1f) | %d (%.0f) | %.2f", s, least, mean, predicted,
+			len(ws), n/float64(s), float64(len(ws)*c.T)/n)
+		if want := c.T - s + 1; least != want {
+			t.Errorf("S = %d: least context %d, want %d", s, least, want)
+		}
+		// Derivation 9 has an unbroken stretch. Each of val's chunks ends in a window that
+		// scores only its first rows, short contexts, so the mean is a little lower.
+		if !(math.Abs(mean-predicted) <= 0.02*predicted) {
+			t.Errorf("S = %d: mean context %v, derivation 9 says %v", s, mean, predicted)
+		}
+	}
+
+	s := c.T / 2
+	inRuns := Runs(ends, s, len(val), 1)
+	random := trainer.Config{Seed: 1}.Sample(split.Train, val)
+	wVal, wRuns := len(walk(val, len(ids), c.T, s)), len(walk(inRuns, len(ids), c.T, s))
+	wRandom := len(walk(random, len(ids), c.T, s))
+	t.Logf("windows of the train column at S = T/2: val %d, Runs %d, a random sample %d: %.2f times n/S (D9: 6.6), %.2f times val's",
+		wVal, wRuns, wRandom, float64(wRandom)/(n/float64(s)), float64(wRandom)/float64(wVal))
+	if float64(wRuns) > 1.1*float64(wVal) {
+		t.Errorf("Runs takes %d windows, val %d", wRuns, wVal)
+	}
+
+	const stretch = 6400 // positions, so 400 windows at S = T/2, about 12 batches
+	m := New(c, tensor.NewRNG(1))
+	start := time.Now()
+	loss := m.Loss(ids, val[:stretch])
+	took := time.Since(start)
+	tokens := float64(2 * stretch)
+	t.Logf("Loss of %d positions: %.4f in %v, %.0f tokens/s; a pass of val would take %.1f s",
+		stretch, loss, took.Round(time.Millisecond), tokens/took.Seconds(), n*took.Seconds()/stretch)
+}
+
+// BenchmarkLoss times Loss on 32 windows' worth of positions of a text, the
+// main model of D12 at S = T/2: half of a pass of LossGrad's windows through the
+// head, and no backward.
+func BenchmarkLoss(b *testing.B) {
+	c := mainModel(65)
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(2), 2000, c.V)
+	pos := testutil.Span(c.T, c.T+32*c.T/2)
+	for b.Loop() {
+		m.Loss(ids, pos)
+	}
+}
