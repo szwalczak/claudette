@@ -78,6 +78,29 @@ func (u *Updates) Step(lr float32) {
 	}
 }
 
+// Tenths returns the mean log₁₀ r of every matrix over each tenth of a run of
+// steps steps: means[k][j] averages Ratios[k] over the recorded steps s with
+// ⌊10·s/steps⌋ = j, leaving out the values that are not finite (a matrix at 0
+// at step 0 gives +Inf), and is NaN where none is left. A mean of logarithms is
+// the logarithm of the geometric mean of the ratios.
+func (u *Updates) Tenths(steps int) [][]float64 {
+	means := make([][]float64, len(u.Ratios))
+	for k, rs := range u.Ratios {
+		var sum [10]float64
+		var count [10]int
+		for i, s := range u.Steps {
+			if j := 10 * s / steps; !math.IsInf(rs[i], 0) && !math.IsNaN(rs[i]) {
+				sum[j], count[j] = sum[j]+rs[i], count[j]+1
+			}
+		}
+		means[k] = make([]float64, 10)
+		for j := range means[k] {
+			means[k][j] = sum[j] / float64(count[j]) // 0/0 is NaN
+		}
+	}
+	return means
+}
+
 // WriteCSV writes the log as CSV: the header step and the names, then one row
 // per recorded step, each log₁₀ r in the shortest form that reads back as the
 // same float64 (+Inf, -Inf and NaN as such), as trainer.WriteCSV writes a

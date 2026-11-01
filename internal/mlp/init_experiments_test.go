@@ -154,8 +154,8 @@ func TestVarianceMapMeasured(t *testing.T) {
 	batch := inspectBatch(s.Train)
 	logged := func(act string, g float64) (measured, computed []float64) {
 		measured, computed = againstMap(ids, batch, v, act, g, 1)
-		t.Logf("  g = %.4f  measured %s", g, formatRow(" %8.4g", measured))
-		t.Logf("  %8s  map      %s", "", formatRow(" %8.4g", computed))
+		t.Logf("  g = %.4f  measured %s", g, testutil.FormatRow(" %8.4g", measured))
+		t.Logf("  %8s  map      %s", "", testutil.FormatRow(" %8.4g", computed))
 		return measured, computed
 	}
 	const header = "%s: the std of the input of the activation, layers 1 … 8, measured and by the variance map:"
@@ -208,8 +208,8 @@ func TestVarianceMapMeasured(t *testing.T) {
 			sd[l] = math.Sqrt(sumSq[l]/seeds - mean[l]*mean[l])
 		}
 		t.Logf("%s at D3's gain, seeds 1 … %d: ln(measured/map), layers 1 … 8", tt.act, seeds)
-		t.Logf("  mean %s", formatRow(" %6.3f", mean))
-		t.Logf("  sd   %s", formatRow(" %6.3f", sd))
+		t.Logf("  mean %s", testutil.FormatRow(" %6.3f", mean))
+		t.Logf("  sd   %s", testutil.FormatRow(" %6.3f", sd))
 		if l := len(sd) - 1; !(math.Abs(mean[l]) <= 0.1) || !tt.spread(sd[l]) {
 			t.Errorf("%s: ln(measured/map) at layer 8 has mean %v and sd %v over %d seeds, want within ±0.1 of 0 and %s",
 				tt.act, mean[l], sd[l], seeds, tt.want)
@@ -596,7 +596,7 @@ func TestInitializationsTrained(t *testing.T) {
 			val[k] = p.Val
 		}
 		end[in.name] = last(r.log).Val
-		t.Logf("%s: val every %d steps %s", in.name, every, formatRow(" %.4f", val))
+		t.Logf("%s: val every %d steps %s", in.name, every, testutil.FormatRow(" %.4f", val))
 		stats := diagnose(r.atEnd)
 		logLayers(t, fmt.Sprintf("  after %d steps", steps), stats)
 		logGradRatios(t, "  after training", r.m)

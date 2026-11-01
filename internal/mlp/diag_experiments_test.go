@@ -91,45 +91,13 @@ func logGradRatios(t *testing.T, what string, m *Model) {
 	t.Logf("%s, log₁₀ std(∂L/∂W)/std(W):%s", what, b.String())
 }
 
-// tenths returns the mean log₁₀ r of every matrix of u over each tenth of a
-// run of steps steps: means[k][j] averages Ratios[k] over the recorded steps
-// s with ⌊10·s/steps⌋ = j, leaving out the values that are not finite (W_out's
-// +Inf at step 0), and is NaN where none is left. A mean of logarithms is the
-// logarithm of the geometric mean of the ratios.
-func tenths(u *diag.Updates, steps int) [][]float64 {
-	means := make([][]float64, len(u.Ratios))
-	for k, rs := range u.Ratios {
-		var sum [10]float64
-		var count [10]int
-		for i, s := range u.Steps {
-			if j := 10 * s / steps; finite(rs[i]) {
-				sum[j], count[j] = sum[j]+rs[i], count[j]+1
-			}
-		}
-		means[k] = make([]float64, 10)
-		for j := range means[k] {
-			means[k][j] = sum[j] / float64(count[j]) // 0/0 is NaN
-		}
-	}
-	return means
-}
-
-// logTenths logs tenths(u, steps), a line per matrix.
+// logTenths logs u.Tenths(steps), a line per matrix.
 func logTenths(t *testing.T, u *diag.Updates, steps int) {
 	t.Helper()
 	t.Logf("log₁₀ std(ΔW)/std(W), the mean over each tenth of %d steps:", steps)
-	for k, means := range tenths(u, steps) {
-		t.Logf("  %-5s%s", u.Names[k], formatRow(" %6.2f", means))
+	for k, means := range u.Tenths(steps) {
+		t.Logf("  %-5s%s", u.Names[k], testutil.FormatRow(" %6.2f", means))
 	}
-}
-
-// formatRow returns xs as a row of a logged table, each in format.
-func formatRow(format string, xs []float64) string {
-	var b strings.Builder
-	for _, x := range xs {
-		fmt.Fprintf(&b, format, x)
-	}
-	return b.String()
 }
 
 // histogramChart draws the densities of the tensors xs, one line each, named
@@ -163,31 +131,6 @@ func updatesChart(t *testing.T, name, title string, u *diag.Updates) {
 		series[k] = plot.Series{Name: u.Names[k], Y: rs}
 	}
 	chart(t, name, title, "step", "log₁₀ std(ΔW)/std(W)", x, series)
-}
-
-// TestTenths: ratios recorded at steps 0, 10, …, 90 of a run of 100 steps,
-// one per tenth, are their own means, +Inf left out; of a run of 200 steps,
-// two per tenth until step 100, and none after.
-func TestTenths(t *testing.T) {
-	u := &diag.Updates{Names: []string{"W"}, Ratios: [][]float64{nil}}
-	for s := 0; s < 100; s += 10 {
-		u.Steps = append(u.Steps, s)
-		u.Ratios[0] = append(u.Ratios[0], float64(-s))
-	}
-	u.Ratios[0][0] = math.Inf(1)
-	nan := math.NaN()
-	tests := []struct {
-		steps int
-		want  []float64
-	}{
-		{100, []float64{nan, -10, -20, -30, -40, -50, -60, -70, -80, -90}},
-		{200, []float64{-10, -25, -45, -65, -85, nan, nan, nan, nan, nan}},
-	}
-	for _, tt := range tests {
-		if got := tenths(u, tt.steps)[0]; !slices.EqualFunc(got, tt.want, testutil.Same) {
-			t.Errorf("tenths of %d steps = %v, want %v", tt.steps, got, tt.want)
-		}
-	}
 }
 
 // TestMatrices: the matrices of a model of 3 hidden layers are C, W₁, W₂, W₃

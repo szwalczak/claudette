@@ -182,14 +182,18 @@ func (m *Model) ZeroGrad() {
 //
 // Panics unless 1 ≤ t ≤ T, ids holds B ≥ 1 windows of t, and every id is in
 // [0, V).
-func (m *Model) Forward(ids []int, t int) *tensor.Tensor {
-	return tensor.MatMul(m.stream(ids, t), m.Head.W.Transpose(0, 1))
+func (m *Model) Forward(ids []int, t int) *tensor.Tensor { return m.forward(ids, t, nil) }
+
+// forward is Forward, filling in trace as stream does.
+func (m *Model) forward(ids []int, t int, trace []Trace) *tensor.Tensor {
+	return tensor.MatMul(m.stream(ids, t, trace), m.Head.W.Transpose(0, 1))
 }
 
 // stream returns Y ((B·t)×d) of the B windows of t ids in ids, and keeps it for
-// Backward: all of Forward but the head, which an evaluation and a sample run
-// only on the rows they read (logits). Panics as Forward does.
-func (m *Model) stream(ids []int, t int) *tensor.Tensor {
+// Backward: all of forward but the head, which an evaluation and a sample run
+// only on the rows they read (logits). When trace is not nil, one Trace per block,
+// it fills in their streams. Panics as Forward does.
+func (m *Model) stream(ids []int, t int, trace []Trace) *tensor.Tensor {
 	if t < 1 || t > m.Config.T || len(ids) == 0 || len(ids)%t != 0 {
 		panic(fmt.Sprintf("gpt: Forward: %d ids in windows of t = %d, want B ≥ 1 windows and 1 ≤ t ≤ %d", len(ids), t, m.Config.T))
 	}
@@ -198,8 +202,11 @@ func (m *Model) stream(ids []int, t int) *tensor.Tensor {
 		pos[k] = k % t
 	}
 	x := tensor.Add(m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1))
-	for _, b := range m.Blocks {
+	for l, b := range m.Blocks {
 		x = b.Forward(x, t)
+		if trace != nil {
+			trace[l].Stream = x
+		}
 	}
 	m.y = m.Norm.Forward(x, true) // LayerNorm ignores the mode
 	return m.y
@@ -229,7 +236,11 @@ func (m *Model) logits(y *tensor.Tensor, rows []int) *tensor.Tensor {
 //
 // Panics if no Forward came before, or unless dz is (B·t)×V for that Forward;
 // both are checked before anything is added.
-func (m *Model) Backward(dz *tensor.Tensor) {
+func (m *Model) Backward(dz *tensor.Tensor) { m.backward(dz, nil) }
+
+// backward is Backward, and when trace is not nil, one Trace per block, it fills
+// in their gradients.
+func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 	if m.y == nil {
 		panic("gpt: Backward: no Forward before it")
 	}
@@ -240,7 +251,10 @@ func (m *Model) Backward(dz *tensor.Tensor) {
 		m.Head.Grad.Data[i] += g
 	}
 	dx := m.Norm.Backward(tensor.MatMul(dz, m.Head.W))
-	for _, b := range slices.Backward(m.Blocks) {
+	for l, b := range slices.Backward(m.Blocks) {
+		if trace != nil {
+			trace[l].Grad = dx
+		}
 		dx = b.Backward(dx)
 	}
 	m.Tok.Backward(dx)
@@ -260,13 +274,41 @@ func (m *Model) Backward(dz *tensor.Tensor) {
 // does, and unless every target is in [0, V); all of it before anything is
 // added. A model that diverged gives a loss that is not finite, without a panic,
 // which is what stops trainer.Run.
-func (m *Model) LossGrad(ids, ends []int) float64 {
+func (m *Model) LossGrad(ids, ends []int) float64 { return m.lossGrad(ids, ends, nil) }
+
+// lossGrad is LossGrad, and when trace is not nil, one Trace per block, it fills
+// them in.
+func (m *Model) lossGrad(ids, ends []int, trace []Trace) float64 {
 	x, y := m.cut(ids, ends)
-	z := m.Forward(x, m.Config.T)
+	z := m.forward(x, m.Config.T, trace)
 	dz := tensor.New(z.Shape...)
 	loss := nn.SoftmaxCrossEntropy(z, y, nil, dz)
-	m.Backward(dz)
+	m.backward(dz, trace)
 	return loss
+}
+
+// Trace is what Inspect sees of one block ℓ (derivation 6 of tasks/07-gpt.md), for
+// the B windows of its batch, each (B·T)×d, as mlp.Trace sees a hidden layer:
+//
+//	Stream = X_ℓ    the residual stream after the block
+//	Grad   = dX_ℓ   ∂L/∂X_ℓ, the gradient of the batch's mean loss at it
+//
+// They are the tensors of the pass, not copies; nothing changes them afterwards,
+// since every pass makes new ones.
+type Trace struct{ Stream, Grad *tensor.Tensor }
+
+// Inspect returns the loss of the windows that end at ends and the Trace of every
+// block, from the first up. It sets every Grad to 0 first and leaves the gradient
+// of this batch in it, as LossGrad would leave it, so that the gradient of every
+// weight can be read too. Inside a training run it would replace the gradient of
+// a step, so it is called between runs, where it changes no number of them: the
+// next step starts with ZeroGrad.
+//
+// Panics as LossGrad does.
+func (m *Model) Inspect(ids, ends []int) (loss float64, blocks []Trace) {
+	blocks = make([]Trace, len(m.Blocks))
+	m.ZeroGrad()
+	return m.lossGrad(ids, ends, blocks), blocks
 }
 
 // cut returns the inputs and the targets of the windows that end at ends,

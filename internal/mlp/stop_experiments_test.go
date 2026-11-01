@@ -66,8 +66,8 @@ func TestStopIsNotShortening(t *testing.T) {
 		stop-1, long(stop-1), planned, brief(stop-1), stop, apart)
 	for i, c := range corpora {
 		a, b := last(stopped[i]), last(short[i])
-		t.Logf("%s: val every %d steps, stopped:%s", c.name, every, formatRow(" %.4f", stretches(stopped[i], valOf)))
-		t.Logf("  planned for %d:      %s", stop, formatRow(" %.4f", stretches(short[i], valOf)))
+		t.Logf("%s: val every %d steps, stopped:%s", c.name, every, testutil.FormatRow(" %.4f", stretches(stopped[i], valOf)))
+		t.Logf("  planned for %d:      %s", stop, testutil.FormatRow(" %.4f", stretches(short[i], valOf)))
 		t.Logf("  at step %d: stopped train %.4f, val %.4f; planned train %.4f, val %.4f; the stopped run's val %+.4f",
 			stop, a.Train, a.Val, b.Train, b.Val, a.Val-b.Val)
 		if len(stopped[i]) != len(short[i]) || a.Step != stop || b.Step != stop || a.Diverged() || b.Diverged() {

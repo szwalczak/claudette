@@ -54,10 +54,10 @@ func hiddenRatios(u *diag.Updates) []float64 {
 }
 
 // hiddenTenths returns the mean of hiddenRatios(u) over each tenth of a run of
-// steps steps (tenths): the values that are not finite left out, NaN where
-// none is left.
+// steps steps (diag.Updates.Tenths): the values that are not finite left out,
+// NaN where none is left.
 func hiddenTenths(u *diag.Updates, steps int) []float64 {
-	return tenths(&diag.Updates{Names: []string{"W₂ … W_L"}, Steps: u.Steps, Ratios: [][]float64{hiddenRatios(u)}}, steps)[0]
+	return (&diag.Updates{Names: []string{"W₂ … W_L"}, Steps: u.Steps, Ratios: [][]float64{hiddenRatios(u)}}).Tenths(steps)[0]
 }
 
 // TestHiddenRatios: the log of C, W₁, W₂, W₃, W_out gives the mean of W₂ and
@@ -208,12 +208,12 @@ func TestInitializationsLayerNormTrained(t *testing.T) {
 			val[k] = p.Val
 		}
 		end[in.name] = last(r.log).Val
-		t.Logf("%s: val every %d steps %s", in.name, every, formatRow(" %.4f", val))
+		t.Logf("%s: val every %d steps %s", in.name, every, testutil.FormatRow(" %.4f", val))
 		logLayers(t, fmt.Sprintf("  after %d steps", steps), diagnose(r.atEnd))
 		logGradRatios(t, "  after training", r.m)
 		logTenths(t, r.u, steps)
 		hidden := hiddenRatios(r.u)
-		t.Logf("  W₂ … W₈, the mean of their log₁₀ r over each tenth: %s", formatRow(" %6.2f", hiddenTenths(r.u, steps)))
+		t.Logf("  W₂ … W₈, the mean of their log₁₀ r over each tenth: %s", testutil.FormatRow(" %6.2f", hiddenTenths(r.u, steps)))
 		losses = append(losses, plot.Series{Name: in.name, Y: below(val, 4.5)})
 		if in.key != "zero" && in.key != "constant" {
 			ratios = append(ratios, plot.Series{Name: in.name, Y: hidden})

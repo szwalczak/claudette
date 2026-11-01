@@ -191,7 +191,7 @@ func TestFinals(t *testing.T) {
 // tenth, a spread of at most 1. A tenth in which a matrix has no mean has a
 // spread of NaN.
 func spreads(u *diag.Updates, steps int) []float64 {
-	means := tenths(u, steps)[1:]
+	means := u.Tenths(steps)[1:]
 	s := make([]float64, 10)
 	for j := range s {
 		lo, hi := math.Inf(1), math.Inf(-1)
@@ -364,16 +364,16 @@ func TestRecipeDepth(t *testing.T) {
 		sim := simRecipeDepth[name][k]
 		t.Logf("%s, L = %d: train %.4f, val %.4f (the simulation %.3f, %+.3f); the largest norm %.2f, by step %d; %.2f%% clipped",
 			name, vr.layers, r.end.Train, r.end.Val, sim, r.end.Val-sim, norm, at, 100*clippedShare(log))
-		t.Logf("  val every %d steps:%s", every, formatRow(" %.3f", stretches(log, valOf)))
-		t.Logf("  the mean norm of each stretch:%s", formatRow(" %.2f", stretches(log, normOf)))
-		t.Logf("  the largest:                 %s", formatRow(" %.2f", stretches(log, maxNormOf)))
-		t.Logf("  the share clipped:           %s", formatRow(" %.2f", stretches(log, func(p trainer.Point) float64 { return float64(p.Clipped) / every })))
-		t.Logf("  after 100 steps, std(∂L/∂h_l):%s; r = %.3f; after training r = %.2e", formatRow(" %.2e", r.grads), r.ratio, trained[name][k])
-		t.Logf("  std(Z_l) at step 0:%s", formatRow(" %.2f", r.stream0))
-		t.Logf("  std(Z_l) after training:%s", formatRow(" %.2f", r.streamEnd))
+		t.Logf("  val every %d steps:%s", every, testutil.FormatRow(" %.3f", stretches(log, valOf)))
+		t.Logf("  the mean norm of each stretch:%s", testutil.FormatRow(" %.2f", stretches(log, normOf)))
+		t.Logf("  the largest:                 %s", testutil.FormatRow(" %.2f", stretches(log, maxNormOf)))
+		t.Logf("  the share clipped:           %s", testutil.FormatRow(" %.2f", stretches(log, func(p trainer.Point) float64 { return float64(p.Clipped) / every })))
+		t.Logf("  after 100 steps, std(∂L/∂h_l):%s; r = %.3f; after training r = %.2e", testutil.FormatRow(" %.2e", r.grads), r.ratio, trained[name][k])
+		t.Logf("  std(Z_l) at step 0:%s", testutil.FormatRow(" %.2f", r.stream0))
+		t.Logf("  std(Z_l) after training:%s", testutil.FormatRow(" %.2f", r.streamEnd))
 		logLayers(t, "  after training", r.stats)
 		if vr.layers > 1 {
-			t.Logf("  W₂ … W_L, the mean log₁₀ r over each tenth:%s", formatRow(" %6.2f", r.hidden))
+			t.Logf("  W₂ … W_L, the mean log₁₀ r over each tenth:%s", testutil.FormatRow(" %6.2f", r.hidden))
 		}
 		logTenths(t, r.u, steps)
 		if r.end.Diverged() {
@@ -392,7 +392,7 @@ func TestRecipeDepth(t *testing.T) {
 	}
 	var valSeries []plot.Series
 	for _, f := range sweep {
-		t.Logf("%-22s val %s; r %s", f.name, formatRow(" %.4f", val[f.name]), formatRow(" %.3f", ratio[f.name]))
+		t.Logf("%-22s val %s; r %s", f.name, testutil.FormatRow(" %.4f", val[f.name]), testutil.FormatRow(" %.3f", ratio[f.name]))
 		valSeries = append(valSeries, plot.Series{Name: f.name, Y: val[f.name]})
 	}
 	chart(t, "recipe-depth", "Depth under the recipe (AdamW, warmup, cosine, clipping), 20,000 steps", "log₂ L", "val loss (nats)", logL, valSeries)
@@ -585,9 +585,9 @@ func TestFinalNetworks(t *testing.T) {
 			}
 			norm, at := largestNorm(r.log)
 			t.Logf("%s", head)
-			t.Logf("  val every %d steps:%s", every, formatRow(" %.4f", stretches(r.log, valOf)))
-			t.Logf("  the mean norm of each stretch:%s", formatRow(" %.2f", stretches(r.log, normOf)))
-			t.Logf("  the largest:                 %s", formatRow(" %.2f", stretches(r.log, maxNormOf)))
+			t.Logf("  val every %d steps:%s", every, testutil.FormatRow(" %.4f", stretches(r.log, valOf)))
+			t.Logf("  the mean norm of each stretch:%s", testutil.FormatRow(" %.2f", stretches(r.log, normOf)))
+			t.Logf("  the largest:                 %s", testutil.FormatRow(" %.2f", stretches(r.log, maxNormOf)))
 			t.Logf("  the largest norm %.2f, by step %d; %.2f%% of the steps clipped", norm, at, 100*clippedShare(r.log))
 			stats := diagnose(r.atEnd)
 			logLayers(t, "  after training", stats)
@@ -599,7 +599,7 @@ func TestFinalNetworks(t *testing.T) {
 			}
 			if f.layers == 8 && !f.large {
 				sp := spreads(r.u, steps)
-				t.Logf("  the spread of the mean log₁₀ r of W₁ … W₈ and W_out, each tenth:%s", formatRow(" %.2f", sp))
+				t.Logf("  the spread of the mean log₁₀ r of W₁ … W₈ and W_out, each tenth:%s", testutil.FormatRow(" %.2f", sp))
 				if i := slices.IndexFunc(sp, func(s float64) bool { return !(s <= 0.5) }); i >= 0 {
 					t.Errorf("%s, %s: the update ratios of W₁ … W₈ and W_out spread over %.2f in log₁₀ in tenth %d, want within a factor of 3 (0.5)",
 						c.name, f.name, sp[i], i+1)
@@ -701,7 +701,7 @@ func TestFinalNetworks(t *testing.T) {
 	}{{"the batches", batches}, {"the initialization", inits}} {
 		mean, sd := meanSD(tt.vals)
 		lo, hi := slices.Min(tt.vals), slices.Max(tt.vals)
-		t.Logf("five seeds of %s: val%s; mean %.4f, sd %.4f, from %.4f to %.4f (%.4f)", tt.what, formatRow(" %.4f", tt.vals), mean, sd, lo, hi, hi-lo)
+		t.Logf("five seeds of %s: val%s; mean %.4f, sd %.4f, from %.4f to %.4f (%.4f)", tt.what, testutil.FormatRow(" %.4f", tt.vals), mean, sd, lo, hi, hi-lo)
 		if !(sd > 0 && sd < 0.005 && hi-lo < 0.015) {
 			t.Errorf("five seeds of %s: sd %.4f, from %.4f to %.4f; want above 0 (the seeds change the run), below 0.005 and within 0.015", tt.what, sd, lo, hi)
 		}

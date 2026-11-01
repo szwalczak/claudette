@@ -291,6 +291,17 @@ func TestMustPanic(t *testing.T) {
 	}
 }
 
+// TestFormatRow: each number in the format, one after the other, and nothing for
+// no numbers.
+func TestFormatRow(t *testing.T) {
+	if got, want := FormatRow(" %.1f", []float64{1, -2.25, math.Inf(1)}), " 1.0 -2.2 +Inf"; got != want {
+		t.Errorf("FormatRow = %q, want %q", got, want)
+	}
+	if got := FormatRow(" %.1f", nil); got != "" {
+		t.Errorf("FormatRow of no numbers = %q", got)
+	}
+}
+
 // TestDrawChart: without LLM_CHARTS nothing is drawn; with it, the chart lands
 // in that directory, absolute or relative to the root of the repository; a
 // chart that cannot be drawn, or a directory that does not exist, fails the test.

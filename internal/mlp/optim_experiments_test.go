@@ -201,7 +201,7 @@ func TestOptimizers(t *testing.T) {
 			head += fmt.Sprintf(" (the simulation %.3f, %+.3f)", sim, end.Val-sim)
 		}
 		t.Logf("%s", head)
-		t.Logf("  W₂ … W₈, the mean log₁₀ r over each tenth:%s", formatRow(" %6.2f", hidden[st.kind][st.lr]))
+		t.Logf("  W₂ … W₈, the mean log₁₀ r over each tenth:%s", testutil.FormatRow(" %6.2f", hidden[st.kind][st.lr]))
 		logTenths(t, r.u, steps)
 		if end.Diverged() {
 			t.Errorf("%s at η = %v diverged: %+v", st.kind, st.lr, end)
@@ -256,7 +256,7 @@ func TestOptimizers(t *testing.T) {
 		for j, r := range hidden["SGD"][eff] {
 			d[j] = r - hidden[st.kind][st.lr][j]
 		}
-		t.Logf("  the mean log₁₀ r of W₂ … W₈ below SGD's, each tenth:%s; log₁₀ √((1 + μ)/(1 − μ)) = %.3f", formatRow(" %.2f", d), noise)
+		t.Logf("  the mean log₁₀ r of W₂ … W₈ below SGD's, each tenth:%s; log₁₀ √((1 + μ)/(1 − μ)) = %.3f", testutil.FormatRow(" %.2f", d), noise)
 		for j, dj := range d {
 			if !(math.Abs(dj-noise) <= 0.1) {
 				t.Errorf("tenth %d: %s at η = %v has a mean log₁₀ r of W₂ … W₈ %.2f below SGD's at %v, want log₁₀ √((1 + μ)/(1 − μ)) = %.2f ± 0.1",
@@ -354,7 +354,7 @@ func TestWeightDecay(t *testing.T) {
 			w = append(w, diag.Summarize(p.W.Data).Std)
 		}
 		t.Logf("%s, λ = %v: train %.4f, val %.4f (val − train %.4f); ‖w‖ %.1f; std of W₂ … W₈:%s",
-			st.kind, st.lambda, end.Train, end.Val, end.Val-end.Train, weightNorm(r.m), formatRow(" %.3f", w))
+			st.kind, st.lambda, end.Train, end.Val, end.Val-end.Train, weightNorm(r.m), testutil.FormatRow(" %.3f", w))
 		for kind := range val {
 			if st.kind == kind || st.lambda == 0 {
 				val[kind][st.lambda], norm[kind][st.lambda] = end.Val, weightNorm(r.m)
@@ -488,7 +488,7 @@ func TestInitializationsAdam(t *testing.T) {
 				vals[k] = p.Val
 			}
 			end[in.name] = last(r.log).Val
-			head := fmt.Sprintf("norm %s, %s: val every %d steps%s", norm, in.name, every, formatRow(" %.4f", vals))
+			head := fmt.Sprintf("norm %s, %s: val every %d steps%s", norm, in.name, every, testutil.FormatRow(" %.4f", vals))
 			if sim, ok := simAdamInit[in.name]; ok {
 				head += fmt.Sprintf(" (the simulation %.3f, %+.3f)", sim[n], end[in.name]-sim[n])
 			}

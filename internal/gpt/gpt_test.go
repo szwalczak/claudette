@@ -11,6 +11,7 @@ import (
 	"llm/internal/optim"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // small is the model of the gradient checks at L blocks (derivation 11).
@@ -512,6 +513,108 @@ func TestGradientsAccumulate(t *testing.T) {
 	}
 }
 
+// TestInspect: tied at L = 1, 2 and 3 and untied at L = 2, Inspect gives the loss
+// and the gradients of LossGrad, to the bit, whatever Grad held before; and L
+// traces of (B·T)×d tensors, from the first block up. Through the model's layers,
+// to the bit: X₁ = Block₁(E), X_ℓ = Block_ℓ(X_{ℓ−1}) and Y = LN_f(X_L). Grad is
+// ∂L/∂X_ℓ: a gradient check of what lies above the block, from X_ℓ to the loss, over
+// every entry of X_ℓ. So a trace taken on the wrong side of a block fails, or one
+// block off.
+func TestInspect(t *testing.T) {
+	for _, c := range []Config{small(1), small(2), small(3), untied(small(2))} {
+		name := fmt.Sprintf("L = %d, untied %v", c.L, c.Untied)
+		m, byHand := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
+		ids, ends := batch(2, c, 3)
+		want := byHand.LossGrad(ids, ends)
+		m.LossGrad(ids, ends[:1]) // another batch's gradient, which Inspect must clear
+
+		loss, traces := m.Inspect(ids, ends)
+		if loss != want {
+			t.Errorf("%s: Inspect's loss %v, LossGrad's %v", name, loss, want)
+		}
+		if !slices.EqualFunc(grads(m), grads(byHand), slices.Equal) {
+			t.Errorf("%s: Inspect leaves another gradient than LossGrad", name)
+		}
+		if len(traces) != c.L {
+			t.Fatalf("%s: %d traces, want %d", name, len(traces), c.L)
+		}
+
+		x, y := m.cut(ids, ends)
+		pos := make([]int, len(x))
+		for k := range pos {
+			pos[k] = k % c.T
+		}
+		below := tensor.Add(byHand.Tok.Forward(x, 1), byHand.Pos.Forward(pos, 1))
+		for l, tr := range traces {
+			for _, h := range []*tensor.Tensor{tr.Stream, tr.Grad} {
+				if !slices.Equal(h.Shape, []int{len(x), c.D}) {
+					t.Fatalf("%s, block %d: a trace of shape %v, want %d×%d", name, l+1, h.Shape, len(x), c.D)
+				}
+			}
+			if !slices.Equal(byHand.Blocks[l].Forward(below, c.T).Data, tr.Stream.Data) {
+				t.Errorf("%s, block %d: Stream is not Block(X_{ℓ−1})", name, l+1)
+			}
+			below = tr.Stream
+			above := func() float64 {
+				h := tr.Stream
+				for _, b := range byHand.Blocks[l+1:] {
+					h = b.Forward(h, c.T)
+				}
+				z := tensor.MatMul(byHand.Norm.Forward(h, true), byHand.Head.W.Transpose(0, 1))
+				return nn.SoftmaxCrossEntropy(z, y, nil, nil)
+			}
+			if err := testutil.GradCheck(above, tr.Stream.Data, tr.Grad.Data, testutil.GradStepDeep); !(err <= testutil.GradTolDeep) {
+				t.Errorf("%s, block %d: Grad is not ∂L/∂X_ℓ: error %.3g", name, l+1, err)
+			}
+		}
+		if !slices.Equal(byHand.Norm.Forward(below, true).Data, m.y.Data) {
+			t.Errorf("%s: the last Stream through LN_f is not Y", name)
+		}
+	}
+}
+
+// TestTraceOutlivesThePass: a pass on another batch changes no number of a Trace,
+// as its contract says: they are the tensors of their pass, and no pass reuses them.
+func TestTraceOutlivesThePass(t *testing.T) {
+	c := small(2)
+	m := New(c, tensor.NewRNG(1))
+	_, traces := m.Inspect(batch(2, c, 3))
+	var kept [][]float32
+	for _, tr := range traces {
+		kept = append(kept, slices.Clone(tr.Stream.Data), slices.Clone(tr.Grad.Data))
+	}
+	m.LossGrad(batch(2, c, 4))
+	for l, tr := range traces {
+		if !slices.Equal(kept[2*l], tr.Stream.Data) || !slices.Equal(kept[2*l+1], tr.Grad.Data) {
+			t.Errorf("block %d: another pass changed its Trace", l+1)
+		}
+	}
+}
+
+// TestInspectLeavesARun: Inspect before a run changes no weight the run ends
+// with, to the bit, so a run can be inspected at its ends and stay the run of the
+// same seeds.
+func TestInspectLeavesARun(t *testing.T) {
+	c := small(2)
+	ids := testutil.RandomText(tensor.NewRNG(2), 60, c.V)
+	ends := Windows(testutil.Span(1, len(ids)), c.T)
+	run := func(inspect bool) *Model {
+		m := New(c, tensor.NewRNG(1))
+		if inspect {
+			m.Inspect(ids, ends[:2])
+		}
+		tc := trainer.Config{Batch: 2, Steps: 3, Every: 3, LR: optim.Constant(1e-3), Seed: 3}
+		trainer.Run(m, ids, ends, ends[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
+		return m
+	}
+	plain, inspected := run(false), run(true)
+	for i, p := range plain.Params() {
+		if !slices.Equal(p.W.Data, inspected.Params()[i].W.Data) {
+			t.Errorf("parameter %d differs after a run that began with Inspect", i)
+		}
+	}
+}
+
 // panicsWith fails unless f panics with a message that starts with prefix, which
 // tells the model's own check from an index out of range further on.
 func panicsWith(t *testing.T, name, prefix string, f func()) {
@@ -578,6 +681,7 @@ func TestBadInputPanics(t *testing.T) {
 	bad := slices.Concat(ids, []int{c.V}) // only a target reads it
 	testutil.MustPanic(t, "a target of V", func() { m.LossGrad(bad, []int{12}) })
 	noGradient("a target of V", m)
+	panicsWith(t, "Inspect of no windows", "gpt: Forward: ", func() { newModel().Inspect(ids, nil) })
 }
 
 // TestOverfitOneBatch: done-when 3 of the plan. A batch of 4 windows of 32,

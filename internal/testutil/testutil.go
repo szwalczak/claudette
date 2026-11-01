@@ -1,9 +1,9 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora and a data directory with a small one, a writer that fails, the
-// writer of an experiment's chart, one-hot matrices, comparisons of numbers, a
-// mean over the standard normal by quadrature, and the gradient check of
-// float32 parameters (gradcheck.go). Only tests import it.
+// corpora and a data directory with a small one, a writer that fails, a row of
+// an experiment's table and the writer of its chart, one-hot matrices,
+// comparisons of numbers, a mean over the standard normal by quadrature, and
+// the gradient check of float32 parameters (gradcheck.go). Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
@@ -11,18 +11,21 @@
 // moved here from the tests of nn, and for Larger, in tasks/05b-studio.md for
 // CorpusDir, which moved here from the tests of cmd/bigram, cmd/mlp and
 // recipe, and in tasks/06-bpe.md for Chunks and FailAfter, which moved here from
-// the tests of the programs, and for DrawChart, from the tests of mlp.
+// the tests of the programs, and for DrawChart, from the tests of mlp, and in
+// tasks/07-gpt.md for FormatRow, from the tests of mlp too.
 package testutil
 
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"llm/internal/dataset"
@@ -112,6 +115,15 @@ func (w *FailAfter) Write(b []byte) (int, error) {
 		return 0, ErrWrite
 	}
 	return len(b), nil
+}
+
+// FormatRow returns xs as a row of a table an experiment logs, each in format.
+func FormatRow(format string, xs []float64) string {
+	var b strings.Builder
+	for _, x := range xs {
+		fmt.Fprintf(&b, format, x)
+	}
+	return b.String()
 }
 
 // DrawChart writes the chart that draw draws into $LLM_CHARTS/name.svg when

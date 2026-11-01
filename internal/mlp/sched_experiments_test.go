@@ -266,11 +266,11 @@ func TestSchedules(t *testing.T) {
 			head += fmt.Sprintf(" (step 8: %.4f)", old)
 		}
 		t.Logf("%s", head)
-		t.Logf("  val every %d steps:%s", every, formatRow(" %.4f", stretches(log, valOf)))
-		t.Logf("  the mean norm of each stretch:%s", formatRow(" %.2f", stretches(log, normOf)))
-		t.Logf("  the largest:                 %s", formatRow(" %.2f", stretches(log, maxNormOf)))
+		t.Logf("  val every %d steps:%s", every, testutil.FormatRow(" %.4f", stretches(log, valOf)))
+		t.Logf("  the mean norm of each stretch:%s", testutil.FormatRow(" %.2f", stretches(log, normOf)))
+		t.Logf("  the largest:                 %s", testutil.FormatRow(" %.2f", stretches(log, maxNormOf)))
 		if st.clip > 0 {
-			t.Logf("  the share clipped:           %s", formatRow(" %.2f", stretches(log, func(p trainer.Point) float64 { return float64(p.Clipped) / every })))
+			t.Logf("  the share clipped:           %s", testutil.FormatRow(" %.2f", stretches(log, func(p trainer.Point) float64 { return float64(p.Clipped) / every })))
 		}
 		if end.Diverged() {
 			t.Errorf("%s diverged: %+v", n, end)
@@ -448,9 +448,9 @@ func TestWarmupClipping(t *testing.T) {
 				sim := simWarmupClip[f.name][lr][c]
 				t.Logf("%s, η = %v, %s: train %.4f, val %.4f (the simulation %.3f, %+.3f); the largest norm %.2f, by step %d; %.1f%% clipped",
 					f.name, lr, co.name, end.Train, end.Val, sim, end.Val-sim, norm, at, 100*clippedShare(log))
-				t.Logf("  the mean norm of each stretch:%s", formatRow(" %.2f", stretches(log, normOf)))
-				t.Logf("  the largest:                 %s", formatRow(" %.2f", stretches(log, maxNormOf)))
-				t.Logf("  val:                         %s", formatRow(" %.3f", stretches(log, valOf)))
+				t.Logf("  the mean norm of each stretch:%s", testutil.FormatRow(" %.2f", stretches(log, normOf)))
+				t.Logf("  the largest:                 %s", testutil.FormatRow(" %.2f", stretches(log, maxNormOf)))
+				t.Logf("  val:                         %s", testutil.FormatRow(" %.3f", stretches(log, valOf)))
 				if end.Diverged() {
 					t.Errorf("%s, η = %v, %s diverged: %+v", f.name, lr, co.name, end)
 				}

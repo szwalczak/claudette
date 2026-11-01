@@ -149,13 +149,13 @@ func TestStreamVariance(t *testing.T) {
 				name := describe(cfg)
 				_, traces := New(cfg, tensor.NewRNG(1)).Inspect(ids, pos)
 				q := streamVariance(traces)
-				t.Logf("%s: Var(Z_l) %s", name, formatRow(" %.3g", q))
+				t.Logf("%s: Var(Z_l) %s", name, testutil.FormatRow(" %.3g", q))
 				if norm == "none" {
 					kurt := make([]float64, layers)
 					for l, tr := range traces {
 						kurt[l] = kurtosis(tr.Z.Data)
 					}
-					t.Logf("%s: kurtosis of Z_l %s", name, formatRow(" %.2f", kurt))
+					t.Logf("%s: kurtosis of Z_l %s", name, testutil.FormatRow(" %.2f", kurt))
 					var logs float64 // Σ ln(measured/map) over the blocks
 					for l := 1; l < layers; l++ {
 						s := varianceMap(act, g, q[l-1], 2, 1)[1]
@@ -179,7 +179,7 @@ func TestStreamVariance(t *testing.T) {
 				scaleBranches(m)
 				_, traces = m.Inspect(ids, pos)
 				scaled := streamVariance(traces)
-				t.Logf("%s, branches / √(L − 1): Var(Z_l) %s", name, formatRow(" %.3g", scaled))
+				t.Logf("%s, branches / √(L − 1): Var(Z_l) %s", name, testutil.FormatRow(" %.3g", scaled))
 				for l := range layers {
 					if want := scaled[0] + float64(l)/float64(layers-1); !within(scaled[l], want) {
 						t.Errorf("%s, branches / √(L − 1): Var(Z_%d) = %.4g, want Var(Z₁) + %d/%d = %.4g within 10%%",
@@ -381,12 +381,12 @@ func TestResidualDepth(t *testing.T) {
 		} else {
 			t.Logf("%s: train %.4f, val %.4f", head, r.end.Train, r.end.Val)
 		}
-		t.Logf("  after 100 steps, std(∂L/∂h_l):%s; r = %.3f", formatRow(" %.2e", r.grads), r.ratio)
-		t.Logf("  std(Z_l) at step 0:%s", formatRow(" %.2f", r.stream0))
-		t.Logf("  std(Z_l) after training:%s", formatRow(" %.2f", r.streamEnd))
+		t.Logf("  after 100 steps, std(∂L/∂h_l):%s; r = %.3f", testutil.FormatRow(" %.2e", r.grads), r.ratio)
+		t.Logf("  std(Z_l) at step 0:%s", testutil.FormatRow(" %.2f", r.stream0))
+		t.Logf("  std(Z_l) after training:%s", testutil.FormatRow(" %.2f", r.streamEnd))
 		logLayers(t, "  after training", r.stats)
 		if vr.layers > 1 {
-			t.Logf("  W₂ … W_L, the mean log₁₀ r over each tenth:%s", formatRow(" %6.2f", r.hidden))
+			t.Logf("  W₂ … W_L, the mean log₁₀ r over each tenth:%s", testutil.FormatRow(" %6.2f", r.hidden))
 		}
 		logTenths(t, r.u, steps)
 		if vr.layers == 16 && vr.form == forms[3] {
@@ -409,7 +409,7 @@ func TestResidualDepth(t *testing.T) {
 		for k, r := range ratio[name] {
 			logs[k] = math.Log10(r)
 		}
-		t.Logf("%-22s val %s; r %s", name, formatRow(" %.4f", val[name]), formatRow(" %.3f", ratio[name]))
+		t.Logf("%-22s val %s; r %s", name, testutil.FormatRow(" %.4f", val[name]), testutil.FormatRow(" %.3f", ratio[name]))
 		valSeries = append(valSeries, plot.Series{Name: name, Y: val[name]})
 		ratioSeries = append(ratioSeries, plot.Series{Name: name, Y: logs})
 	}

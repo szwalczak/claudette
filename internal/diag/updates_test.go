@@ -165,6 +165,32 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errBoom }
 
+// TestTenths: ratios recorded at steps 0, 10, …, 90 of a run of 100 steps,
+// one per tenth, are their own means; of a run of 200 steps, two per tenth until
+// step 100, and none after. +Inf, −Inf and NaN are left out, so at 100 steps
+// each leaves its tenth with no mean.
+func TestTenths(t *testing.T) {
+	u := &Updates{Names: []string{"W"}, Ratios: [][]float64{nil}}
+	for s := 0; s < 100; s += 10 {
+		u.Steps = append(u.Steps, s)
+		u.Ratios[0] = append(u.Ratios[0], float64(-s))
+	}
+	nan := math.NaN()
+	u.Ratios[0][0], u.Ratios[0][3], u.Ratios[0][7] = math.Inf(1), math.Inf(-1), nan
+	tests := []struct {
+		steps int
+		want  []float64
+	}{
+		{100, []float64{nan, -10, -20, nan, -40, -50, -60, nan, -80, -90}},
+		{200, []float64{-10, -20, -45, -60, -85, nan, nan, nan, nan, nan}},
+	}
+	for _, tt := range tests {
+		if got := u.Tenths(tt.steps)[0]; !slices.EqualFunc(got, tt.want, testutil.Same) {
+			t.Errorf("Tenths of %d steps = %v, want %v", tt.steps, got, tt.want)
+		}
+	}
+}
+
 // TestNewUpdatesPanics: no optimizer, a name too few or too many, and every
 // below 1.
 func TestNewUpdatesPanics(t *testing.T) {
