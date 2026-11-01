@@ -29,16 +29,16 @@ type Block struct {
 }
 
 // NewBlock returns a block of the shape c (D6), drawn from rng in the order of
-// the data: Attn's Proj from N(0, σ²) and its Out at the end of the branch, then
-// Fc₁ from N(0, σ²) and Fc₂ at the end of the branch, N(0, σ²/2L), or σ² if
-// Unscaled.
+// the data, σ being the std of the matrices: Attn's Proj from N(0, σ²) and its
+// Out at the end of the branch, then Fc₁ from N(0, σ²) and Fc₂ at the end of the
+// branch, N(0, σ²/2L).
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func NewBlock(c Config, rng *tensor.RNG) *Block {
 	if err := c.Check(); err != nil {
 		panic("gpt: NewBlock: " + err.Error())
 	}
-	std, branch := c.std(), c.branchStd()
+	std, branch := c.matrixStd(), c.branchStd()
 	return &Block{
 		LN1:  nn.NewLayerNorm(c.D),
 		Attn: nn.NewAttention(c.D, c.Heads, std, branch, rng),

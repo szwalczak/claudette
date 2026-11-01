@@ -69,7 +69,6 @@ func TestConfigCheck(t *testing.T) {
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
 		{"a std", with(func(c *Config) { c.Std = 0.3 }), ""},
 		{"the largest std", with(func(c *Config) { c.Std = math.MaxFloat32 }), ""},
-		{"unscaled", with(func(c *Config) { c.Unscaled = true }), ""},
 		{"no vocabulary", with(func(c *Config) { c.V = 0 }), "V = 0, want ≥ 1"},
 		{"no context", with(func(c *Config) { c.T = 0 }), "context = 0, want ≥ 1"},
 		{"a negative context", with(func(c *Config) { c.T = -1 }), "context = -1, want ≥ 1"},
@@ -190,36 +189,35 @@ func TestParams(t *testing.T) {
 }
 
 // TestNewDraws: D6, to the bit. C, P, each block and an untied head are the
-// draws of the seed in that order, Proj and Fc₁ at σ, Out and Fc₂ at the branch
-// std; every bias is 0 and every gain 1.
+// draws of the seed in that order, the tables at their std, Proj and Fc₁ at σ,
+// Out and Fc₂ at the branch std; every bias is 0 and every gain 1.
 func TestNewDraws(t *testing.T) {
 	for _, tt := range []struct {
-		c         Config
-		std, ends float32
+		c                Config
+		table, std, ends float32
 	}{
-		{small(2), 0.02, 0.01},
-		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 8}, 0.02, 0.005},
-		{untied(small(2)), 0.02, 0.01},
-		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.1}, 0.1, 0.05},
-		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Unscaled: true}, 0.02, 0.02},
-		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Unscaled: true, Untied: true}, 0.3, 0.3},
+		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2}, 0.02, 0.25, 0.125},
+		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 8}, 0.02, 0.25, 0.0625},
+		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Untied: true}, 0.02, 0.25, 0.125},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.1}, 0.1, 0.1, 0.05},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true}, 0.3, 0.3, 0.15},
 	} {
 		c := tt.c
 		m := New(c, tensor.NewRNG(7))
 		rng := tensor.NewRNG(7)
 		draw := func(rows, cols int, std float32) []float32 { return tensor.Randn(rng, rows, cols).Scale(std).Data }
 		got := [][]float32{m.Tok.Table.W.Data, m.Pos.Table.W.Data}
-		want := [][]float32{draw(c.V, c.D, tt.std), draw(c.T, c.D, tt.std)}
+		want := [][]float32{draw(c.V, c.D, tt.table), draw(c.T, c.D, tt.table)}
 		for _, b := range m.Blocks {
 			got = append(got, b.Attn.Proj.W.W.Data, b.Attn.Out.W.W.Data, b.Fc1.W.W.Data, b.Fc2.W.W.Data)
 			want = append(want, draw(c.D, 3*c.D, tt.std), draw(c.D, c.D, tt.ends), draw(c.D, 4*c.D, tt.std), draw(4*c.D, c.D, tt.ends))
 		}
 		if c.Untied {
 			got = append(got, m.Head.W.Data)
-			want = append(want, draw(c.V, c.D, tt.std))
+			want = append(want, draw(c.V, c.D, tt.table))
 		}
 		if !slices.EqualFunc(got, want, slices.Equal) {
-			t.Errorf("%+v: the tables are not the seed's draws at σ = %v and %v", c, tt.std, tt.ends)
+			t.Errorf("%+v: the weights are not the seed's draws at σ = %v, %v and %v", c, tt.table, tt.std, tt.ends)
 		}
 		for _, b := range m.Blocks {
 			for _, p := range []*nn.Param{b.Attn.Proj.B, b.Attn.Out.B, b.Fc1.B, b.Fc2.B} {
@@ -245,8 +243,8 @@ func stdOf(xs []float32) float64 {
 	return math.Sqrt(sum / float64(len(xs)))
 }
 
-// TestInit: on the main model σ is within 5% on each table, 0.02, and on Out and
-// Fc₂ it is σ/√(2L) = 0.02/√8.
+// TestInit: on the main model σ is within 5% on each table, 0.02, on Proj and Fc₁,
+// 1/√128, and on Out and Fc₂, σ/√(2L) = 1/√(128·8).
 func TestInit(t *testing.T) {
 	m := New(untied(mainModel(65)), tensor.NewRNG(1))
 	check := func(name string, xs []float32, want float64) {
@@ -254,11 +252,12 @@ func TestInit(t *testing.T) {
 			t.Errorf("%s: σ = %.5f, want %.5f within 5%%", name, got, want)
 		}
 	}
-	const std = 0.02
+	const table = 0.02
+	std := 1 / math.Sqrt(128)
 	ends := std / math.Sqrt(8)
-	check("C", m.Tok.Table.W.Data, std)
-	check("P", m.Pos.Table.W.Data, std)
-	check("the head", m.Head.W.Data, std)
+	check("C", m.Tok.Table.W.Data, table)
+	check("P", m.Pos.Table.W.Data, table)
+	check("the head", m.Head.W.Data, table)
 	for l, b := range m.Blocks {
 		check(fmt.Sprintf("Proj of block %d", l), b.Attn.Proj.W.W.Data, std)
 		check(fmt.Sprintf("Fc₁ of block %d", l), b.Fc1.W.W.Data, std)
@@ -268,7 +267,8 @@ func TestInit(t *testing.T) {
 }
 
 // TestFirstLoss: derivation 7. The first loss of a tied model is within 0.1 of
-// ln V, on 32 windows and 3 seeds. (The simulation's worst of 20 seeds: 0.066.)
+// ln V, on 32 windows of a random text and 3 seeds. Real text spreads it more,
+// up to 0.12 over 20 seeds.
 func TestFirstLoss(t *testing.T) {
 	for _, v := range []int{65, 1024} {
 		for seed := uint64(1); seed <= 3; seed++ {
@@ -410,9 +410,9 @@ func TestTying(t *testing.T) {
 }
 
 // TestGradCheck: derivation 11, over every parameter of the whole model. The
-// deeper two run only without -short. σ = 0.3 is there because at σ = 0.02 what
-// the weights multiply is small: a branch left out of Block.Backward shows an
-// error of 2–6·10⁻², and at σ = 0.3 of 3–6·10⁻¹.
+// deeper two run only without -short. σ = 0.3 is the other end of the step, where
+// rounding wins and not curvature. A branch left out of Block.Backward shows an
+// error of 0.18–0.28, and at σ = 0.3 of 0.23–0.57.
 func TestGradCheck(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -435,7 +435,7 @@ func TestGradCheck(t *testing.T) {
 		f := func() float64 { return lossOf(m, ids, ends) }
 		var worst float64
 		for i, p := range m.Params() {
-			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepDeep)
+			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepGPT)
 			if testutil.Larger(err, worst) {
 				worst = err
 			}
@@ -686,7 +686,7 @@ func TestBadInputPanics(t *testing.T) {
 
 // TestOverfitOneBatch: done-when 3 of the plan. A batch of 4 windows of 32,
 // d = 64, h = 4, L = 2, tied, is driven to about 0 by 400 steps of AdamW at 10⁻³
-// without decay. (Simulation: 0.0107.)
+// without decay. (The simulation, at σ = 0.02 on every weight: 0.0107.)
 func TestOverfitOneBatch(t *testing.T) {
 	c := Config{V: 65, T: 32, D: 64, Heads: 4, L: 2}
 	m := New(c, tensor.NewRNG(1))

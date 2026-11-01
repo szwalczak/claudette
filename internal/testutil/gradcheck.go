@@ -68,6 +68,15 @@ const (
 // than 100 times the tolerance.
 const GradStepBatch = 5e-4
 
+// GradStepGPT is the step of GradCheck, with GradTolDeep, for a whole GPT
+// (derivation 11 of tasks/07-gpt.md). Its tables stay at σ = 0.02 under matrices
+// at 1/√d, so GradStepDeep is 5% of a table's entry, and the matrices turn that
+// into curvature: over 4 seeds at L ≤ 4 it finds up to 1.4·10⁻³ on C and P, and
+// under 10⁻⁵ on the rest. Here it finds up to 3.5·10⁻⁴, and 3.8·10⁻⁴ with every
+// weight at 1/√d, where a smaller step meets rounding. A Block has no table, and
+// stays at GradStepDeep: at this step its rounding doubles.
+const GradStepGPT = 5e-4
+
 // Probe is the probe loss of D8 of tasks/04-mlp.md, f = Σᵢⱼ rᵢⱼ yᵢⱼ, summed in
 // float64: its gradient with respect to y is r exactly, so a layer's Backward(r)
 // is the gradient of f through the layer, and the only rounding in f is the

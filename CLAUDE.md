@@ -54,7 +54,9 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
   `testutil.GradStepDeep` and `GradTolDeep` (h = 10⁻³, tolerance 3·10⁻³; D12 and derivation
   14 of `tasks/05-deep.md`), on a small model at L = 3 and 4 hidden layers, since at L = 8 no
   step keeps the error ten times below the tolerance; with BatchNorm, whose statistics move
-  with every entry of a small batch, `testutil.GradStepBatch` (h = 5·10⁻⁴) with `GradTolDeep`.
+  with every entry of a small batch, `testutil.GradStepBatch` (h = 5·10⁻⁴) with `GradTolDeep`; a
+  whole GPT, whose small tables sit under large matrices, `testutil.GradStepGPT` (h = 5·10⁻⁴) with
+  `GradTolDeep` (derivation 11 of `tasks/07-gpt.md`).
 - **Every op with a backward pass has a gradcheck test** (finite differences). No exceptions.
 - Table-driven tests, deterministic RNG seeds.
 - Tolerance checks are written `!(err <= tol)`, so that a NaN fails them.

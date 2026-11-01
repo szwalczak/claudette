@@ -31,26 +31,31 @@ import (
 
 // D12's recipe. The rate of a run is its own: chosenRate is what TestRateSweep
 // found. A run's seed draws the model, and the next one its train column and its
-// batches, as recipe.New has them.
+// batches, as recipe.New has them, so a second seed is 2 away from the first.
 const (
 	batchSize   = 32
 	logEvery    = 500 // steps between two points of a log
 	weightDecay = 0.01
 	clipNorm    = 2
 	firstSeed   = 1
+	secondSeed  = firstSeed + 2
 	chosenRate  = 3e-3
 )
 
-// row is a row of D12's table: the shape of a model, V left out, and the length of
-// its run.
+// gpt2Std is the σ every table and matrix had until step 7 changed D6, and has in
+// these experiments, so that their numbers stay what Results has.
+const gpt2Std = 0.02
+
+// row is a row of D12's table: the shape of a model, V left out, the windows of a
+// step and the length of its run.
 type row struct {
-	shape         gpt.Config
-	steps, warmup int
+	shape                gpt.Config
+	batch, steps, warmup int
 }
 
 var (
-	sweepRow = row{gpt.Config{T: 64, D: 64, Heads: 4, L: 4}, 3000, 300}
-	mainRow  = row{gpt.Config{T: 64, D: 128, Heads: 4, L: 4}, 4000, 400}
+	sweepRow = row{gpt.Config{T: 64, D: 64, Heads: 4, L: 4, Std: gpt2Std}, batchSize, 3000, 300}
+	mainRow  = row{gpt.Config{T: 64, D: 128, Heads: 4, L: 4, Std: gpt2Std}, batchSize, 4000, 400}
 )
 
 // load returns the corpus name as characters, on phase 4's split, as every model
@@ -76,7 +81,7 @@ func (r row) start(t *testing.T, c *recipe.Corpus, lr float32, seed uint64) (*gp
 	shape.V = c.Tok.Size()
 	ends := gpt.Windows(c.Train, shape.T)
 	return gpt.New(shape, tensor.NewRNG(seed)), ends, trainer.Config{
-		Batch: batchSize, Steps: r.steps, Every: logEvery,
+		Batch: r.batch, Steps: r.steps, Every: logEvery,
 		LR:          optim.WarmupCosine(lr, lr/10, r.warmup, r.steps),
 		Clip:        clipNorm,
 		Seed:        seed + 1,
@@ -146,7 +151,7 @@ func TestRateSweep(t *testing.T) {
 		settings = append(settings, setting{lr, firstSeed})
 	}
 	for _, lr := range rates[2:] {
-		settings = append(settings, setting{lr, firstSeed + 2}) // firstSeed + 1 draws the batches of the first
+		settings = append(settings, setting{lr, secondSeed})
 	}
 	logs := make([][]trainer.Point, len(settings))
 	t.Run("runs", func(t *testing.T) {
@@ -383,6 +388,16 @@ func TestInside(t *testing.T) {
 	chart(t, "inside-norm", "The gradient norm of each step, before clipping at 2", "step", "‖g‖", steps, []plot.Series{{Name: "norm", Y: norms}})
 }
 
+// inputs returns the ids of the windows of t that end at ends, one after the other,
+// as Forward takes them.
+func inputs(ids, ends []int, t int) []int {
+	x := make([]int, 0, len(ends)*t)
+	for _, e := range ends {
+		x = append(x, ids[e-t:e]...)
+	}
+	return x
+}
+
 // lossByContext returns, at index c − 1, the mean loss of the rows that read c ids,
 // over every stride-th window whose T targets are all in pos, and how many windows
 // that is (derivation 9). Every context is scored on as many positions.
@@ -395,11 +410,7 @@ func lossByContext(m *gpt.Model, ids, pos []int, stride int) (losses []float64, 
 	}
 	losses = make([]float64, t)
 	for batch := range slices.Chunk(ends, batchSize) {
-		x := make([]int, 0, len(batch)*t)
-		for _, e := range batch {
-			x = append(x, ids[e-t:e]...)
-		}
-		z := m.Forward(x, t) // a new tensor, so z.Data holds it row after row
+		z := m.Forward(inputs(ids, batch, t), t) // a new tensor, so z.Data holds it row after row
 		for b, e := range batch {
 			for c := 1; c <= t; c++ {
 				r := b*t + c - 1
@@ -516,7 +527,7 @@ func TestMainModel(t *testing.T) {
 	}
 	log := trainer.Run(m, c.IDs, ends, c.Split.Val, adamW(m), tc)
 	end := lastPoint(log)
-	tokens := float64(mainRow.steps * batchSize * m.Config.T)
+	tokens := float64(mainRow.steps * mainRow.batch * m.Config.T)
 	t.Logf("%d parameters; train %.4f; %d steps clipped", m.NumParams(), end.Train, clippedSteps(log))
 	t.Logf("%.0f ms a step, %.0f tokens/s (the simulation: %d)", 1e3*trained.Seconds()/float64(mainRow.steps), tokens/trained.Seconds(), simTokens)
 

@@ -31,20 +31,22 @@ import (
 	"llm/internal/tensor"
 )
 
-// defaultStd is GPT-2's σ, the Std of a Config that leaves it 0 (D6).
-const defaultStd = 0.02
+// defaultTableStd is GPT-2's σ, which the tables of a Config that leaves Std 0
+// keep (D6): a table is also the head, and a larger σ starts the model on
+// confident random guesses (derivation 7).
+const defaultTableStd = 0.02
 
 // Config is the shape of a model (derivation 1 of tasks/07-gpt.md): a
 // vocabulary of V ids, windows of up to T, embeddings and rows of D numbers,
 // Heads heads of attention and L blocks. The head of the model is the embedding
-// table unless Untied, which gives it a V×D table of its own (D5). Std is the σ
-// of every table and matrix, 0 meaning 0.02; the last layer of each branch has
-// σ/√(2L), or σ if Unscaled (D6).
+// table unless Untied, which gives it a V×D table of its own (D5). Std, if not
+// 0, is the σ of every table and matrix. At 0, the model the plan recommends,
+// the tables have σ = 0.02 and the matrices σ = 1/√D. The last layer of each
+// branch has σ/√(2L) of the σ of the matrices (D6).
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
 	Std               float32
-	Unscaled          bool
 }
 
 // Check returns an error unless New can build a model of the shape c: V, T, D
@@ -69,22 +71,28 @@ func (c Config) Check() error {
 	return nil
 }
 
-// std returns σ, the std of every table and matrix but the ends of the branches.
-func (c Config) std() float32 {
+// tableStd returns the std of C, P and an untied head.
+func (c Config) tableStd() float32 {
 	if c.Std == 0 {
-		return defaultStd
+		return defaultTableStd
+	}
+	return c.Std
+}
+
+// matrixStd returns σ, the std of every matrix but the ends of the branches.
+// 1/√D keeps a block's nonlinearities in their working range (derivation 8).
+func (c Config) matrixStd() float32 {
+	if c.Std == 0 {
+		return float32(1 / math.Sqrt(float64(c.D)))
 	}
 	return c.Std
 }
 
 // branchStd returns the std of the last layer of a branch, Out and Fc₂:
 // σ/√(2L), since 2L branches add to the stream and their variances add
-// (derivation 8), or σ if Unscaled.
+// (derivation 8).
 func (c Config) branchStd() float32 {
-	if c.Unscaled {
-		return c.std()
-	}
-	return c.std() / float32(math.Sqrt(2*float64(c.L)))
+	return c.matrixStd() / float32(math.Sqrt(2*float64(c.L)))
 }
 
 // Model is the GPT of derivation 1 of tasks/07-gpt.md. B windows of t ≤ T ids x
@@ -111,17 +119,17 @@ type Model struct {
 }
 
 // New returns a model of the shape c, initialized from rng by D6: C and then P
-// from N(0, σ²), the blocks in order as NewBlock draws them, and an untied head
-// last, from N(0, σ²). So a seed fixes the model, and tied and untied models of
-// one seed have the same C, P and blocks. The biases are 0, every LayerNorm's
-// gain is 1 and its bias 0.
+// at the tables' std, the blocks in order as NewBlock draws them, and an untied
+// head last, at the tables' std. So a seed fixes the model, and tied and untied
+// models of one seed have the same C, P and blocks. The biases are 0, every
+// LayerNorm's gain is 1 and its bias 0.
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func New(c Config, rng *tensor.RNG) *Model {
 	if err := c.Check(); err != nil {
 		panic("gpt: New: " + err.Error())
 	}
-	std := c.std()
+	std := c.tableStd()
 	m := &Model{
 		Config: c,
 		Tok:    nn.NewEmbeddingStd(c.V, c.D, std, rng),

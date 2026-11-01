@@ -407,14 +407,18 @@ func TestScoredRows(t *testing.T) {
 }
 
 // TestDivergedEvaluation: a model that diverged gives a loss that is not finite
-// and no panic, which trainer.Point.Diverged reads, and Sample panics.
+// and no panic, which trainer.Point.Diverged reads, and Sample panics. A whole row
+// of the head goes bad, for a logit that is not finite whatever the signs of Y:
+// +Inf in one entry alone gives −Inf on a negative number, a token of p = 0.
 func TestDivergedEvaluation(t *testing.T) {
 	c := small(1)
 	ids := testutil.RandomText(tensor.NewRNG(2), 30, c.V)
 	finite := func(x float64) bool { return !math.IsNaN(x) && !math.IsInf(x, 0) }
 	for _, bad := range []float64{math.NaN(), math.Inf(1)} {
 		m := New(c, tensor.NewRNG(1))
-		m.Head.W.Data[0] = float32(bad)
+		for j := range c.D {
+			m.Head.W.Data[j] = float32(bad)
+		}
 		if loss := m.Loss(ids, []int{6, 7}); finite(loss) {
 			t.Errorf("%v in the head: Loss = %v", bad, loss)
 		}
