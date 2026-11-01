@@ -114,7 +114,7 @@ func randomize(m *Model, rng *tensor.RNG) {
 	}
 	copy(m.Out.B.W.Data, tensor.Randn(rng, m.Config.V).Scale(0.3).Data)
 	for _, n := range m.norms {
-		if ps := normParams(n); ps != nil {
+		if ps := n.Params(); ps != nil {
 			for j, g := range tensor.Randn(rng, h).Scale(0.3).Data {
 				ps[0].W.Data[j] = 1 + g
 			}
@@ -301,7 +301,7 @@ func TestNewInitialization(t *testing.T) {
 		zeros := []*nn.Param{m.Out.W, m.Out.B}
 		for l, layer := range m.Hidden {
 			zeros = append(zeros, layer.B)
-			if ps := normParams(m.norms[l]); ps != nil {
+			if ps := m.norms[l].Params(); ps != nil {
 				zeros = append(zeros, ps[1])
 				if slices.ContainsFunc(ps[0].W.Data, func(g float32) bool { return g != 1 }) {
 					t.Errorf("%+v: γ_%d is %v, want 1", c, l+1, ps[0].W.Data)
@@ -439,7 +439,7 @@ func TestForwardIsDerivation1(t *testing.T) {
 					for k := range a {
 						stream[k] = slices.Clone(a[k])
 					}
-					ps := normParams(m.norms[l])
+					ps := m.norms[l].Params()
 					switch norm {
 					case "layer":
 						for k := range a {
@@ -577,10 +577,10 @@ func TestResidualZeroBranches(t *testing.T) {
 				m, ids, pos := newSmall(5, cfg)
 				zero(m)
 				one := New(withNorm(small(act), norm), tensor.NewRNG(0))
-				top := normParams(m.norms[layers-1])
+				top := m.norms[layers-1].Params()
 				pairs := [][2]*nn.Param{{m.Emb.Table, one.Emb.Table}, {m.Hidden[0].W, one.Hidden[0].W}, {m.Hidden[0].B, one.Hidden[0].B},
 					{m.Out.W, one.Out.W}, {m.Out.B, one.Out.B}}
-				for i, p := range normParams(one.norms[0]) {
+				for i, p := range one.norms[0].Params() {
 					pairs = append(pairs, [2]*nn.Param{top[i], p})
 				}
 				for _, pair := range pairs {
@@ -604,7 +604,7 @@ func TestResidualZeroBranches(t *testing.T) {
 					}
 				}
 				for l, n := range m.norms[:layers-1] {
-					for _, p := range normParams(n) {
+					for _, p := range n.Params() {
 						if !testutil.IsZero(p.Grad.Data) {
 							t.Errorf("%s: γ or β of layer %d has a gradient, want none below the top", name, l+1)
 						}
@@ -702,7 +702,7 @@ func TestInspect(t *testing.T) {
 				dz := a.Backward(tr.Grad)
 				bias := m.Hidden[l].B
 				stream := cfg.Residual && cfg.Norm == "none" && l < layers-1 // dZ_l also holds dZ_{l+1}
-				if ps := normParams(m.norms[l]); ps != nil {
+				if ps := m.norms[l].Params(); ps != nil {
 					bias = ps[1]
 				}
 				for j, g := range bias.Grad.Data {

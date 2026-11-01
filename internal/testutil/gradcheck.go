@@ -1,6 +1,10 @@
 package testutil
 
-import "math"
+import (
+	"math"
+
+	"llm/internal/tensor"
+)
 
 // GradStep and GradTol are the step and the tolerance of GradCheck for a
 // function f that is computed in float64 from float32 parameters (derivation 9
@@ -63,6 +67,18 @@ const (
 // at L ≤ 4. The planted bugs of TestModelGradCheckCatchesBugs fail it by more
 // than 100 times the tolerance.
 const GradStepBatch = 5e-4
+
+// Probe is the probe loss of D8 of tasks/04-mlp.md, f = Σᵢⱼ rᵢⱼ yᵢⱼ, summed in
+// float64: its gradient with respect to y is r exactly, so a layer's Backward(r)
+// is the gradient of f through the layer, and the only rounding in f is the
+// layer's own. r and y have the same shape and are contiguous.
+func Probe(r, y *tensor.Tensor) float64 {
+	var f float64
+	for i, ri := range r.Data {
+		f += float64(ri) * float64(y.Data[i])
+	}
+	return f
+}
 
 // CentralDiff32 is the central difference of f in the float32 parameter x[i]
 // (derivation 9 of tasks/03-bigram.md). x[i] is set to float32(x[i] ± h), so

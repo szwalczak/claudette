@@ -127,19 +127,22 @@ type activation interface {
 
 // norm is what the model calls of a normalization, one per hidden layer
 // (D5, D6): the identity, *nn.LayerNorm or *nn.BatchNorm. Forward takes the
-// mode, training or evaluation, which only a BatchNorm tells apart.
+// mode, training or evaluation, which only a BatchNorm tells apart. Params are
+// its γ and β.
 type norm interface {
 	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
 	Backward(dy *tensor.Tensor) *tensor.Tensor
+	Params() []*nn.Param
 }
 
 // identity is the norm of Norm: "none", N(Z) = Z: it returns the tensor it is
-// given, forward and backward, so a model without a norm performs phase 4's
-// operations and no others.
+// given, forward and backward, and has no parameters, so a model without a norm
+// performs phase 4's operations and no others.
 type identity struct{}
 
 func (identity) Forward(x *tensor.Tensor, _ bool) *tensor.Tensor { return x }
 func (identity) Backward(dy *tensor.Tensor) *tensor.Tensor       { return dy }
+func (identity) Params() []*nn.Param                             { return nil }
 
 // newNorm returns a new norm of the name, which Check has accepted, for rows
 // of h units: a LayerNorm for "layer" and a BatchNorm for "batch", with γ = 1
@@ -152,19 +155,6 @@ func newNorm(name string, h int) norm {
 		return nn.NewBatchNorm(h)
 	}
 	return identity{}
-}
-
-// normParams returns the parameters of n: γ and β of a LayerNorm or a
-// BatchNorm, none of the identity. A BatchNorm's running averages are not
-// parameters: no gradient moves them.
-func normParams(n norm) []*nn.Param {
-	switch n := n.(type) {
-	case *nn.LayerNorm:
-		return []*nn.Param{n.Gain, n.Bias}
-	case *nn.BatchNorm:
-		return []*nn.Param{n.Gain, n.Bias}
-	}
-	return nil
 }
 
 // newActivation returns a new layer of the activation name, which Check has
@@ -226,7 +216,7 @@ func (m *Model) Params() []*nn.Param {
 	ps := []*nn.Param{m.Emb.Table}
 	for l, layer := range m.Hidden {
 		ps = append(ps, layer.W, layer.B)
-		ps = append(ps, normParams(m.norms[l])...)
+		ps = append(ps, m.norms[l].Params()...)
 	}
 	return append(ps, m.Out.W, m.Out.B)
 }

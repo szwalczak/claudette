@@ -2,6 +2,7 @@ package nn
 
 import (
 	"fmt"
+	"math"
 
 	"llm/internal/tensor"
 )
@@ -32,12 +33,21 @@ type Embedding struct {
 // NewEmbedding returns a table of v rows of d numbers drawn from N(0, 1)
 // with rng (D5).
 //
-// Panics unless v ≥ 1 and d ≥ 1.
+// Panics as NewEmbeddingStd does.
 func NewEmbedding(v, d int, rng *tensor.RNG) *Embedding {
-	if v < 1 || d < 1 {
-		panic(fmt.Sprintf("nn: NewEmbedding: v = %d, d = %d, want both ≥ 1", v, d))
+	return NewEmbeddingStd(v, d, 1, rng)
+}
+
+// NewEmbeddingStd returns a table of v rows of d numbers drawn from N(0, std²)
+// with rng: NewEmbedding's draws, scaled by std (D6 of tasks/07-gpt.md).
+//
+// Panics unless v ≥ 1, d ≥ 1 and std is finite and above 0: a table of zeros
+// is an embedding with every row the same.
+func NewEmbeddingStd(v, d int, std float32, rng *tensor.RNG) *Embedding {
+	if v < 1 || d < 1 || !(std > 0 && std <= math.MaxFloat32) {
+		panic(fmt.Sprintf("nn: NewEmbeddingStd: v = %d, d = %d, std = %v; want v, d ≥ 1 and a finite std above 0", v, d, std))
 	}
-	return &Embedding{Table: NewParam(tensor.Randn(rng, v, d))}
+	return &Embedding{Table: NewParam(tensor.Randn(rng, v, d).Scale(std))}
 }
 
 // Forward returns E (B×(n·d)) for the B·n ids of B contexts of n ids, a new

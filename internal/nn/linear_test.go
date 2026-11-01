@@ -132,7 +132,7 @@ func TestNewLinearBadArgumentsPanic(t *testing.T) {
 func TestLinearGradCheck(t *testing.T) {
 	l, x, r := newTestLinear(1, 5, 4, 3)
 	dx := linearGrads(l, x, r)
-	f := func() float64 { return probe(r, l.Forward(x)) }
+	f := func() float64 { return testutil.Probe(r, l.Forward(x)) }
 	for _, p := range linearChecks(l, x, dx) {
 		err := testutil.GradCheck(f, p.x, p.g, linearStep)
 		t.Logf("d%s: largest error %.1e", p.name, err)
@@ -149,7 +149,7 @@ func TestLinearGradCheck(t *testing.T) {
 func TestLinearGradCheckCatchesBugs(t *testing.T) {
 	l, x, r := newTestLinear(2, 5, 4, 4)
 	linearGrads(l, x, r)
-	f := func() float64 { return probe(r, l.Forward(x)) }
+	f := func() float64 { return testutil.Probe(r, l.Forward(x)) }
 	for _, bug := range []checked{
 		{"dYᵀ·X for Xᵀ·dY", l.W.W.Data, tensor.MatMul(r.Transpose(0, 1), x).Data},
 		{"dY·W for dY·Wᵀ", x.Data, tensor.MatMul(r, l.W.W).Data},

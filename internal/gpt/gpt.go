@@ -1,0 +1,264 @@
+// Package gpt is the transformer language model of GPT-2: windows of token ids,
+// each id looked up and added to the vector of its place in the window, through
+// L blocks of masked self-attention and a small MLP, a last LayerNorm, and a
+// head that is the embedding table itself, to V logits per row. The plan and
+// derivations are in tasks/07-gpt.md. The layers are internal/nn's.
+//
+// Conventions:
+//   - A text is a []int of token ids in [0, V). A batch of B windows of t ids is
+//     one list of B·t ids, window b at ids[b·t : (b+1)·t], and every matrix has
+//     one row per (window, position): row b·t + i, for position i of window b
+//     (D1).
+//   - A training window has an end e: its inputs are ids[e−T : e] and its
+//     targets ids[e−T+1 : e+1], read from the whole text (D7).
+//   - Losses are negative log-likelihoods in nats, the mean over the rows of a
+//     batch.
+//   - Gradients accumulate, as in internal/nn: LossGrad adds into the Grad of
+//     every parameter, and ZeroGrad clears them.
+//   - A bad configuration, a window that does not fit its text and an id outside
+//     [0, V) are programmer errors and panic.
+package gpt
+
+import (
+	"fmt"
+	"math"
+	"slices"
+
+	"llm/internal/nn"
+	"llm/internal/tensor"
+)
+
+// defaultStd is GPT-2's σ, the Std of a Config that leaves it 0 (D6).
+const defaultStd = 0.02
+
+// Config is the shape of a model (derivation 1 of tasks/07-gpt.md): a
+// vocabulary of V ids, windows of up to T, embeddings and rows of D numbers,
+// Heads heads of attention and L blocks. The head of the model is the embedding
+// table unless Untied, which gives it a V×D table of its own (D5). Std is the σ
+// of every table and matrix, 0 meaning 0.02; the last layer of each branch has
+// σ/√(2L), or σ if Unscaled (D6).
+type Config struct {
+	V, T, D, Heads, L int
+	Untied            bool
+	Std               float32
+	Unscaled          bool
+}
+
+// Check returns an error unless New can build a model of the shape c: V, T, D
+// and L ≥ 1, Heads ≥ 1 dividing D, and Std finite and ≥ 0. It names the first
+// field that fails by the recipe's flag, as mlp.Config.Check does, so that a
+// program can pass its message on.
+func (c Config) Check() error {
+	switch {
+	case c.V < 1:
+		return fmt.Errorf("V = %d, want ≥ 1", c.V)
+	case c.T < 1:
+		return fmt.Errorf("context = %d, want ≥ 1", c.T)
+	case c.D < 1:
+		return fmt.Errorf("emb = %d, want ≥ 1", c.D)
+	case c.Heads < 1 || c.D%c.Heads != 0:
+		return fmt.Errorf("heads = %d, want a divisor of emb = %d", c.Heads, c.D)
+	case c.L < 1:
+		return fmt.Errorf("layers = %d, want ≥ 1", c.L)
+	case !(c.Std >= 0 && c.Std <= math.MaxFloat32): // NaN is neither
+		return fmt.Errorf("std = %v, want a finite number ≥ 0", c.Std)
+	}
+	return nil
+}
+
+// std returns σ, the std of every table and matrix but the ends of the branches.
+func (c Config) std() float32 {
+	if c.Std == 0 {
+		return defaultStd
+	}
+	return c.Std
+}
+
+// branchStd returns the std of the last layer of a branch, Out and Fc₂:
+// σ/√(2L), since 2L branches add to the stream and their variances add
+// (derivation 8), or σ if Unscaled.
+func (c Config) branchStd() float32 {
+	if c.Unscaled {
+		return c.std()
+	}
+	return c.std() / float32(math.Sqrt(2*float64(c.L)))
+}
+
+// Model is the GPT of derivation 1 of tasks/07-gpt.md. B windows of t ≤ T ids x
+// go through
+//
+//	E   = C[x] + P[0 … t−1]    (B·t)×d   Tok and Pos: the positions run from 0 in each window
+//	X₀  = E
+//	X_ℓ = Block(X_{ℓ−1})       (B·t)×d   ℓ = 1 … L, Blocks
+//	Y   = LN_f(X_L)            (B·t)×d   Norm
+//	Z   = Y·Hᵀ                 (B·t)×V   the logits
+//
+// The head H is C itself, or with Untied a V×d table of its own, and has no
+// bias (D5). Backward runs the layers' Backward in reverse order. Each layer
+// keeps what its Backward needs, and the model keeps Y. Config is a field, not
+// embedded, as in mlp.Model.
+type Model struct {
+	Config   Config
+	Tok, Pos *nn.Embedding // C: V×d, P: T×d
+	Blocks   []*Block
+	Norm     *nn.LayerNorm // LN_f
+	Head     *nn.Param     // H: V×d, Tok.Table itself unless Untied
+
+	y *tensor.Tensor // Y of the last Forward, for Backward
+}
+
+// New returns a model of the shape c, initialized from rng by D6: C and then P
+// from N(0, σ²), the blocks in order as NewBlock draws them, and an untied head
+// last, from N(0, σ²). So a seed fixes the model, and tied and untied models of
+// one seed have the same C, P and blocks. The biases are 0, every LayerNorm's
+// gain is 1 and its bias 0.
+//
+// Panics with the error of c.Check, if any, before anything is drawn.
+func New(c Config, rng *tensor.RNG) *Model {
+	if err := c.Check(); err != nil {
+		panic("gpt: New: " + err.Error())
+	}
+	std := c.std()
+	m := &Model{
+		Config: c,
+		Tok:    nn.NewEmbeddingStd(c.V, c.D, std, rng),
+		Pos:    nn.NewEmbeddingStd(c.T, c.D, std, rng),
+		Norm:   nn.NewLayerNorm(c.D),
+	}
+	for range c.L {
+		m.Blocks = append(m.Blocks, NewBlock(c, rng))
+	}
+	m.Head = m.Tok.Table
+	if c.Untied {
+		m.Head = nn.NewParam(tensor.Randn(rng, c.V, c.D).Scale(std))
+	}
+	return m
+}
+
+// Params returns the parameters in the order of derivation 1: C, P, each block's
+// (Block.Params), LN_f's gain and bias, and an untied head last. A tied table
+// is listed once. They are the model's own, not copies: an update through them
+// changes the model.
+func (m *Model) Params() []*nn.Param {
+	ps := []*nn.Param{m.Tok.Table, m.Pos.Table}
+	for _, b := range m.Blocks {
+		ps = append(ps, b.Params()...)
+	}
+	ps = append(ps, m.Norm.Params()...)
+	if m.Config.Untied {
+		ps = append(ps, m.Head)
+	}
+	return ps
+}
+
+// NumParams returns the number of trained numbers (derivation 1):
+//
+//	N = (V + T)·d + 2d + L·(12d² + 13d),   plus V·d if the head is untied
+//
+// Heads do not enter: they only say how the columns are cut.
+func (m *Model) NumParams() int {
+	c := m.Config
+	n := (c.V+c.T)*c.D + 2*c.D + c.L*(12*c.D*c.D+13*c.D)
+	if c.Untied {
+		n += c.V * c.D
+	}
+	return n
+}
+
+// ZeroGrad sets the gradient of every parameter to 0.
+func (m *Model) ZeroGrad() {
+	for _, p := range m.Params() {
+		p.ZeroGrad()
+	}
+}
+
+// Forward returns the logits Z ((B·t)×V) of the B windows of t ids in ids, a
+// new tensor: row b·t + i predicts the id after position i of window b, from the
+// positions up to i of that window alone (causality, as in nn.Attention). It
+// keeps ids, not a copy, for Backward: ids must not change until then.
+//
+// Panics unless 1 ≤ t ≤ T, ids holds B ≥ 1 windows of t, and every id is in
+// [0, V).
+func (m *Model) Forward(ids []int, t int) *tensor.Tensor {
+	if t < 1 || t > m.Config.T || len(ids) == 0 || len(ids)%t != 0 {
+		panic(fmt.Sprintf("gpt: Forward: %d ids in windows of t = %d, want B ≥ 1 windows and 1 ≤ t ≤ %d", len(ids), t, m.Config.T))
+	}
+	pos := make([]int, len(ids))
+	for k := range pos {
+		pos[k] = k % t
+	}
+	x := tensor.Add(m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1))
+	for _, b := range m.Blocks {
+		x = b.Forward(x, t)
+	}
+	m.y = m.Norm.Forward(x, true) // LayerNorm ignores the mode
+	return tensor.MatMul(m.y, m.Head.W.Transpose(0, 1))
+}
+
+// Backward takes dZ = ∂L/∂Z ((B·t)×V) for the last Forward and adds the gradient
+// of the loss into the Grad of every parameter (derivations 6 and 7):
+//
+//	dH += dZᵀ·Y            V×d: with a tied head, the same Grad as C's
+//	dY  = dZ·H             (B·t)×d
+//	dX_L = LN_f.Backward(dY)
+//	dX_{ℓ−1} = Block.Backward(dX_ℓ),   ℓ = L … 1
+//	dC += the scatter-add of dX₀ over x
+//	dP += the scatter-add of dX₀ over the positions
+//
+// Panics if no Forward came before, or unless dz is (B·t)×V for that Forward;
+// both are checked before anything is added.
+func (m *Model) Backward(dz *tensor.Tensor) {
+	if m.y == nil {
+		panic("gpt: Backward: no Forward before it")
+	}
+	if !slices.Equal(dz.Shape, []int{m.y.Shape[0], m.Config.V}) {
+		panic(fmt.Sprintf("gpt: Backward: dz has shape %v, want %d×%d", dz.Shape, m.y.Shape[0], m.Config.V))
+	}
+	for i, g := range tensor.MatMul(dz.Transpose(0, 1), m.y).Data {
+		m.Head.Grad.Data[i] += g
+	}
+	dx := m.Norm.Backward(tensor.MatMul(dz, m.Head.W))
+	for _, b := range slices.Backward(m.Blocks) {
+		dx = b.Backward(dx)
+	}
+	m.Tok.Backward(dx)
+	m.Pos.Backward(dx)
+}
+
+// LossGrad returns the mean cross-entropy over every row of the windows that
+// end at ends (D7), B = len(ends) windows of T rows,
+//
+//	L = (1/(B·T)) Σ_rows (LSE(z_r) − z_r[target of r])
+//
+// and adds ∂L/∂θ into the Grad of every parameter θ, backpropagating dZ from
+// nn.SoftmaxCrossEntropy. Gradients accumulate, so a training step calls
+// ZeroGrad first.
+//
+// Panics if ends is empty, unless T ≤ e < len(ids) for every end e, as Forward
+// does, and unless every target is in [0, V); all of it before anything is
+// added. A model that diverged gives a loss that is not finite, without a panic,
+// which is what stops trainer.Run.
+func (m *Model) LossGrad(ids, ends []int) float64 {
+	x, y := m.windows(ids, ends)
+	z := m.Forward(x, m.Config.T)
+	dz := tensor.New(z.Shape...)
+	loss := nn.SoftmaxCrossEntropy(z, y, nil, dz)
+	m.Backward(dz)
+	return loss
+}
+
+// windows returns the inputs and the targets of the windows that end at ends,
+// one window after the other: ids[e−T : e] and ids[e−T+1 : e+1] for each end e
+// (D7). Panics unless T ≤ e < len(ids).
+func (m *Model) windows(ids, ends []int) (x, y []int) {
+	t := m.Config.T
+	x, y = make([]int, 0, len(ends)*t), make([]int, 0, len(ends)*t)
+	for k, e := range ends {
+		if e < t || e >= len(ids) {
+			panic(fmt.Sprintf("gpt: window end %d (index %d of the batch) in a text of %d ids, want %d ≤ e < %d", e, k, len(ids), t, len(ids)))
+		}
+		x = append(x, ids[e-t:e]...)
+		y = append(y, ids[e-t+1:e+1]...)
+	}
+	return x, y
+}

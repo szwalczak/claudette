@@ -4,6 +4,8 @@ import (
 	"math"
 	"slices"
 	"testing"
+
+	"llm/internal/tensor"
 )
 
 // linear returns f(x) = Σᵢ cᵢxᵢ, summed in float64. For the values of these
@@ -16,6 +18,15 @@ func linear(c, x []float32) func() float64 {
 			s += float64(c[i]) * float64(x[i])
 		}
 		return s
+	}
+}
+
+// TestProbe: the sum of the products, whatever the shape.
+func TestProbe(t *testing.T) {
+	r := tensor.FromSlice([]float32{1, -2, 3, 0.5}, 2, 2)
+	y := tensor.FromSlice([]float32{4, 5, -6, 8}, 2, 2)
+	if got, want := Probe(r, y), 4.0-10-18+4; got != want {
+		t.Errorf("Probe = %v, want %v", got, want)
 	}
 }
 

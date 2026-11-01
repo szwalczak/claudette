@@ -54,6 +54,9 @@ func NewLayerNorm(h int) *LayerNorm {
 	return &LayerNorm{Gain: NewParam(gain), Bias: NewParam(tensor.New(h))}
 }
 
+// Params returns γ and β, in that order.
+func (l *LayerNorm) Params() []*Param { return []*Param{l.Gain, l.Bias} }
+
 // Forward returns Y (B×H) for x (B×H), each row normalized, a new tensor, and
 // keeps x̂ and r for Backward. train is the mode that BatchNorm needs; a
 // LayerNorm ignores it (D5), so that the model calls both alike. A view is read
@@ -181,6 +184,10 @@ func NewBatchNorm(h int) *BatchNorm {
 	}
 	return &BatchNorm{Gain: NewParam(gain), Bias: NewParam(tensor.New(h)), Mean: make([]float64, h), Var: variance, Momentum: 0.1}
 }
+
+// Params returns γ and β, in that order. The running averages are not
+// parameters: no gradient moves them.
+func (bn *BatchNorm) Params() []*Param { return []*Param{bn.Gain, bn.Bias} }
 
 // Forward returns Y (B×H) for x (B×H), each column normalized, a new tensor.
 // In training (train) it normalizes with the statistics of the batch, moves

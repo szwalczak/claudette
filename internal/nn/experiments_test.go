@@ -152,7 +152,7 @@ func TestLinearGradCheckStep(t *testing.T) {
 	for _, size := range []struct{ b, in, out int }{{5, 4, 3}, {16, 32, 16}} {
 		l, x, r := newTestLinear(1, size.b, size.in, size.out)
 		dx := linearGrads(l, x, r)
-		f := func() float64 { return probe(r, l.Forward(x)) }
+		f := func() float64 { return testutil.Probe(r, l.Forward(x)) }
 		var errs []float64
 		for _, h := range steps {
 			var err float64
@@ -236,13 +236,13 @@ func TestActivationGradCheckStep(t *testing.T) {
 			x, r := activationInputs(seed, 16, 32)
 			a.Forward(x)
 			dx := a.Backward(r)
-			return func() float64 { return probe(r, a.Forward(x)) }, []checked{{"x", x.Data, dx.Data}}
+			return func() float64 { return testutil.Probe(r, a.Forward(x)) }, []checked{{"x", x.Data, dx.Data}}
 		}
 	}
 	inChain := func(i int) setup {
 		return func(seed uint64) (func() float64, []checked) {
 			c, x, r := newChain(seed, newActivations()[i].a)
-			return func() float64 { return probe(r, c.forward(x)) }, c.checks(x, r)
+			return func() float64 { return testutil.Probe(r, c.forward(x)) }, c.checks(x, r)
 		}
 	}
 	type run struct {
@@ -351,7 +351,7 @@ func TestNormGradCheckStep(t *testing.T) {
 			for seed := range uint64(seeds) {
 				l, gain, bias, x, r := tn.new(seed+1, size.b, size.h)
 				dx := normGrads(l, gain, bias, x, r)
-				f := func() float64 { return probe(r, l.Forward(x, true)) }
+				f := func() float64 { return testutil.Probe(r, l.Forward(x, true)) }
 				for k, h := range steps {
 					for _, p := range normChecks(gain, bias, x, dx) {
 						re, no := testutil.GradCheckSteps(f, p.x, p.g, h)
@@ -458,7 +458,7 @@ func TestAttendGradCheckStep(t *testing.T) {
 			q, k = q.Scale(tt.scale), k.Scale(tt.scale)
 			var h attend
 			checks := attendGrads(&h, q, k, v, r)
-			f := func() float64 { return probe(r, h.forward(q, k, v)) }
+			f := func() float64 { return testutil.Probe(r, h.forward(q, k, v)) }
 			for i, step := range steps {
 				for _, p := range checks {
 					worst[i] = max(worst[i], testutil.GradCheck(f, p.x, p.g, step))

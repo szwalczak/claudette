@@ -2,6 +2,7 @@ package nn
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 
@@ -108,7 +109,7 @@ func TestEmbeddingGradCheck(t *testing.T) {
 	r := tensor.Randn(tensor.NewRNG(4), 5, 12)
 	e.Forward(ids, 4)
 	e.Backward(r)
-	f := func() float64 { return probe(r, e.Forward(ids, 4)) }
+	f := func() float64 { return testutil.Probe(r, e.Forward(ids, 4)) }
 	err := testutil.GradCheck(f, e.Table.W.Data, e.Table.Grad.Data, linearStep)
 	t.Logf("dC: largest error %.1e", err)
 	if !(err <= linearTol) {
@@ -166,6 +167,26 @@ func TestNewEmbedding(t *testing.T) {
 	}
 	for _, size := range [][2]int{{0, 3}, {5, 0}, {-1, 3}} {
 		testutil.MustPanic(t, fmt.Sprintf("NewEmbedding(%d, %d)", size[0], size[1]), func() { NewEmbedding(size[0], size[1], tensor.NewRNG(1)) })
+	}
+}
+
+// TestNewEmbeddingStd: the table is NewEmbedding's draws scaled by std, to the
+// bit, so at std = 1 it is NewEmbedding's table, which is what keeps every
+// model of phases 3–5 as it was. A std that gives no table panics.
+func TestNewEmbeddingStd(t *testing.T) {
+	for _, std := range []float32{1, 0.02, 3} {
+		e := NewEmbeddingStd(5, 3, std, tensor.NewRNG(1))
+		if want := NewEmbedding(5, 3, tensor.NewRNG(1)).Table.W.Scale(std); !slices.Equal(e.Table.W.Shape, want.Shape) || !slices.Equal(e.Table.W.Data, want.Data) {
+			t.Errorf("std = %v: table %v, want the draws scaled, %v", std, e.Table.W, want)
+		}
+	}
+	for _, tt := range []struct {
+		v, d int
+		std  float64
+	}{{0, 3, 1}, {5, 0, 1}, {5, 3, 0}, {5, 3, -1}, {5, 3, math.NaN()}, {5, 3, math.Inf(1)}} {
+		testutil.MustPanic(t, fmt.Sprintf("NewEmbeddingStd(%d, %d, %v)", tt.v, tt.d, tt.std), func() {
+			NewEmbeddingStd(tt.v, tt.d, float32(tt.std), tensor.NewRNG(1))
+		})
 	}
 }
 

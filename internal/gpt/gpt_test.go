@@ -1,0 +1,614 @@
+package gpt
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"llm/internal/nn"
+	"llm/internal/optim"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+)
+
+// small is the model of the gradient checks at L blocks (derivation 11).
+func small(l int) Config { return Config{V: 7, T: 5, D: 12, Heads: 3, L: l} }
+
+// untied returns c with a head of its own (D5).
+func untied(c Config) Config {
+	c.Untied = true
+	return c
+}
+
+// mainModel is the model of D12 at a vocabulary of v.
+func mainModel(v int) Config { return Config{V: v, T: 64, D: 128, Heads: 4, L: 4} }
+
+// batch returns a random text for c and the ends of b windows spread over it.
+func batch(seed uint64, c Config, b int) (ids, ends []int) {
+	ids = testutil.RandomText(tensor.NewRNG(seed), (b+1)*c.T+1, c.V)
+	for k := range b {
+		ends = append(ends, (k+1)*c.T+k)
+	}
+	return ids, ends
+}
+
+// lossOf is LossGrad's loss without its gradient, for a gradient check, which
+// must not add to the Grad it reads.
+func lossOf(m *Model, ids, ends []int) float64 {
+	x, y := m.windows(ids, ends)
+	return nn.SoftmaxCrossEntropy(m.Forward(x, m.Config.T), y, nil, nil)
+}
+
+// grads returns a copy of the gradient of every parameter.
+func grads(m *Model) [][]float32 {
+	var gs [][]float32
+	for _, p := range m.Params() {
+		gs = append(gs, slices.Clone(p.Grad.Data))
+	}
+	return gs
+}
+
+func TestConfigCheck(t *testing.T) {
+	good := small(2)
+	with := func(change func(*Config)) Config {
+		c := good
+		change(&c)
+		return c
+	}
+	for _, tt := range []struct {
+		name string
+		c    Config
+		want string // "" for a good configuration
+	}{
+		{"the smallest", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1}, ""},
+		{"the main model", mainModel(65), ""},
+		{"untied", untied(good), ""},
+		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
+		{"a std", with(func(c *Config) { c.Std = 0.3 }), ""},
+		{"the largest std", with(func(c *Config) { c.Std = math.MaxFloat32 }), ""},
+		{"unscaled", with(func(c *Config) { c.Unscaled = true }), ""},
+		{"no vocabulary", with(func(c *Config) { c.V = 0 }), "V = 0, want ≥ 1"},
+		{"no context", with(func(c *Config) { c.T = 0 }), "context = 0, want ≥ 1"},
+		{"a negative context", with(func(c *Config) { c.T = -1 }), "context = -1, want ≥ 1"},
+		{"no embedding", with(func(c *Config) { c.D = 0 }), "emb = 0, want ≥ 1"},
+		{"no heads", with(func(c *Config) { c.Heads = 0 }), "heads = 0, want a divisor of emb = 12"},
+		{"negative heads", with(func(c *Config) { c.Heads = -3 }), "heads = -3, want a divisor of emb = 12"},
+		{"heads not dividing d", with(func(c *Config) { c.Heads = 5 }), "heads = 5, want a divisor of emb = 12"},
+		{"more heads than d", with(func(c *Config) { c.Heads = 24 }), "heads = 24, want a divisor of emb = 12"},
+		{"no layers", with(func(c *Config) { c.L = 0 }), "layers = 0, want ≥ 1"},
+		{"a negative std", with(func(c *Config) { c.Std = -0.1 }), "std = -0.1, want a finite number ≥ 0"},
+		{"a NaN std", with(func(c *Config) { c.Std = float32(math.NaN()) }), "std = NaN, want a finite number ≥ 0"},
+		{"an infinite std", with(func(c *Config) { c.Std = float32(math.Inf(1)) }), "std = +Inf, want a finite number ≥ 0"},
+	} {
+		err := tt.c.Check()
+		switch {
+		case tt.want == "" && err != nil:
+			t.Errorf("%s: %v", tt.name, err)
+		case tt.want == "": // what Check accepts, New builds, and it runs
+			ids, ends := batch(1, tt.c, 1)
+			New(tt.c, tensor.NewRNG(1)).LossGrad(ids, ends)
+		case err == nil || err.Error() != tt.want:
+			t.Errorf("%s: error %v, want %q", tt.name, err, tt.want)
+		}
+	}
+}
+
+// TestNewPanics: New and NewBlock refuse what Check refuses, with its message,
+// and before they draw anything.
+func TestNewPanics(t *testing.T) {
+	bad := Config{V: 7, T: 5, D: 12, Heads: 5, L: 1}
+	for _, tt := range []struct {
+		prefix string
+		build  func(*tensor.RNG)
+	}{
+		{"gpt: New: ", func(rng *tensor.RNG) { New(bad, rng) }},
+		{"gpt: NewBlock: ", func(rng *tensor.RNG) { NewBlock(bad, rng) }},
+	} {
+		rng := tensor.NewRNG(1)
+		func() {
+			defer func() {
+				if r := recover(); r != tt.prefix+bad.Check().Error() {
+					t.Errorf("panic %v, want %q", r, tt.prefix+bad.Check().Error())
+				}
+			}()
+			tt.build(rng)
+		}()
+		if got, want := rng.Float64(), tensor.NewRNG(1).Float64(); got != want {
+			t.Errorf("%sa draw %v after the panic, want the seed's first %v", tt.prefix, got, want)
+		}
+	}
+}
+
+// TestNumParams: N of derivation 1, the numbers of D12 among them, is what Params
+// holds, a block has 12d² + 13d, and the number of heads does not enter.
+func TestNumParams(t *testing.T) {
+	for _, tt := range []struct {
+		c    Config
+		want int
+	}{
+		{mainModel(65), 809_856},
+		{mainModel(1024), 932_608},
+		{mainModel(2048), 1_063_680},
+		{untied(mainModel(65)), 809_856 + 65*128},
+		{untied(mainModel(1024)), 932_608 + 131_072},
+		{Config{V: 65, T: 64, D: 64, Heads: 4, L: 4}, 208_320},
+		{Config{V: 65, T: 64, D: 128, Heads: 1, L: 4}, 809_856},
+		{Config{V: 65, T: 64, D: 128, Heads: 8, L: 4}, 809_856},
+		{small(1), (7+5)*12 + 2*12 + 12*144 + 13*12},
+	} {
+		m := New(tt.c, tensor.NewRNG(1))
+		if got := m.NumParams(); got != tt.want {
+			t.Errorf("%+v: NumParams = %d, want %d", tt.c, got, tt.want)
+		}
+		var sum int
+		for _, p := range m.Params() {
+			sum += p.W.Size()
+		}
+		if sum != tt.want {
+			t.Errorf("%+v: Params hold %d numbers, want %d", tt.c, sum, tt.want)
+		}
+	}
+	var block int
+	for _, p := range NewBlock(mainModel(65), tensor.NewRNG(1)).Params() {
+		block += p.W.Size()
+	}
+	if block != 198_272 {
+		t.Errorf("a block of d = 128 holds %d numbers, want 198,272", block)
+	}
+}
+
+// TestParams: the order of derivation 1, the tied table once and an untied head
+// last. Each is the layer's own, so that an update reaches the model.
+func TestParams(t *testing.T) {
+	for _, c := range []Config{small(2), untied(small(2))} {
+		m := New(c, tensor.NewRNG(1))
+		want := []*nn.Param{m.Tok.Table, m.Pos.Table}
+		for _, b := range m.Blocks {
+			want = append(want, b.Params()...)
+		}
+		want = append(want, m.Norm.Gain, m.Norm.Bias)
+		if c.Untied {
+			want = append(want, m.Head)
+		}
+		if !slices.Equal(m.Params(), want) {
+			t.Errorf("%+v: Params are not C, P, the blocks, LN_f and an untied head", c)
+		}
+		if got := (m.Head == m.Tok.Table); got == c.Untied {
+			t.Errorf("%+v: the head is the embedding table: %v", c, got)
+		}
+		seen := map[*nn.Param]bool{}
+		for _, p := range m.Params() {
+			if seen[p] {
+				t.Errorf("%+v: a parameter of shape %v is listed twice", c, p.W.Shape)
+			}
+			seen[p] = true
+		}
+	}
+}
+
+// TestNewDraws: D6, to the bit. C, P, each block and an untied head are the
+// draws of the seed in that order, Proj and Fc₁ at σ, Out and Fc₂ at the branch
+// std; every bias is 0 and every gain 1.
+func TestNewDraws(t *testing.T) {
+	for _, tt := range []struct {
+		c         Config
+		std, ends float32
+	}{
+		{small(2), 0.02, 0.01},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 8}, 0.02, 0.005},
+		{untied(small(2)), 0.02, 0.01},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.1}, 0.1, 0.05},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Unscaled: true}, 0.02, 0.02},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Unscaled: true, Untied: true}, 0.3, 0.3},
+	} {
+		c := tt.c
+		m := New(c, tensor.NewRNG(7))
+		rng := tensor.NewRNG(7)
+		draw := func(rows, cols int, std float32) []float32 { return tensor.Randn(rng, rows, cols).Scale(std).Data }
+		got := [][]float32{m.Tok.Table.W.Data, m.Pos.Table.W.Data}
+		want := [][]float32{draw(c.V, c.D, tt.std), draw(c.T, c.D, tt.std)}
+		for _, b := range m.Blocks {
+			got = append(got, b.Attn.Proj.W.W.Data, b.Attn.Out.W.W.Data, b.Fc1.W.W.Data, b.Fc2.W.W.Data)
+			want = append(want, draw(c.D, 3*c.D, tt.std), draw(c.D, c.D, tt.ends), draw(c.D, 4*c.D, tt.std), draw(4*c.D, c.D, tt.ends))
+		}
+		if c.Untied {
+			got = append(got, m.Head.W.Data)
+			want = append(want, draw(c.V, c.D, tt.std))
+		}
+		if !slices.EqualFunc(got, want, slices.Equal) {
+			t.Errorf("%+v: the tables are not the seed's draws at σ = %v and %v", c, tt.std, tt.ends)
+		}
+		for _, b := range m.Blocks {
+			for _, p := range []*nn.Param{b.Attn.Proj.B, b.Attn.Out.B, b.Fc1.B, b.Fc2.B} {
+				if !testutil.IsZero(p.W.Data) {
+					t.Errorf("%+v: a bias of %d numbers is not 0", c, p.W.Size())
+				}
+			}
+			for _, n := range []*nn.LayerNorm{b.LN1, b.LN2, m.Norm} {
+				if !testutil.IsZero(n.Bias.W.Data) || slices.ContainsFunc(n.Gain.W.Data, func(g float32) bool { return g != 1 }) {
+					t.Errorf("%+v: a LayerNorm does not start at γ = 1 and β = 0", c)
+				}
+			}
+		}
+	}
+}
+
+// stdOf returns the standard deviation of xs about 0.
+func stdOf(xs []float32) float64 {
+	var sum float64
+	for _, x := range xs {
+		sum += float64(x) * float64(x)
+	}
+	return math.Sqrt(sum / float64(len(xs)))
+}
+
+// TestInit: on the main model σ is within 5% on each table, 0.02, and on Out and
+// Fc₂ it is σ/√(2L) = 0.02/√8.
+func TestInit(t *testing.T) {
+	m := New(untied(mainModel(65)), tensor.NewRNG(1))
+	check := func(name string, xs []float32, want float64) {
+		if got := stdOf(xs); !(math.Abs(got-want) <= 0.05*want) {
+			t.Errorf("%s: σ = %.5f, want %.5f within 5%%", name, got, want)
+		}
+	}
+	const std = 0.02
+	ends := std / math.Sqrt(8)
+	check("C", m.Tok.Table.W.Data, std)
+	check("P", m.Pos.Table.W.Data, std)
+	check("the head", m.Head.W.Data, std)
+	for l, b := range m.Blocks {
+		check(fmt.Sprintf("Proj of block %d", l), b.Attn.Proj.W.W.Data, std)
+		check(fmt.Sprintf("Fc₁ of block %d", l), b.Fc1.W.W.Data, std)
+		check(fmt.Sprintf("Out of block %d", l), b.Attn.Out.W.W.Data, ends)
+		check(fmt.Sprintf("Fc₂ of block %d", l), b.Fc2.W.W.Data, ends)
+	}
+}
+
+// TestFirstLoss: derivation 7. The first loss of a tied model is within 0.1 of
+// ln V, on 32 windows and 3 seeds. (The simulation's worst of 20 seeds: 0.066.)
+func TestFirstLoss(t *testing.T) {
+	for _, v := range []int{65, 1024} {
+		for seed := uint64(1); seed <= 3; seed++ {
+			c := mainModel(v)
+			ids, ends := batch(seed, c, 32)
+			loss := lossOf(New(c, tensor.NewRNG(seed)), ids, ends)
+			want := math.Log(float64(v))
+			t.Logf("V = %d, seed %d: first loss %.4f, ln V %.4f, excess %+.4f", v, seed, loss, want, loss-want)
+			if !(math.Abs(loss-want) <= 0.1) {
+				t.Errorf("V = %d, seed %d: first loss %v, want %v within 0.1", v, seed, loss, want)
+			}
+		}
+	}
+}
+
+// TestForwardShapes: (B·t)×V, at t = 1, at a t below T and at t = T, one after
+// the other, since only Forward knows t.
+func TestForwardShapes(t *testing.T) {
+	c := small(1)
+	m := New(c, tensor.NewRNG(1))
+	for _, tt := range []struct{ b, n int }{{1, 1}, {4, 1}, {1, 5}, {3, 5}, {2, 3}} {
+		z := m.Forward(testutil.RandomText(tensor.NewRNG(2), tt.b*tt.n, c.V), tt.n)
+		if want := []int{tt.b * tt.n, c.V}; !slices.Equal(z.Shape, want) {
+			t.Errorf("%d windows of %d: Z has shape %v, want %v", tt.b, tt.n, z.Shape, want)
+		}
+	}
+}
+
+// TestCausal: changing token p of a window changes every row from p on in that
+// window, so each row reads all the rows before it, and no other row, to the
+// bit: not one before p, and not one of another window. In the whole model, tied
+// and untied. Overfitting one batch does not need the first half: P alone can
+// memorize 4 windows, with attention cut.
+func TestCausal(t *testing.T) {
+	for _, c := range []Config{small(2), untied(small(2))} {
+		const windows = 2
+		m := New(c, tensor.NewRNG(1))
+		ids := testutil.RandomText(tensor.NewRNG(2), windows*c.T, c.V)
+		base := m.Forward(ids, c.T)
+		row := func(z *tensor.Tensor, r int) []float32 { return z.Data[r*c.V : (r+1)*c.V] }
+		for w := range windows {
+			for p := range c.T {
+				k := w*c.T + p
+				changed := slices.Clone(ids)
+				changed[k] = (ids[k] + 1) % c.V
+				z := m.Forward(changed, c.T)
+				for r := range windows * c.T {
+					reads := r/c.T == w && r%c.T >= p
+					if same := slices.Equal(row(z, r), row(base, r)); same == reads {
+						t.Errorf("%+v: token %d of window %d changed: row %d the same is %v, want %v", c, p, w, r, same, !reads)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestCutWindow: a window cut after t rows gives the logits of the first t rows
+// of the whole window, to the bit, in every window of a batch: the positions run
+// from 0, and no row reads what the cut took away.
+func TestCutWindow(t *testing.T) {
+	const windows = 3
+	c := small(2)
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(2), windows*c.T, c.V)
+	whole := slices.Clone(m.Forward(ids, c.T).Data)
+	for n := 1; n < c.T; n++ {
+		var cut []int
+		for w := range windows {
+			cut = append(cut, ids[w*c.T:w*c.T+n]...)
+		}
+		z := m.Forward(cut, n)
+		for w := range windows {
+			got := z.Data[w*n*c.V : (w+1)*n*c.V]
+			if want := whole[w*c.T*c.V : (w*c.T+n)*c.V]; !slices.Equal(got, want) {
+				t.Errorf("window %d cut at %d: the logits differ from those of the whole window", w, n)
+			}
+		}
+	}
+}
+
+// TestLossGrad: LossGrad's windows are D7's, ids[e−T : e] and their targets one
+// to the right, at the two ends a text allows, and its loss and gradient are
+// those of Forward, SoftmaxCrossEntropy and Backward on them.
+func TestLossGrad(t *testing.T) {
+	c := small(1)
+	ids := testutil.RandomText(tensor.NewRNG(2), 20, c.V)
+	ends := []int{c.T, 11, len(ids) - 1}
+	x := slices.Concat(ids[0:5], ids[6:11], ids[14:19])
+	y := slices.Concat(ids[1:6], ids[7:12], ids[15:20])
+
+	m := New(c, tensor.NewRNG(1))
+	loss := m.LossGrad(ids, ends)
+
+	byHand := New(c, tensor.NewRNG(1))
+	z := byHand.Forward(x, c.T)
+	dz := tensor.New(z.Shape...)
+	want := nn.SoftmaxCrossEntropy(z, y, nil, dz)
+	byHand.Backward(dz)
+	if loss != want {
+		t.Errorf("loss %v, by hand %v", loss, want)
+	}
+	if !slices.EqualFunc(grads(m), grads(byHand), slices.Equal) {
+		t.Error("the gradient differs from the one by hand")
+	}
+	if slices.ContainsFunc(grads(m), testutil.IsZero) {
+		t.Error("a parameter has no gradient")
+	}
+}
+
+// TestTying: D5 and derivation 7. A tied model is an untied one whose head holds
+// C: the same loss, the same gradient of everything else, to the bit, and the
+// gradient of the tied table is the sum of the two gradients of the untied
+// model, what "the tied head adds to the same Grad as the embedding" means.
+func TestTying(t *testing.T) {
+	c := small(2)
+	ids, ends := batch(1, c, 3)
+	tied, free := New(c, tensor.NewRNG(4)), New(untied(c), tensor.NewRNG(4))
+	copy(free.Head.W.Data, tied.Tok.Table.W.Data)
+
+	if a, b := tied.LossGrad(ids, ends), free.LossGrad(ids, ends); a != b {
+		t.Errorf("tied loss %v, untied %v", a, b)
+	}
+	g, f := grads(tied), grads(free)
+	if !slices.EqualFunc(g[1:], f[1:len(f)-1], slices.Equal) {
+		t.Error("a gradient other than C's differs between the tied and the untied model")
+	}
+	var worst float64
+	for i, x := range g[0] {
+		worst = max(worst, math.Abs(float64(x)-float64(f[0][i])-float64(f[len(f)-1][i])))
+	}
+	t.Logf("largest difference from the sum: %.1e", worst)
+	if !(worst <= 1e-6) {
+		t.Errorf("the tied gradient differs from the sum of the two by up to %v", worst)
+	}
+	if testutil.IsZero(f[0]) || testutil.IsZero(f[len(f)-1]) {
+		t.Error("one of the two gradients is 0, so the sum checks nothing")
+	}
+}
+
+// TestGradCheck: derivation 11, over every parameter of the whole model. The
+// deeper two run only without -short. σ = 0.3 is there because at σ = 0.02 what
+// the weights multiply is small: a branch left out of Block.Backward shows an
+// error of 2–6·10⁻², and at σ = 0.3 of 3–6·10⁻¹.
+func TestGradCheck(t *testing.T) {
+	for _, tt := range []struct {
+		c    Config
+		long bool
+	}{
+		{small(1), false},
+		{small(2), false},
+		{untied(small(2)), false},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3}, false},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true}, false},
+		{small(3), true},
+		{small(4), true},
+	} {
+		if tt.long && testing.Short() {
+			continue
+		}
+		m := New(tt.c, tensor.NewRNG(1))
+		ids, ends := batch(2, tt.c, 3)
+		m.LossGrad(ids, ends)
+		f := func() float64 { return lossOf(m, ids, ends) }
+		var worst float64
+		for i, p := range m.Params() {
+			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepDeep)
+			if testutil.Larger(err, worst) {
+				worst = err
+			}
+			if testutil.IsZero(p.Grad.Data) {
+				t.Errorf("%+v: the gradient of parameter %d is 0", tt.c, i)
+			}
+		}
+		t.Logf("%+v: largest error %.1e", tt.c, worst)
+		if !(worst <= testutil.GradTolDeep) {
+			t.Errorf("%+v: largest error %v, want ≤ %v", tt.c, worst, testutil.GradTolDeep)
+		}
+	}
+}
+
+// TestDiverged: a number that is NaN or infinite in any parameter gives LossGrad
+// a loss that is not finite, and no panic: that loss is how trainer.Run learns
+// that a run diverged.
+func TestDiverged(t *testing.T) {
+	c := small(2)
+	ids, ends := batch(1, c, 2)
+	for _, bad := range []float64{math.NaN(), math.Inf(1)} {
+		for i := range New(c, tensor.NewRNG(1)).Params() {
+			m := New(c, tensor.NewRNG(1))
+			m.Params()[i].W.Data[0] = float32(bad)
+			if loss := m.LossGrad(ids, ends); !math.IsNaN(loss) && !math.IsInf(loss, 0) {
+				t.Errorf("%v in parameter %d: loss %v, want one that is not finite", bad, i, loss)
+			}
+		}
+	}
+}
+
+// TestPositionsBelowT: a Forward of t < T gives no gradient to the rows ≥ t of
+// P, and one to every row below.
+func TestPositionsBelowT(t *testing.T) {
+	const n = 3
+	c := small(1)
+	m := New(c, tensor.NewRNG(1))
+	z := m.Forward(testutil.RandomText(tensor.NewRNG(2), 2*n, c.V), n)
+	m.Backward(tensor.Randn(tensor.NewRNG(3), z.Shape...))
+	g := m.Pos.Table.Grad.Data
+	for i := range c.T {
+		row := g[i*c.D : (i+1)*c.D]
+		if testutil.IsZero(row) != (i >= n) {
+			t.Errorf("row %d of dP is %v, with t = %d", i, row, n)
+		}
+	}
+}
+
+// TestGradientsAccumulate: a second LossGrad adds into Grad, ZeroGrad clears it,
+// the tied table too, and the same LossGrad then gives the same bits.
+func TestGradientsAccumulate(t *testing.T) {
+	for _, c := range []Config{small(1), untied(small(1))} {
+		m := New(c, tensor.NewRNG(1))
+		ids, ends := batch(2, c, 2)
+		m.LossGrad(ids, ends)
+		once := grads(m)
+		m.LossGrad(ids, ends)
+		for i, g := range grads(m) {
+			for j, x := range g {
+				if want := 2 * once[i][j]; !(math.Abs(float64(x-want)) <= 1e-5) {
+					t.Fatalf("%+v: entry %d of parameter %d is %v after two passes, want about %v", c, j, i, x, want)
+				}
+			}
+		}
+		m.ZeroGrad()
+		for i, g := range grads(m) {
+			if !testutil.IsZero(g) {
+				t.Errorf("%+v: ZeroGrad left parameter %d", c, i)
+			}
+		}
+		m.LossGrad(ids, ends)
+		if !slices.EqualFunc(grads(m), once, slices.Equal) {
+			t.Errorf("%+v: the gradient differs after ZeroGrad", c)
+		}
+	}
+}
+
+// panicsWith fails unless f panics with a message that starts with prefix, which
+// tells the model's own check from an index out of range further on.
+func panicsWith(t *testing.T, name, prefix string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); !strings.HasPrefix(fmt.Sprint(r), prefix) {
+			t.Errorf("%s: panic %v, want one that starts with %q", name, r, prefix)
+		}
+	}()
+	f()
+}
+
+// TestBadInputPanics: Forward, Backward and LossGrad, each with its own message
+// where it checks for itself, and with nothing added.
+func TestBadInputPanics(t *testing.T) {
+	c := small(1)
+	newModel := func() *Model { return New(c, tensor.NewRNG(1)) }
+	for _, tt := range []struct {
+		name string
+		ids  []int
+		n    int
+	}{
+		{"no ids", nil, 5},
+		{"t = 0", []int{1, 2}, 0},
+		{"a negative t", []int{1, 2}, -1},
+		{"t above T", make([]int, 12), 6},
+		{"ids not a multiple of t", make([]int, 7), 5},
+	} {
+		panicsWith(t, tt.name, "gpt: Forward: ", func() { newModel().Forward(tt.ids, tt.n) })
+	}
+	testutil.MustPanic(t, "an id of V", func() { newModel().Forward([]int{c.V}, 1) })
+	testutil.MustPanic(t, "a negative id", func() { newModel().Forward([]int{-1}, 1) })
+	panicsWith(t, "Backward before Forward", "gpt: Backward: ", func() { newModel().Backward(tensor.New(5, c.V)) })
+
+	noGradient := func(name string, m *Model) {
+		t.Helper()
+		if !slices.EqualFunc(grads(m), grads(newModel()), slices.Equal) {
+			t.Errorf("%s added to a gradient before it panicked", name)
+		}
+	}
+	for _, shape := range [][]int{{4, c.V}, {5, c.V - 1}, {5, c.V + 1}, {5}, {5, c.V, 1}} {
+		name := fmt.Sprintf("Backward of dZ %v", shape)
+		m := newModel()
+		m.Forward(make([]int, 5), 5)
+		panicsWith(t, name, "gpt: Backward: ", func() { m.Backward(tensor.New(shape...)) })
+		noGradient(name, m)
+	}
+
+	ids := testutil.RandomText(tensor.NewRNG(2), 12, c.V)
+	for _, tt := range []struct {
+		name, prefix string
+		ends         []int
+	}{
+		{"no windows", "gpt: Forward: ", nil},
+		{"an end below T", "gpt: window end ", []int{c.T - 1}},
+		{"an end at the text's end", "gpt: window end ", []int{len(ids)}},
+		{"a good end, then a bad one", "gpt: window end ", []int{c.T, 12}},
+	} {
+		m := newModel()
+		panicsWith(t, tt.name, tt.prefix, func() { m.LossGrad(ids, tt.ends) })
+		noGradient(tt.name, m)
+	}
+	m := newModel()
+	bad := slices.Concat(ids, []int{c.V}) // only a target reads it
+	testutil.MustPanic(t, "a target of V", func() { m.LossGrad(bad, []int{12}) })
+	noGradient("a target of V", m)
+}
+
+// TestOverfitOneBatch: done-when 3 of the plan. A batch of 4 windows of 32,
+// d = 64, h = 4, L = 2, tied, is driven to about 0 by 400 steps of AdamW at 10⁻³
+// without decay. (Simulation: 0.0107.)
+func TestOverfitOneBatch(t *testing.T) {
+	c := Config{V: 65, T: 32, D: 64, Heads: 4, L: 2}
+	m := New(c, tensor.NewRNG(1))
+	ids, ends := batch(2, c, 4)
+	opt := optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0)
+	first := m.LossGrad(ids, ends)
+	for range 400 {
+		opt.Step(1e-3)
+		m.ZeroGrad()
+		m.LossGrad(ids, ends)
+	}
+	loss := lossOf(m, ids, ends)
+	t.Logf("first loss %.4f, after 400 steps %.4f", first, loss)
+	if !(loss < 0.05) {
+		t.Errorf("loss %v after 400 steps, want below 0.05", loss)
+	}
+}
+
+// BenchmarkLossGrad times one forward and backward pass of the main model of D12
+// on 32 windows, against the 280 ms of Reference values, on 8 cores.
+func BenchmarkLossGrad(b *testing.B) {
+	c := mainModel(65)
+	m := New(c, tensor.NewRNG(1))
+	ids, ends := batch(2, c, 32)
+	for b.Loop() {
+		m.ZeroGrad()
+		m.LossGrad(ids, ends)
+	}
+}

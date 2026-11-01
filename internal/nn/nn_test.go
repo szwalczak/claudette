@@ -8,18 +8,6 @@ import (
 	"llm/internal/testutil"
 )
 
-// probe is the probe loss of D8, f = Σᵢⱼ rᵢⱼ yᵢⱼ, summed in float64: its
-// gradient with respect to y is r exactly, so a layer's Backward(r) is the
-// gradient of f through the layer, and the only rounding in f is the layer's
-// own. r and y have the same shape and are contiguous.
-func probe(r, y *tensor.Tensor) float64 {
-	var f float64
-	for i, ri := range r.Data {
-		f += float64(ri) * float64(y.Data[i])
-	}
-	return f
-}
-
 // ones returns a new tensor of the shape filled with 1.
 func ones(shape ...int) *tensor.Tensor {
 	t := tensor.New(shape...)

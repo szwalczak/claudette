@@ -255,7 +255,7 @@ func TestAttendGradCheck(t *testing.T) {
 			q, k, v, r := attendInputs(uint64(10*n+dh), n, dh)
 			var h attend
 			checks := attendGrads(&h, q, k, v, r)
-			f := func() float64 { return probe(r, h.forward(q, k, v)) }
+			f := func() float64 { return testutil.Probe(r, h.forward(q, k, v)) }
 			for _, p := range checks {
 				err := testutil.GradCheck(f, p.x, p.g, testutil.GradStepDeep)
 				t.Logf("T = %d, d_h = %d, d%s: largest error %.1e", n, dh, p.name, err)
@@ -282,7 +282,7 @@ func TestAttendGradCheckCatchesBugs(t *testing.T) {
 	dq, dk, _ := h.backward(r)
 	da := tensor.MatMul(r, v.Transpose(0, 1))
 	ds := causalSoftmaxBackward(h.a, da)
-	f := func() float64 { return probe(r, h.forward(q, k, v)) }
+	f := func() float64 { return testutil.Probe(r, h.forward(q, k, v)) }
 	for _, bug := range []checked{
 		{"dQ without c", q.Data, dq.Scale(1 / h.c).Data},
 		{"dK without c", k.Data, dk.Scale(1 / h.c).Data},
@@ -759,7 +759,7 @@ func TestAttentionGradCheck(t *testing.T) {
 		for i, p := range a.Params() {
 			checks = append(checks, checked{names[i], p.W.Data, p.Grad.Data})
 		}
-		f := func() float64 { return probe(r, a.Forward(x, tt.n)) }
+		f := func() float64 { return testutil.Probe(r, a.Forward(x, tt.n)) }
 		for _, p := range checks {
 			err := testutil.GradCheck(f, p.x, p.g, testutil.GradStepDeep)
 			t.Logf("%+v, d%s: largest error %.1e", tt, p.name, err)

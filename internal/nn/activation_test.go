@@ -179,7 +179,7 @@ func TestActivationGradCheck(t *testing.T) {
 		x, r := activationInputs(2, 5, 4)
 		c.a.Forward(x)
 		dx := c.a.Backward(r)
-		f := func() float64 { return probe(r, c.a.Forward(x)) }
+		f := func() float64 { return testutil.Probe(r, c.a.Forward(x)) }
 		err := testutil.GradCheck(f, x.Data, dx.Data, testutil.GradStep32)
 		t.Logf("%s: largest error %.1e", c.name, err)
 		if !(err <= testutil.GradTol32) {
@@ -210,7 +210,7 @@ func TestActivationGradCheckCatchesBugs(t *testing.T) {
 		{"Tanh: 1 − y for 1 − y²", &tanh, oneMinusY},
 		{"GELU: no second term", &gelu, firstTerm},
 	} {
-		f := func() float64 { return probe(r, bug.a.Forward(x)) }
+		f := func() float64 { return testutil.Probe(r, bug.a.Forward(x)) }
 		err := testutil.GradCheck(f, x.Data, bug.g.Data, testutil.GradStep32)
 		t.Logf("%s: error %.2f", bug.name, err)
 		if !(err > 100*testutil.GradTol32) {

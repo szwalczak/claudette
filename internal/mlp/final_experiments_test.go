@@ -715,9 +715,7 @@ type partTimes struct {
 }
 
 // timedNorm and timedAct are a norm and an activation of a model that add the
-// time of every call to t. They hide what they wrap from normParams, so a
-// model with them has no γ and β among its Params: its parameters are taken
-// before it gets them.
+// time of every call to t.
 type timedNorm struct {
 	norm
 	t *partTimes
@@ -753,14 +751,12 @@ func addSince(d *time.Duration, start time.Time) { *d += time.Since(start) }
 
 // TestTimedLayers: a model whose norms and activations are timed computes
 // what it computed without them, the loss and every gradient to the bit
-// (γ and β among them, through the parameters taken before the timers), and
-// times every call: after a LossGrad each of the four times is above 0. And
-// addSince adds: a second since a second ago, added to a second, is at least
-// two.
+// (γ and β among them), and times every call: after a LossGrad each of the
+// four times is above 0. And addSince adds: a second since a second ago, added
+// to a second, is at least two.
 func TestTimedLayers(t *testing.T) {
 	m, ids, pos := newSmall(1, withNorm(smallDeep("tanh", 3), "layer"))
 	timed := clone(m)
-	params := timed.Params()
 	var parts partTimes
 	for l := range timed.norms {
 		timed.norms[l], timed.acts[l] = timedNorm{timed.norms[l], &parts}, timedAct{timed.acts[l], &parts}
@@ -768,6 +764,7 @@ func TestTimedLayers(t *testing.T) {
 	if a, b := m.LossGrad(ids, pos), timed.LossGrad(ids, pos); a != b {
 		t.Errorf("the timed model's loss %v, the model's %v; want the same", b, a)
 	}
+	params := timed.Params()
 	for i, p := range m.Params() {
 		if !slices.Equal(params[i].Grad.Data, p.Grad.Data) {
 			t.Errorf("%s: the timed model's gradient differs from the model's", paramNames(m.Config)[i])
@@ -804,7 +801,7 @@ func TestDeepStepTime(t *testing.T) {
 	const rounds, steps, b = 5, 300, 64
 	ids, v, s := shakespeare(t)
 	m := New(finalNetwork(v, "tanh", 8), tensor.NewRNG(1))
-	params := m.Params() // before the timers, which hide γ and β from Params
+	params := m.Params()
 	opt := adamW(recipeDecay)(params)
 	var parts partTimes
 	for l := range m.norms {

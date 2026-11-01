@@ -202,7 +202,7 @@ func TestLayerNormNonFinite(t *testing.T) {
 func TestLayerNormGradCheck(t *testing.T) {
 	l, x, r := newTestLayerNorm(7, 5, 6)
 	dx := normGrads(l, l.Gain, l.Bias, x, r)
-	f := func() float64 { return probe(r, l.Forward(x, true)) }
+	f := func() float64 { return testutil.Probe(r, l.Forward(x, true)) }
 	for _, p := range normChecks(l.Gain, l.Bias, x, dx) {
 		err := testutil.GradCheck(f, p.x, p.g, testutil.GradStep32)
 		t.Logf("d%s: largest error %.1e", p.name, err)
@@ -271,7 +271,7 @@ func TestLayerNormGradCheckCatchesBugs(t *testing.T) {
 			noR.Data[k] = float32(float64(dx.Data[k]) / l.r[i])
 		}
 	}
-	f := func() float64 { return probe(r, l.Forward(x, true)) }
+	f := func() float64 { return testutil.Probe(r, l.Forward(x, true)) }
 	for _, bug := range []checked{
 		{"no mean term", x.Data, noMean.Data},
 		{"no projection term", x.Data, noProjection.Data},
@@ -300,6 +300,18 @@ func TestLayerNormModes(t *testing.T) {
 	}
 	if !slices.Equal(results[0], results[1]) {
 		t.Error("training and evaluation give different results")
+	}
+}
+
+// TestNormParams: both norms list γ and then β, their own and not copies; a
+// BatchNorm's running averages are not among them.
+func TestNormParams(t *testing.T) {
+	l, bn := NewLayerNorm(3), NewBatchNorm(3)
+	if got, want := l.Params(), []*Param{l.Gain, l.Bias}; !slices.Equal(got, want) {
+		t.Error("LayerNorm: Params are not γ and β")
+	}
+	if got, want := bn.Params(), []*Param{bn.Gain, bn.Bias}; !slices.Equal(got, want) {
+		t.Error("BatchNorm: Params are not γ and β")
 	}
 }
 
@@ -640,7 +652,7 @@ func TestBatchNormNonFinite(t *testing.T) {
 func TestBatchNormGradCheck(t *testing.T) {
 	bn, x, r := newTestBatchNorm(18, 5, 6)
 	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
-	f := func() float64 { return probe(r, bn.Forward(x, true)) }
+	f := func() float64 { return testutil.Probe(r, bn.Forward(x, true)) }
 	for _, p := range normChecks(bn.Gain, bn.Bias, x, dx) {
 		err := testutil.GradCheck(f, p.x, p.g, testutil.GradStep32)
 		t.Logf("d%s: largest error %.1e", p.name, err)
@@ -703,7 +715,7 @@ func TestBatchNormGradCheckCatchesBugs(t *testing.T) {
 			noR.Data[k] = float32(float64(dx.Data[k]) / bn.r[j])
 		}
 	}
-	f := func() float64 { return probe(r, bn.Forward(x, true)) }
+	f := func() float64 { return testutil.Probe(r, bn.Forward(x, true)) }
 	for _, bug := range []checked{
 		{"no mean term", x.Data, noMean.Data},
 		{"no projection term", x.Data, noProjection.Data},
