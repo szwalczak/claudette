@@ -6,6 +6,7 @@ import (
 
 	"llm/internal/plot"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiment of step 2 of tasks/05b-studio.md: what stopping a run costs
@@ -34,7 +35,7 @@ func TestStopIsNotShortening(t *testing.T) {
 	testutil.LongExperiment(t)
 	const planned, stop, every = 50000, 25000, 2500
 	corpora := bothCorpora(t)
-	stopped, short := make([][]Point, len(corpora)), make([][]Point, len(corpora))
+	stopped, short := make([][]trainer.Point, len(corpora)), make([][]trainer.Point, len(corpora))
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
 			cfg := finalNetwork(c.tok.Size(), "gelu", 8)
@@ -42,7 +43,7 @@ func TestStopIsNotShortening(t *testing.T) {
 				t.Parallel()
 				done := make(chan struct{})
 				tc := recipe(planned, every)
-				tc.Done, tc.Tick = done, func(k Tick) {
+				tc.Done, tc.Tick = done, func(k trainer.Tick) {
 					if k.Step == stop {
 						close(done)
 					}

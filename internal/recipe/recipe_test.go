@@ -18,6 +18,7 @@ import (
 	"llm/internal/optim"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
+	"llm/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb", 12,000 characters in 16,000 bytes; V = 3
@@ -330,8 +331,8 @@ func TestPrompt(t *testing.T) {
 // TestNew: a run of a recipe is its model over the corpus's vocabulary,
 // drawn from its seed, its optimizer, and its training settings, with the
 // batches drawn from the seed + 1 and no hooks; the same recipe gives the
-// same model, and Train the same log; a recipe that fails Check panics with
-// its error.
+// same model, and trainer.Run the same log; a recipe that fails Check panics
+// with its error.
 func TestNew(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	r := small()
@@ -366,8 +367,8 @@ func TestNew(t *testing.T) {
 			t.Errorf("two runs of one recipe differ in parameter %d", i)
 		}
 	}
-	a := x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
-	b := y.Model.Train(c.IDs, c.Train, c.Split.Val, y.Opt, y.TC)
+	a := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+	b := trainer.Run(y.Model, c.IDs, c.Train, c.Split.Val, y.Opt, y.TC)
 	if fmt.Sprint(a) != fmt.Sprint(b) || len(a) != 4 { // %v writes a float64 in the digits that read back as it, and NaN as NaN
 		t.Errorf("two runs of one recipe log\n%+v\n%+v", a, b)
 	}

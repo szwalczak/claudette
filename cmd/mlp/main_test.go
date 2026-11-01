@@ -23,6 +23,7 @@ import (
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
+	"llm/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb": 12,000 characters in 16,000 bytes, since ą
@@ -83,7 +84,7 @@ func bitsPerByte(nats float64, ids, pos []int) float64 {
 
 // sampleOf returns the positions of the train loss of a run of cfg.
 func sampleOf(cfg config, train, val []int) []int {
-	return mlp.TrainConfig{Seed: cfg.seed + 1}.Sample(train, val)
+	return trainer.Config{Seed: cfg.seed + 1}.Sample(train, val)
 }
 
 // randomLines returns n characters of lines of an ą, then 1 to 3 b's drawn
@@ -101,14 +102,14 @@ func randomLines(n int, seed uint64) string {
 
 // trainByHand trains the model of cfg on the corpus file in cfg.data, a text
 // of ą, b and newlines, cut as cfg says, as run should: mlp.New with the
-// layers, the norm, the skips, the gain and the seed, Train on the train
+// layers, the norm, the skips, the gain and the seed, trainer.Run on the train
 // chunks that KeepChunks keeps with the split's seed, with seed + 1, the rate
 // dropping at drop·steps rounded, or warming up over -warmup steps and then
 // following a cosine to lr/10 at the end, the gradient clipped at -clip, and
 // the optimizer of cfg: SGD with its momentum and L2, Adam with its β₂ and
 // L2, or AdamW with its β₂ and decay, both at β₁ = 0.9. It returns the model
 // and the log.
-func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
+func trainByHand(t *testing.T, cfg config) (*mlp.Model, []trainer.Point) {
 	t.Helper()
 	text, err := os.ReadFile(filepath.Join(cfg.data, corpusFile))
 	if err != nil {
@@ -131,7 +132,7 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []mlp.Point) {
 	if cfg.sched == "cosine" {
 		lr = optim.WarmupCosine(float32(cfg.lr), float32(cfg.lr)/10, cfg.warmup, cfg.steps)
 	}
-	return m, m.Train(ids, train, s.Val, opt, mlp.TrainConfig{
+	return m, trainer.Run(m, ids, train, s.Val, opt, trainer.Config{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, LR: lr, Clip: cfg.clip, Seed: cfg.seed + 1})
 }
 
@@ -148,7 +149,7 @@ func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []int) string {
 
 // TestRun: the report of a small model on abText. The split and the baseline
 // are dataset's and bigram's; the parameters are V·d + n·d·H + H + H·V + V =
-// 6 + 16 + 4 + 12 + 3 = 41; the progress lines are the log of Train, with the
+// 6 + 16 + 4 + 12 + 3 = 41; the progress lines are the log of trainer.Run, with the
 // seeds and the drop that run passes, to the 4 decimals printed; the final
 // losses are the last point's, in bits per byte over the bytes of the train
 // sample and of val; the sample is the trained model's after the prompt "\n"
@@ -212,7 +213,7 @@ func TestRun(t *testing.T) {
 // schedule, with and without a warmup and over no steps, which the line names
 // in place of the drop; and clipping, which it names after the λ, and which
 // adds the norms and the clipped steps to the progress lines, at a norm that
-// some steps are above. Each is the log of Train with what run passes, and
+// some steps are above. Each is the log of trainer.Run with what run passes, and
 // none stops early.
 func TestRunVariants(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
@@ -402,7 +403,7 @@ func TestRunCut(t *testing.T) {
 // TestRunTrainFrac: -train-frac keeps whole train chunks with the split's
 // seed, ⌊f·10⌋ of abText's 10. The report says how many positions; the
 // baseline is counted on them, and the epochs and the progress lines are
-// those of Train on them. Half the chunks are more than val's one, so the
+// those of trainer.Run on them. Half the chunks are more than val's one, so the
 // train loss is on a sample as large as val; a tenth is one chunk, no more
 // than val, so it is on all of train (D7).
 func TestRunTrainFrac(t *testing.T) {
@@ -514,7 +515,7 @@ func TestRunBytesOfEachPart(t *testing.T) {
 // checkCSV fails t unless the CSV file path reads back, with plot.ReadCSV, as
 // the header step,batch,train,val,norm,max_norm,clipped and then log, to the
 // bit; a NaN only as a NaN, since text does not keep the bits of its payload.
-func checkCSV(t *testing.T, path string, log []mlp.Point) {
+func checkCSV(t *testing.T, path string, log []trainer.Point) {
 	t.Helper()
 	f, err := os.Open(path)
 	if err != nil {
@@ -927,7 +928,7 @@ func TestRecipeCSV(t *testing.T) {
 			}
 			x := recipe.New(r, c)
 			var want bytes.Buffer
-			if err := mlp.WriteCSV(&want, x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(path)

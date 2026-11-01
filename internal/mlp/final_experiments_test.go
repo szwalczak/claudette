@@ -13,6 +13,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 10 of tasks/05-deep.md: a deep network that trains
@@ -33,10 +34,10 @@ const (
 	recipeClip   = 2
 )
 
-// recipe returns the TrainConfig of the recipe for a run of steps steps with
+// recipe returns the trainer.Config of the recipe for a run of steps steps with
 // a point every every steps. Its optimizer is adamW(recipeDecay).
-func recipe(steps, every int) TrainConfig {
-	return TrainConfig{Steps: steps, Every: every, LR: optim.WarmupCosine(recipeLR, recipeLR/10, recipeWarmup, steps), Clip: recipeClip}
+func recipe(steps, every int) trainer.Config {
+	return trainer.Config{Steps: steps, Every: every, LR: optim.WarmupCosine(recipeLR, recipeLR/10, recipeWarmup, steps), Clip: recipeClip}
 }
 
 // TestRecipe: the recipe is the plan's, written out. The rate is 3·10⁻³/500
@@ -310,7 +311,7 @@ func TestRecipeDepth(t *testing.T) {
 		}
 	}
 	runs := make([]depthRun, len(variants))
-	logs := make([][]Point, len(variants))
+	logs := make([][]trainer.Point, len(variants))
 	t.Run("runs", func(t *testing.T) {
 		for i, vr := range variants {
 			t.Run(fmt.Sprintf("%s/L=%d", vr.form.name, vr.layers), func(t *testing.T) {
@@ -366,7 +367,7 @@ func TestRecipeDepth(t *testing.T) {
 		t.Logf("  val every %d steps:%s", every, formatRow(" %.3f", stretches(log, valOf)))
 		t.Logf("  the mean norm of each stretch:%s", formatRow(" %.2f", stretches(log, normOf)))
 		t.Logf("  the largest:                 %s", formatRow(" %.2f", stretches(log, maxNormOf)))
-		t.Logf("  the share clipped:           %s", formatRow(" %.2f", stretches(log, func(p Point) float64 { return float64(p.Clipped) / every })))
+		t.Logf("  the share clipped:           %s", formatRow(" %.2f", stretches(log, func(p trainer.Point) float64 { return float64(p.Clipped) / every })))
 		t.Logf("  after 100 steps, std(∂L/∂h_l):%s; r = %.3f; after training r = %.2e", formatRow(" %.2e", r.grads), r.ratio, trained[name][k])
 		t.Logf("  std(Z_l) at step 0:%s", formatRow(" %.2f", r.stream0))
 		t.Logf("  std(Z_l) after training:%s", formatRow(" %.2f", r.streamEnd))
@@ -538,8 +539,8 @@ func TestFinalNetworks(t *testing.T) {
 	named := func(name string) int { return slices.IndexFunc(finals, func(f final) bool { return f.name == name }) }
 	oneTanh, eightTanh := named("L = 1, tanh"), named("L = 8, tanh")
 	corpora := bothCorpora(t)
-	runs := make([][]initRun, len(corpora)) // by corpus and network of finals
-	noise := make([]Point, len(noiseSeeds)) // the end of each run of (c)
+	runs := make([][]initRun, len(corpora))         // by corpus and network of finals
+	noise := make([]trainer.Point, len(noiseSeeds)) // the end of each run of (c)
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
 			runs[i] = make([]initRun, len(finals))

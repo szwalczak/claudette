@@ -7,15 +7,15 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/mlp"
 	"llm/internal/recipe"
+	"llm/internal/trainer"
 )
 
 // show returns st as text that two statuses share exactly when they are
 // equal, NaN to NaN, with what their pointers point to.
 func show(st Status) string {
 	var r recipe.Recipe
-	var p mlp.Point
+	var p trainer.Point
 	if st.Recipe != nil {
 		r = *st.Recipe
 	}
@@ -43,7 +43,7 @@ func TestStatusJSON(t *testing.T) {
 		json string // the whole JSON, if not ""
 	}{
 		{"every number unknown", Status{State: Done, Command: "go run ./cmd/mlp", Params: 41, Step: 7, Steps: 30,
-			Last:    &mlp.Point{Step: 7, Batch: inf, Train: nan, Val: -inf, Norm: nan, MaxNorm: inf, Clipped: 2},
+			Last:    &trainer.Point{Step: 7, Batch: inf, Train: nan, Val: -inf, Norm: nan, MaxNorm: inf, Clipped: 2},
 			Elapsed: nan, PerSec: inf, Left: nan, Evaluating: -inf, Baseline: nan, TrainBits: 1.25, ValBits: 1.5, Note: "diverged at step 7", Err: "x",
 			Runs: []RunSummary{{N: 1, Shape: "n = 2", Command: "go run ./cmd/mlp", Note: "diverged at step 7", Steps: 7, Val: nan},
 				{N: 2, Val: -inf}}},
@@ -54,7 +54,7 @@ func TestStatusJSON(t *testing.T) {
 				`"last":{"step":7,"batch":null,"train":null,"val":null,"norm":null,"maxNorm":null,"clipped":2},` +
 				`"elapsed":null,"perSec":null,"left":null,"evaluating":null,"baseline":null}`},
 		{"every number known", Status{State: Training, Params: 41, Step: 12, Steps: 30,
-			Last:    &mlp.Point{Step: 10, Batch: 1.5, Train: 1.25, Val: 1.375, Norm: 0.75, MaxNorm: 0.875, Clipped: 3},
+			Last:    &trainer.Point{Step: 10, Batch: 1.5, Train: 1.25, Val: 1.375, Norm: 0.75, MaxNorm: 0.875, Clipped: 3},
 			Elapsed: 0.125, PerSec: 96, Left: 0.1875, Evaluating: 0.0625, Baseline: 2.5, TrainBits: 1.125, ValBits: 1.0625,
 			Runs: []RunSummary{{N: 3, Steps: 5, Val: 1.125}}},
 			`{"state":"training","recipe":null,"command":"","params":41,"step":12,"steps":30,` +
@@ -66,11 +66,11 @@ func TestStatusJSON(t *testing.T) {
 			`{"state":"empty","recipe":null,"command":"","params":0,"step":0,"steps":0,"trainBits":0,"valBits":0,"note":"","err":"","runs":[],` +
 				`"last":null,"elapsed":0,"perSec":0,"left":null,"evaluating":0,"baseline":0}`},
 		{"training", Status{State: Training, Recipe: &r, Command: "go run ./cmd/mlp -context 2", Params: 41, Step: 12, Steps: 30,
-			Last:    &mlp.Point{Step: 10, Batch: 1.0986, Train: 1.05, Val: 1.1, Norm: 0.25, MaxNorm: 0.5, Clipped: 0},
+			Last:    &trainer.Point{Step: 10, Batch: 1.0986, Train: 1.05, Val: 1.1, Norm: 0.25, MaxNorm: 0.5, Clipped: 0},
 			Elapsed: 0.125, PerSec: 96, Left: 0.1875, Evaluating: 0.0625, Baseline: 0.1234567890123456789,
 			Runs: []RunSummary{{N: 1, Recipe: r, Shape: r.Shape(), Command: commandLine(r), Note: "done: 30 steps", Steps: 30,
 				Val: 0.9876543210987654321}, {N: 2, Recipe: r, Val: inf}}}, ""},
-		{"at step 0", Status{State: Training, Recipe: &r, Last: &mlp.Point{Batch: nan, Train: 1.1, Val: 1.2, Norm: nan, MaxNorm: nan},
+		{"at step 0", Status{State: Training, Recipe: &r, Last: &trainer.Point{Batch: nan, Train: 1.1, Val: 1.2, Norm: nan, MaxNorm: nan},
 			Left: nan, Baseline: 1e-300}, ""},
 	} {
 		b, err := json.Marshal(c.st)

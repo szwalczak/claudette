@@ -17,6 +17,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 9 of tasks/04-mlp.md: the MLP against the counting
@@ -50,7 +51,7 @@ type runKey struct {
 type run struct {
 	once sync.Once
 	m    *Model
-	end  Point
+	end  trainer.Point
 }
 
 // trainedModel returns a model of the shape cfg trained on c as cmd/mlp
@@ -60,7 +61,7 @@ type run struct {
 // this go test is returned as it is, and calls for one that is training wait
 // for it. The model is shared: read it, or run it from one goroutine at a
 // time (Forward keeps its input, D3).
-func trainedModel(c *corpus, cfg Config) (*Model, Point) {
+func trainedModel(c *corpus, cfg Config) (*Model, trainer.Point) {
 	trained.Lock()
 	key := runKey{c.name, cfg}
 	r := trained.runs[key]
@@ -72,8 +73,8 @@ func trainedModel(c *corpus, cfg Config) (*Model, Point) {
 	r.once.Do(func() {
 		const steps = 50000
 		r.m = New(cfg, tensor.NewRNG(1))
-		r.end = last(r.m.Train(c.ids, c.split.Train, c.split.Val, optim.NewSGD(r.m.Params(), 0, 0),
-			TrainConfig{Batch: 64, Steps: steps, Every: steps, LR: optim.Drop(0.3, steps*4/5), Seed: 2}))
+		r.end = last(trainer.Run(r.m, c.ids, c.split.Train, c.split.Val, optim.NewSGD(r.m.Params(), 0, 0),
+			trainer.Config{Batch: 64, Steps: steps, Every: steps, LR: optim.Drop(0.3, steps*4/5), Seed: 2}))
 	})
 	return r.m, r.end
 }
@@ -101,11 +102,11 @@ func TestContextLength(t *testing.T) {
 	testutil.LongExperiment(t)
 	contexts := []int{1, 2, 3, 4, 6, 8, 12, 16}
 	corpora := bothCorpora(t)
-	ends := make([][]Point, len(corpora)) // by corpus and context
+	ends := make([][]trainer.Point, len(corpora)) // by corpus and context
 	params := make([][]int, len(corpora))
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
-			ends[i], params[i] = make([]Point, len(contexts)), make([]int, len(contexts))
+			ends[i], params[i] = make([]trainer.Point, len(contexts)), make([]int, len(contexts))
 			for j, n := range contexts {
 				t.Run(fmt.Sprintf("%s/n=%d", c.name, n), func(t *testing.T) {
 					t.Parallel()
@@ -170,11 +171,11 @@ func TestActivationAndWidth(t *testing.T) {
 		hidden int
 	}{{"tanh", 256}, {"gelu", 256}, {"tanh", 512}, {"gelu", 512}}
 	corpora := bothCorpora(t)
-	ends := make([][]Point, len(corpora))
+	ends := make([][]trainer.Point, len(corpora))
 	params := make([][]int, len(corpora))
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
-			ends[i], params[i] = make([]Point, len(variants)), make([]int, len(variants))
+			ends[i], params[i] = make([]trainer.Point, len(variants)), make([]int, len(variants))
 			for j, vr := range variants {
 				t.Run(fmt.Sprintf("%s/%s/H=%d", c.name, vr.act, vr.hidden), func(t *testing.T) {
 					t.Parallel()
@@ -217,7 +218,7 @@ func TestLanguages(t *testing.T) {
 	testutil.LongExperiment(t)
 	corpora := bothCorpora(t)
 	corpora = append(corpora, loadCorpus(t, "shakespeare", len(corpora[1].ids)))
-	ends := make([]Point, len(corpora))
+	ends := make([]trainer.Point, len(corpora))
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
 			t.Run(c.name, func(t *testing.T) {
@@ -255,9 +256,9 @@ func TestEmbeddings(t *testing.T) {
 	corpora := bothCorpora(t)
 	vowels := map[string]string{"shakespeare": "aeiou", "pan-tadeusz": "aąeęioóuy"}
 	probes := map[string]string{"shakespeare": "aeitAT.? \n", "pan-tadeusz": "aąeęoózżlł"}
-	flat := make([]*Model, len(corpora)) // d = 2
-	full := make([]*Model, len(corpora)) // the main model, d = 16
-	ends := make([]Point, len(corpora))  // of flat
+	flat := make([]*Model, len(corpora))        // d = 2
+	full := make([]*Model, len(corpora))        // the main model, d = 16
+	ends := make([]trainer.Point, len(corpora)) // of flat
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
 			t.Run(c.name+"/d=2", func(t *testing.T) {

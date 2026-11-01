@@ -15,6 +15,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 4 of tasks/05-deep.md: the initialization of the
@@ -337,7 +338,7 @@ func newSGD(params []*nn.Param) optim.Optimizer { return optim.NewSGD(params, 0,
 // run is the start of a longer one with the same rates over its steps (D4).
 type initRun struct {
 	m          *Model
-	log        []Point
+	log        []trainer.Point
 	u          *diag.Updates
 	firstLoss  float64
 	at0, atEnd []Trace
@@ -348,14 +349,14 @@ type initRun struct {
 // trainLog does), for the steps, at the rates, with the clipping and the
 // points of tc, recording the update ratios of its matrices every record
 // steps.
-func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, opt newOptimizer, tc TrainConfig, record int) initRun {
+func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, opt newOptimizer, tc trainer.Config, record int) initRun {
 	r := initRun{m: in.model(cfg)}
 	batch := inspectBatch(s.Train)
 	r.firstLoss, r.at0 = r.m.Inspect(ids, batch)
 	names, ws := matrices(r.m)
 	r.u = diag.NewUpdates(opt(r.m.Params()), names, ws, record)
 	tc.Batch, tc.Seed = 64, 2
-	r.log = r.m.Train(ids, s.Train, s.Val, r.u, tc)
+	r.log = trainer.Run(r.m, ids, s.Train, s.Val, r.u, tc)
 	_, r.atEnd = r.m.Inspect(ids, batch)
 	return r
 }
@@ -498,7 +499,7 @@ func TestInitializations(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, TrainConfig{Steps: steps, Every: steps, LR: optim.Constant(0.1)}, steps)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, trainer.Config{Steps: steps, Every: steps, LR: optim.Constant(0.1)}, steps)
 			})
 		}
 	})
@@ -575,7 +576,7 @@ func TestInitializationsTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, TrainConfig{Steps: steps, Every: every, LR: optim.Constant(0.1)}, record)
+				runs[i] = runInit(ids, s, in, deepModel(v, "tanh"), newSGD, trainer.Config{Steps: steps, Every: every, LR: optim.Constant(0.1)}, record)
 			})
 		}
 	})

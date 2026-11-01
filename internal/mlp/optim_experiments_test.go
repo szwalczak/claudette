@@ -11,6 +11,7 @@ import (
 	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 8 of tasks/05-deep.md: SGD, momentum and Adam at
@@ -176,7 +177,7 @@ func TestOptimizers(t *testing.T) {
 				if st.kind == "Adam" {
 					opt = adam(0)
 				}
-				runs[i] = runInit(ids, s, initializations[0], cfg, opt, TrainConfig{Steps: steps, Every: steps / 4, LR: optim.Constant(st.lr)}, 100)
+				runs[i] = runInit(ids, s, initializations[0], cfg, opt, trainer.Config{Steps: steps, Every: steps / 4, LR: optim.Constant(st.lr)}, 100)
 			})
 		}
 	})
@@ -334,7 +335,7 @@ func TestWeightDecay(t *testing.T) {
 				if st.kind == "AdamW" {
 					opt = adamW(st.lambda)
 				}
-				runs[i] = runInit(ids, s, initializations[0], cfg, opt, TrainConfig{Steps: steps, Every: steps / 4, LR: lr}, 100)
+				runs[i] = runInit(ids, s, initializations[0], cfg, opt, trainer.Config{Steps: steps, Every: steps / 4, LR: lr}, 100)
 			})
 		}
 	})
@@ -465,7 +466,7 @@ func TestInitializationsAdam(t *testing.T) {
 			for i, in := range initializations {
 				t.Run(norm+"/"+in.key, func(t *testing.T) {
 					t.Parallel()
-					runs[n][i] = runInit(ids, s, in, withNorm(deepModel(v, "tanh"), norm), adam(0), TrainConfig{Steps: steps, Every: every, LR: optim.Constant(1e-3)}, record)
+					runs[n][i] = runInit(ids, s, in, withNorm(deepModel(v, "tanh"), norm), adam(0), trainer.Config{Steps: steps, Every: every, LR: optim.Constant(1e-3)}, record)
 				})
 			}
 		}

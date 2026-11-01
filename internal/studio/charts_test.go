@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/mlp"
 	"llm/internal/plot"
 	"llm/internal/recipe"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // byHand is design note 5 done by hand: the n steps of a run, the i-th of
@@ -119,12 +119,12 @@ func TestCharts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ticks := func(f func(mlp.Tick) float64) (k int, x, means, largest []float64) {
+			ticks := func(f func(trainer.Tick) float64) (k int, x, means, largest []float64) {
 				return byHand(len(m.ticks), func(i int) float64 { return f(m.ticks[i]) })
 			}
-			k, x, loss, _ := ticks(func(tk mlp.Tick) float64 { return tk.Loss })
-			_, _, norm, largest := ticks(func(tk mlp.Tick) float64 { return tk.Norm })
-			_, done, rates, _ := ticks(func(tk mlp.Tick) float64 { return float64(tk.LR) })
+			k, x, loss, _ := ticks(func(tk trainer.Tick) float64 { return tk.Loss })
+			_, _, norm, largest := ticks(func(tk trainer.Tick) float64 { return tk.Norm })
+			_, done, rates, _ := ticks(func(tk trainer.Tick) float64 { return float64(tk.LR) })
 			_, plan, planned, _ := byHand(r.Steps, func(i int) float64 { return float64(lr(i)) })
 			var steps, train, val []float64
 			for _, p := range m.log {
@@ -187,7 +187,7 @@ func TestCompare(t *testing.T) {
 		t.Errorf("Compare(1) of a new session = %v", err)
 	}
 	s, _ := built(t, small())
-	var logs [][]mlp.Point // of each run, once it was done
+	var logs [][]trainer.Point // of each run, once it was done
 	for i := range maxCompare + 1 {
 		r := small()
 		r.Every, r.Seed = 1+i, uint64(i+1) // logs of other lengths, and other losses

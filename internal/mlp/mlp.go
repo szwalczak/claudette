@@ -3,15 +3,13 @@
 // numbers, put side by side, through L hidden layers of H tanh (or GELU) units,
 // each with or without a LayerNorm or a BatchNorm before its activation, with
 // or without residual connections between them, and a linear layer to V
-// logits; its training on minibatches, sampling from it, and the traces of its
-// hidden layers, which internal/diag measures (Inspect). The plan and
-// derivations are in tasks/04-mlp.md, which has one hidden layer, and phase
-// 5's deep model in tasks/05-deep.md; the layers are internal/nn's, the
-// optimizers, the schedules of the rate and the clipping of the gradient
-// internal/optim's. The hooks by which a program watches a run and stops it
-// (Tick and Done) and the loss of each position (Losses) are phase 5b's,
-// tasks/05b-studio.md, and TrainConfig.Sample, which tells a report what a
-// train loss scored, phase 6's, tasks/06-bpe.md.
+// logits; sampling from it, and the traces of its hidden layers, which
+// internal/diag measures (Inspect). The plan and derivations are in
+// tasks/04-mlp.md, which has one hidden layer, and phase 5's deep model in
+// tasks/05-deep.md; the layers are internal/nn's, the optimizers, the schedules
+// of the rate and the clipping of the gradient internal/optim's, and the loop
+// that trains it internal/trainer's (D9 of tasks/07-gpt.md). The loss of each
+// position (Losses) is phase 5b's, tasks/05b-studio.md.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V). A batch is a list of

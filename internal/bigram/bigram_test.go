@@ -327,22 +327,13 @@ func TestNLLBadInputPanics(t *testing.T) {
 	}
 }
 
-// span returns the positions lo, lo+1, …, hi−1.
-func span(lo, hi int) []int {
-	pos := make([]int, 0, max(hi-lo, 0))
-	for t := lo; t < hi; t++ {
-		pos = append(pos, t)
-	}
-	return pos
-}
-
 // TestCountAt: at the positions 1 … T−1 CountAt is Count. abracadabra! has a at
 // positions 0, 3, 5, 7, 10, b at 1 and 8, c at 4, so the positions 1, 4 and 5
 // end the pairs ab, ac and ca, and 8 ends ab again.
 func TestCountAt(t *testing.T) {
 	a := newAbra(t)
 	v := a.tok.Size()
-	if got, want := CountAt(a.ids, span(1, len(a.ids)), v), Count(a.ids, v); got.V != want.V || !slices.Equal(got.C, want.C) {
+	if got, want := CountAt(a.ids, testutil.Span(1, len(a.ids)), v), Count(a.ids, v); got.V != want.V || !slices.Equal(got.C, want.C) {
 		t.Errorf("CountAt at the positions 1 … T−1 = %v, Count = %v", got, want)
 	}
 	tests := []struct {
@@ -397,7 +388,7 @@ func TestNLLAtIsNLL(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got, want := NLLAt(tt.p, tt.ids, span(1, len(tt.ids))), NLL(tt.p, tt.ids); got != want {
+			if got, want := NLLAt(tt.p, tt.ids, testutil.Span(1, len(tt.ids))), NLL(tt.p, tt.ids); got != want {
 				t.Errorf("NLLAt at the positions 1 … T−1 = %v, NLL = %v", got, want)
 			}
 		})

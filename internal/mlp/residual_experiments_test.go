@@ -12,6 +12,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The tests and the experiments of step 7 of tasks/05-deep.md: residual
@@ -136,8 +137,8 @@ func TestKurtosis(t *testing.T) {
 // geometric mean of measured/map over the blocks to be within 10% of 1.
 func TestStreamVariance(t *testing.T) {
 	rng := tensor.NewRNG(8)
-	ids := randomText(rng, 1024+8, 65)
-	pos := span(8, len(ids))
+	ids := testutil.RandomText(rng, 1024+8, 65)
+	pos := testutil.Span(8, len(ids))
 	within := func(got, want float64) bool { return math.Abs(got/want-1) <= 0.1 }
 	for _, act := range acts {
 		_, g := newActivation(act)
@@ -236,7 +237,7 @@ var simSGD = map[string][]float64{
 // diagnostics after training; the mean log₁₀ r of W₂ … W_L over each tenth of
 // training (hiddenTenths); and the update ratios.
 type depthRun struct {
-	end                Point
+	end                trainer.Point
 	ratio              float64
 	grads              []float64
 	stream0, streamEnd []float64
@@ -326,8 +327,8 @@ func TestResidualDepth(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%s/L=%d", vr.form.name, vr.in.key, vr.layers), func(t *testing.T) {
 				t.Parallel()
 				cfg := vr.form.config(v, vr.layers)
-				first := runInit(ids, s, vr.in, cfg, newSGD, TrainConfig{Steps: 100, Every: 100, LR: lr}, 100)
-				r := runInit(ids, s, vr.in, cfg, newSGD, TrainConfig{Steps: steps, Every: steps / 4, LR: lr}, 100)
+				first := runInit(ids, s, vr.in, cfg, newSGD, trainer.Config{Steps: 100, Every: 100, LR: lr}, 100)
+				r := runInit(ids, s, vr.in, cfg, newSGD, trainer.Config{Steps: steps, Every: steps / 4, LR: lr}, 100)
 				grads := stds(first.atEnd, gradOf)
 				runs[i] = depthRun{
 					end:       last(r.log),

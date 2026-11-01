@@ -161,6 +161,25 @@ func OneHot(x []int, v int) *tensor.Tensor {
 	return o
 }
 
+// Span returns the positions lo, lo+1, …, hi−1, none if hi ≤ lo.
+func Span(lo, hi int) []int {
+	pos := make([]int, 0, max(hi-lo, 0))
+	for t := lo; t < hi; t++ {
+		pos = append(pos, t)
+	}
+	return pos
+}
+
+// RandomText returns l ids drawn uniformly from [0, v) with rng, a text for a
+// test that needs no corpus.
+func RandomText(rng *tensor.RNG, l, v int) []int {
+	ids := make([]int, l)
+	for i := range ids {
+		ids[i] = int(rng.Float64() * float64(v))
+	}
+	return ids
+}
+
 // IsZero reports whether every number of xs is 0.
 func IsZero(xs []float32) bool {
 	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"llm/internal/dataset"
+	"llm/internal/tensor"
 )
 
 // TestFailAfter: the first N writes succeed and report all their bytes, and from
@@ -105,6 +106,55 @@ func TestOneHot(t *testing.T) {
 	}
 	for _, id := range []int{-1, 3} {
 		MustPanic(t, fmt.Sprintf("OneHot of id %d over 3", id), func() { OneHot([]int{0, id}, 3) })
+	}
+}
+
+// TestSpan: the positions from lo up to hi, none if hi is not above lo.
+func TestSpan(t *testing.T) {
+	tests := []struct {
+		lo, hi int
+		want   []int
+	}{
+		{3, 6, []int{3, 4, 5}},
+		{0, 1, []int{0}},
+		{4, 4, []int{}},
+		{5, 2, []int{}},
+	}
+	for _, tt := range tests {
+		if got := Span(tt.lo, tt.hi); !slices.Equal(got, tt.want) {
+			t.Errorf("Span(%d, %d) = %v, want %v", tt.lo, tt.hi, got, tt.want)
+		}
+	}
+}
+
+// TestRandomText: l ids, all of [0, v) and none outside it, each drawn about
+// as often as the others (within 5 standard errors of l/v), and one seed gives
+// one text.
+func TestRandomText(t *testing.T) {
+	const l, v = 7000, 7
+	ids := RandomText(tensor.NewRNG(1), l, v)
+	if len(ids) != l {
+		t.Fatalf("%d ids, want %d", len(ids), l)
+	}
+	counts := make([]int, v)
+	for _, id := range ids {
+		if id < 0 || id >= v {
+			t.Fatalf("id %d outside [0, %d)", id, v)
+		}
+		counts[id]++
+	}
+	p := 1.0 / v
+	se := math.Sqrt(l * p * (1 - p))
+	for id, n := range counts {
+		if z := (float64(n) - l*p) / se; !(math.Abs(z) <= 5) {
+			t.Errorf("id %d drawn %d times of %d, %.1f standard errors from %.0f", id, n, l, z, l*p)
+		}
+	}
+	if again := RandomText(tensor.NewRNG(1), l, v); !slices.Equal(again, ids) {
+		t.Error("one seed gave two texts")
+	}
+	if other := RandomText(tensor.NewRNG(2), l, v); slices.Equal(other, ids) {
+		t.Error("seeds 1 and 2 gave one text")
 	}
 }
 

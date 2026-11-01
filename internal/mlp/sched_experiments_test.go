@@ -11,6 +11,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 9 of tasks/05-deep.md: learning-rate schedules
@@ -22,26 +23,26 @@ import (
 // 1 as runInit's, from the seed 2 on batches of 64, with the optimizer that
 // opt builds and the steps, rates, clipping and points of tc, and returns its
 // log.
-func trainLog(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc TrainConfig) []Point {
+func trainLog(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc trainer.Config) []trainer.Point {
 	return trainSeeds(ids, s, cfg, opt, tc, 1, 2)
 }
 
 // trainSeeds is trainLog with the initialization drawn from the seed init and
 // the batches from the seed batches.
-func trainSeeds(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc TrainConfig, init, batches uint64) []Point {
+func trainSeeds(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc trainer.Config, init, batches uint64) []trainer.Point {
 	m := New(cfg, tensor.NewRNG(init))
 	tc.Batch, tc.Seed = 64, batches
-	return m.Train(ids, s.Train, s.Val, opt(m.Params()), tc)
+	return trainer.Run(m, ids, s.Train, s.Val, opt(m.Params()), tc)
 }
 
 // TestTrainSeeds: trainLog is trainSeeds from the seeds 1 and 2, to the bit,
 // and another seed of the initialization or of the batches changes the run.
 func TestTrainSeeds(t *testing.T) {
 	rng := tensor.NewRNG(9)
-	ids := randomText(rng, 200, 7)
+	ids := testutil.RandomText(rng, 200, 7)
 	pos := randomPositions(rng, 50, 3, len(ids))
 	s := dataset.Positions{Train: pos, Val: pos}
-	tc := TrainConfig{Steps: 20, Every: 10, LR: optim.Constant(0.1)}
+	tc := trainer.Config{Steps: 20, Every: 10, LR: optim.Constant(0.1)}
 	log := trainLog(ids, s, small("tanh"), newSGD, tc)
 	if got := trainSeeds(ids, s, small("tanh"), newSGD, tc, 1, 2); !sameLog(got, log) {
 		t.Errorf("trainSeeds from the seeds 1 and 2 = %+v, trainLog = %+v; want the same", got, log)
@@ -68,7 +69,7 @@ var schedules = []struct {
 
 // column returns f of every point of log: one quantity over the run, such as
 // its val loss (valOf).
-func column(log []Point, f func(Point) float64) []float64 {
+func column(log []trainer.Point, f func(trainer.Point) float64) []float64 {
 	ys := make([]float64, len(log))
 	for k, p := range log {
 		ys[k] = f(p)
@@ -79,20 +80,22 @@ func column(log []Point, f func(Point) float64) []float64 {
 // stretches returns f of every point of log after the first, which sums up
 // no steps: a quantity of each stretch of steps between two points, such as
 // its mean norm (normOf).
-func stretches(log []Point, f func(Point) float64) []float64 { return column(log[1:], f) }
+func stretches(log []trainer.Point, f func(trainer.Point) float64) []float64 {
+	return column(log[1:], f)
+}
 
 // stepOf, valOf, normOf and maxNormOf are the quantities of a point that the
 // experiments log and chart.
-func stepOf(p Point) float64    { return float64(p.Step) }
-func valOf(p Point) float64     { return p.Val }
-func normOf(p Point) float64    { return p.Norm }
-func maxNormOf(p Point) float64 { return p.MaxNorm }
+func stepOf(p trainer.Point) float64    { return float64(p.Step) }
+func valOf(p trainer.Point) float64     { return p.Val }
+func normOf(p trainer.Point) float64    { return p.Norm }
+func maxNormOf(p trainer.Point) float64 { return p.MaxNorm }
 
 // largestNorm returns the largest gradient norm of a run, the greatest MaxNorm
 // of its log, and the step of the point that has it, at the end of its
 // stretch; NaN at the first point whose MaxNorm is NaN, if one is, so that a
 // bound on the norm fails on it (testutil.Larger).
-func largestNorm(log []Point) (norm float64, step int) {
+func largestNorm(log []trainer.Point) (norm float64, step int) {
 	for _, p := range log[1:] {
 		if testutil.Larger(p.MaxNorm, norm) {
 			norm, step = p.MaxNorm, p.Step
@@ -102,7 +105,7 @@ func largestNorm(log []Point) (norm float64, step int) {
 }
 
 // clippedShare returns the share of the steps of a run that were clipped.
-func clippedShare(log []Point) float64 {
+func clippedShare(log []trainer.Point) float64 {
 	clipped := 0
 	for _, p := range log {
 		clipped += p.Clipped
@@ -116,7 +119,7 @@ func clippedShare(log []Point) float64 {
 // largest norm is that NaN.
 func TestNormSummaries(t *testing.T) {
 	nan := math.NaN()
-	log := []Point{
+	log := []trainer.Point{
 		{Step: 0, Norm: nan, MaxNorm: nan},
 		{Step: 10, Norm: 1.5, MaxNorm: 4, Clipped: 3},
 		{Step: 20, Norm: 1.2, MaxNorm: 2, Clipped: 1},
@@ -174,8 +177,8 @@ var step8Val = map[string]float64{
 //
 // Predicted before the runs:
 //   - (a) The constant runs and Adam's drop at 3·10⁻³ give step 8's val
-//     losses (step8Val) to the 4 decimals logged there: the norm that Train
-//     now measures changes nothing.
+//     losses (step8Val) to the 4 decimals logged there: the norm that
+//     trainer.Run now measures changes nothing.
 //   - Under Adam a decay is worth 0.04 to 0.08 at both rates (step 8: the
 //     drop 0.071 at 3·10⁻³; the simulation 0.02–0.07), and with every decay
 //     3·10⁻³ beats 10⁻³ (the simulation: by 0.008 to 0.041), the best of all
@@ -236,7 +239,7 @@ func TestSchedules(t *testing.T) {
 		return n
 	}
 	cfg := forms[3].config(v, 8)
-	logs := make([][]Point, len(settings))
+	logs := make([][]trainer.Point, len(settings))
 	t.Run("runs", func(t *testing.T) {
 		for i, st := range settings {
 			t.Run(name(st), func(t *testing.T) {
@@ -245,12 +248,12 @@ func TestSchedules(t *testing.T) {
 				if st.kind == "Adam" {
 					opt = adam(0)
 				}
-				logs[i] = trainLog(ids, s, cfg, opt, TrainConfig{Steps: steps, Every: every, LR: schedules[st.sched].of(st.lr, steps), Clip: st.clip})
+				logs[i] = trainLog(ids, s, cfg, opt, trainer.Config{Steps: steps, Every: every, LR: schedules[st.sched].of(st.lr, steps), Clip: st.clip})
 			})
 		}
 	})
 
-	val, byName := map[string]float64{}, map[string][]Point{}
+	val, byName := map[string]float64{}, map[string][]trainer.Point{}
 	for i, st := range settings {
 		log, n := logs[i], name(st)
 		end := last(log)
@@ -267,7 +270,7 @@ func TestSchedules(t *testing.T) {
 		t.Logf("  the mean norm of each stretch:%s", formatRow(" %.2f", stretches(log, normOf)))
 		t.Logf("  the largest:                 %s", formatRow(" %.2f", stretches(log, maxNormOf)))
 		if st.clip > 0 {
-			t.Logf("  the share clipped:           %s", formatRow(" %.2f", stretches(log, func(p Point) float64 { return float64(p.Clipped) / every })))
+			t.Logf("  the share clipped:           %s", formatRow(" %.2f", stretches(log, func(p trainer.Point) float64 { return float64(p.Clipped) / every })))
 		}
 		if end.Diverged() {
 			t.Errorf("%s diverged: %+v", n, end)
@@ -411,16 +414,16 @@ func TestWarmupClipping(t *testing.T) {
 		clip   float64
 	}{{"no warmup", 0, 0}, {"warmup 500", 500, 0}, {"no warmup, clip 1", 0, 1}, {"warmup 500, clip 1", 500, 1}}
 	networks := []form{forms[3], forms[0]}
-	logs := make([][][][]Point, len(networks)) // by network, rate and combo
+	logs := make([][][][]trainer.Point, len(networks)) // by network, rate and combo
 	t.Run("runs", func(t *testing.T) {
 		for n, f := range networks {
-			logs[n] = make([][][]Point, len(rates))
+			logs[n] = make([][][]trainer.Point, len(rates))
 			for r, lr := range rates {
-				logs[n][r] = make([][]Point, len(combos))
+				logs[n][r] = make([][]trainer.Point, len(combos))
 				for c, co := range combos {
 					t.Run(fmt.Sprintf("%s/lr=%v/%s", f.name, lr, co.name), func(t *testing.T) {
 						t.Parallel()
-						logs[n][r][c] = trainLog(ids, s, f.config(v, 8), adam(0), TrainConfig{
+						logs[n][r][c] = trainLog(ids, s, f.config(v, 8), adam(0), trainer.Config{
 							Steps: steps, Every: every, LR: optim.WarmupCosine(lr, lr/10, co.warmup, steps), Clip: co.clip})
 					})
 				}

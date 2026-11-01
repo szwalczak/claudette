@@ -135,7 +135,7 @@ func TestClipGradNormPanics(t *testing.T) {
 }
 
 // BenchmarkGradNorm: the global norm of the gradients of the main deep
-// network (deepParams), which Train computes at every step.
+// network (deepParams), which trainer.Run computes at every step.
 func BenchmarkGradNorm(b *testing.B) {
 	params := deepParams()
 	for b.Loop() {

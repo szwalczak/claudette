@@ -80,7 +80,7 @@ func (u *Updates) Step(lr float32) {
 
 // WriteCSV writes the log as CSV: the header step and the names, then one row
 // per recorded step, each log₁₀ r in the shortest form that reads back as the
-// same float64 (+Inf, -Inf and NaN as such), as mlp.WriteCSV writes a
+// same float64 (+Inf, -Inf and NaN as such), as trainer.WriteCSV writes a
 // training log. It returns the first error of w.
 func (u *Updates) WriteCSV(w io.Writer) error {
 	records := [][]string{append([]string{"step"}, u.Names...)}

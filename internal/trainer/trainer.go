@@ -1,4 +1,13 @@
-package mlp
+// Package trainer is the training loop: minibatches of a text's positions, the
+// clipped gradient, the optimizer's step and the log of a run, for any model
+// with the four methods of Model. It began in internal/mlp (D7 and derivation
+// 6 of tasks/04-mlp.md); phase 5 gave it the schedules of the rate and the
+// clipping (D10 and D11 of tasks/05-deep.md), phase 5b the hooks by which a
+// program watches a run and stops it (Tick and Done, tasks/05b-studio.md), and
+// phase 6 Config.Sample, which tells a report what a train loss scored
+// (tasks/06-bpe.md). It moved here so that phase 7's GPT trains by the same
+// loop, which added Config.TrainSample (D9 of tasks/07-gpt.md).
+package trainer
 
 import (
 	"encoding/csv"
@@ -8,25 +17,52 @@ import (
 	"slices"
 	"strconv"
 
+	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/tensor"
 )
 
-// TrainConfig is how Train trains (D11 of tasks/05-deep.md): Steps steps on
+// Model is what Run asks of a model (D9 of tasks/07-gpt.md). A text is a []int
+// of token ids and a position an index of it, whose meaning is the model's: a
+// target for an MLP, the last target of a window for a GPT (D7 there).
+//
+//   - Params lists the parameters, which Run's norm and clipping read and
+//     change; opt is built from the same list.
+//   - ZeroGrad clears their gradients.
+//   - LossGrad adds to them the gradient of the mean loss of its batch of
+//     positions, in nats, and returns that loss.
+//   - Loss returns the mean loss of the positions, in nats, in evaluation mode.
+//     It leaves every Grad as it is, and Run never calls it between LossGrad
+//     and the optimizer's Step.
+type Model interface {
+	Params() []*nn.Param
+	ZeroGrad()
+	LossGrad(ids, pos []int) float64
+	Loss(ids, pos []int) float64
+}
+
+// Config is how Run trains (D11 of tasks/05-deep.md): Steps steps on
 // minibatches of Batch positions, step s at the rate LR(s), with the gradient
 // clipped at the global norm Clip (0: never; D10 there), and a point of the
-// log every Every steps. Phase 4's training (its D7) is LR = optim.Drop(η, at)
-// with the optimizer optim.NewSGD(m.Params(), 0, λ). Seed seeds the draws of
-// the train sample and of the batches. Report, if not nil, is called with
-// every point as it is logged, so that a long run can show its progress.
+// log every Every steps. Phase 4's training (D7 of tasks/04-mlp.md) is
+// LR = optim.Drop(η, at) with the optimizer optim.NewSGD(m.Params(), 0, λ).
+// Seed seeds the draws of the train sample and of the batches. Report, if not
+// nil, is called with every point as it is logged, so that a long run can show
+// its progress.
 //
 // Tick and Done are for a program that watches a run and may stop it (D6 of
 // tasks/05b-studio.md). Tick, if not nil, is called after every step with
 // what the step measured. Done, if not nil, is checked before every step, and
-// once it is closed Train returns, with a point at the steps done unless one
+// once it is closed Run returns, with a point at the steps done unless one
 // was just logged there; ctx.Done() is such a channel. Their zero values
 // change nothing: a nil Tick is never called, and a nil channel never closes.
-type TrainConfig struct {
+//
+// TrainSample, if not nil, is the positions of the train column of the log,
+// for a model that scores scattered positions slowly, as a GPT does, by whole
+// windows (D9 of tasks/07-gpt.md). nil is a random sample (D7 of
+// tasks/04-mlp.md). The list is scored as it is: Run neither draws it nor
+// checks it against train.
+type Config struct {
 	Batch, Steps, Every int
 	LR                  optim.Schedule
 	Clip                float64
@@ -34,9 +70,10 @@ type TrainConfig struct {
 	Report              func(Point)
 	Tick                func(Tick)
 	Done                <-chan struct{}
+	TrainSample         []int
 }
 
-// Tick is what one step of Train measured (D6 of tasks/05b-studio.md): Step,
+// Tick is what one step of Run measured (D6 of tasks/05b-studio.md): Step,
 // the steps done with it (1 … Steps); Loss, its minibatch loss ℓₛ; Norm, its
 // global gradient norm nₛ before clipping; LR, its rate LR(s); and whether its
 // gradient was clipped. A point of the log is the mean of the ticks of its
@@ -44,10 +81,9 @@ type TrainConfig struct {
 // norm, and Clipped the number clipped. It is the live signal of a run
 // (design note 1 there): a point costs two evaluations, a tick nothing.
 //
-// Tick is called in Train's goroutine, after the step's update and before
-// its point if it has one: m is then consistent, and may be evaluated or
-// sampled (Loss, Sample), which changes no number of the run (design note 2
-// there), but not changed.
+// Tick is called in Run's goroutine, after the step's update and before its
+// point if it has one: m is then consistent, and may be evaluated or sampled,
+// which changes no number of the run (design note 2 there), but not changed.
 type Tick struct {
 	Step    int
 	Loss    float64
@@ -56,13 +92,13 @@ type Tick struct {
 	Clipped bool
 }
 
-// Point is one row of a training log (D7), after Step steps: Batch is the
-// mean minibatch loss of the steps since the last point (NaN at step 0, before
-// any), Train the loss on the train sample and Val the loss on the whole val
-// split, of the model as it is then. Norm and MaxNorm are the mean and the
-// largest global gradient norm of the same steps, before clipping, and
-// Clipped is how many of them were clipped (D10 of tasks/05-deep.md): NaN,
-// NaN and 0 at step 0.
+// Point is one row of a training log (D7 of tasks/04-mlp.md), after Step
+// steps: Batch is the mean minibatch loss of the steps since the last point
+// (NaN at step 0, before any), Train the loss on the train sample and Val the
+// loss on the whole val split, of the model as it is then. Norm and MaxNorm are
+// the mean and the largest global gradient norm of the same steps, before
+// clipping, and Clipped is how many of them were clipped (D10 of
+// tasks/05-deep.md): NaN, NaN and 0 at step 0.
 type Point struct {
 	Step              int
 	Batch, Train, Val float64
@@ -70,19 +106,20 @@ type Point struct {
 	Clipped           int
 }
 
-// Stopped reports whether p is the point at which Train stopped, a minibatch
+// Stopped reports whether p is the point at which Run stopped, a minibatch
 // loss not being finite: a step was taken and Batch is NaN or ±Inf.
 func (p Point) Stopped() bool { return p.Step > 0 && !finite(p.Batch) }
 
 // Diverged reports whether the model at p has diverged: training stopped at p,
 // or its val loss is not finite, which the last step can leave with no later
-// minibatch loss to stop on. Its logits may then be NaN, on which Sample
-// panics.
+// minibatch loss to stop on. Its logits may then be NaN, on which a model's
+// sampling panics.
 func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 
-// Train trains m on minibatches (D7, derivation 6) of the train positions of
-// the text ids with the optimizer opt, built from m.Params() (D11 of
-// tasks/05-deep.md), and returns the log. Step s = 0, 1, …, Steps−1 is
+// Run trains m on minibatches (D7 and derivation 6 of tasks/04-mlp.md) of the
+// train positions of the text ids with the optimizer opt, built from
+// m.Params() (D11 of tasks/05-deep.md), and returns the log. Step
+// s = 0, 1, …, Steps−1 is
 //
 //	draw Batch positions of train, uniformly and with replacement (draw)
 //	ZeroGrad;  ℓₛ = LossGrad(ids, batch)
@@ -94,8 +131,9 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // A point is logged at step 0, after every Every steps, and when training
 // ends with steps that no point has counted yet: after the last step, at a
 // stop (below) or at Done. Its losses are on all of val and on the train
-// sample: a fixed random len(val) positions of train (all of train if that
-// is not more), so that its noise is val's (D7).
+// sample (Sample): c.TrainSample, or a fixed random len(val) positions of train
+// (all of train if that is not more), so that its noise is val's (D7 of
+// tasks/04-mlp.md).
 //
 // The first ℓₛ that is not finite stops training before its update, and is
 // ticked and logged: the last point then counts step s as done, its Batch is
@@ -109,81 +147,83 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // shortening (design note 3 there).
 //
 // Contract:
-//   - the draws come from tensor.NewRNG(Seed), the train sample first and then
-//     the batches, and every sum runs in a fixed order: one seed gives the
-//     same log to the bit
+//   - the draws come from tensor.NewRNG(Seed), the train sample first, unless
+//     it is c.TrainSample, and then the batches, and every sum runs in a fixed
+//     order: one seed gives the same log to the bit
 //   - the gradient of a batch is an unbiased estimate of the gradient of the
-//     mean loss over train, with covariance Σ/Batch (derivation 6); not with
-//     BatchNorm, whose loss of an example depends on its batch (D6 of
-//     tasks/05-deep.md)
-//   - evaluation runs after the update, never between LossGrad and Step (D3)
+//     mean loss over train, with covariance Σ/Batch (derivation 6 of
+//     tasks/04-mlp.md); not with BatchNorm, whose loss of an example depends on
+//     its batch (D6 of tasks/05-deep.md)
+//   - evaluation runs after the update, never between LossGrad and Step (D3 of
+//     tasks/04-mlp.md)
 //
 // Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, Clip is finite and ≥ 0,
 // opt and LR are not nil and the rate LR(s) of every step s < Steps is
-// positive and finite, if train or val is empty, or as LossGrad does. All but
-// LossGrad's are checked before the first step, so a Train that panics on
-// them leaves m as it was.
-func (m *Model) Train(ids, train, val []int, opt optim.Optimizer, tc TrainConfig) []Point {
-	if tc.Batch < 1 || tc.Steps < 0 || tc.Every < 1 {
-		panic(fmt.Sprintf("mlp: Train: Batch = %d, Steps = %d, Every = %d; want Batch, Every ≥ 1 and Steps ≥ 0",
-			tc.Batch, tc.Steps, tc.Every))
+// positive and finite, if train, val or a TrainSample that is not nil is empty,
+// or as LossGrad does. All but LossGrad's are checked before the first step, so
+// a Run that panics on them leaves m as it was.
+func Run(m Model, ids, train, val []int, opt optim.Optimizer, c Config) []Point {
+	if c.Batch < 1 || c.Steps < 0 || c.Every < 1 {
+		panic(fmt.Sprintf("trainer: Run: Batch = %d, Steps = %d, Every = %d; want Batch, Every ≥ 1 and Steps ≥ 0",
+			c.Batch, c.Steps, c.Every))
 	}
-	if !(tc.Clip >= 0 && tc.Clip <= math.MaxFloat64) {
-		panic(fmt.Sprintf("mlp: Train: Clip = %v, want a finite norm ≥ 0 (0: never)", tc.Clip))
+	if !(c.Clip >= 0 && c.Clip <= math.MaxFloat64) {
+		panic(fmt.Sprintf("trainer: Run: Clip = %v, want a finite norm ≥ 0 (0: never)", c.Clip))
 	}
-	if opt == nil || tc.LR == nil {
-		panic(fmt.Sprintf("mlp: Train: optimizer %v, schedule nil: %v; want both", opt, tc.LR == nil))
+	if opt == nil || c.LR == nil {
+		panic(fmt.Sprintf("trainer: Run: optimizer %v, schedule nil: %v; want both", opt, c.LR == nil))
 	}
-	for s := range tc.Steps {
-		if lr := tc.LR(s); !optim.ValidRate(lr) {
-			panic(fmt.Sprintf("mlp: Train: the schedule gives step %d the rate %v, want a positive finite number", s, lr))
+	for s := range c.Steps {
+		if lr := c.LR(s); !optim.ValidRate(lr) {
+			panic(fmt.Sprintf("trainer: Run: the schedule gives step %d the rate %v, want a positive finite number", s, lr))
 		}
 	}
-	if len(train) == 0 || len(val) == 0 {
-		panic(fmt.Sprintf("mlp: Train: %d train and %d val positions, want both non-empty", len(train), len(val)))
+	if len(train) == 0 || len(val) == 0 || c.TrainSample != nil && len(c.TrainSample) == 0 {
+		panic(fmt.Sprintf("trainer: Run: %d train, %d val and %d sample positions, want train and val non-empty, and TrainSample too unless it is nil",
+			len(train), len(val), len(c.TrainSample)))
 	}
-	rng := tensor.NewRNG(tc.Seed)
-	sample := trainSample(rng, train, len(val))
+	rng := tensor.NewRNG(c.Seed)
+	sample := c.sampleFrom(rng, train, val)
 	var log []Point
 	var since stretch // the steps since the last point
 	logPoint := func(step int) {
 		p := since.point(step)
 		p.Train, p.Val = m.Loss(ids, sample), m.Loss(ids, val)
 		log = append(log, p)
-		if tc.Report != nil {
-			tc.Report(p)
+		if c.Report != nil {
+			c.Report(p)
 		}
 		since = stretch{}
 	}
 
 	logPoint(0)
 	params := m.Params()
-	batch := make([]int, tc.Batch)
+	batch := make([]int, c.Batch)
 	step := 0 // the steps done, and so the index s of the next
-	for step < tc.Steps && !closed(tc.Done) {
+	for step < c.Steps && !closed(c.Done) {
 		draw(rng, train, batch)
 		m.ZeroGrad()
 		loss := m.LossGrad(ids, batch)
 		var norm float64
-		if tc.Clip > 0 {
-			norm = optim.ClipGradNorm(params, tc.Clip)
+		if c.Clip > 0 {
+			norm = optim.ClipGradNorm(params, c.Clip)
 		} else {
 			norm = optim.GradNorm(params)
 		}
-		clipped := tc.Clip > 0 && norm > tc.Clip
+		clipped := c.Clip > 0 && norm > c.Clip
 		since.add(loss, norm, clipped)
-		lr, stop := tc.LR(step), !finite(loss) // a loss that is not finite stops training, before its update
+		lr, stop := c.LR(step), !finite(loss) // a loss that is not finite stops training, before its update
 		if !stop {
 			opt.Step(lr)
 		}
 		step++
-		if tc.Tick != nil {
-			tc.Tick(Tick{Step: step, Loss: loss, Norm: norm, LR: lr, Clipped: clipped})
+		if c.Tick != nil {
+			c.Tick(Tick{Step: step, Loss: loss, Norm: norm, LR: lr, Clipped: clipped})
 		}
 		if stop {
 			break
 		}
-		if step%tc.Every == 0 {
+		if step%c.Every == 0 {
 			logPoint(step)
 		}
 	}
@@ -238,7 +278,8 @@ func (st stretch) point(step int) Point {
 func finite(x float64) bool { return !math.IsInf(x, 0) && !math.IsNaN(x) }
 
 // draw fills batch with positions of train drawn uniformly and with
-// replacement (D7): train[rng.IntN(len(train))] each, train[⌊u·len(train)⌋].
+// replacement (D7 of tasks/04-mlp.md): train[rng.IntN(len(train))] each,
+// train[⌊u·len(train)⌋].
 func draw(rng *tensor.RNG, train, batch []int) {
 	for k := range batch {
 		batch[k] = train[rng.IntN(len(train))]
@@ -263,14 +304,24 @@ func trainSample(rng *tensor.RNG, train []int, n int) []int {
 	return s
 }
 
-// Sample returns the train sample of a Train with tc over train and val: the
-// positions on which it computes the Train of every Point (D7), for a report
-// that has to say what they hold (D16 of tasks/06-bpe.md). It makes the first
-// draws of Train, from a generator of its own, so calling it changes no run.
-// Like trainSample it returns train itself if val is not smaller, so the
-// result is not to be changed.
-func (tc TrainConfig) Sample(train, val []int) []int {
-	return trainSample(tensor.NewRNG(tc.Seed), train, len(val))
+// Sample returns the train sample of a Run with c over train and val: the
+// positions on which it computes the Train of every Point (D7 of
+// tasks/04-mlp.md), for a report that has to say what they hold (D16 of
+// tasks/06-bpe.md). That is TrainSample itself if it is not nil. Otherwise
+// Sample makes the first draws of Run, from a generator of its own, so calling
+// it changes no run, and like trainSample it returns train itself if val is
+// not smaller. Either way the result is not to be changed.
+func (c Config) Sample(train, val []int) []int {
+	return c.sampleFrom(tensor.NewRNG(c.Seed), train, val)
+}
+
+// sampleFrom is Sample with the generator given, which it draws from only if
+// TrainSample is nil.
+func (c Config) sampleFrom(rng *tensor.RNG, train, val []int) []int {
+	if c.TrainSample != nil {
+		return c.TrainSample
+	}
+	return trainSample(rng, train, len(val))
 }
 
 // WriteCSV writes a training log as CSV: the header

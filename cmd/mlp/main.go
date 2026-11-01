@@ -87,6 +87,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
+	"llm/internal/trainer"
 )
 
 // config holds the flag values.
@@ -281,14 +282,14 @@ func run(w io.Writer, cfg config) error {
 
 	digits := len(fmt.Sprint(r.Steps))
 	tc := x.TC
-	tc.Report = func(p mlp.Point) {
+	tc.Report = func(p trainer.Point) {
 		line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
 		if r.Clip > 0 {
 			line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
 		}
 		out.Printf("%s\n", line)
 	}
-	log := x.Model.Train(c.IDs, c.Train, s.Val, x.Opt, tc)
+	log := trainer.Run(x.Model, c.IDs, c.Train, s.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	if last.Stopped() {
 		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
@@ -335,16 +336,16 @@ func run(w io.Writer, cfg config) error {
 	return nil
 }
 
-// writeCSV writes log to the file path with mlp.WriteCSV, creating or
+// writeCSV writes log to the file path with trainer.WriteCSV, creating or
 // truncating it. It returns the errors of writing and of closing the file.
-func writeCSV(path string, log []mlp.Point) error {
-	return cli.WriteFile(path, func(w io.Writer) error { return mlp.WriteCSV(w, log) })
+func writeCSV(path string, log []trainer.Point) error {
+	return cli.WriteFile(path, func(w io.Writer) error { return trainer.WriteCSV(w, log) })
 }
 
 // writeSVG draws log with plot.Lines into the file path, creating or
 // truncating it: the three losses against the step. It returns the errors of
 // writing and of closing the file.
-func writeSVG(path, title string, log []mlp.Point) error {
+func writeSVG(path, title string, log []trainer.Point) error {
 	x := make([]float64, len(log))
 	batch, train, val := make([]float64, len(log)), make([]float64, len(log)), make([]float64, len(log))
 	for k, p := range log {

@@ -89,15 +89,6 @@ func deepModel(v int, act string) Config {
 	return Config{V: v, Context: 8, Emb: 16, Hidden: 128, Layers: 8, Act: act, Norm: "none"}
 }
 
-// randomText returns l ids drawn uniformly from [0, v) with rng.
-func randomText(rng *tensor.RNG, l, v int) []int {
-	ids := make([]int, l)
-	for i := range ids {
-		ids[i] = int(rng.Float64() * float64(v))
-	}
-	return ids
-}
-
 // randomPositions returns b positions drawn uniformly from [lo, hi) with rng,
 // with replacement, as a training batch is drawn (D7).
 func randomPositions(rng *tensor.RNG, b, lo, hi int) []int {
@@ -130,15 +121,6 @@ func randomize(m *Model, rng *tensor.RNG) {
 			copy(ps[1].W.Data, tensor.Randn(rng, h).Scale(0.3).Data)
 		}
 	}
-}
-
-// span returns the positions lo, lo+1, …, hi−1.
-func span(lo, hi int) []int {
-	pos := make([]int, 0, hi-lo)
-	for t := lo; t < hi; t++ {
-		pos = append(pos, t)
-	}
-	return pos
 }
 
 // gradients returns a copy of the gradient of every parameter, in the order of
@@ -186,7 +168,7 @@ func newSmall(seed uint64, cfg Config) (m *Model, ids, pos []int) {
 	rng := tensor.NewRNG(seed)
 	m = New(cfg, rng)
 	randomize(m, rng)
-	ids = randomText(rng, 20, m.Config.V)
+	ids = testutil.RandomText(rng, 20, m.Config.V)
 	return m, ids, randomPositions(rng, 5, m.Config.Context, len(ids))
 }
 
@@ -517,7 +499,7 @@ func TestFirstStep(t *testing.T) {
 			withNorm(smallDeep(act, 3), "batch"), withResidual(smallDeep(act, 8)), withResidual(withNorm(smallDeep(act, 3), "layer"))} {
 			rng := tensor.NewRNG(4)
 			m := New(cfg, rng)
-			ids := randomText(rng, 30, m.Config.V)
+			ids := testutil.RandomText(rng, 30, m.Config.V)
 			pos := randomPositions(rng, 8, m.Config.Context, len(ids))
 			if got, want := m.LossGrad(ids, pos), math.Log(float64(m.Config.V)); !(math.Abs(got-want) <= 1e-15) {
 				t.Errorf("%s: first loss %v, want ln %d = %v", describe(cfg), got, m.Config.V, want)
@@ -679,7 +661,7 @@ func TestInspect(t *testing.T) {
 			byHand := clone(m)
 			byHand.ZeroGrad()
 			want := byHand.LossGrad(ids, pos)
-			m.LossGrad(ids, span(m.Config.Context, len(ids))) // another batch's gradient, which Inspect must clear
+			m.LossGrad(ids, testutil.Span(m.Config.Context, len(ids))) // another batch's gradient, which Inspect must clear
 
 			loss, traces := m.Inspect(ids, pos)
 			if loss != want {
@@ -972,8 +954,8 @@ func TestLossInBatches(t *testing.T) {
 		rng := tensor.NewRNG(5)
 		m := New(withNorm(small("tanh"), norm), rng)
 		randomize(m, rng)
-		ids := randomText(rng, 10000, m.Config.V)
-		pos := span(m.Config.Context, len(ids))
+		ids := testutil.RandomText(rng, 10000, m.Config.V)
+		pos := testutil.Span(m.Config.Context, len(ids))
 		m.LossGrad(ids, pos) // gradients for Loss to leave alone, and a BatchNorm's running averages moved off 0 and 1
 		grads := gradients(m)
 		one := nn.SoftmaxCrossEntropy(m.forward(ids, pos, false, nil), targets(ids, pos), nil, nil)
@@ -1000,8 +982,8 @@ func TestLosses(t *testing.T) {
 		rng := tensor.NewRNG(5)
 		m := New(withNorm(small("tanh"), norm), rng)
 		randomize(m, rng)
-		ids := randomText(rng, 10000, m.Config.V)
-		pos := span(m.Config.Context, len(ids))
+		ids := testutil.RandomText(rng, 10000, m.Config.V)
+		pos := testutil.Span(m.Config.Context, len(ids))
 		m.LossGrad(ids, pos)
 		grads := gradients(m)
 		losses := m.Losses(ids, pos)
@@ -1070,7 +1052,7 @@ func TestContextAcrossSplits(t *testing.T) {
 	rng := tensor.NewRNG(6)
 	m := New(small("gelu"), rng)
 	randomize(m, rng)
-	ids := randomText(rng, 2000, m.Config.V)
+	ids := testutil.RandomText(rng, 2000, m.Config.V)
 	all := dataset.ChunkSplit(len(ids), 100, 0.2, 0.1, 1)
 	split := all.From(MaxContext)
 	n := m.Config.Context
@@ -1106,8 +1088,8 @@ func TestOverfitOneBatch(t *testing.T) {
 		withResidual(deepModel(65, "tanh")), withResidual(withNorm(deepModel(65, "tanh"), "layer"))} {
 		rng := tensor.NewRNG(7)
 		m := New(cfg, rng)
-		ids := randomText(rng, 40, m.Config.V)
-		pos := span(m.Config.Context, len(ids))
+		ids := testutil.RandomText(rng, 40, m.Config.V)
+		pos := testutil.Span(m.Config.Context, len(ids))
 		seen := map[string]bool{}
 		for _, i := range pos {
 			seen[fmt.Sprint(ids[i-m.Config.Context:i])] = true
@@ -1375,7 +1357,7 @@ func TestSampleFollowsTheContext(t *testing.T) {
 func TestSampleDraws(t *testing.T) {
 	cfg := small("gelu")
 	m := New(cfg, tensor.NewRNG(1))
-	prompt := randomText(tensor.NewRNG(2), cfg.Context, cfg.V)
+	prompt := testutil.RandomText(tensor.NewRNG(2), cfg.Context, cfg.V)
 	for _, n := range []int{0, 1, 1000} {
 		rng, us := tensor.NewRNG(3), tensor.NewRNG(3)
 		got := m.Sample(rng, prompt, n)

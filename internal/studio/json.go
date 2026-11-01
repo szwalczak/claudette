@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"math"
 
-	"llm/internal/mlp"
+	"llm/internal/trainer"
 )
 
 // The JSON of the API (D10). JSON has no NaN and no ±Inf, and a status holds
@@ -36,7 +36,7 @@ func (x *number) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, (*float64)(x))
 }
 
-// point is an mlp.Point in JSON, NaN at step 0 (Point's contract).
+// point is a trainer.Point in JSON, NaN at step 0 (Point's contract).
 type point struct {
 	Step    int    `json:"step"`
 	Batch   number `json:"batch"`
@@ -48,19 +48,19 @@ type point struct {
 }
 
 // newPoint returns p as a point, and nil for nil.
-func newPoint(p *mlp.Point) *point {
+func newPoint(p *trainer.Point) *point {
 	if p == nil {
 		return nil
 	}
 	return &point{p.Step, number(p.Batch), number(p.Train), number(p.Val), number(p.Norm), number(p.MaxNorm), p.Clipped}
 }
 
-// mlp returns p as an mlp.Point, and nil for nil.
-func (p *point) mlp() *mlp.Point {
+// trainer returns p as a trainer.Point, and nil for nil.
+func (p *point) trainer() *trainer.Point {
 	if p == nil {
 		return nil
 	}
-	return &mlp.Point{Step: p.Step, Batch: float64(p.Batch), Train: float64(p.Train), Val: float64(p.Val),
+	return &trainer.Point{Step: p.Step, Batch: float64(p.Batch), Train: float64(p.Train), Val: float64(p.Val),
 		Norm: float64(p.Norm), MaxNorm: float64(p.MaxNorm), Clipped: p.Clipped}
 }
 
@@ -94,7 +94,7 @@ func (st *Status) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	*st = Status(j.plainStatus)
-	st.Last, st.Elapsed, st.PerSec, st.Left, st.Evaluating, st.Baseline = j.Last.mlp(),
+	st.Last, st.Elapsed, st.PerSec, st.Left, st.Evaluating, st.Baseline = j.Last.trainer(),
 		float64(j.Elapsed), float64(j.PerSec), float64(j.Left), float64(j.Evaluating), float64(j.Baseline)
 	return nil
 }

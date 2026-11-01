@@ -21,10 +21,10 @@ import (
 	"time"
 
 	"llm/internal/dataset"
-	"llm/internal/mlp"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // serve returns a test server of Handler(s). When t ends, the contexts of
@@ -288,7 +288,7 @@ func TestPresets(t *testing.T) {
 	}
 }
 
-// TestLogCSV: /log.csv is mlp.WriteCSV of the session's log, which is
+// TestLogCSV: /log.csv is trainer.WriteCSV of the session's log, which is
 // cmd/mlp's -csv (done-when 2): the header alone once the model is built,
 // and every point once it has trained.
 func TestLogCSV(t *testing.T) {
@@ -306,7 +306,7 @@ func TestLogCSV(t *testing.T) {
 			t.Fatal(err)
 		}
 		var want bytes.Buffer
-		if err := mlp.WriteCSV(&want, m.log); err != nil {
+		if err := trainer.WriteCSV(&want, m.log); err != nil {
 			t.Fatal(err)
 		}
 		code, typ, body, err := request(srv.Client(), "GET", srv.URL+"/log.csv", "")
@@ -787,10 +787,10 @@ func TestWatching(t *testing.T) {
 	for i := range 5 {
 		x := recipe.New(r, c)
 		start := time.Now()
-		log := x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+		log := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
 		direct = append(direct, float64(r.Steps)/time.Since(start).Seconds())
 		var want bytes.Buffer
-		if err := mlp.WriteCSV(&want, log); err != nil {
+		if err := trainer.WriteCSV(&want, log); err != nil {
 			t.Fatal(err)
 		}
 

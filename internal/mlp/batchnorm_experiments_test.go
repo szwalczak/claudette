@@ -12,6 +12,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 6 of tasks/05-deep.md: BatchNorm in the main deep
@@ -25,13 +26,13 @@ import (
 // SGD at η = 0.1 on batches of b, drawn from the seed 2: with LayerNorm at
 // b = 64 it is step 5's D3 run. A BatchNorm's running averages move with the
 // momentum m. It returns the model and the last point of its log.
-func trainDeep(ids []int, s dataset.Positions, v int, norm string, b, steps int, m float64) (*Model, Point) {
+func trainDeep(ids []int, s dataset.Positions, v int, norm string, b, steps int, m float64) (*Model, trainer.Point) {
 	model := New(withNorm(deepModel(v, "tanh"), norm), tensor.NewRNG(1))
 	for _, bn := range batchNorms(model) {
 		bn.Momentum = m
 	}
-	log := model.Train(ids, s.Train, s.Val, optim.NewSGD(model.Params(), 0, 0),
-		TrainConfig{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(0.1), Seed: 2})
+	log := trainer.Run(model, ids, s.Train, s.Val, optim.NewSGD(model.Params(), 0, 0),
+		trainer.Config{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(0.1), Seed: 2})
 	return model, last(log)
 }
 
@@ -96,7 +97,7 @@ func TestBatchNormCoupling(t *testing.T) {
 	ids, v, s := shakespeare(t)
 	const steps, b = 2000, 64
 	norms := []string{"batch", "layer"}
-	models, ends := make([]*Model, len(norms)), make([]Point, len(norms))
+	models, ends := make([]*Model, len(norms)), make([]trainer.Point, len(norms))
 	t.Run("runs", func(t *testing.T) {
 		for i, norm := range norms {
 			t.Run(norm, func(t *testing.T) {
@@ -233,7 +234,7 @@ func TestBatchNormMomentum(t *testing.T) {
 	ids, v, s := shakespeare(t)
 	const steps = 10000
 	momenta := []float64{0.1, 0.01, 0.001}
-	ends := make([]Point, len(momenta))
+	ends := make([]trainer.Point, len(momenta))
 	t.Run("runs", func(t *testing.T) {
 		for i, m := range momenta {
 			t.Run(fmt.Sprint(m), func(t *testing.T) {

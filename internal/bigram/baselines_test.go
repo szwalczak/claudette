@@ -33,7 +33,7 @@ func fitNgram(ids []int, s dataset.Positions, k, v int) (*ngram, ladderRow) {
 func contiguousSplit(total int) dataset.Positions {
 	a := total * 8 / 10
 	b := a + total/10
-	return dataset.Positions{Train: span(0, a), Val: span(a, b), Test: span(b, total)}
+	return dataset.Positions{Train: testutil.Span(0, a), Val: testutil.Span(a, b), Test: testutil.Span(b, total)}
 }
 
 // TestBaselines is the experiment of step 1 of tasks/04-mlp.md: the counting

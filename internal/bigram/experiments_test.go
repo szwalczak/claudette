@@ -215,9 +215,9 @@ func TestContextLength(t *testing.T) {
 			t.Logf("%s: V = %d", name, text.v)
 			var trainLoss, valLoss, unseen []float64
 			for k := 1; k <= maxK; k++ {
-				trainPos := span(k, len(text.train))
+				trainPos := testutil.Span(k, len(text.train))
 				m := newNgram(text.train, trainPos, k, text.v)
-				train, val := m.prepare(text.train, trainPos), m.prepare(text.val, span(k, len(text.val)))
+				train, val := m.prepare(text.train, trainPos), m.prepare(text.val, testutil.Span(k, len(text.val)))
 				var tr, va []float64
 				for _, alpha := range alphas {
 					tr = append(tr, m.nll(train, alpha))

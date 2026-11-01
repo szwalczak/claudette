@@ -23,6 +23,7 @@ import (
 	"llm/internal/optim"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
+	"llm/internal/trainer"
 )
 
 // State is where a session is in the life of its model (D3): Empty before
@@ -96,7 +97,7 @@ type Status struct {
 	Params  int            `json:"params"`  // the model's parameters
 	Step    int            `json:"step"`    // the steps done
 	Steps   int            `json:"steps"`   // the recipe's steps
-	Last    *mlp.Point     `json:"-"`       // the last point of the log; nil before the first
+	Last    *trainer.Point `json:"-"`       // the last point of the log; nil before the first
 
 	// The run's times (D17), in seconds, its evaluations and the samples drawn
 	// in it included. Elapsed is the run's so far, or the whole run's once it
@@ -192,7 +193,7 @@ type Session struct {
 // ticks are not kept.
 type ended struct {
 	summary RunSummary
-	log     []mlp.Point
+	log     []trainer.Point
 }
 
 // model is a model built by Build, and what its run has published. The owner
@@ -211,8 +212,8 @@ type model struct {
 	trainBits, valBits float64 // Status.TrainBits and ValBits
 
 	stop       chan struct{} // the run's Done, closed by Stop
-	ticks      []mlp.Tick
-	log        []mlp.Point
+	ticks      []trainer.Tick
+	log        []trainer.Point
 	start, end time.Time     // of the run: zero before it starts, and end until it ends
 	evaluating time.Duration // the time spent evaluating the points logged so far (D17)
 	diverged   bool          // the run has ended on a point that Diverged, as cmd/mlp tests it
@@ -389,11 +390,11 @@ func (s *Session) Train() error {
 	})
 }
 
-// run trains m in the owner with mlp.Train and its recipe's settings, with
+// run trains m in the owner with trainer.Run and its recipe's settings, with
 // the hooks of D6. Each tick is published, and then the owner serves at most
 // one command, so that a client that keeps asking cannot hold the run; each
 // point is published with the time of its evaluation, from the end of the
-// last tick to the point (D17). Once Train returns, the run is Done, with its
+// last tick to the point (D17). Once trainer.Run returns, the run is Done, with its
 // note, and its model has diverged if its last point has; in the same change,
 // the run joins the session's runs (D15).
 func (s *Session) run(m *model) {
@@ -401,7 +402,7 @@ func (s *Session) run(m *model) {
 	tc := x.TC
 	tc.Done = m.stop
 	mark := m.start // the end of the last tick
-	tc.Tick = func(k mlp.Tick) {
+	tc.Tick = func(k trainer.Tick) {
 		s.update(func() { m.ticks = append(m.ticks, k) })
 		select {
 		case cmd := <-s.cmds:
@@ -410,14 +411,14 @@ func (s *Session) run(m *model) {
 		}
 		mark = time.Now()
 	}
-	tc.Report = func(p mlp.Point) {
+	tc.Report = func(p trainer.Point) {
 		d := time.Since(mark)
 		s.update(func() {
 			m.log = append(m.log, p)
 			m.evaluating += d
 		})
 	}
-	log := x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, tc)
+	log := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	s.update(func() {
 		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()
@@ -431,7 +432,7 @@ func (s *Session) run(m *model) {
 // Stopped and Diverged), it was stopped before its steps were done, with the
 // rate it would have had next and the rate its schedule ends at (design note
 // 3: stopping is not shortening), or it is done.
-func note(last mlp.Point, steps int, lr optim.Schedule) string {
+func note(last trainer.Point, steps int, lr optim.Schedule) string {
 	switch {
 	case last.Stopped():
 		return fmt.Sprintf("diverged at step %d: the minibatch loss is not finite", last.Step)
@@ -623,7 +624,7 @@ func (s *Session) snapshot(a action) (model, error) {
 	return *s.m, nil
 }
 
-// WriteCSV writes the log of the session's model as mlp.WriteCSV does, which
+// WriteCSV writes the log of the session's model as trainer.WriteCSV does, which
 // is cmd/mlp's -csv (done-when 2): the points logged so far, only the header
 // before training. It returns an error wrapping ErrState before the first
 // Build, or the first error of w.
@@ -632,7 +633,7 @@ func (s *Session) WriteCSV(w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return mlp.WriteCSV(w, m.log)
+	return trainer.WriteCSV(w, m.log)
 }
 
 // Close stops a run, refuses every later action, the reads of Chart and

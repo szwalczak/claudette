@@ -11,6 +11,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 5 of tasks/05-deep.md: LayerNorm in the deep
@@ -109,7 +110,7 @@ func TestInitializationsLayerNorm(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, TrainConfig{Steps: steps, Every: steps, LR: optim.Constant(0.1)}, 1)
+				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, trainer.Config{Steps: steps, Every: steps, LR: optim.Constant(0.1)}, 1)
 			})
 		}
 	})
@@ -181,7 +182,7 @@ func TestInitializationsLayerNormTrained(t *testing.T) {
 		for i, in := range initializations {
 			t.Run(in.key, func(t *testing.T) {
 				t.Parallel()
-				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, TrainConfig{Steps: steps, Every: every, LR: optim.Constant(0.1)}, record)
+				runs[i] = runInit(ids, s, in, lnModel(v), newSGD, trainer.Config{Steps: steps, Every: every, LR: optim.Constant(0.1)}, record)
 			})
 		}
 	})
@@ -198,7 +199,7 @@ func TestInitializationsLayerNormTrained(t *testing.T) {
 	}
 	var losses, ratios []plot.Series
 	end := map[string]float64{}
-	logs := map[string][]Point{}
+	logs := map[string][]trainer.Point{}
 	for i, in := range initializations {
 		r := runs[i]
 		logs[in.name] = r.log
@@ -272,7 +273,7 @@ func TestSaturationLayerNorm(t *testing.T) {
 		}
 	}
 	models := make([]*Model, len(variants))
-	ends := make([]Point, len(variants))
+	ends := make([]trainer.Point, len(variants))
 	t.Run("runs", func(t *testing.T) {
 		for i, vr := range variants {
 			t.Run(fmt.Sprintf("%s/%s/H=%d", vr.norm, vr.act, vr.hidden), func(t *testing.T) {

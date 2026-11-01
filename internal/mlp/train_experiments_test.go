@@ -16,6 +16,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 8 of tasks/04-mlp.md: training the main model of
@@ -63,7 +64,7 @@ func below(ys []float64, top float64) []float64 {
 // valAt returns the val loss of log at each step of x, and NaN where log has
 // no point, which a chart leaves out: runs logged at other steps, or stopped
 // early, on one x axis.
-func valAt(log []Point, x []float64) []float64 {
+func valAt(log []trainer.Point, x []float64) []float64 {
 	val := map[int]float64{}
 	for _, p := range log {
 		val[p.Step] = p.Val
@@ -80,7 +81,7 @@ func valAt(log []Point, x []float64) []float64 {
 
 // TestValAt: a log at steps 0, 100, 200, 250 read at 0, 100, 150, 250, 300.
 func TestValAt(t *testing.T) {
-	log := []Point{{Step: 0, Val: 4}, {Step: 100, Val: 3}, {Step: 200, Val: 2}, {Step: 250, Val: 1}}
+	log := []trainer.Point{{Step: 0, Val: 4}, {Step: 100, Val: 3}, {Step: 200, Val: 2}, {Step: 250, Val: 1}}
 	got := valAt(log, []float64{0, 100, 150, 250, 300})
 	want := []float64{4, 3, math.NaN(), 1, math.NaN()}
 	if !slices.EqualFunc(got, want, testutil.Same) {
@@ -171,14 +172,14 @@ func TestLearningRateSweep(t *testing.T) {
 	const steps, every = 5000, 250
 	ids, v, s := shakespeare(t)
 	rates := []float32{0.01, 0.03, 0.1, 0.3, 1, 3}
-	logs := make([][]Point, len(rates))
+	logs := make([][]trainer.Point, len(rates))
 	t.Run("rates", func(t *testing.T) {
 		for i, lr := range rates {
 			t.Run(fmt.Sprint(lr), func(t *testing.T) {
 				t.Parallel()
 				m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
-				logs[i] = m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
-					TrainConfig{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(lr), Seed: 2})
+				logs[i] = trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
+					trainer.Config{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(lr), Seed: 2})
 			})
 		}
 	})
@@ -236,14 +237,14 @@ func TestNoiseFloor(t *testing.T) {
 	// there at lr and, on a copy, at lr/10, with the same batches; it returns
 	// the three val losses.
 	run := func(cfg Config, b int) (r [3]float64) {
-		tc := TrainConfig{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(lr), Seed: 2}
+		tc := trainer.Config{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(lr), Seed: 2}
 		m := New(cfg, tensor.NewRNG(1))
-		r[0] = last(m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
+		r[0] = last(trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
 		tc.Steps, tc.Every, tc.Seed = more, more, 3
 		d := clone(m)
-		r[1] = last(m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
+		r[1] = last(trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
 		tc.LR = optim.Constant(lr / 10)
-		r[2] = last(d.Train(ids, s.Train, s.Val, optim.NewSGD(d.Params(), 0, 0), tc)).Val
+		r[2] = last(trainer.Run(d, ids, s.Train, s.Val, optim.NewSGD(d.Params(), 0, 0), tc)).Val
 		return r
 	}
 
@@ -294,7 +295,7 @@ func TestNoiseFloor(t *testing.T) {
 }
 
 // last returns the last point of a log.
-func last(log []Point) Point { return log[len(log)-1] }
+func last(log []trainer.Point) trainer.Point { return log[len(log)-1] }
 
 // TestStepTime is experiment (d) of step 8 (derivation 2): the time of a
 // training step of the main model at B = 64 against its 6·N·B FLOPs, N =
@@ -493,8 +494,8 @@ func TestTrainedModel(t *testing.T) {
 	testutil.LongExperiment(t)
 	ids, v, s := shakespeare(t)
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
-	log := m.Train(ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
-		TrainConfig{Batch: 64, Steps: 50000, Every: 2500, LR: optim.Drop(0.3, 40000), Seed: 2})
+	log := trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
+		trainer.Config{Batch: 64, Steps: 50000, Every: 2500, LR: optim.Drop(0.3, 40000), Seed: 2})
 	for _, p := range log {
 		t.Logf("step %5d  batch %6.4f  train %.4f  val %.4f", p.Step, p.Batch, p.Train, p.Val)
 	}

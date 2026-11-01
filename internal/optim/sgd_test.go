@@ -87,7 +87,7 @@ func TestSGDWeightDecay(t *testing.T) {
 // TestMomentumAtZero (D8): the velocity's update at μ = 0, v ← 0·v + (g + λw)
 // and w ← w − lr·v, is SGD's step without momentum to the bit, over 5 steps
 // with gradients of their own: so NewSGD keeps no velocity at μ = 0, and the
-// step of phase 4 (TestPhase4Logs of internal/mlp) is momentum's at μ = 0.
+// step of phase 4 (TestPhase4Logs of internal/trainer) is momentum's at μ = 0.
 func TestMomentumAtZero(t *testing.T) {
 	rng := tensor.NewRNG(1)
 	plain := []*nn.Param{param(rng, 4, 5), param(rng, 5)}

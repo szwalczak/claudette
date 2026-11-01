@@ -6,8 +6,8 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/mlp"
 	"llm/internal/plot"
+	"llm/internal/trainer"
 )
 
 // maxBuckets is the most points that a series of a run's steps has on a
@@ -84,7 +84,7 @@ func (s *Session) Chart(w io.Writer, name string) error {
 
 // points returns the steps, the train losses and the val losses of the
 // points of log, as the X and Ys of the series that draw them.
-func points(log []mlp.Point) (steps, train, val []float64) {
+func points(log []trainer.Point) (steps, train, val []float64) {
 	for _, p := range log {
 		steps, train, val = append(steps, float64(p.Step)), append(train, p.Train), append(val, p.Val)
 	}

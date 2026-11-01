@@ -14,6 +14,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiments of step 10 of tasks/04-mlp.md: overfitting on purpose and
@@ -90,7 +91,7 @@ func TestOverfitting(t *testing.T) {
 			[]int{0, 9, 10}, []string{"H = 512", "H = 128", "H = 32"}},
 	}
 	type result struct {
-		log           []Point
+		log           []trainer.Point
 		params, train int
 		entropy, norm float64
 	}
@@ -103,11 +104,11 @@ func TestOverfitting(t *testing.T) {
 				cfg := overfitModel(v)
 				cfg.Hidden = r.hidden
 				m := New(cfg, tensor.NewRNG(1))
-				tc := TrainConfig{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(0.3), Seed: 2}
+				tc := trainer.Config{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(0.3), Seed: 2}
 				if i == 0 {
 					tc.Every = fine
 				}
-				log := m.Train(ids, train, s.Val, optim.NewSGD(m.Params(), 0, r.l2), tc)
+				log := trainer.Run(m, ids, train, s.Val, optim.NewSGD(m.Params(), 0, r.l2), tc)
 				_, entropy := perCharacter(m, ids, s.Val)
 				h, _ := meanSD(entropy)
 				results[i] = result{log, m.NumParams(), len(train), h, weightNorm(m)}
@@ -115,9 +116,9 @@ func TestOverfitting(t *testing.T) {
 		}
 	})
 
-	end := func(i int) Point { return last(results[i].log) }
-	lowest := func(i int) Point {
-		return slices.MinFunc(results[i].log, func(a, b Point) int { return cmp.Compare(a.Val, b.Val) })
+	end := func(i int) trainer.Point { return last(results[i].log) }
+	lowest := func(i int) trainer.Point {
+		return slices.MinFunc(results[i].log, func(a, b trainer.Point) int { return cmp.Compare(a.Val, b.Val) })
 	}
 	for i, r := range runs {
 		res, e, low := results[i], end(i), lowest(i)
@@ -201,7 +202,7 @@ func TestFinalModels(t *testing.T) {
 	testutil.LongExperiment(t)
 	corpora := bothCorpora(t)
 	models := make([]*Model, len(corpora))
-	ends := make([]Point, len(corpora))
+	ends := make([]trainer.Point, len(corpora))
 	t.Run("runs", func(t *testing.T) {
 		for i, c := range corpora {
 			t.Run(c.name, func(t *testing.T) {

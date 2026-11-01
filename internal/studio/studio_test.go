@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"llm/internal/dataset"
-	"llm/internal/mlp"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb", 12,000 characters; V = 3 ("\n" = 0, b = 1,
@@ -386,7 +386,7 @@ func TestSessionIsTrain(t *testing.T) {
 			if err := s.WriteCSV(&got); err != nil {
 				t.Fatal(err)
 			}
-			if err := mlp.WriteCSV(&want, x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(got.Bytes(), want.Bytes()) {
@@ -502,17 +502,17 @@ func TestNote(t *testing.T) {
 	lr := func(s int) float32 { return 1 / float32(s+1) } // 1/41 = 0.0244 and 1/100 = 0.01
 	nan, inf := math.NaN(), math.Inf(1)
 	for _, tt := range []struct {
-		last mlp.Point
+		last trainer.Point
 		want string
 	}{
-		{mlp.Point{Step: 100, Batch: 1, Val: 2}, "done: 100 steps"},
-		{mlp.Point{Step: 40, Batch: 1, Val: 2}, "stopped at step 40 of 100; the rate is still 0.0244, not the schedule's end, 0.01"},
-		{mlp.Point{Step: 99, Batch: 1, Val: 2}, "stopped at step 99 of 100; the rate is still 0.01, not the schedule's end, 0.01"},
-		{mlp.Point{Step: 0, Batch: nan, Val: 2}, "stopped at step 0 of 100; the rate is still 1, not the schedule's end, 0.01"},
-		{mlp.Point{Step: 7, Batch: inf, Val: 2}, "diverged at step 7: the minibatch loss is not finite"},
-		{mlp.Point{Step: 7, Batch: nan, Val: nan}, "diverged at step 7: the minibatch loss is not finite"},
-		{mlp.Point{Step: 100, Batch: 1, Val: inf}, "diverged at step 100: the val loss is not finite"},
-		{mlp.Point{Step: 40, Batch: 1, Val: nan}, "diverged at step 40: the val loss is not finite"},
+		{trainer.Point{Step: 100, Batch: 1, Val: 2}, "done: 100 steps"},
+		{trainer.Point{Step: 40, Batch: 1, Val: 2}, "stopped at step 40 of 100; the rate is still 0.0244, not the schedule's end, 0.01"},
+		{trainer.Point{Step: 99, Batch: 1, Val: 2}, "stopped at step 99 of 100; the rate is still 0.01, not the schedule's end, 0.01"},
+		{trainer.Point{Step: 0, Batch: nan, Val: 2}, "stopped at step 0 of 100; the rate is still 1, not the schedule's end, 0.01"},
+		{trainer.Point{Step: 7, Batch: inf, Val: 2}, "diverged at step 7: the minibatch loss is not finite"},
+		{trainer.Point{Step: 7, Batch: nan, Val: nan}, "diverged at step 7: the minibatch loss is not finite"},
+		{trainer.Point{Step: 100, Batch: 1, Val: inf}, "diverged at step 100: the val loss is not finite"},
+		{trainer.Point{Step: 40, Batch: 1, Val: nan}, "diverged at step 40: the val loss is not finite"},
 	} {
 		if got := note(tt.last, 100, lr); got != tt.want {
 			t.Errorf("note(%+v) = %q, want %q", tt.last, got, tt.want)
@@ -641,7 +641,7 @@ func TestScore(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
-	x.Model.Train(c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+	trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
 	after, worse := check(pattern, r.Steps), check(against, r.Steps)
 	t.Logf("the mean loss of %q: %.4f before training, %.4f after; of %q after: %.4f; ln 3 = %.4f",
 		pattern, before.Mean, after.Mean, against, worse.Mean, math.Log(3))
@@ -835,7 +835,7 @@ func TestRuns(t *testing.T) {
 		s.mu.Unlock()
 		for i, r := range runs {
 			var b bytes.Buffer
-			if err := mlp.WriteCSV(&b, r.log); err != nil || b.String() != logs[i] {
+			if err := trainer.WriteCSV(&b, r.log); err != nil || b.String() != logs[i] {
 				t.Errorf("run %d keeps the log\n%s\nwant\n%s", i+1, b.String(), logs[i])
 			}
 		}

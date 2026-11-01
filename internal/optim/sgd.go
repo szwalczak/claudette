@@ -50,7 +50,7 @@ func NewSGD(params []*nn.Param, momentum, l2 float32) *SGD {
 // as it is. Without momentum each update is written as phase 4's Model.Step
 // wrote it, w -= lr * (g + l2*w): Go may fuse x·y + z into one rounding, and
 // does on arm64, so the same expression is what keeps phase 4's numbers to the
-// bit (D8; TestPhase4Logs of internal/mlp decides, not a reading of the code).
+// bit (D8; TestPhase4Logs of internal/trainer decides, not a reading of the code).
 // A vector's l2 is 0, and g + 0·w is g.
 func (o *SGD) Step(lr float32) {
 	for k, p := range o.params {

@@ -14,6 +14,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // The experiment of step 3 of tasks/05-deep.md, and the instruments of its D4
@@ -209,12 +210,12 @@ func TestMatrices(t *testing.T) {
 // matrices every every steps. It returns the model, the log, the Updates, and
 // the traces of Inspect on D4's batch after training. A run of 100 steps is
 // the start of the run of 50,000 (D4).
-func diagnoseMain(t *testing.T, ids []int, v int, s dataset.Positions, steps, every int) (*Model, []Point, *diag.Updates, []Trace) {
+func diagnoseMain(t *testing.T, ids []int, v int, s dataset.Positions, steps, every int) (*Model, []trainer.Point, *diag.Updates, []Trace) {
 	t.Helper()
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
 	names, ws := matrices(m)
 	u := diag.NewUpdates(optim.NewSGD(m.Params(), 0, 0), names, ws, every)
-	log := m.Train(ids, s.Train, s.Val, u, TrainConfig{Batch: 64, Steps: steps, Every: 5000, LR: optim.Drop(0.3, 40000), Seed: 2})
+	log := trainer.Run(m, ids, s.Train, s.Val, u, trainer.Config{Batch: 64, Steps: steps, Every: 5000, LR: optim.Drop(0.3, 40000), Seed: 2})
 	_, traces := m.Inspect(ids, inspectBatch(s.Train))
 	return m, log, u, traces
 }

@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/mlp"
 	"llm/internal/recipe"
 	"llm/internal/testutil"
+	"llm/internal/trainer"
 )
 
 // pageTypes are the files of the page (D12) and the media types they are
@@ -140,14 +140,14 @@ func TestPageData(t *testing.T) {
 		"ready": {State: Ready, Recipe: &p4, Command: commandLine(p4), Params: 50769, Steps: 50000, Left: nan, Baseline: 2.4547,
 			Runs: []RunSummary{}},
 		"training": {State: Training, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
-			Last:    &mlp.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
+			Last:    &trainer.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
 			Elapsed: 10.5, PerSec: 1234 / 10.5, Left: 414.95, Evaluating: 0.089, Baseline: 2.4547, Runs: []RunSummary{done}},
 		"stopped": {State: Done, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
-			Last:    &mlp.Point{Step: 1234, Batch: 1.7, Train: 1.55, Val: 1.6125, Norm: 0.5, MaxNorm: 1, Clipped: 3},
+			Last:    &trainer.Point{Step: 1234, Batch: 1.7, Train: 1.55, Val: 1.6125, Norm: 0.5, MaxNorm: 1, Clipped: 3},
 			Elapsed: 14.6, PerSec: 1234 / 14.6, Left: nan, Evaluating: 0.2534, Baseline: 2.4547, Note: stopped,
 			Runs: []RunSummary{done, run(2, p5, stopped, 1234, 1.6125)}},
 		"diverged": {State: Done, Recipe: &fast, Command: commandLine(fast), Params: 50769, Step: 7, Steps: 50000,
-			Last:    &mlp.Point{Step: 7, Batch: inf, Train: nan, Val: nan, Norm: nan, MaxNorm: inf},
+			Last:    &trainer.Point{Step: 7, Batch: inf, Train: nan, Val: nan, Norm: nan, MaxNorm: inf},
 			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547, Note: diverged,
 			Runs: []RunSummary{run(1, fast, diverged, 7, nan)}},
 	}

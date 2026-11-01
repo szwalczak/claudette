@@ -24,6 +24,7 @@ import (
 	"llm/internal/optim"
 	"llm/internal/tensor"
 	"llm/internal/tokenizer"
+	"llm/internal/trainer"
 )
 
 // FirstTarget completes the split of D1 of tasks/04-mlp.md, whose constants
@@ -94,8 +95,8 @@ func (r Recipe) config(v int) mlp.Config {
 		Act: r.Act, Norm: r.Norm, Residual: r.Residual, Gain: r.Gain}
 }
 
-// Check returns an error unless r is a recipe that New can build and Train
-// can run, naming the first field that fails as cmd/mlp's flags do: a shape
+// Check returns an error unless r is a recipe that New can build and
+// trainer.Run can run, naming the first field that fails as cmd/mlp's flags do: a shape
 // that mlp.Config.Check refuses (D5); an unknown optimizer or schedule; a
 // batch or every below 1, a BatchNorm on batches of one, a gain or skips with
 // one layer, negative steps or cut, a train fraction outside (0, 1], a rate
@@ -397,10 +398,10 @@ func (c *Corpus) BitsPerNat(pos []int) float64 {
 type Run struct {
 	Model *mlp.Model
 	Opt   optim.Optimizer
-	TC    mlp.TrainConfig // the recipe's Batch, Steps, Every, schedule, Clip, and Seed + 1; the hooks are the caller's
-	Name  string          // the optimizer, "" for SGD without momentum (optimizer)
-	Decay string          // its regularization, "l2 0" or "weight decay 0.01"
-	When  string          // the schedule after the rate, ", lr/10 from step 40000" (schedule)
+	TC    trainer.Config // the recipe's Batch, Steps, Every, schedule, Clip, and Seed + 1; the hooks are the caller's
+	Name  string         // the optimizer, "" for SGD without momentum (optimizer)
+	Decay string         // its regularization, "l2 0" or "weight decay 0.01"
+	When  string         // the schedule after the rate, ", lr/10 from step 40000" (schedule)
 }
 
 // New builds r on c, which is Load's corpus of r: the model of r's shape over
@@ -416,5 +417,5 @@ func New(r Recipe, c *Corpus) *Run {
 	opt, name, decay := r.optimizer(m.Params())
 	sched, when := r.schedule()
 	return &Run{Model: m, Opt: opt, Name: name, Decay: decay, When: when,
-		TC: mlp.TrainConfig{Batch: r.Batch, Steps: r.Steps, Every: r.Every, LR: sched, Clip: r.Clip, Seed: r.Seed + 1}}
+		TC: trainer.Config{Batch: r.Batch, Steps: r.Steps, Every: r.Every, LR: sched, Clip: r.Clip, Seed: r.Seed + 1}}
 }
