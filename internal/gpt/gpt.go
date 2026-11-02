@@ -39,20 +39,21 @@ const defaultTableStd = 0.02
 // Config is the shape of a model (derivation 1 of tasks/07-gpt.md): a
 // vocabulary of V ids, windows of up to T, embeddings and rows of D numbers,
 // Heads heads of attention and L blocks. The head of the model is the embedding
-// table unless Untied, which gives it a V×D table of its own (D5). Std, if not
-// 0, is the σ of every table and matrix. At 0, the model the plan recommends,
-// the tables have σ = 0.02 and the matrices σ = 1/√D. The last layer of each
-// branch has σ/√(2L) of the σ of the matrices (D6).
+// table unless Untied, which gives it a V×D table of its own (D5). Dropout is the
+// p of D11 in every R. Std, if not 0, is the σ of every table and matrix. At 0, the
+// model the plan recommends, the tables have σ = 0.02 and the matrices σ = 1/√D.
+// The last layer of each branch has σ/√(2L) of the σ of the matrices (D6).
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
+	Dropout           float32
 	Std               float32
 }
 
 // Check returns an error unless New can build a model of the shape c: V, T, D
-// and L ≥ 1, Heads ≥ 1 dividing D, and Std finite and ≥ 0. It names the first
-// field that fails by the recipe's flag, as mlp.Config.Check does, so that a
-// program can pass its message on.
+// and L ≥ 1, Heads ≥ 1 dividing D, Dropout in [0, 1), and Std finite and ≥ 0. It
+// names the first field that fails by the recipe's flag, as mlp.Config.Check does,
+// so that a program can pass its message on.
 func (c Config) Check() error {
 	switch {
 	case c.V < 1:
@@ -65,6 +66,8 @@ func (c Config) Check() error {
 		return fmt.Errorf("heads = %d, want a divisor of emb = %d", c.Heads, c.D)
 	case c.L < 1:
 		return fmt.Errorf("layers = %d, want ≥ 1", c.L)
+	case !(c.Dropout >= 0 && c.Dropout < 1): // NaN is neither
+		return fmt.Errorf("dropout = %v, want 0 ≤ p < 1", c.Dropout)
 	case !(c.Std >= 0 && c.Std <= math.MaxFloat32): // NaN is neither
 		return fmt.Errorf("std = %v, want a finite number ≥ 0", c.Std)
 	}
@@ -99,7 +102,7 @@ func (c Config) branchStd() float32 {
 // go through
 //
 //	E   = C[x] + P[0 … t−1]    (B·t)×d   Tok and Pos: the positions run from 0 in each window
-//	X₀  = E
+//	X₀  = R(E)                 (B·t)×d   the dropout of D11, in training
 //	X_ℓ = Block(X_{ℓ−1})       (B·t)×d   ℓ = 1 … L, Blocks
 //	Y   = LN_f(X_L)            (B·t)×d   Norm
 //	Z   = Y·Hᵀ                 (B·t)×V   the logits
@@ -111,18 +114,22 @@ func (c Config) branchStd() float32 {
 type Model struct {
 	Config   Config
 	Tok, Pos *nn.Embedding // C: V×d, P: T×d
+	R        *nn.Dropout   // at Config.Dropout, on E
 	Blocks   []*Block
 	Norm     *nn.LayerNorm // LN_f
 	Head     *nn.Param     // H: V×d, Tok.Table itself unless Untied
 
-	y *tensor.Tensor // Y of the last Forward, for Backward
+	y    *tensor.Tensor // Y of the last Forward, for Backward
+	drop *tensor.RNG    // the masks of every R (D11); nil at p = 0
 }
 
 // New returns a model of the shape c, initialized from rng by D6: C and then P
 // at the tables' std, the blocks in order as NewBlock draws them, and an untied
 // head last, at the tables' std. So a seed fixes the model, and tied and untied
 // models of one seed have the same C, P and blocks. The biases are 0, every
-// LayerNorm's gain is 1 and its bias 0.
+// LayerNorm's gain is 1 and its bias 0. At p > 0 one more draw, the last, seeds the
+// RNG of the masks, so dropout moves no draw of the weights, and a seed fixes the
+// masks too (D11).
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func New(c Config, rng *tensor.RNG) *Model {
@@ -134,6 +141,7 @@ func New(c Config, rng *tensor.RNG) *Model {
 		Config: c,
 		Tok:    nn.NewEmbeddingStd(c.V, c.D, std, rng),
 		Pos:    nn.NewEmbeddingStd(c.T, c.D, std, rng),
+		R:      nn.NewDropout(c.Dropout),
 		Norm:   nn.NewLayerNorm(c.D),
 	}
 	for range c.L {
@@ -142,6 +150,9 @@ func New(c Config, rng *tensor.RNG) *Model {
 	m.Head = m.Tok.Table
 	if c.Untied {
 		m.Head = nn.NewParam(tensor.Randn(rng, c.V, c.D).Scale(std))
+	}
+	if c.Dropout > 0 {
+		m.drop = tensor.NewRNG(uint64(rng.IntN(1 << 53)))
 	}
 	return m
 }
@@ -186,22 +197,24 @@ func (m *Model) ZeroGrad() {
 // Forward returns the logits Z ((B·t)×V) of the B windows of t ids in ids, a
 // new tensor: row b·t + i predicts the id after position i of window b, from the
 // positions up to i of that window alone (causality, as in nn.Attention). It
-// keeps ids, not a copy, for Backward: ids must not change until then.
+// keeps ids, not a copy, for Backward: ids must not change until then. It is the
+// evaluation's pass, without masks: only LossGrad draws them (D11).
 //
 // Panics unless 1 ≤ t ≤ T, ids holds B ≥ 1 windows of t, and every id is in
 // [0, V).
-func (m *Model) Forward(ids []int, t int) *tensor.Tensor { return m.forward(ids, t, nil) }
+func (m *Model) Forward(ids []int, t int) *tensor.Tensor { return m.forward(ids, t, nil, nil) }
 
-// forward is Forward, filling in trace as stream does.
-func (m *Model) forward(ids []int, t int, trace []Trace) *tensor.Tensor {
-	return tensor.MatMul(m.stream(ids, t, trace), m.Head.W.Transpose(0, 1))
+// forward is Forward, with the masks of drop, filling in trace as stream does.
+func (m *Model) forward(ids []int, t int, drop *tensor.RNG, trace []Trace) *tensor.Tensor {
+	return tensor.MatMul(m.stream(ids, t, drop, trace), m.Head.W.Transpose(0, 1))
 }
 
 // stream returns Y ((B·t)×d) of the B windows of t ids in ids, and keeps it for
 // Backward: all of forward but the head, which an evaluation and a sample run
-// only on the rows they read (logits). When trace is not nil, one Trace per block,
-// it fills in their streams. Panics as Forward does.
-func (m *Model) stream(ids []int, t int, trace []Trace) *tensor.Tensor {
+// only on the rows they read (logits). The masks come from drop, R's and then
+// each block's, and a nil drop means evaluation. When trace is not nil, one Trace
+// per block, it fills in their streams. Panics as Forward does.
+func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tensor.Tensor {
 	if t < 1 || t > m.Config.T || len(ids) == 0 || len(ids)%t != 0 {
 		panic(fmt.Sprintf("gpt: Forward: %d ids in windows of t = %d, want B ≥ 1 windows and 1 ≤ t ≤ %d", len(ids), t, m.Config.T))
 	}
@@ -209,9 +222,9 @@ func (m *Model) stream(ids []int, t int, trace []Trace) *tensor.Tensor {
 	for k := range pos {
 		pos[k] = k % t
 	}
-	x := tensor.Add(m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1))
+	x := m.R.Forward(tensor.Add(m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1)), drop)
 	for l, b := range m.Blocks {
-		x = b.Forward(x, t)
+		x = b.Forward(x, t, drop)
 		if trace != nil {
 			trace[l].Stream = x
 		}
@@ -239,8 +252,9 @@ func (m *Model) logits(y *tensor.Tensor, rows []int) *tensor.Tensor {
 //	dY  = dZ·H             (B·t)×d
 //	dX_L = LN_f.Backward(dY)
 //	dX_{ℓ−1} = Block.Backward(dX_ℓ),   ℓ = L … 1
-//	dC += the scatter-add of dX₀ over x
-//	dP += the scatter-add of dX₀ over the positions
+//	dE  = R.Backward(dX₀)
+//	dC += the scatter-add of dE over x
+//	dP += the scatter-add of dE over the positions
 //
 // Panics if no Forward came before, or unless dz is (B·t)×V for that Forward;
 // both are checked before anything is added.
@@ -265,8 +279,9 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 		}
 		dx = b.Backward(dx)
 	}
-	m.Tok.Backward(dx)
-	m.Pos.Backward(dx)
+	de := m.R.Backward(dx)
+	m.Tok.Backward(de)
+	m.Pos.Backward(de)
 }
 
 // LossGrad returns the mean cross-entropy over every row of the windows that
@@ -276,19 +291,20 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 //
 // and adds ∂L/∂θ into the Grad of every parameter θ, backpropagating dZ from
 // nn.SoftmaxCrossEntropy. Gradients accumulate, so a training step calls
-// ZeroGrad first.
+// ZeroGrad first. At p > 0 this is the one pass that draws masks, so its loss is
+// that of the thinned network, and each call has masks of its own (D11).
 //
 // Panics if ends is empty, unless T ≤ e < len(ids) for every end e, as Forward
 // does, and unless every target is in [0, V); all of it before anything is
 // added. A model that diverged gives a loss that is not finite, without a panic,
 // which is what stops trainer.Run.
-func (m *Model) LossGrad(ids, ends []int) float64 { return m.lossGrad(ids, ends, nil) }
+func (m *Model) LossGrad(ids, ends []int) float64 { return m.lossGrad(ids, ends, m.drop, nil) }
 
-// lossGrad is LossGrad, and when trace is not nil, one Trace per block, it fills
-// them in.
-func (m *Model) lossGrad(ids, ends []int, trace []Trace) float64 {
+// lossGrad is LossGrad with the masks of drop, and when trace is not nil, one Trace
+// per block, it fills them in.
+func (m *Model) lossGrad(ids, ends []int, drop *tensor.RNG, trace []Trace) float64 {
 	x, y := m.cut(ids, ends)
-	z := m.forward(x, m.Config.T, trace)
+	z := m.forward(x, m.Config.T, drop, trace)
 	dz := tensor.New(z.Shape...)
 	loss := nn.SoftmaxCrossEntropy(z, y, nil, dz)
 	m.backward(dz, trace)
@@ -310,13 +326,14 @@ type Trace struct{ Stream, Grad *tensor.Tensor }
 // of this batch in it, as LossGrad would leave it, so that the gradient of every
 // weight can be read too. Inside a training run it would replace the gradient of
 // a step, so it is called between runs, where it changes no number of them: the
-// next step starts with ZeroGrad.
+// next step starts with ZeroGrad. For that it runs without masks and draws none, so
+// at p > 0 it sees the whole network, not a thinned one.
 //
 // Panics as LossGrad does.
 func (m *Model) Inspect(ids, ends []int) (loss float64, blocks []Trace) {
 	blocks = make([]Trace, len(m.Blocks))
 	m.ZeroGrad()
-	return m.lossGrad(ids, ends, blocks), blocks
+	return m.lossGrad(ids, ends, nil, blocks), blocks
 }
 
 // cut returns the inputs and the targets of the windows that end at ends,

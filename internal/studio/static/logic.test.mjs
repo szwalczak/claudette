@@ -24,7 +24,7 @@ const {phase4, phase5} = page.presets;
 // The settings that only some optimizers or schedules read (D4), and those that
 // only a GPT reads (D10 of tasks/07-gpt.md).
 const settings = ["momentum", "beta2", "l2", "wd", "drop", "warmup"];
-const gptOnly = ["vocab", "heads", "untied"];
+const gptOnly = ["vocab", "heads", "untied", "dropout"];
 
 test("the form's fields are those of recipe.Recipe, in its order, each of its kind", () => {
   assert.deepEqual(Object.entries(fields), page.fields);
@@ -51,14 +51,14 @@ test("the form shows cmd/mlp's default in a field that its recipe does not read"
 });
 
 test("a GPT's fields are hidden from an MLP, and sent as 0", () => {
-  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true};
+  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true, dropout: "0.2"};
   for (const key of gptOnly) {
     assert.equal(reads(key, values), false, key);
     assert.equal(reads(key, {...values, model: "gpt"}), true, key);
   }
   assert.deepEqual(recipe(values), phase4);
   assert.equal(formValues(phase4).untied, false);
-  assert.deepEqual(recipe({...values, model: "gpt"}), {...phase4, model: "gpt", vocab: 1024, heads: 4, untied: true});
+  assert.deepEqual(recipe({...values, model: "gpt"}), {...phase4, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2});
 });
 
 test("each optimizer and schedule shows the fields it reads, and sends the others as 0", () => {

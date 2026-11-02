@@ -36,10 +36,11 @@ func small() Recipe {
 	return r
 }
 
-// smallGPT is phase 7's recipe on characters, at a size that trains in a moment.
+// smallGPT is phase 7's recipe on characters, where p stays 0 (D11 of
+// tasks/07-gpt.md), at a size that trains in a moment.
 func smallGPT() Recipe {
 	r := Phase7()
-	r.Vocab, r.Context, r.Emb, r.Heads, r.Layers = 0, 8, 8, 2, 2
+	r.Vocab, r.Dropout, r.Context, r.Emb, r.Heads, r.Layers = 0, 0, 8, 8, 2, 2
 	r.Batch, r.Steps, r.Warmup, r.Every = 4, 6, 2, 3
 	return r
 }
@@ -111,7 +112,7 @@ func TestPresets(t *testing.T) {
 		{Phase4(), "n = 8, d = 16, H = 256, tanh", ""},
 		{Phase5(), "n = 8, d = 16, H = 128, L = 8, residual, LayerNorm, gelu",
 			"-layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2"},
-		{Phase7(), "T = 64, d = 128, h = 4, L = 4, V = 1024", ""},
+		{Phase7(), "T = 64, d = 128, h = 4, L = 4, V = 1024, dropout 0.1", ""},
 	} {
 		if err := tt.r.Check(); err != nil {
 			t.Errorf("%s: Check = %v", tt.shape, err)
@@ -127,7 +128,7 @@ func TestPresets(t *testing.T) {
 
 // TestPhase7: phase 7's recipe is the last row of D12 of tasks/07-gpt.md, all of it.
 func TestPhase7(t *testing.T) {
-	want := Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4,
+	want := Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4, Dropout: 0.1,
 		Opt: "adamw", LR: 0.003, Beta2: 0.999, WD: 0.01, Sched: "cosine", Warmup: 400, Clip: 2,
 		Batch: 32, Steps: 4000, Every: 500, Seed: 1}
 	if got := Phase7(); got != want {
@@ -143,7 +144,7 @@ func TestJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	const want = `{"corpus":"shakespeare","cut":0,"train-frac":1,"vocab":0,"model":"mlp","context":8,"emb":16,"layers":8,` +
-		`"heads":0,"untied":false,"hidden":128,"norm":"layer",` +
+		`"heads":0,"untied":false,"dropout":0,"hidden":128,"norm":"layer",` +
 		`"residual":true,"gain":0,"act":"gelu","opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
 		`"sched":"cosine","drop":0,"warmup":500,"clip":2,"batch":64,"steps":50000,"every":2500,"seed":1}`
 	if string(b) != want {
@@ -257,6 +258,7 @@ func TestCheckModel(t *testing.T) {
 		{small, func(r *Recipe) { r.Vocab = 1024 }, "vocab = 1024 with model mlp"},
 		{small, func(r *Recipe) { r.Heads = 4 }, "heads = 4 with model mlp"},
 		{small, func(r *Recipe) { r.Untied = true }, "untied = true with model mlp"},
+		{small, func(r *Recipe) { r.Dropout = 0.2 }, "dropout = 0.2 with model mlp"},
 		{smallGPT, func(r *Recipe) { r.Hidden = 4 }, "hidden = 4 with model gpt"},
 		{smallGPT, func(r *Recipe) { r.Norm = "none" }, `norm = "none" with model gpt`},
 		{smallGPT, func(r *Recipe) { r.Residual = true }, "residual = true with model gpt"},
@@ -269,6 +271,12 @@ func TestCheckModel(t *testing.T) {
 		{smallGPT, func(r *Recipe) { r.Heads = 0 }, "heads = 0, want a divisor of emb = 8"},
 		{smallGPT, func(r *Recipe) { r.Layers = 0 }, "layers = 0, want ≥ 1"},
 		{smallGPT, func(r *Recipe) { r.Untied = true }, ""},
+		{smallGPT, func(r *Recipe) { r.Dropout = 0.2 }, ""},
+		{smallGPT, func(r *Recipe) { r.Dropout = 0.999 }, ""},
+		{smallGPT, func(r *Recipe) { r.Dropout = -0.1 }, "dropout = -0.1, want 0 ≤ p < 1"},
+		{smallGPT, func(r *Recipe) { r.Dropout = 1 }, "dropout = 1, want 0 ≤ p < 1"},
+		{smallGPT, func(r *Recipe) { r.Dropout = 1 - 1e-12 }, "dropout = 1, want 0 ≤ p < 1"}, // 1 in float32, the model's
+		{smallGPT, func(r *Recipe) { r.Dropout = math.NaN() }, "dropout = NaN, want 0 ≤ p < 1"},
 		{smallGPT, func(r *Recipe) { r.Vocab = -1 }, "vocab = -1, want 0 for characters"},
 		{smallGPT, func(r *Recipe) { r.Vocab = 255 }, "vocab = 255, want 0 for characters"},
 		{smallGPT, func(r *Recipe) { r.Vocab = 256 }, ""},
@@ -330,6 +338,8 @@ func TestArgsGPT(t *testing.T) {
 	}{
 		{func(r *Recipe) { r.Vocab = 0 }, "-vocab 0"},
 		{func(r *Recipe) { r.Untied = true }, "-untied"},
+		{func(r *Recipe) { r.Dropout = 0.2 }, "-dropout 0.2"},
+		{func(r *Recipe) { r.Vocab, r.Dropout = 0, 0 }, "-vocab 0 -dropout 0"},
 		{func(r *Recipe) { r.Corpus, r.Context, r.Emb, r.Layers, r.Heads = "pan-tadeusz", 32, 64, 2, 2 },
 			"-corpus pan-tadeusz -context 32 -emb 64 -layers 2 -heads 2"},
 		{func(r *Recipe) { r.Opt, r.WD = "adam", 0 }, "-opt adam -wd 0"},
@@ -347,8 +357,8 @@ func TestArgsGPT(t *testing.T) {
 }
 
 // TestShape: the parts of Shape beyond phase 4's appear only where they are
-// not its own, in a fixed order, and a GPT says T, d, h and L, and V and an
-// untied head where it has them.
+// not its own, in a fixed order, and a GPT says T, d, h and L, and V, an untied
+// head and dropout where it has them.
 func TestShape(t *testing.T) {
 	r := small()
 	r.Layers, r.Residual, r.Gain, r.Norm = 3, true, 1, "batch"
@@ -359,8 +369,8 @@ func TestShape(t *testing.T) {
 	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
 	}
-	g.Vocab, g.Untied = 1024, true
-	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied"; got != want {
+	g.Vocab, g.Untied, g.Dropout = 1024, true, 0.2
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
 	}
 }
@@ -766,7 +776,12 @@ func TestNew(t *testing.T) {
 func TestNewGPT(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	tokenFiles(t, dir, abText, tokensV)
-	for _, base := range []func() Recipe{smallGPT, smallTokens} {
+	dropped := func() Recipe {
+		r := smallTokens()
+		r.Dropout = 0.25
+		return r
+	}
+	for _, base := range []func() Recipe{smallGPT, smallTokens, dropped} {
 		r := base()
 		r.Seed = 7
 		c, err := Load(dir, r)
@@ -774,7 +789,7 @@ func TestNewGPT(t *testing.T) {
 			t.Fatal(err)
 		}
 		x := New(r, c)
-		shape := gpt.Config{V: c.Tok.Size(), T: 8, D: 8, Heads: 2, L: 2}
+		shape := gpt.Config{V: c.Tok.Size(), T: 8, D: 8, Heads: 2, L: 2, Dropout: float32(r.Dropout)}
 		m, ok := x.Model.(*gpt.Model)
 		if !ok || m.Config != shape {
 			t.Fatalf("model %T, want a GPT of the shape %+v", x.Model, shape)

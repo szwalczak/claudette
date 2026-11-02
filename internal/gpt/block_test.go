@@ -17,7 +17,7 @@ func TestBlockShapes(t *testing.T) {
 	rng := tensor.NewRNG(2)
 	for _, tt := range []struct{ b, n int }{{1, 1}, {3, 1}, {2, 5}, {2, 3}, {1, 8}} {
 		x := tensor.Randn(rng, tt.b*tt.n, 12)
-		y := block.Forward(x, tt.n)
+		y := block.Forward(x, tt.n, nil)
 		if !slices.Equal(y.Shape, x.Shape) {
 			t.Errorf("%d windows of %d: Y has shape %v, want %v", tt.b, tt.n, y.Shape, x.Shape)
 		}
@@ -62,7 +62,7 @@ func TestBlockBranches(t *testing.T) {
 	}
 
 	block, x, r := build(false, false)
-	y := block.Forward(x, n)
+	y := block.Forward(x, n, nil)
 	if !slices.Equal(y.Data, x.Data) {
 		t.Error("without branches, Y differs from X")
 	}
@@ -72,10 +72,10 @@ func TestBlockBranches(t *testing.T) {
 
 	// movesRow2 returns whether changing row 0 of X changes row 2 of Y.
 	movesRow2 := func(block *Block, x *tensor.Tensor) bool {
-		before := block.Forward(x, n).Data[2*d : 3*d]
+		before := block.Forward(x, n, nil).Data[2*d : 3*d]
 		moved := tensor.FromSlice(slices.Clone(x.Data), x.Shape...)
 		copy(moved.Data[:d], x.Data[d:2*d]) // another row, as LN₁ removes a constant added to one
-		return !slices.Equal(block.Forward(moved, n).Data[2*d:3*d], before)
+		return !slices.Equal(block.Forward(moved, n, nil).Data[2*d:3*d], before)
 	}
 	block, x, _ = build(true, false)
 	if !movesRow2(block, x) {
@@ -95,7 +95,7 @@ func TestBlockLeavesItsInput(t *testing.T) {
 	block := NewBlock(small(2), rng)
 	x, r := tensor.Randn(rng, 10, 12), tensor.Randn(rng, 10, 12)
 	wantX, wantR := slices.Clone(x.Data), slices.Clone(r.Data)
-	block.Forward(x, 5)
+	block.Forward(x, 5, nil)
 	block.Backward(r)
 	if !slices.Equal(x.Data, wantX) {
 		t.Error("Forward or Backward changed x")
@@ -122,13 +122,16 @@ func TestBlockGradCheck(t *testing.T) {
 		{"t below T", small(2), 2, 3, 0.03},
 		{"L = 4", small(4), 3, 5, 0.03},
 		{"x of unit scale", small(2), 2, 5, 1},
+		{"dropout", dropped(small(2)), 2, 5, 0.03},
+		{"dropout, one row", dropped(small(1)), 2, 1, 0.03},
 	} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(tt.c, rng)
 		x, r := tensor.Randn(rng, tt.b*tt.n, tt.c.D).Scale(tt.scale), tensor.Randn(rng, tt.b*tt.n, tt.c.D)
-		block.Forward(x, tt.n)
+		pass := func() *tensor.Tensor { return block.Forward(x, tt.n, tensor.NewRNG(6)) } // one seed, one mask
+		pass()
 		dx := block.Backward(r)
-		f := func() float64 { return testutil.Probe(r, block.Forward(x, tt.n)) }
+		f := func() float64 { return testutil.Probe(r, pass()) }
 		check := func(name string, xs, g []float32) {
 			err := testutil.GradCheck(f, xs, g, testutil.GradStepDeep)
 			t.Logf("%s, d%s: largest error %.1e", tt.name, name, err)
@@ -162,12 +165,12 @@ func TestBlockBadInputPanics(t *testing.T) {
 		{"other columns", tensor.New(6, d+1), 3},
 		{"x not a matrix", tensor.New(6), 3},
 	} {
-		testutil.MustPanic(t, tt.name, func() { newBlock().Forward(tt.x, tt.n) })
+		testutil.MustPanic(t, tt.name, func() { newBlock().Forward(tt.x, tt.n, nil) })
 	}
 	testutil.MustPanic(t, "Backward before Forward", func() { newBlock().Backward(tensor.New(6, d)) })
 	for _, shape := range [][]int{{5, d}, {6, d + 1}, {6}} {
 		b := newBlock()
-		b.Forward(tensor.Randn(tensor.NewRNG(2), 6, d), 3)
+		b.Forward(tensor.Randn(tensor.NewRNG(2), 6, d), 3, nil)
 		testutil.MustPanic(t, fmt.Sprintf("Backward of dY %v", shape), func() { b.Backward(tensor.New(shape...)) })
 		for _, p := range b.Params() {
 			if !testutil.IsZero(p.Grad.Data) {

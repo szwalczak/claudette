@@ -40,6 +40,8 @@
       <label title="heads of attention, a divisor of d">heads h <input name="heads" inputmode="numeric"></label>
       <label title="give the head a table of its own, not the embedding's">untied
         <input name="untied" type="checkbox"></label>
+      <label title="the share of the stream's entries dropped in training, in [0, 1)">dropout p
+        <input name="dropout" inputmode="decimal"></label>
       <label title="hidden units per layer">hidden H <input name="hidden" inputmode="numeric"></label>
       <label title="normalization of the input of every activation">norm
         <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>

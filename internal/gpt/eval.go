@@ -134,7 +134,7 @@ func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []i
 				y = append(y, ids[p])
 			}
 		}
-		score(m.logits(m.stream(x, t, nil), rows), y)
+		score(m.logits(m.stream(x, t, nil, nil), rows), y)
 	}
 }
 
@@ -230,7 +230,7 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
 	text := slices.Clone(prompt)
 	for range n {
 		x := text[max(len(text)-m.Config.T, 0):]
-		p := nn.Softmax(m.logits(m.stream(x, len(x), nil), []int{len(x) - 1}))
+		p := nn.Softmax(m.logits(m.stream(x, len(x), nil, nil), []int{len(x) - 1}))
 		text = append(text, nn.Draw(p.Data, rng.Float64()))
 	}
 	return text[len(prompt):]

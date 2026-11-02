@@ -232,13 +232,14 @@ func TestRecipeFlags(t *testing.T) {
 }
 
 // TestRecipeArgs: Args, parsed by cmd/train's flags, gives back the recipe, which
-// Check accepts: phase 7's, none; characters and a cut; an untied head; every shape
-// flag; sgd, adam, and a drop, whose settings away from Phase7's Args has to list.
+// Check accepts: phase 7's, none; characters and a cut, without dropout; an untied
+// head; every shape flag, with another dropout; sgd, adam, and a drop, whose settings
+// away from Phase7's Args has to list.
 func TestRecipeArgs(t *testing.T) {
 	chars := recipe.Phase7()
-	chars.Vocab, chars.Cut, chars.TrainFrac, chars.Corpus = 0, 10003, 0.25, "pan-tadeusz"
+	chars.Vocab, chars.Dropout, chars.Cut, chars.TrainFrac, chars.Corpus = 0, 0, 10003, 0.25, "pan-tadeusz"
 	shape := recipe.Phase7()
-	shape.Context, shape.Emb, shape.Layers, shape.Heads, shape.Untied = 32, 64, 6, 8, true
+	shape.Context, shape.Emb, shape.Layers, shape.Heads, shape.Untied, shape.Dropout = 32, 64, 6, 8, true, 0.3
 	sgd := recipe.Phase7()
 	sgd.Opt, sgd.Beta2, sgd.WD, sgd.Momentum, sgd.L2, sgd.LR = "sgd", 0, 0, 0.9, 1e-4, 0.1
 	adam := recipe.Phase7()

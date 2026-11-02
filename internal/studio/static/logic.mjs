@@ -13,7 +13,7 @@
 // finite number (float).
 export const fields = {
   corpus: "choice", cut: "int", "train-frac": "float", vocab: "int",
-  model: "choice", context: "int", emb: "int", layers: "int", heads: "int", untied: "bool", hidden: "int",
+  model: "choice", context: "int", emb: "int", layers: "int", heads: "int", untied: "bool", dropout: "float", hidden: "int",
   norm: "choice", residual: "bool", gain: "float", act: "choice",
   opt: "choice", lr: "float", momentum: "float", beta2: "float", l2: "float", wd: "float",
   sched: "choice", drop: "float", warmup: "int",
@@ -27,6 +27,7 @@ const readBy = {
   vocab: ["model", "gpt"],
   heads: ["model", "gpt"],
   untied: ["model", "gpt"],
+  dropout: ["model", "gpt"],
   momentum: ["opt", "sgd"],
   beta2: ["opt", "adam", "adamw"],
   l2: ["opt", "sgd", "adam"],

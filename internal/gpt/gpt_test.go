@@ -39,7 +39,7 @@ func batch(seed uint64, c Config, b int) (ids, ends []int) {
 // must not add to the Grad it reads.
 func lossOf(m *Model, ids, ends []int) float64 {
 	x, y := m.cut(ids, ends)
-	return nn.SoftmaxCrossEntropy(m.Forward(x, m.Config.T), y, nil, nil)
+	return nn.SoftmaxCrossEntropy(m.forward(x, m.Config.T, m.drop, nil), y, nil, nil)
 }
 
 // grads returns a copy of the gradient of every parameter.
@@ -66,6 +66,8 @@ func TestConfigCheck(t *testing.T) {
 		{"the smallest", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1}, ""},
 		{"the main model", mainModel(65), ""},
 		{"untied", untied(good), ""},
+		{"dropout", dropped(good), ""},
+		{"the largest dropout", with(func(c *Config) { c.Dropout = math.Nextafter32(1, 0) }), ""},
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
 		{"a std", with(func(c *Config) { c.Std = 0.3 }), ""},
 		{"the largest std", with(func(c *Config) { c.Std = math.MaxFloat32 }), ""},
@@ -78,6 +80,9 @@ func TestConfigCheck(t *testing.T) {
 		{"heads not dividing d", with(func(c *Config) { c.Heads = 5 }), "heads = 5, want a divisor of emb = 12"},
 		{"more heads than d", with(func(c *Config) { c.Heads = 24 }), "heads = 24, want a divisor of emb = 12"},
 		{"no layers", with(func(c *Config) { c.L = 0 }), "layers = 0, want ≥ 1"},
+		{"a negative dropout", with(func(c *Config) { c.Dropout = -0.1 }), "dropout = -0.1, want 0 ≤ p < 1"},
+		{"a dropout of 1", with(func(c *Config) { c.Dropout = 1 }), "dropout = 1, want 0 ≤ p < 1"},
+		{"a NaN dropout", with(func(c *Config) { c.Dropout = float32(math.NaN()) }), "dropout = NaN, want 0 ≤ p < 1"},
 		{"a negative std", with(func(c *Config) { c.Std = -0.1 }), "std = -0.1, want a finite number ≥ 0"},
 		{"a NaN std", with(func(c *Config) { c.Std = float32(math.NaN()) }), "std = NaN, want a finite number ≥ 0"},
 		{"an infinite std", with(func(c *Config) { c.Std = float32(math.Inf(1)) }), "std = +Inf, want a finite number ≥ 0"},
@@ -412,7 +417,8 @@ func TestTying(t *testing.T) {
 // TestGradCheck: derivation 11, over every parameter of the whole model. The
 // deeper two run only without -short. σ = 0.3 is the other end of the step, where
 // rounding wins and not curvature. A branch left out of Block.Backward shows an
-// error of 0.18–0.28, and at σ = 0.3 of 0.23–0.57.
+// error of 0.18–0.28, and at σ = 0.3 of 0.23–0.57. With dropout hold gives every
+// pass LossGrad's masks.
 func TestGradCheck(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -423,16 +429,25 @@ func TestGradCheck(t *testing.T) {
 		{untied(small(2)), false},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3}, false},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true}, false},
+		{dropped(small(1)), false},
+		{dropped(small(2)), false},
+		{dropped(untied(small(2))), false},
 		{small(3), true},
 		{small(4), true},
+		{dropped(small(3)), true},
+		{dropped(small(4)), true},
 	} {
 		if tt.long && testing.Short() {
 			continue
 		}
 		m := New(tt.c, tensor.NewRNG(1))
 		ids, ends := batch(2, tt.c, 3)
+		hold(m)
 		m.LossGrad(ids, ends)
-		f := func() float64 { return lossOf(m, ids, ends) }
+		f := func() float64 {
+			hold(m)
+			return lossOf(m, ids, ends)
+		}
 		var worst float64
 		for i, p := range m.Params() {
 			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepGPT)
@@ -551,14 +566,14 @@ func TestInspect(t *testing.T) {
 					t.Fatalf("%s, block %d: a trace of shape %v, want %d×%d", name, l+1, h.Shape, len(x), c.D)
 				}
 			}
-			if !slices.Equal(byHand.Blocks[l].Forward(below, c.T).Data, tr.Stream.Data) {
+			if !slices.Equal(byHand.Blocks[l].Forward(below, c.T, nil).Data, tr.Stream.Data) {
 				t.Errorf("%s, block %d: Stream is not Block(X_{ℓ−1})", name, l+1)
 			}
 			below = tr.Stream
 			above := func() float64 {
 				h := tr.Stream
 				for _, b := range byHand.Blocks[l+1:] {
-					h = b.Forward(h, c.T)
+					h = b.Forward(h, c.T, nil)
 				}
 				z := tensor.MatMul(byHand.Norm.Forward(h, true), byHand.Head.W.Transpose(0, 1))
 				return nn.SoftmaxCrossEntropy(z, y, nil, nil)
@@ -593,24 +608,25 @@ func TestTraceOutlivesThePass(t *testing.T) {
 
 // TestInspectLeavesARun: Inspect before a run changes no weight the run ends
 // with, to the bit, so a run can be inspected at its ends and stay the run of the
-// same seeds.
+// same seeds. With dropout too, as Inspect draws no mask.
 func TestInspectLeavesARun(t *testing.T) {
-	c := small(2)
-	ids := testutil.RandomText(tensor.NewRNG(2), 60, c.V)
-	ends := Windows(testutil.Span(1, len(ids)), c.T)
-	run := func(inspect bool) *Model {
-		m := New(c, tensor.NewRNG(1))
-		if inspect {
-			m.Inspect(ids, ends[:2])
+	for _, c := range []Config{small(2), dropped(small(2))} {
+		ids := testutil.RandomText(tensor.NewRNG(2), 60, c.V)
+		ends := Windows(testutil.Span(1, len(ids)), c.T)
+		run := func(inspect bool) *Model {
+			m := New(c, tensor.NewRNG(1))
+			if inspect {
+				m.Inspect(ids, ends[:2])
+			}
+			tc := trainer.Config{Batch: 2, Steps: 3, Every: 3, LR: optim.Constant(1e-3), Seed: 3}
+			trainer.Run(m, ids, ends, ends[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
+			return m
 		}
-		tc := trainer.Config{Batch: 2, Steps: 3, Every: 3, LR: optim.Constant(1e-3), Seed: 3}
-		trainer.Run(m, ids, ends, ends[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
-		return m
-	}
-	plain, inspected := run(false), run(true)
-	for i, p := range plain.Params() {
-		if !slices.Equal(p.W.Data, inspected.Params()[i].W.Data) {
-			t.Errorf("parameter %d differs after a run that began with Inspect", i)
+		plain, inspected := run(false), run(true)
+		for i, p := range plain.Params() {
+			if !slices.Equal(p.W.Data, inspected.Params()[i].W.Data) {
+				t.Errorf("p = %v: parameter %d differs after a run that began with Inspect", c.Dropout, i)
+			}
 		}
 	}
 }

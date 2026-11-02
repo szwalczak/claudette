@@ -2,8 +2,8 @@
 // parameters, layers with a Forward and a hand-derived Backward, softmax with
 // cross-entropy, and the draw of a sample from a distribution. The plan and
 // derivations are in tasks/04-mlp.md, those of the gains, LayerNorm and
-// BatchNorm (phase 5) in tasks/05-deep.md, and those of attention (phase 7) in
-// tasks/07-gpt.md. Softmax, cross-entropy and the
+// BatchNorm (phase 5) in tasks/05-deep.md, and those of attention and dropout
+// (phase 7) in tasks/07-gpt.md. Softmax, cross-entropy and the
 // draw were written and derived for the bigram model of phase 3
 // (tasks/03-bigram.md, derivations 4–6), and moved here when the MLP became
 // their second user.

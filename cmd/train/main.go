@@ -17,18 +17,22 @@
 // The model reads windows of -context ids, each as an embedding of -emb numbers,
 // through -layers blocks of -heads heads each, -heads dividing -emb, to the logits of
 // the next id; -untied gives the head a table of its own, and otherwise it is the
-// embedding's (D5). It is initialized with -seed by D6, and trains for -steps steps
-// on -batch windows inside the train chunks, drawn with the seed -seed + 1 (D7).
+// embedding's (D5). In training a share -dropout of the entries of the stream is
+// dropped after the embeddings and at the end of each branch (D11): it decides the
+// result on tokens, at 0.1 on Shakespeare and 0.2 on Pan Tadeusz, and on characters
+// -dropout 0 is the model of D12. The model is initialized with -seed by D6, which
+// also seeds the masks, and trains for -steps steps on -batch windows inside the train
+// chunks, drawn with the seed -seed + 1 (D7).
 // The optimizer -opt and the schedule -sched are cmd/mlp's: a flag that the choice
 // does not read must be 0, so -opt sgd takes -wd 0 -beta2 0, and -sched drop takes
-// -warmup 0 with its -drop. With no flag this is the last row of D12, without the dropout that
-// step 9 adds. The flags that fix a run are a recipe of internal/recipe, as cmd/mlp's
-// are.
+// -warmup 0 with its -drop. With no flag this is the last row of D12. The flags that
+// fix a run are a recipe of internal/recipe, as cmd/mlp's are.
 //
 // The program prints the size of the vocabulary, the split, the baseline, the model
 // and its parameters, and every -every steps a line with the mean minibatch loss since
-// the last line, the loss on a stretch of train as long as val, and the val loss, at
-// a stride of T/2 (D8), and the norms and the clipping with -clip. At the end it
+// the last line, which is the thinned network's, so above train where -dropout is not
+// 0, the loss on a stretch of train as long as val, and the val loss, at a stride of
+// T/2 (D8), and the norms and the clipping with -clip. At the end it
 // prints the train and val loss of the last point, val again at a stride of 1, which
 // reads every position from T ids and costs T passes over val, and -n ids sampled with
 // the seed -seed + 2 after -prompt, in which \n stands for a newline (D14); a model
@@ -38,7 +42,8 @@
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
-//	go run ./cmd/train -vocab 0 -corpus pan-tadeusz
+//	go run ./cmd/train -corpus pan-tadeusz -dropout 0.2
+//	go run ./cmd/train -vocab 0 -dropout 0 -corpus pan-tadeusz
 //	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
 package main
 
@@ -104,6 +109,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.IntVar(&r.Layers, "layers", r.Layers, "blocks L")
 	fs.IntVar(&r.Heads, "heads", r.Heads, "heads h of attention, a divisor of d")
 	fs.BoolVar(&r.Untied, "untied", r.Untied, "give the head a table of its own, not the embedding's")
+	fs.Float64Var(&r.Dropout, "dropout", r.Dropout, "the share p of the stream's entries dropped in training, in [0, 1)")
 	fs.StringVar(&r.Opt, "opt", r.Opt, "optimizer: sgd, adam or adamw")
 	fs.Float64Var(&r.LR, "lr", r.LR, "learning rate η, the peak of the schedule")
 	fs.Float64Var(&r.Momentum, "momentum", r.Momentum, "momentum μ of sgd, in [0, 1)")
@@ -117,7 +123,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.IntVar(&r.Batch, "batch", r.Batch, "windows per minibatch B")
 	fs.IntVar(&r.Steps, "steps", r.Steps, "number of training steps")
 	fs.IntVar(&r.Every, "every", r.Every, "steps between two lines of the log")
-	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
+	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, seed + 2 the sample")
 	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
 	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")

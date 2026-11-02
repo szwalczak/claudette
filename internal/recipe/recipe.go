@@ -51,9 +51,9 @@ const (
 // Recipe is what fixes a training run: one field per flag of cmd/mlp or
 // cmd/train that does, whose JSON key is the flag's name; Model is which of the
 // two programs. A field that the choice of model, optimizer or schedule does
-// not read is 0: Hidden, Norm, Residual, Gain and Act for a GPT, Vocab, Heads and
-// Untied for an MLP, Momentum for adam and adamw, Beta2 for sgd, L2 for adamw,
-// WD for sgd and adam, Drop for cosine and Warmup for drop (Check refuses
+// not read is 0: Hidden, Norm, Residual, Gain and Act for a GPT, Vocab, Heads,
+// Untied and Dropout for an MLP, Momentum for adam and adamw, Beta2 for sgd, L2
+// for adamw, WD for sgd and adam, Drop for cosine and Warmup for drop (Check refuses
 // anything else, so that a recipe says only what it does). Context, Emb and
 // Layers mean T, d and L for a GPT.
 type Recipe struct {
@@ -67,6 +67,7 @@ type Recipe struct {
 	Layers    int     `json:"layers"`     // L
 	Heads     int     `json:"heads"`      // a GPT's h, a divisor of d
 	Untied    bool    `json:"untied"`     // a GPT's: the head has a table of its own (D5 of tasks/07-gpt.md)
+	Dropout   float64 `json:"dropout"`    // a GPT's p, in [0, 1) in float32 (D11 of tasks/07-gpt.md)
 	Hidden    int     `json:"hidden"`     // H
 	Norm      string  `json:"norm"`       // none, layer or batch
 	Residual  bool    `json:"residual"`   // the skips of derivation 7 of tasks/05-deep.md; needs L ≥ 2
@@ -85,7 +86,7 @@ type Recipe struct {
 	Batch     int     `json:"batch"`      // B
 	Steps     int     `json:"steps"`      // the steps of training
 	Every     int     `json:"every"`      // the steps between two points of the log
-	Seed      uint64  `json:"seed"`       // draws the initialization, Seed + 1 the batches and a report's sample Seed + 2
+	Seed      uint64  `json:"seed"`       // draws the initialization and a GPT's masks, Seed + 1 the batches and a report's sample Seed + 2
 }
 
 // Phase4 returns phase 4's main model (D6 of tasks/04-mlp.md), which is
@@ -111,11 +112,11 @@ func Phase5() Recipe {
 
 // Phase7 returns the last row of D12 of tasks/07-gpt.md, which is cmd/train's
 // defaults: a GPT of T = 64, d = 128, h = 4 and L = 4 on Shakespeare's tokens at
-// V = 1024, AdamW at 3·10⁻³ with a decay of 0.01, a warmup of 400 steps and a
-// cosine to η/10, the gradient clipped at norm 2, 4000 steps of 32 windows and a
-// point every 500.
+// V = 1024 with dropout 0.1, AdamW at 3·10⁻³ with a decay of 0.01, a warmup of 400
+// steps and a cosine to η/10, the gradient clipped at norm 2, 4000 steps of 32
+// windows and a point every 500.
 func Phase7() Recipe {
-	return Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4,
+	return Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4, Dropout: 0.1,
 		Opt: "adamw", LR: 3e-3, Beta2: optim.AdamBeta2, WD: 0.01, Sched: "cosine", Warmup: 400, Clip: 2,
 		Batch: 32, Steps: 4000, Every: 500, Seed: 1}
 }
@@ -129,7 +130,7 @@ func (r Recipe) config(v int) mlp.Config {
 // gptConfig returns the shape of r's GPT over a vocabulary of v ids, at the
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
-	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied}
+	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout)}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -159,6 +160,8 @@ func (r Recipe) checkModel() error {
 			return fmt.Errorf("heads = %d with model mlp: heads are a GPT's", r.Heads)
 		case r.Untied:
 			return errors.New("untied = true with model mlp: the head's table is a GPT's")
+		case r.Dropout != 0:
+			return fmt.Errorf("dropout = %v with model mlp: dropout is a GPT's", r.Dropout)
 		}
 		return r.config(1).Check()
 	case GPT:
@@ -292,6 +295,7 @@ func (r Recipe) Args() []string {
 		{"layers", itoa(r.Layers), itoa(d.Layers)},
 		{"heads", itoa(r.Heads), itoa(d.Heads)},
 		{"untied", strconv.FormatBool(r.Untied), strconv.FormatBool(d.Untied)},
+		{"dropout", g(r.Dropout), g(d.Dropout)},
 		{"hidden", itoa(r.Hidden), itoa(d.Hidden)},
 		{"norm", r.Norm, d.Norm},
 		{"residual", strconv.FormatBool(r.Residual), strconv.FormatBool(d.Residual)},
@@ -331,8 +335,8 @@ func g(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
 // phase 4's (one layer, no skip, the activation's own gain, no norm), so that
 // phase 4's report stays as it was; and the activation. For example "n = 8,
 // d = 16, H = 128, L = 8, residual, LayerNorm, gelu" or "…, L = 8, BatchNorm,
-// tanh". A GPT: T, d, h and L, V on tokens and "untied" for an untied head, as
-// "T = 64, d = 128, h = 4, L = 4, V = 1024, untied".
+// tanh". A GPT: T, d, h and L, V on tokens, "untied" for an untied head and the
+// dropout if any, as "T = 64, d = 128, h = 4, L = 4, V = 1024, untied, dropout 0.2".
 func (r Recipe) Shape() string {
 	if r.Model == GPT {
 		s := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d", r.Context, r.Emb, r.Heads, r.Layers)
@@ -341,6 +345,9 @@ func (r Recipe) Shape() string {
 		}
 		if r.Untied {
 			s += ", untied"
+		}
+		if r.Dropout > 0 {
+			s += fmt.Sprintf(", dropout %v", r.Dropout)
 		}
 		return s
 	}

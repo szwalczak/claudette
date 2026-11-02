@@ -1,0 +1,64 @@
+package nn
+
+import (
+	"fmt"
+
+	"llm/internal/tensor"
+)
+
+// Dropout is derivation 12 of tasks/07-gpt.md (D11), for a tensor of any shape.
+// In training a mask M of independent entries, each 1 with probability 1 − p and
+// 0 otherwise, gives
+//
+//	Y = X ⊙ M/(1 − p),   dX = dY ⊙ M/(1 − p)
+//
+// so E[Y] = X, and the next layer sees the same mean in training and in
+// evaluation, where Y = X and dX = dY. The variance of an entry grows by
+// X²·p/(1 − p). The layer stores no RNG: Forward takes one, and a nil one means
+// evaluation, which is what lets a model tell the two apart without a flag.
+type Dropout struct {
+	p    float32
+	x    *tensor.Tensor // the input of the last Forward, whose shape Backward checks
+	mask *tensor.Tensor // M/(1 − p) of the last Forward, nil if it returned x itself
+}
+
+// NewDropout returns the layer at the rate p. Panics unless p is in [0, 1): at
+// p = 1 no entry survives, and 1/(1 − p) is not finite.
+func NewDropout(p float32) *Dropout {
+	if !(p >= 0 && p < 1) { // NaN is neither
+		panic(fmt.Sprintf("nn: NewDropout: p = %v, want 0 ≤ p < 1", p))
+	}
+	return &Dropout{p: p}
+}
+
+// Forward returns Y for x, and keeps what Backward needs. With a nil rng or at
+// p = 0 that is x itself, and nothing is drawn, so the layer is not there at all.
+// Otherwise it is a new tensor of x's shape, whose mask takes one rng.Float64 per
+// entry in row-major order, and the entry survives if that is ≥ p. A view is read
+// through tensor.Mul.
+func (d *Dropout) Forward(x *tensor.Tensor, rng *tensor.RNG) *tensor.Tensor {
+	d.x, d.mask = x, nil
+	if rng == nil || d.p == 0 {
+		return x
+	}
+	mask, keep := tensor.New(x.Shape...), 1/(1-d.p)
+	for i := range mask.Data {
+		if rng.Float64() >= float64(d.p) {
+			mask.Data[i] = keep
+		}
+	}
+	d.mask = mask
+	return tensor.Mul(x, mask)
+}
+
+// Backward returns dX for the Y of the last Forward: dY ⊙ M/(1 − p) with that
+// Forward's mask, a new tensor, or dy itself if that Forward drew none.
+//
+// Panics if no Forward came before, or unless dy has the shape of Y.
+func (d *Dropout) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	checkedDY("Dropout", d.x, dy)
+	if d.mask == nil {
+		return dy
+	}
+	return tensor.Mul(dy, d.mask)
+}

@@ -844,7 +844,7 @@ func TestRecipeFlags(t *testing.T) {
 			flags = append(flags, f.Name)
 		}
 	})
-	unread := map[string]bool{"model": true, "vocab": true, "heads": true, "untied": true}
+	unread := map[string]bool{"model": true, "vocab": true, "heads": true, "untied": true, "dropout": true}
 	for k := range keys {
 		if !unread[k] {
 			fields = append(fields, k)

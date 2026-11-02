@@ -3,6 +3,7 @@ package gpt_test
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,27 +20,29 @@ import (
 //
 //	LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run TestTokens ./internal/gpt
 
-// tokenRun is a row of the experiment: a corpus, its head, and the simulation's val in
-// bits per byte at the last point of the log and at its best (Reference values, round
-// 2).
+// tokenRun is a row of an experiment: a recipe, and the simulation's val in bits per
+// byte at the last point of the log and at its best (Reference values), 0 where it has
+// none.
 type tokenRun struct {
 	name             string
-	corpus           string
-	untied           bool
+	r                recipe.Recipe
 	simLast, simBest float64
 }
 
-var tokenRuns = []tokenRun{
-	{"Shakespeare, tied", "shakespeare", false, 2.1433, 2.0084},
-	{"Shakespeare, untied", "shakespeare", true, 2.0288, 1.9836},
-	{"Pan Tadeusz, tied", "pan-tadeusz", false, 4.2890, 2.4366},
+// tokens returns phase 7's recipe on corpus at the dropout p, changed by change.
+func tokens(corpus string, p float64, change ...func(r *recipe.Recipe)) recipe.Recipe {
+	r := recipe.Phase7()
+	r.Corpus, r.Dropout = corpus, p
+	for _, c := range change {
+		c(&r)
+	}
+	return r
 }
 
-// recipe returns the run's recipe: phase 7's, on its corpus, with its head.
-func (u tokenRun) recipe() recipe.Recipe {
-	r := recipe.Phase7()
-	r.Corpus, r.Untied = u.corpus, u.untied
-	return r
+var tokenRuns = []tokenRun{
+	{"Shakespeare, tied", tokens("shakespeare", 0), 2.1433, 2.0084},
+	{"Shakespeare, untied", tokens("shakespeare", 0, func(r *recipe.Recipe) { r.Untied = true }), 2.0288, 1.9836},
+	{"Pan Tadeusz, tied", tokens("pan-tadeusz", 0), 4.2890, 2.4366},
 }
 
 // tokenOutcome is what a run left: its log, what a nat is in bits per byte on each
@@ -72,7 +75,7 @@ func (o tokenOutcome) best() trainer.Point {
 // run trains u's recipe on c as recipe.New builds it, logging every point in nats and
 // in bits per byte.
 func (u tokenRun) run(t *testing.T, c *recipe.Corpus) tokenOutcome {
-	r := u.recipe()
+	r := u.r
 	x := recipe.New(r, c)
 	tc := x.TC
 	o := tokenOutcome{params: x.Model.NumParams(), trainIDs: len(c.Train),
@@ -88,11 +91,44 @@ func (u tokenRun) run(t *testing.T, c *recipe.Corpus) tokenOutcome {
 	return o
 }
 
-// tokenRow returns the row of a run in TestTokens's table.
+// sim writes a number of the simulation in brackets, or nothing where it has none.
+func sim(x float64) string {
+	if x == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%.4f)", x)
+}
+
+// tokenRow returns the row of a run in the table of TestTokens and TestDropout.
 func tokenRow(u tokenRun, o tokenOutcome) string {
 	last, best := lastPoint(o.log), o.best()
-	return fmt.Sprintf("%s | %d | %d | %.1f | %.4f | %.4f (%.4f) | %.4f at step %d (%.4f) | %s", u.name, o.params, o.trainIDs,
-		o.epochs, last.Train, o.val(last), u.simLast, o.val(best), best.Step, u.simBest, o.took.Round(time.Second))
+	return fmt.Sprintf("%s | %d | %d | %.1f | %.4f | %.4f%s | %.4f at step %d%s | %s", u.name, o.params, o.trainIDs,
+		o.epochs, last.Train, o.val(last), sim(u.simLast), o.val(best), best.Step, sim(u.simBest), o.took.Round(time.Second))
+}
+
+// runTokens runs the rows at once, as -parallel lets it, and returns what each left, in
+// their order; it fails t's run if one of them fails, and skips t, with the command
+// that writes what is missing, if a corpus has no files.
+func runTokens(t *testing.T, runs []tokenRun) []tokenOutcome {
+	t.Helper()
+	done := make([]tokenOutcome, len(runs))
+	t.Run("runs", func(t *testing.T) {
+		for k, u := range runs {
+			t.Run(u.name, func(t *testing.T) {
+				t.Parallel()
+				done[k] = u.run(t, loadRecipe(t, u.r))
+			})
+		}
+	})
+	if t.Failed() {
+		t.FailNow()
+	}
+	for _, o := range done {
+		if o.log == nil {
+			t.Skip("a corpus has no token file")
+		}
+	}
+	return done
 }
 
 // TestTokens is the experiment of step 8: the main model on tokens, without dropout,
@@ -102,37 +138,29 @@ func tokenRow(u tokenRun, o tokenOutcome) string {
 // so a run below it has gained by reading tokens.
 func TestTokens(t *testing.T) {
 	testutil.LongExperiment(t)
-	done := make([]tokenOutcome, len(tokenRuns))
-	t.Run("runs", func(t *testing.T) {
-		for k, u := range tokenRuns {
-			t.Run(u.name, func(t *testing.T) {
-				t.Parallel()
-				done[k] = u.run(t, loadRecipe(t, u.recipe()))
-			})
-		}
-	})
-	if t.Failed() {
-		return
-	}
+	done := runTokens(t, tokenRuns)
 	var lines []plot.Series
 	t.Logf("run | N | train tokens | epochs | train | val, last (simulation) | best (simulation) | time")
 	for k, u := range tokenRuns {
 		o := done[k]
-		if o.log == nil {
-			t.Skip("a corpus has no token file")
-		}
 		t.Log(tokenRow(u, o))
 		last, best := lastPoint(o.log), o.best()
 		if !(o.val(last)-o.val(best) > noiseLine) {
 			t.Errorf("%s: val ends at %.4f, its best %.4f: no overfitting to show", u.name, o.val(last), o.val(best))
 		}
-		var xs, train, val []float64
-		for _, p := range o.log[1:] { // step 0 has V for a loss, as series says
-			xs, train, val = append(xs, float64(p.Step)), append(train, o.train(p)), append(val, o.val(p))
-		}
+		xs, train, val := o.series()
 		lines = append(lines, plot.Series{Name: u.name + ", train", X: xs, Y: train}, plot.Series{Name: u.name + ", val", X: xs, Y: val})
 	}
 	drawTokens(t, lines)
+}
+
+// series returns the steps of the log, and its train and val in bits per byte. Step 0
+// has V for a loss, as series says.
+func (o tokenOutcome) series() (xs, train, val []float64) {
+	for _, p := range o.log[1:] {
+		xs, train, val = append(xs, float64(p.Step)), append(train, o.train(p)), append(val, o.val(p))
+	}
+	return xs, train, val
 }
 
 // drawTokens draws the runs' lines into $LLM_CHARTS/tokens.svg, the legend in the top
@@ -144,18 +172,18 @@ func drawTokens(t *testing.T, lines []plot.Series) {
 	})
 }
 
-// TestTokenRuns: the rows of the experiment are the main model of D12 on V = 1024, each
-// passes Check, and only the untied one has a head of its own.
+// TestTokenRuns: the rows of the experiment are the main model of D12 on V = 1024 without
+// dropout, each passes Check, and only the untied one has a head of its own.
 func TestTokenRuns(t *testing.T) {
 	for _, u := range tokenRuns {
-		r := u.recipe()
+		r := u.r
 		if err := r.Check(); err != nil {
 			t.Errorf("%s: Check = %v", u.name, err)
 		}
-		if r.Context != 64 || r.Emb != 128 || r.Heads != 4 || r.Layers != 4 || r.Vocab != 1024 || r.Steps != 4000 || r.Warmup != 400 {
+		if r.Context != 64 || r.Emb != 128 || r.Heads != 4 || r.Layers != 4 || r.Vocab != 1024 || r.Steps != 4000 || r.Warmup != 400 || r.Dropout != 0 {
 			t.Errorf("%s: %s, %d steps", u.name, r.Shape(), r.Steps)
 		}
-		if r.Untied != strings.Contains(u.name, "untied") || r.Corpus != u.corpus {
+		if r.Untied != strings.Contains(u.name, "untied") || (r.Corpus == "shakespeare") != strings.Contains(u.name, "Shakespeare") {
 			t.Errorf("%s: %+v", u.name, r)
 		}
 	}
@@ -177,5 +205,12 @@ func TestTokenOutcome(t *testing.T) {
 	row := tokenRow(tokenRun{name: "a", simLast: 2, simBest: 3}, o)
 	if want := "a | 0 | 0 | 0.0 | 2.0000 | 1.2500 (2.0000) | 1.0000 at step 500 (3.0000) | 0s"; row != want {
 		t.Errorf("row %q, want %q", row, want)
+	}
+	row = tokenRow(tokenRun{name: "b"}, o)
+	if want := "b | 0 | 0 | 0.0 | 2.0000 | 1.2500 | 1.0000 at step 500 | 0s"; row != want {
+		t.Errorf("row %q, want %q", row, want)
+	}
+	if xs, train, val := o.series(); !slices.Equal(xs, []float64{500, 1000}) || !slices.Equal(train, []float64{1.5, 1}) || !slices.Equal(val, []float64{1, 1.25}) {
+		t.Errorf("series = %v, %v, %v", xs, train, val)
 	}
 }
