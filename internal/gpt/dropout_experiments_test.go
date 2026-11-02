@@ -74,16 +74,13 @@ func TestDropout(t *testing.T) {
 	})
 }
 
-// TestDropoutRuns: the rows of the experiments are the main model of D12, each passes
-// Check, on tokens at V = 1024 and 4000 steps unless they say otherwise, at the p, the
-// corpus and the λ of their name.
+// TestDropoutRuns: the rows of the experiments are the main model of D12, on tokens at
+// V = 1024 and 4000 steps unless they say otherwise, at the p and the λ of their name.
 func TestDropoutRuns(t *testing.T) {
 	for _, u := range dropoutRuns {
+		checkRow(t, u)
 		r := u.r
-		if err := r.Check(); err != nil {
-			t.Errorf("%s: Check = %v", u.name, err)
-		}
-		if r.Context != 64 || r.Emb != 128 || r.Heads != 4 || r.Layers != 4 || r.Warmup != 400 || r.Untied {
+		if r.Emb != 128 || r.Untied {
 			t.Errorf("%s: %s", u.name, r.Shape())
 		}
 		vocab, steps := 1024, 4000
@@ -98,9 +95,6 @@ func TestDropoutRuns(t *testing.T) {
 		}
 		if !strings.Contains(u.name+",", fmt.Sprintf("p = %v,", r.Dropout)) {
 			t.Errorf("%s: p = %v", u.name, r.Dropout)
-		}
-		if (r.Corpus == "shakespeare") != strings.Contains(u.name, "Shakespeare") {
-			t.Errorf("%s: corpus %s", u.name, r.Corpus)
 		}
 		wd := 0.01
 		if strings.Contains(u.name, "λ = 0.1") {

@@ -36,8 +36,8 @@ func small() Recipe {
 	return r
 }
 
-// smallGPT is phase 7's recipe on characters, where p stays 0 (D11 of
-// tasks/07-gpt.md), at a size that trains in a moment.
+// smallGPT is phase 7's recipe on Shakespeare's characters, where p stays 0 (D11
+// of tasks/07-gpt.md), at a size that trains in a moment.
 func smallGPT() Recipe {
 	r := Phase7()
 	r.Vocab, r.Dropout, r.Context, r.Emb, r.Heads, r.Layers = 0, 0, 8, 8, 2, 2

@@ -18,11 +18,11 @@
 // through -layers blocks of -heads heads each, -heads dividing -emb, to the logits of
 // the next id; -untied gives the head a table of its own, and otherwise it is the
 // embedding's (D5). In training a share -dropout of the entries of the stream is
-// dropped after the embeddings and at the end of each branch (D11): it decides the
-// result on tokens, at 0.1 on Shakespeare and 0.2 on Pan Tadeusz, and on characters
-// -dropout 0 is the model of D12. The model is initialized with -seed by D6, which
-// also seeds the masks, and trains for -steps steps on -batch windows inside the train
-// chunks, drawn with the seed -seed + 1 (D7).
+// dropped after the embeddings and at the end of each branch (D11). It decides the
+// result: D12 has 0.1 on Shakespeare's tokens and 0.2 on Pan Tadeusz's, and on
+// characters 0 and 0.1. The model is initialized with -seed by D6, which also seeds
+// the masks, and trains for -steps steps on -batch windows inside the train chunks,
+// drawn with the seed -seed + 1 (D7).
 // The optimizer -opt and the schedule -sched are cmd/mlp's: a flag that the choice
 // does not read must be 0, so -opt sgd takes -wd 0 -beta2 0, and -sched drop takes
 // -warmup 0 with its -drop. With no flag this is the last row of D12. The flags that
@@ -43,7 +43,7 @@
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
 //	go run ./cmd/train -corpus pan-tadeusz -dropout 0.2
-//	go run ./cmd/train -vocab 0 -dropout 0 -corpus pan-tadeusz
+//	go run ./cmd/train -vocab 0 -dropout 0.1 -corpus pan-tadeusz
 //	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
 package main
 

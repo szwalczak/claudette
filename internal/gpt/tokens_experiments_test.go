@@ -46,14 +46,21 @@ var tokenRuns = []tokenRun{
 }
 
 // tokenOutcome is what a run left: its log, what a nat is in bits per byte on each
-// column of the log, and the numbers of derivation 9's table.
+// column of the log, the numbers of derivation 9's table, and val at S = 1 in nats with
+// the samples, which only the runs of TestFinal have.
 type tokenOutcome struct {
 	log                []trainer.Point
 	trainBits, valBits float64
 	params, trainIDs   int
 	epochs             float64
 	took               time.Duration
+	atOne              float64
+	samples            string
 }
+
+// closing is what a row does when its training has ended, on its share of the cores
+// and with its model, which nothing keeps past the row.
+type closing func(t *testing.T, o *tokenOutcome, x *recipe.Run, c *recipe.Corpus)
 
 // val returns the val of point p in bits per byte.
 func (o tokenOutcome) val(p trainer.Point) float64 { return p.Val * o.valBits }
@@ -73,8 +80,8 @@ func (o tokenOutcome) best() trainer.Point {
 }
 
 // run trains u's recipe on c as recipe.New builds it, logging every point in nats and
-// in bits per byte.
-func (u tokenRun) run(t *testing.T, c *recipe.Corpus) tokenOutcome {
+// in bits per byte, and ends with then.
+func (u tokenRun) run(t *testing.T, c *recipe.Corpus, then ...closing) tokenOutcome {
 	r := u.r
 	x := recipe.New(r, c)
 	tc := x.TC
@@ -88,6 +95,9 @@ func (u tokenRun) run(t *testing.T, c *recipe.Corpus) tokenOutcome {
 	start := time.Now()
 	o.log = trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, tc)
 	o.took = time.Since(start)
+	for _, f := range then {
+		f(t, &o, x, c)
+	}
 	return o
 }
 
@@ -99,24 +109,29 @@ func sim(x float64) string {
 	return fmt.Sprintf(" (%.4f)", x)
 }
 
-// tokenRow returns the row of a run in the table of TestTokens and TestDropout.
+// tokenRow returns the row of a run in the tables of TestTokens and TestDropout, and
+// the start of TestFinal's.
 func tokenRow(u tokenRun, o tokenOutcome) string {
 	last, best := lastPoint(o.log), o.best()
 	return fmt.Sprintf("%s | %d | %d | %.1f | %.4f | %.4f%s | %.4f at step %d%s | %s", u.name, o.params, o.trainIDs,
 		o.epochs, last.Train, o.val(last), sim(u.simLast), o.val(best), best.Step, sim(u.simBest), o.took.Round(time.Second))
 }
 
-// runTokens runs the rows at once, as -parallel lets it, and returns what each left, in
-// their order; it fails t's run if one of them fails, and skips t, with the command
-// that writes what is missing, if a corpus has no files.
-func runTokens(t *testing.T, runs []tokenRun) []tokenOutcome {
+// runTokens runs the rows at once, as -parallel lets it, each ending with then, and
+// returns what each left, in their order. It fails t's run if one of them fails. If a
+// corpus has no files it skips t before any row trains, with the command that writes
+// them, and if -run left a row out it skips t at the end, as a table needs them all.
+func runTokens(t *testing.T, runs []tokenRun, then ...closing) []tokenOutcome {
 	t.Helper()
+	for _, u := range runs {
+		loadRecipe(t, u.r)
+	}
 	done := make([]tokenOutcome, len(runs))
 	t.Run("runs", func(t *testing.T) {
 		for k, u := range runs {
 			t.Run(u.name, func(t *testing.T) {
 				t.Parallel()
-				done[k] = u.run(t, loadRecipe(t, u.r))
+				done[k] = u.run(t, loadRecipe(t, u.r), then...)
 			})
 		}
 	})
@@ -125,7 +140,7 @@ func runTokens(t *testing.T, runs []tokenRun) []tokenOutcome {
 	}
 	for _, o := range done {
 		if o.log == nil {
-			t.Skip("a corpus has no token file")
+			t.Skip("-run left a row out")
 		}
 	}
 	return done
@@ -172,18 +187,33 @@ func drawTokens(t *testing.T, lines []plot.Series) {
 	})
 }
 
+// checkRow holds what the rows of every experiment share: each passes Check, so that a
+// long run cannot end on a mistyped row, it has the T, h, L and warmup of D12's main
+// model, and its name says its corpus.
+func checkRow(t *testing.T, u tokenRun) {
+	t.Helper()
+	r := u.r
+	if err := r.Check(); err != nil {
+		t.Errorf("%s: Check = %v", u.name, err)
+	}
+	if r.Context != 64 || r.Heads != 4 || r.Layers != 4 || r.Warmup != 400 {
+		t.Errorf("%s: %s, warmup %d", u.name, r.Shape(), r.Warmup)
+	}
+	if (r.Corpus == "shakespeare") != strings.Contains(u.name, "Shakespeare") {
+		t.Errorf("%s: corpus %s", u.name, r.Corpus)
+	}
+}
+
 // TestTokenRuns: the rows of the experiment are the main model of D12 on V = 1024 without
-// dropout, each passes Check, and only the untied one has a head of its own.
+// dropout, and only the untied one has a head of its own.
 func TestTokenRuns(t *testing.T) {
 	for _, u := range tokenRuns {
+		checkRow(t, u)
 		r := u.r
-		if err := r.Check(); err != nil {
-			t.Errorf("%s: Check = %v", u.name, err)
-		}
-		if r.Context != 64 || r.Emb != 128 || r.Heads != 4 || r.Layers != 4 || r.Vocab != 1024 || r.Steps != 4000 || r.Warmup != 400 || r.Dropout != 0 {
+		if r.Emb != 128 || r.Vocab != 1024 || r.Steps != 4000 || r.Dropout != 0 {
 			t.Errorf("%s: %s, %d steps", u.name, r.Shape(), r.Steps)
 		}
-		if r.Untied != strings.Contains(u.name, "untied") || (r.Corpus == "shakespeare") != strings.Contains(u.name, "Shakespeare") {
+		if r.Untied != strings.Contains(u.name, "untied") {
 			t.Errorf("%s: %+v", u.name, r)
 		}
 	}
