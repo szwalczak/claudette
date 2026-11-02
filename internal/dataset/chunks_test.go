@@ -299,6 +299,8 @@ func TestKeepChunksBadArgumentsPanic(t *testing.T) {
 		{[]int{2, 2}, 10, 0.5},
 		{[]int{-1, 5}, 10, 0.5},
 		{[]int{1, 2}, 0, 0.5},
+		{[]int{1, 2}, -10, 0.5},
+		{nil, 0, 0.5},
 		{[]int{1, 2}, 10, -0.1},
 		{[]int{1, 2}, 10, 1.1},
 		{[]int{1, 2}, 10, math.NaN()},
@@ -306,6 +308,85 @@ func TestKeepChunksBadArgumentsPanic(t *testing.T) {
 	for _, tt := range tests {
 		testutil.MustPanic(t, fmt.Sprintf("KeepChunks%v", tt), func() { dataset.KeepChunks(tt.pos, tt.chunk, tt.frac, 1) })
 	}
+}
+
+// TestKeepSegments: on equal segments KeepSegments is KeepChunks, position for
+// position, so a corpus cut by chunks keeps the same text on tokens as on
+// characters; on unequal ones it keeps ⌊frac·K⌋ whole segments, and the K are those
+// that pos touches, so neither an empty segment nor one outside pos counts.
+func TestKeepSegments(t *testing.T) {
+	var pos []int
+	for x := 17; x < 80000; x += 2 {
+		pos = append(pos, x)
+	}
+	starts := make([]int, 90)
+	for c := range starts {
+		starts[c] = c * 1000
+	}
+	for _, frac := range []float64{0, 0.03, 0.1, 0.5, 0.7, 1} {
+		if a, b := dataset.KeepSegments(pos, starts, frac, 5), dataset.KeepChunks(pos, 1000, frac, 5); !slices.Equal(a, b) {
+			t.Errorf("frac %v: KeepSegments keeps %d positions, KeepChunks %d, or others", frac, len(a), len(b))
+		}
+	}
+
+	// Ten segments of 1, 2, … 10 positions, an empty one after the fifth, and a last
+	// one that pos does not touch.
+	unequal := []int{0}
+	for n := 1; n <= 10; n++ {
+		unequal = append(unequal, unequal[n-1]+n)
+	}
+	unequal = slices.Insert(unequal, 5, unequal[5])
+	touched := testutil.Span(0, unequal[len(unequal)-1])
+	segment := func(p int) int { i, _ := slices.BinarySearch(unequal, p+1); return i - 1 }
+	for _, tt := range []struct {
+		frac  float64
+		wantK int // ⌊frac·10⌋
+	}{{0, 0}, {0.1, 1}, {0.35, 3}, {0.5, 5}, {1, 10}} {
+		kept := dataset.KeepSegments(touched, unequal, tt.frac, 5)
+		count := map[int]int{}
+		for _, p := range kept {
+			count[segment(p)]++
+		}
+		if len(count) != tt.wantK {
+			t.Errorf("frac %v: %d segments kept, want %d", tt.frac, len(count), tt.wantK)
+		}
+		for c, n := range count {
+			end := unequal[c+1]
+			if n != end-unequal[c] {
+				t.Errorf("frac %v: %d of the %d positions of segment %d, want it whole", tt.frac, n, end-unequal[c], c)
+			}
+		}
+		if !slices.IsSorted(kept) {
+			t.Errorf("frac %v: the result is not ascending", tt.frac)
+		}
+	}
+	if a, b := dataset.KeepSegments(touched, unequal, 0.5, 5), dataset.KeepSegments(touched, unequal, 0.5, 6); slices.Equal(a, b) {
+		t.Error("seeds 5 and 6 keep the same segments")
+	}
+}
+
+func TestKeepSegmentsBadArgumentsPanic(t *testing.T) {
+	tests := []struct {
+		pos, starts []int
+		frac        float64
+	}{
+		{[]int{3, 2}, []int{0}, 0.5},
+		{[]int{-1, 5}, []int{0}, 0.5},
+		{[]int{1, 2}, nil, 0.5},
+		{[]int{1, 2}, []int{1}, 0.5},
+		{[]int{1, 2}, []int{0, 5, 4}, 0.5},
+		{[]int{1, 2}, []int{0}, -0.1},
+		{[]int{1, 2}, []int{0}, math.NaN()},
+	}
+	for _, tt := range tests {
+		testutil.MustPanic(t, fmt.Sprintf("KeepSegments%v", tt), func() { dataset.KeepSegments(tt.pos, tt.starts, tt.frac, 1) })
+	}
+	defer func() { // the panic names the function that was called, not the one they share
+		if p := recover(); !strings.HasPrefix(fmt.Sprint(p), "dataset: KeepSegments: frac = 2") {
+			t.Errorf("KeepSegments panicked with %v", p)
+		}
+	}()
+	dataset.KeepSegments([]int{1}, []int{0}, 2, 1)
 }
 
 func TestParts(t *testing.T) {

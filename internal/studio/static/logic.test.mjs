@@ -21,8 +21,10 @@ const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const page = JSON.parse(read("../testdata/page.json"));
 const {phase4, phase5} = page.presets;
 
-// The settings that only some optimizers or schedules read (D4).
+// The settings that only some optimizers or schedules read (D4), and those that
+// only a GPT reads (D10 of tasks/07-gpt.md).
 const settings = ["momentum", "beta2", "l2", "wd", "drop", "warmup"];
+const gptOnly = ["vocab", "heads", "untied"];
 
 test("the form's fields are those of recipe.Recipe, in its order, each of its kind", () => {
   assert.deepEqual(Object.entries(fields), page.fields);
@@ -48,6 +50,17 @@ test("the form shows cmd/mlp's default in a field that its recipe does not read"
   assert.equal(formValues(phase5).lr, "0.003");
 });
 
+test("a GPT's fields are hidden from an MLP, and sent as 0", () => {
+  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true};
+  for (const key of gptOnly) {
+    assert.equal(reads(key, values), false, key);
+    assert.equal(reads(key, {...values, model: "gpt"}), true, key);
+  }
+  assert.deepEqual(recipe(values), phase4);
+  assert.equal(formValues(phase4).untied, false);
+  assert.deepEqual(recipe({...values, model: "gpt"}), {...phase4, model: "gpt", vocab: 1024, heads: 4, untied: true});
+});
+
 test("each optimizer and schedule shows the fields it reads, and sends the others as 0", () => {
   const typed = {momentum: "0.9", beta2: "0.95", l2: "1e-4", wd: " 0.01 ", drop: "0.5", warmup: "100"};
   for (const [opt, sched, want] of [
@@ -61,7 +74,7 @@ test("each optimizer and schedule shows the fields it reads, and sends the other
     const values = {...formValues(phase5), ...typed, opt, sched};
     const name = `${opt}, ${sched}`;
     assert.deepEqual(recipe(values), {...phase5, ...want, opt, sched}, name);
-    for (const key of Object.keys(fields)) {
+    for (const key of Object.keys(fields).filter((key) => !gptOnly.includes(key))) {
       assert.equal(reads(key, values), !settings.includes(key) || want[key] !== 0, `${name}: ${key}`);
     }
     // What the form holds in a field that is not read is not even parsed.
@@ -90,7 +103,7 @@ test("whole and float take numbers as people type them", () => {
 
 test("recipe parses each field as its kind, and names the field whose text is not one", () => {
   for (const [key, kind] of Object.entries(fields)) {
-    const r = reads(key, phase5) ? phase5 : phase4; // a recipe that reads key
+    const r = reads(key, phase5) ? phase5 : reads(key, phase4) ? phase4 : {...phase5, model: "gpt"}; // a recipe that reads key
     const values = formValues(r);
     if (kind === "int") {
       assert.equal(recipe({...values, [key]: "12"})[key], 12, key);

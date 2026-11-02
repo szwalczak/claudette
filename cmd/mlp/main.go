@@ -75,19 +75,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"strings"
 
 	"llm/internal/cli"
-	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/nn"
 	"llm/internal/optim"
-	"llm/internal/plot"
 	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/trainer"
 )
 
 // config holds the flag values.
@@ -197,7 +192,7 @@ func given(fs *flag.FlagSet, name string) bool {
 // check refuses them if they were moved from there. The other such flags
 // default to 0, and are kept for Check to refuse.
 func (cfg config) recipe() recipe.Recipe {
-	r := recipe.Recipe{Corpus: cfg.corpus, Cut: cfg.cut, TrainFrac: cfg.trainFrac,
+	r := recipe.Recipe{Corpus: cfg.corpus, Cut: cfg.cut, TrainFrac: cfg.trainFrac, Model: recipe.MLP,
 		Context: cfg.context, Emb: cfg.emb, Layers: cfg.layers, Hidden: cfg.hidden, Norm: cfg.norm,
 		Residual: cfg.residual, Gain: cfg.gain, Act: cfg.act,
 		Opt: cfg.opt, LR: cfg.lr, Momentum: cfg.momentum, Beta2: cfg.beta2, L2: cfg.l2, WD: cfg.wd,
@@ -254,103 +249,17 @@ func run(w io.Writer, cfg config) error {
 	if err != nil {
 		return err
 	}
-	baseline, alpha := c.Baseline()
 	x := recipe.New(r, c)
-	v, s := c.Tok.Size(), c.Split
-
 	out := cli.NewPrinter(w)
-	out.Printf("%s: %d characters in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
-		c.Name, len(c.IDs), c.Bytes, v, math.Log(float64(v)))
-	out.Printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
-		dataset.Chunk, recipe.FirstTarget, len(s.Train), len(s.Val), len(s.Test))
-	if r.TrainFrac < 1 {
-		out.Printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, len(c.Train), len(s.Train))
-	}
-	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
-	out.Printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
-	out.Printf("training: %d steps of %d positions (%.2f epochs), lr %v%s", r.Steps, r.Batch,
-		float64(r.Steps)*float64(r.Batch)/float64(len(c.Train)), r.LR, x.When)
-	name := x.Name
-	if name != "" {
-		name = ", " + name // as the training line and the chart's title name it
-	}
-	clip := ""
-	if r.Clip > 0 {
-		clip = fmt.Sprintf(", clip at norm %v", r.Clip)
-	}
-	out.Printf("%s, %s%s, seed %d\n", name, x.Decay, clip, r.Seed)
-
-	digits := len(fmt.Sprint(r.Steps))
-	tc := x.TC
-	tc.Report = func(p trainer.Point) {
-		line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
-		if r.Clip > 0 {
-			line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
-		}
-		out.Printf("%s\n", line)
-	}
-	log := trainer.Run(x.Model, c.IDs, c.Train, s.Val, x.Opt, tc)
-	last := log[len(log)-1]
-	if last.Stopped() {
-		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
-	}
-	type part struct {
-		name string
-		nats float64
-		pos  []int // the positions that nats scored
-		note string
-	}
-	parts := []part{{"train", last.Train, tc.Sample(c.Train, s.Val), fmt.Sprintf(" (a sample of %d positions)", len(s.Val))},
-		{"val", last.Val, s.Val, ""}}
-	if len(c.Train) <= len(s.Val) { // the sample is all of train (D7)
-		parts[0].note = fmt.Sprintf(" (all %d positions)", len(c.Train))
-	}
+	log := x.TrainAndReport(out, c)
 	if cfg.test {
-		parts = append(parts, part{"test", x.Model.Loss(c.IDs, s.Test), s.Test, ""})
+		c.PrintPart(out, recipe.Part{Name: "test", Nats: x.Model.Loss(c.IDs, c.Split.Test), Pos: c.Split.Test})
 	}
-	for _, p := range parts {
-		out.Printf("%-5s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-			p.name, p.nats, p.nats/math.Ln2, p.nats*c.BitsPerNat(p.pos), p.note)
-	}
-	if last.Diverged() {
-		out.Printf("\nno sample from a model that diverged\n")
-	} else {
-		sample, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(r.Seed+2), start, cfg.n))
-		if err != nil {
-			return err
-		}
-		out.Printf("\nsample of %d characters after %q, seed %d:\n%s\n", cfg.n, prompt, r.Seed+2, sample)
+	if err := x.PrintSample(out, c, log[len(log)-1], start, prompt, cfg.n); err != nil {
+		return err
 	}
 	if err := out.Err(); err != nil {
 		return err
 	}
-	if cfg.csv != "" {
-		if err := writeCSV(cfg.csv, log); err != nil {
-			return err
-		}
-	}
-	if cfg.svg != "" {
-		title := fmt.Sprintf("MLP on %s: %s%s, lr %v", c.Name, r.Shape(), name, r.LR)
-		return writeSVG(cfg.svg, title, log)
-	}
-	return nil
-}
-
-// writeCSV writes log to the file path with trainer.WriteCSV, creating or
-// truncating it. It returns the errors of writing and of closing the file.
-func writeCSV(path string, log []trainer.Point) error {
-	return cli.WriteFile(path, func(w io.Writer) error { return trainer.WriteCSV(w, log) })
-}
-
-// writeSVG draws log with plot.Lines into the file path, creating or
-// truncating it: the three losses against the step. It returns the errors of
-// writing and of closing the file.
-func writeSVG(path, title string, log []trainer.Point) error {
-	x := make([]float64, len(log))
-	batch, train, val := make([]float64, len(log)), make([]float64, len(log)), make([]float64, len(log))
-	for k, p := range log {
-		x[k], batch[k], train[k], val[k] = float64(p.Step), p.Batch, p.Train, p.Val
-	}
-	series := []plot.Series{{Name: "batch", Y: batch}, {Name: "train", Y: train}, {Name: "val", Y: val}}
-	return cli.WriteFile(path, func(w io.Writer) error { return plot.Lines(w, title, "step", "loss (nats)", x, series) })
+	return x.WriteFiles(cfg.csv, cfg.svg, c, log)
 }

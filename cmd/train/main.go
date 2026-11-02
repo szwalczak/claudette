@@ -1,0 +1,166 @@
+// Command train trains a GPT (tasks/07-gpt.md) on a corpus and reports how well
+// it predicts held-out text, in bits per byte, the one loss that compares models
+// over different tokenizers.
+//
+// Usage:
+//
+//	go run ./cmd/train [flags]
+//
+// The corpus (-corpus shakespeare or pan-tadeusz) is read from -data. At -vocab V
+// it is the tokens that cmd/tokenize wrote into -data/tokens, each of phase 4's
+// chunks encoded on its own, and a missing file is an error that names the command
+// which writes it. At -vocab 0 it is the characters, of which -cut keeps the first
+// ones if -cut > 0. Either way the split is phase 4's chunks, 80/10/10, on the same
+// bytes, and the first 16 positions are nobody's target. With -train-frac f < 1 the
+// model trains on a random ⌊f·K⌋ of the K train chunks, whole.
+//
+// The model reads windows of -context ids, each as an embedding of -emb numbers,
+// through -layers blocks of -heads heads each, -heads dividing -emb, to the logits of
+// the next id; -untied gives the head a table of its own, and otherwise it is the
+// embedding's (D5). It is initialized with -seed by D6, and trains for -steps steps
+// on -batch windows inside the train chunks, drawn with the seed -seed + 1 (D7).
+// The optimizer -opt and the schedule -sched are cmd/mlp's: a flag that the choice
+// does not read must be 0, so -opt sgd takes -wd 0 -beta2 0, and -sched drop takes
+// -warmup 0 with its -drop. With no flag this is the last row of D12, without the dropout that
+// step 9 adds. The flags that fix a run are a recipe of internal/recipe, as cmd/mlp's
+// are.
+//
+// The program prints the size of the vocabulary, the split, the baseline, the model
+// and its parameters, and every -every steps a line with the mean minibatch loss since
+// the last line, the loss on a stretch of train as long as val, and the val loss, at
+// a stride of T/2 (D8), and the norms and the clipping with -clip. At the end it
+// prints the train and val loss of the last point, val again at a stride of 1, which
+// reads every position from T ids and costs T passes over val, and -n ids sampled with
+// the seed -seed + 2 after -prompt, in which \n stands for a newline (D14); a model
+// that diverged gets neither of the last two. -csv
+// writes the log, as cmd/mlp's, and -svg draws its losses. The test split stays closed
+// until phase 9. For example:
+//
+//	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
+//	go run ./cmd/train -csv loss.csv -svg loss.svg
+//	go run ./cmd/train -vocab 0 -corpus pan-tadeusz
+//	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"llm/internal/cli"
+	"llm/internal/gpt"
+	"llm/internal/recipe"
+)
+
+// config holds the flag values.
+type config struct {
+	data     string
+	recipe   recipe.Recipe
+	n        int    // the length of the sample
+	prompt   string // the text the sample continues, with \n for a newline
+	csv, svg string // files for the log and its chart; "" for none
+}
+
+func main() {
+	cfg, err := parse(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		os.Exit(2) // parse has printed the error and the usage
+	}
+	if err := run(os.Stdout, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "train:", err)
+		os.Exit(2)
+	}
+}
+
+// parse returns the config of the command-line flags args. An error is the flag
+// package's, which it has printed to stderr with the usage; -h gives flag.ErrHelp.
+// Arguments after the flags are ignored.
+func parse(args []string) (config, error) {
+	var cfg config
+	err := newFlags(&cfg).Parse(args)
+	return cfg, err
+}
+
+// newFlags returns cmd/train's flags, which parse into cfg, with Phase7's recipe
+// and cmd/train's own settings as their defaults. An error of Parse is returned,
+// not fatal.
+func newFlags(cfg *config) *flag.FlagSet {
+	cfg.recipe = recipe.Phase7()
+	r := &cfg.recipe
+	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
+	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora, and the tokens of cmd/tokenize in its tokens/")
+	fs.StringVar(&r.Corpus, "corpus", r.Corpus, "corpus: shakespeare or pan-tadeusz")
+	fs.IntVar(&r.Cut, "cut", r.Cut, "keep only the first cut characters of the corpus, with -vocab 0; 0: all")
+	fs.Float64Var(&r.TrainFrac, "train-frac", r.TrainFrac, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
+	fs.IntVar(&r.Vocab, "vocab", r.Vocab, "V of the BPE tokenizer that cmd/tokenize wrote; 0: characters")
+	fs.IntVar(&r.Context, "context", r.Context, "ids per window T")
+	fs.IntVar(&r.Emb, "emb", r.Emb, "numbers per embedding d")
+	fs.IntVar(&r.Layers, "layers", r.Layers, "blocks L")
+	fs.IntVar(&r.Heads, "heads", r.Heads, "heads h of attention, a divisor of d")
+	fs.BoolVar(&r.Untied, "untied", r.Untied, "give the head a table of its own, not the embedding's")
+	fs.StringVar(&r.Opt, "opt", r.Opt, "optimizer: sgd, adam or adamw")
+	fs.Float64Var(&r.LR, "lr", r.LR, "learning rate η, the peak of the schedule")
+	fs.Float64Var(&r.Momentum, "momentum", r.Momentum, "momentum μ of sgd, in [0, 1)")
+	fs.Float64Var(&r.Beta2, "beta2", r.Beta2, "β₂ of adam and adamw, in [0, 1)")
+	fs.Float64Var(&r.L2, "l2", r.L2, "L2 regularization λ of sgd and adam, on the weights and embeddings")
+	fs.Float64Var(&r.WD, "wd", r.WD, "decoupled weight decay λ of adamw, on the weights and embeddings")
+	fs.StringVar(&r.Sched, "sched", r.Sched, "learning-rate schedule: drop (to η/10 after -drop of the steps) or cosine (after -warmup steps, to η/10 at the end)")
+	fs.Float64Var(&r.Drop, "drop", r.Drop, "the share of the steps before the rate drops to η/10, in (0, 1] (-sched drop)")
+	fs.IntVar(&r.Warmup, "warmup", r.Warmup, "steps of linear warmup to η before the cosine decay (-sched cosine)")
+	fs.Float64Var(&r.Clip, "clip", r.Clip, "clip the gradient of every step at this global norm; 0: never")
+	fs.IntVar(&r.Batch, "batch", r.Batch, "windows per minibatch B")
+	fs.IntVar(&r.Steps, "steps", r.Steps, "number of training steps")
+	fs.IntVar(&r.Every, "every", r.Every, "steps between two lines of the log")
+	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
+	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
+	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
+	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
+	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
+	return fs
+}
+
+// run trains the GPT of cfg's recipe on its corpus and writes the report to w,
+// the progress lines as training goes, val at a stride of 1 and a sample at the
+// end; with -csv and -svg it also writes the log and its chart to those files. It
+// returns an error for a recipe that fails Check, a negative -n, a corpus that
+// cannot be loaded (recipe.Load), a prompt that the vocabulary cannot encode, or
+// the first failed write.
+func run(w io.Writer, cfg config) error {
+	r := cfg.recipe
+	if err := r.Check(); err != nil {
+		return err
+	}
+	if cfg.n < 0 {
+		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
+	}
+	c, err := recipe.Load(cfg.data, r)
+	if err != nil {
+		return err
+	}
+	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
+	start, err := c.Prompt(prompt, r.Pad())
+	if err != nil {
+		return err
+	}
+	x := recipe.New(r, c)
+	out := cli.NewPrinter(w)
+	log := x.TrainAndReport(out, c)
+	last := log[len(log)-1]
+	if !last.Diverged() {
+		val := x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val, 1)
+		c.PrintPart(out, recipe.Part{Name: "val", Nats: val, Pos: c.Split.Val, Note: " (S = 1)"})
+	}
+	if err := x.PrintSample(out, c, last, start, prompt, cfg.n); err != nil {
+		return err
+	}
+	if err := out.Err(); err != nil {
+		return err
+	}
+	return x.WriteFiles(cfg.csv, cfg.svg, c, log)
+}

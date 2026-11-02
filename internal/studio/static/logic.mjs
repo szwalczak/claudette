@@ -6,24 +6,27 @@
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
-// fields maps each field of a recipe (D4), in the order of recipe.Recipe and
-// of cmd/mlp's flags, to the kind of value it holds. The key is the flag's
-// name, the recipe's JSON key and the name of the form's input. A "choice" is
-// a select's text, a "bool" a checkbox, an "int" a whole number from 0 to
-// 2⁵³ − 1 (whole), and a "float" any finite number (float).
+// fields maps each field of a recipe (D4), in the order of recipe.Recipe, to
+// the kind of value it holds. The key is the flag's name, the recipe's JSON key
+// and the name of the form's input. A "choice" is a select's text, a "bool" a
+// checkbox, an "int" a whole number from 0 to 2⁵³ − 1 (whole), and a "float" any
+// finite number (float).
 export const fields = {
-  corpus: "choice", cut: "int", "train-frac": "float",
-  context: "int", emb: "int", layers: "int", hidden: "int",
+  corpus: "choice", cut: "int", "train-frac": "float", vocab: "int",
+  model: "choice", context: "int", emb: "int", layers: "int", heads: "int", untied: "bool", hidden: "int",
   norm: "choice", residual: "bool", gain: "float", act: "choice",
   opt: "choice", lr: "float", momentum: "float", beta2: "float", l2: "float", wd: "float",
   sched: "choice", drop: "float", warmup: "int",
   clip: "float", batch: "int", steps: "int", every: "int", seed: "int",
 };
 
-// readBy maps each setting that only some optimizers or schedules read to
-// the choice that decides it and the values of that choice that read it.
-// recipe.Check wants the others to leave it 0 (D4).
+// readBy maps each setting that only some models, optimizers or schedules
+// read to the choice that decides it and the values of that choice that read
+// it. recipe.Check wants the others to leave it 0 (D4).
 const readBy = {
+  vocab: ["model", "gpt"],
+  heads: ["model", "gpt"],
+  untied: ["model", "gpt"],
   momentum: ["opt", "sgd"],
   beta2: ["opt", "adam", "adamw"],
   l2: ["opt", "sgd", "adam"],
@@ -34,8 +37,8 @@ const readBy = {
 
 // reads reports whether a recipe with the choices of values (a recipe, or
 // the form's values) reads the field key: every field but the settings of
-// the optimizers and schedules that values does not choose. The form shows
-// only the fields that it reads (D12).
+// the models, optimizers and schedules that values does not choose. The form
+// shows only the fields that it reads (D12).
 export function reads(key, values) {
   const by = readBy[key];
   return by === undefined || by.slice(1).includes(values[by[0]]);
@@ -44,8 +47,8 @@ export function reads(key, values) {
 // unread is what the form shows in a field that its recipe does not read,
 // so that choosing the optimizer or schedule that reads it starts from
 // cmd/mlp's default: 0.999 for β₂ (optim.AdamBeta2) and 0.8 for drop, the two
-// flags whose default is not 0 (D4), and 0 for the others.
-const unread = {beta2: 0.999, drop: 0.8};
+// flags whose default is not 0 (D4), false for a checkbox, and 0 for the others.
+const unread = {beta2: 0.999, drop: 0.8, untied: false};
 
 // formValues returns the form's values for the recipe r, as its inputs hold
 // them: true or false for a "bool", and text for the others, which recipe
@@ -61,15 +64,16 @@ export function formValues(r) {
 }
 
 // recipe returns the recipe of the form's values (formValues): each field
-// that the choices read as a value of its kind, and 0 for each that they do
-// not, whatever the form holds there (D4). It throws an Error that names the
-// field for text that is not a number of its kind, and checks nothing else:
-// the ranges are recipe.Check's, which the server answers with a 400.
+// that the choices read as a value of its kind, and 0, or false for a "bool",
+// for each that they do not, whatever the form holds there (D4). It throws an
+// Error that names the field for text that is not a number of its kind, and
+// checks nothing else: the ranges are recipe.Check's, which the server answers
+// with a 400.
 export function recipe(values) {
   const r = {};
   for (const [key, kind] of Object.entries(fields)) {
     if (!reads(key, values)) {
-      r[key] = 0;
+      r[key] = kind === "bool" ? false : 0;
     } else if (kind === "int") {
       r[key] = whole(key, values[key]);
     } else if (kind === "float") {

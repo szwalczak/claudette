@@ -28,12 +28,18 @@
         <input name="cut" inputmode="numeric"></label>
       <label title="train on this share of the train chunks, in (0, 1], drawn at random and whole">train-frac
         <input name="train-frac" inputmode="decimal"></label>
+      <label title="V of the BPE tokenizer that cmd/tokenize wrote; 0: characters">vocab V
+        <input name="vocab" inputmode="numeric"></label>
     </fieldset>
     <fieldset>
       <legend>Model</legend>
+      <label>model <select name="model"><option>mlp</option></select></label>
       <label title="characters of context, 1 to 8">context n <input name="context" inputmode="numeric"></label>
       <label title="numbers per embedding">emb d <input name="emb" inputmode="numeric"></label>
       <label title="hidden layers">layers L <input name="layers" inputmode="numeric"></label>
+      <label title="heads of attention, a divisor of d">heads h <input name="heads" inputmode="numeric"></label>
+      <label title="give the head a table of its own, not the embedding's">untied
+        <input name="untied" type="checkbox"></label>
       <label title="hidden units per layer">hidden H <input name="hidden" inputmode="numeric"></label>
       <label title="normalization of the input of every activation">norm
         <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>

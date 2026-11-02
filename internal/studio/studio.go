@@ -19,7 +19,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/mlp"
 	"llm/internal/optim"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
@@ -348,12 +347,16 @@ func (s *Session) notify() {
 // it has one: r passes Check, its corpus is loaded from the session's data
 // directory, and recipe.New builds its model, optimizer and schedule. It is
 // allowed while Empty, Ready or Done, and leaves the session Ready. It
-// returns Check's error or Load's, and leaves the session as it was, or an
-// error wrapping ErrState.
+// returns Check's error or Load's, or an error for a GPT, which the studio
+// learns in step 11 of tasks/07-gpt.md, and leaves the session as it was, or
+// an error wrapping ErrState.
 func (s *Session) Build(r recipe.Recipe) error {
 	return s.do(build, func() (func(), error) {
 		if err := r.Check(); err != nil {
 			return nil, err
+		}
+		if r.Model == recipe.GPT {
+			return nil, errors.New("studio: does not train a GPT yet: go run ./cmd/train does")
 		}
 		c, err := recipe.Load(s.dataDir, r)
 		if err != nil {
@@ -509,7 +512,7 @@ func (s *Session) current() (m *model, step int) {
 // are not finite. A model may diverge before its run ends on a point that
 // shows it, in an update or in the step whose loss is not finite, and a panic
 // in the owner would end the program.
-func drawSample(m *mlp.Model, rng *tensor.RNG, prompt []int, n int) (ids []int, err error) {
+func drawSample(m recipe.Model, rng *tensor.RNG, prompt []int, n int) (ids []int, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("%w: sample: %v", ErrState, p)

@@ -824,9 +824,10 @@ func TestRunRealCorpora(t *testing.T) {
 }
 
 // TestRecipeFlags: the flags of cmd/mlp that fix a run are the JSON keys of a
-// recipe, and the others are -data, -test and those of the sample and the
-// files (D4 of tasks/05b-studio.md); with no flag, the recipe is phase 4's,
-// which check accepts.
+// recipe that an MLP reads, all but the model, which is the program, and the
+// three of a GPT (D10 of tasks/07-gpt.md); the others are -data, -test and those
+// of the sample and the files (D4 of tasks/05b-studio.md); with no flag, the
+// recipe is phase 4's, which check accepts.
 func TestRecipeFlags(t *testing.T) {
 	b, err := json.Marshal(recipe.Recipe{})
 	if err != nil {
@@ -843,8 +844,11 @@ func TestRecipeFlags(t *testing.T) {
 			flags = append(flags, f.Name)
 		}
 	})
+	unread := map[string]bool{"model": true, "vocab": true, "heads": true, "untied": true}
 	for k := range keys {
-		fields = append(fields, k)
+		if !unread[k] {
+			fields = append(fields, k)
+		}
 	}
 	slices.Sort(fields) // VisitAll goes in the order of the names
 	if !slices.Equal(flags, fields) {

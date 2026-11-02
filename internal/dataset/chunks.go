@@ -2,6 +2,7 @@ package dataset
 
 import (
 	"fmt"
+	"math"
 	"slices"
 
 	"llm/internal/tensor"
@@ -207,30 +208,64 @@ func (s Positions) From(t0 int) Positions {
 // Panics unless pos is strictly ascending and non-negative (as every part of a
 // Positions is), chunk > 0 and 0 ≤ frac ≤ 1 (NaN included).
 func KeepChunks(pos []int, chunk int, frac float64, seed uint64) []int {
-	if chunk <= 0 || !(0 <= frac && frac <= 1) {
-		panic(fmt.Sprintf("dataset: KeepChunks: chunk = %d, frac = %v, want chunk > 0 and 0 ≤ frac ≤ 1", chunk, frac))
+	if chunk <= 0 {
+		panic(fmt.Sprintf("dataset: KeepChunks: chunk = %d, want chunk > 0", chunk))
 	}
-	var chunks []int // the chunks of pos, ascending
+	return keep("KeepChunks", pos, frac, seed, func(t int) int { return t / chunk })
+}
+
+// KeepSegments is KeepChunks over the segments of starts, as SegmentSplit cuts
+// them (D10 of tasks/07-gpt.md): the positions of pos that lie in a random
+// ⌊frac·K⌋ of the K segments that pos touches, drawn as KeepChunks draws. Over
+// the tokens of a text whose chunks were encoded one by one, it keeps the tokens
+// of the chunks that KeepChunks keeps of the characters, since a chunk's tokens
+// are one segment and no chunk has none. An empty segment holds no position, so
+// it is not among the K.
+//
+// Its contract is KeepChunks's, with a segment for a chunk, and no positions
+// keep none, whatever starts holds. Panics unless pos is strictly ascending and
+// non-negative, and 0 ≤ frac ≤ 1 (NaN included), and if pos holds a position,
+// unless starts begins at 0, never decreases and is not empty.
+func KeepSegments(pos, starts []int, frac float64, seed uint64) []int {
+	if len(pos) > 0 {
+		if err := checkStarts(starts, math.MaxInt); err != nil {
+			panic("dataset: KeepSegments: " + err.Error())
+		}
+	}
+	return keep("KeepSegments", pos, frac, seed, func(t int) int {
+		c, _ := slices.BinarySearch(starts, t+1) // the first start past t, so empty segments are skipped
+		return c - 1
+	})
+}
+
+// keep is the draw of KeepChunks and KeepSegments under the name of the caller,
+// segment giving the number of the segment of a position, which never decreases
+// along pos.
+func keep(name string, pos []int, frac float64, seed uint64, segment func(t int) int) []int {
+	if !(0 <= frac && frac <= 1) {
+		panic(fmt.Sprintf("dataset: %s: frac = %v, want 0 ≤ frac ≤ 1", name, frac))
+	}
+	var segs []int // the segments of pos, ascending
 	for i, t := range pos {
 		if t < 0 || (i > 0 && t <= pos[i-1]) {
-			panic(fmt.Sprintf("dataset: KeepChunks: position %d at index %d, want non-negative and strictly ascending positions", t, i))
+			panic(fmt.Sprintf("dataset: %s: position %d at index %d, want non-negative and strictly ascending positions", name, t, i))
 		}
-		if c := t / chunk; len(chunks) == 0 || chunks[len(chunks)-1] != c {
-			chunks = append(chunks, c)
+		if c := segment(t); len(segs) == 0 || segs[len(segs)-1] != c {
+			segs = append(segs, c)
 		}
 	}
-	shuffle(chunks, tensor.NewRNG(seed))
-	keep := map[int]bool{}
-	for _, c := range chunks[:floorFrac(len(chunks), frac)] {
-		keep[c] = true
+	shuffle(segs, tensor.NewRNG(seed))
+	kept := map[int]bool{}
+	for _, c := range segs[:floorFrac(len(segs), frac)] {
+		kept[c] = true
 	}
-	var kept []int
+	var out []int
 	for _, t := range pos {
-		if keep[t/chunk] {
-			kept = append(kept, t)
+		if kept[segment(t)] {
+			out = append(out, t)
 		}
 	}
-	return kept
+	return out
 }
 
 // shuffle permutes xs in place by Fisher–Yates: for i = n−1 down to 1 it swaps

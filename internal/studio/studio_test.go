@@ -704,7 +704,7 @@ func TestBuildErrors(t *testing.T) {
 		for _, tt := range []struct {
 			r    recipe.Recipe
 			want string
-		}{{bad, bad.Check().Error()}, {missing, "(run go run ./cmd/fetch)"}} {
+		}{{bad, bad.Check().Error()}, {missing, "(run go run ./cmd/fetch)"}, {recipe.Phase7(), "does not train a GPT yet"}} {
 			err := s.Build(tt.r)
 			st := s.Status()
 			if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || st.Err != err.Error() {

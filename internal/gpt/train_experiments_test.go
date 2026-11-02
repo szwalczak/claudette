@@ -62,7 +62,14 @@ var (
 // reads it, or skips t if it has not been fetched.
 func load(t *testing.T, name string) *recipe.Corpus {
 	t.Helper()
-	c, err := recipe.Load(testutil.DataDir, recipe.Recipe{Corpus: name, TrainFrac: 1})
+	return loadRecipe(t, recipe.Recipe{Corpus: name, TrainFrac: 1})
+}
+
+// loadRecipe returns the corpus of r, or skips t, with the command that writes what
+// is missing: cmd/fetch for a text, cmd/tokenize for its tokens.
+func loadRecipe(t *testing.T, r recipe.Recipe) *recipe.Corpus {
+	t.Helper()
+	c, err := recipe.Load(testutil.DataDir, r)
 	if errors.Is(err, fs.ErrNotExist) {
 		t.Skip(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -14,8 +15,10 @@ import (
 
 	"llm/internal/bigram"
 	"llm/internal/dataset"
+	"llm/internal/gpt"
 	"llm/internal/mlp"
 	"llm/internal/optim"
+	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
 	"llm/internal/trainer"
@@ -33,9 +36,72 @@ func small() Recipe {
 	return r
 }
 
-// TestPresets: both presets pass Check and have the shapes of their phases;
-// phase 4's flags are cmd/mlp's defaults, none, and phase 5's are the command
-// in CLAUDE.md, with its rate written as 0.003.
+// smallGPT is phase 7's recipe on characters, at a size that trains in a moment.
+func smallGPT() Recipe {
+	r := Phase7()
+	r.Vocab, r.Context, r.Emb, r.Heads, r.Layers = 0, 8, 8, 2, 2
+	r.Batch, r.Steps, r.Warmup, r.Every = 4, 6, 2, 3
+	return r
+}
+
+// smallTokens is smallGPT on the tokens of tokenFiles.
+func smallTokens() Recipe {
+	r := smallGPT()
+	r.Vocab = tokensV
+	return r
+}
+
+// tokensV is the V of the tokenizer of tokenFiles: the 256 bytes and 2 merges.
+const tokensV = 258
+
+// tokenFiles writes what cmd/tokenize -vocab v -out dir/tokens writes of text, a
+// corpus "shakespeare": a tokenizer trained on the whole text and the tokens of its
+// chunks, each encoded on its own. It returns the tokens as they were written.
+func tokenFiles(t *testing.T, dir, text string, v int) dataset.Tokens {
+	t.Helper()
+	segs := dataset.Segments(text, dataset.Chunk)
+	words := tokenizer.NewWords(tokenizer.SplitGPT2)
+	for _, seg := range segs {
+		words.Add(seg, 1)
+	}
+	tok, _, err := tokenizer.TrainBPE(words, v-256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, starts, err := tokenizer.EncodeSegments(tok, segs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}
+	writeTokens(t, dir, fmt.Sprintf("shakespeare-%d", v), toks)
+	var bpe strings.Builder
+	if _, err := tok.WriteTo(&bpe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tokens", fmt.Sprintf("shakespeare-%d.bpe", v)), []byte(bpe.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return toks
+}
+
+// writeTokens writes toks as the token file of the tokenizer base in dir/tokens.
+func writeTokens(t *testing.T, dir, base string, toks dataset.Tokens) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "tokens"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	if err := dataset.WriteTokens(&b, toks); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tokens", base+".shakespeare.tok"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPresets: the presets pass Check and have the shapes of their phases;
+// phase 4's flags are cmd/mlp's defaults, none, phase 7's are cmd/train's, none,
+// and phase 5's are the command in CLAUDE.md, with its rate written as 0.003.
 func TestPresets(t *testing.T) {
 	for _, tt := range []struct {
 		r     Recipe
@@ -45,6 +111,7 @@ func TestPresets(t *testing.T) {
 		{Phase4(), "n = 8, d = 16, H = 256, tanh", ""},
 		{Phase5(), "n = 8, d = 16, H = 128, L = 8, residual, LayerNorm, gelu",
 			"-layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2"},
+		{Phase7(), "T = 64, d = 128, h = 4, L = 4, V = 1024", ""},
 	} {
 		if err := tt.r.Check(); err != nil {
 			t.Errorf("%s: Check = %v", tt.shape, err)
@@ -58,14 +125,25 @@ func TestPresets(t *testing.T) {
 	}
 }
 
-// TestJSON: a recipe's JSON keys are cmd/mlp's flag names, and it reads back
-// as the same recipe.
+// TestPhase7: phase 7's recipe is the last row of D12 of tasks/07-gpt.md, all of it.
+func TestPhase7(t *testing.T) {
+	want := Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4,
+		Opt: "adamw", LR: 0.003, Beta2: 0.999, WD: 0.01, Sched: "cosine", Warmup: 400, Clip: 2,
+		Batch: 32, Steps: 4000, Every: 500, Seed: 1}
+	if got := Phase7(); got != want {
+		t.Errorf("Phase7() = %+v, want %+v", got, want)
+	}
+}
+
+// TestJSON: a recipe's JSON keys are the flags' names, and it reads back as the
+// same recipe.
 func TestJSON(t *testing.T) {
 	b, err := json.Marshal(Phase5())
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"corpus":"shakespeare","cut":0,"train-frac":1,"context":8,"emb":16,"layers":8,"hidden":128,"norm":"layer",` +
+	const want = `{"corpus":"shakespeare","cut":0,"train-frac":1,"vocab":0,"model":"mlp","context":8,"emb":16,"layers":8,` +
+		`"heads":0,"untied":false,"hidden":128,"norm":"layer",` +
 		`"residual":true,"gain":0,"act":"gelu","opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
 		`"sched":"cosine","drop":0,"warmup":500,"clip":2,"batch":64,"steps":50000,"every":2500,"seed":1}`
 	if string(b) != want {
@@ -161,6 +239,57 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// TestCheckModel: a recipe's model is mlp or gpt, each refuses the fields of the
+// other, naming the field and the model, a GPT's shape is gpt.Config.Check's, and
+// tokens start at the 256 bytes and take no cut. The settings of the optimizers and
+// schedules hold for a GPT as they do for an MLP.
+func TestCheckModel(t *testing.T) {
+	tests := []struct {
+		base   func() Recipe
+		change func(r *Recipe)
+		want   string // a prefix of the error; "": none
+	}{
+		{small, func(r *Recipe) {}, ""},
+		{smallGPT, func(r *Recipe) {}, ""},
+		{smallTokens, func(r *Recipe) {}, ""},
+		{small, func(r *Recipe) { r.Model = "" }, `unknown model ""`},
+		{small, func(r *Recipe) { r.Model = "rnn" }, `unknown model "rnn"`},
+		{small, func(r *Recipe) { r.Vocab = 1024 }, "vocab = 1024 with model mlp"},
+		{small, func(r *Recipe) { r.Heads = 4 }, "heads = 4 with model mlp"},
+		{small, func(r *Recipe) { r.Untied = true }, "untied = true with model mlp"},
+		{smallGPT, func(r *Recipe) { r.Hidden = 4 }, "hidden = 4 with model gpt"},
+		{smallGPT, func(r *Recipe) { r.Norm = "none" }, `norm = "none" with model gpt`},
+		{smallGPT, func(r *Recipe) { r.Residual = true }, "residual = true with model gpt"},
+		{smallGPT, func(r *Recipe) { r.Gain = 1 }, "gain = 1 with model gpt"},
+		{smallGPT, func(r *Recipe) { r.Act = "gelu" }, `act = "gelu" with model gpt`},
+		{smallGPT, func(r *Recipe) { r.Context = 0 }, "context = 0, want ≥ 1"},
+		{smallGPT, func(r *Recipe) { r.Context = 65536 }, ""},
+		{smallGPT, func(r *Recipe) { r.Emb = 0 }, "emb = 0, want ≥ 1"},
+		{smallGPT, func(r *Recipe) { r.Heads = 3 }, "heads = 3, want a divisor of emb = 8"},
+		{smallGPT, func(r *Recipe) { r.Heads = 0 }, "heads = 0, want a divisor of emb = 8"},
+		{smallGPT, func(r *Recipe) { r.Layers = 0 }, "layers = 0, want ≥ 1"},
+		{smallGPT, func(r *Recipe) { r.Untied = true }, ""},
+		{smallGPT, func(r *Recipe) { r.Vocab = -1 }, "vocab = -1, want 0 for characters"},
+		{smallGPT, func(r *Recipe) { r.Vocab = 255 }, "vocab = 255, want 0 for characters"},
+		{smallGPT, func(r *Recipe) { r.Vocab = 256 }, ""},
+		{smallGPT, func(r *Recipe) { r.Cut = 5 }, ""},
+		{smallTokens, func(r *Recipe) { r.Cut = 5 }, "cut = 5 with vocab = 258: a cut counts characters"},
+		{smallGPT, func(r *Recipe) { r.Opt = "sgd" }, "beta2 = 0.999 with -opt sgd"},
+		{smallGPT, func(r *Recipe) { r.Opt, r.Beta2, r.WD = "sgd", 0, 0 }, ""},
+		{smallGPT, func(r *Recipe) { r.Sched = "drop" }, "drop = 0, want a share"},
+		{smallGPT, func(r *Recipe) { r.Sched, r.Drop, r.Warmup = "drop", 0.5, 0 }, ""},
+		{smallGPT, func(r *Recipe) { r.Batch = 0 }, "batch = 0, want ≥ 1"},
+	}
+	for _, tt := range tests {
+		r := tt.base()
+		tt.change(&r)
+		err := r.Check()
+		if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.HasPrefix(err.Error(), tt.want)) {
+			t.Errorf("Check(%+v) = %v, want %q", r, err, tt.want)
+		}
+	}
+}
+
 // TestArgs: Args lists the flags away from cmd/mlp's defaults in a fixed
 // order, a bool without a value, a float in its shortest form; -lr always for
 // adam and adamw, -beta2 only away from 0.999, and nothing for the settings
@@ -179,6 +308,7 @@ func TestArgs(t *testing.T) {
 		{func(r *Recipe) { r.Sched, r.Drop = "cosine", 0 }, "-sched cosine"},
 		{func(r *Recipe) { r.Corpus, r.Cut, r.TrainFrac = "pan-tadeusz", 10003, 0.5 }, "-corpus pan-tadeusz -cut 10003 -train-frac 0.5"},
 		{func(r *Recipe) { r.Layers, r.Gain, r.Residual = 2, 1e-7, true }, "-layers 2 -residual -gain 1e-07"},
+		{func(r *Recipe) { r.Corpus = "true" }, "-corpus true"}, // only a bool flag goes without a value
 	}
 	for _, tt := range tests {
 		r := Phase4()
@@ -189,13 +319,59 @@ func TestArgs(t *testing.T) {
 	}
 }
 
+// TestArgsGPT: for a GPT Args lists the flags away from cmd/train's defaults, which
+// are Phase7's, whatever the optimizer and the schedule: a setting that the choice
+// does not read is 0, and so is away from them. cmd/train's TestRecipeArgs parses
+// them back.
+func TestArgsGPT(t *testing.T) {
+	tests := []struct {
+		change func(r *Recipe)
+		want   string
+	}{
+		{func(r *Recipe) { r.Vocab = 0 }, "-vocab 0"},
+		{func(r *Recipe) { r.Untied = true }, "-untied"},
+		{func(r *Recipe) { r.Corpus, r.Context, r.Emb, r.Layers, r.Heads = "pan-tadeusz", 32, 64, 2, 2 },
+			"-corpus pan-tadeusz -context 32 -emb 64 -layers 2 -heads 2"},
+		{func(r *Recipe) { r.Opt, r.WD = "adam", 0 }, "-opt adam -wd 0"},
+		{func(r *Recipe) { r.Opt, r.Beta2, r.WD, r.Momentum = "sgd", 0, 0, 0.9 }, "-opt sgd -momentum 0.9 -beta2 0 -wd 0"},
+		{func(r *Recipe) { r.Sched, r.Drop, r.Warmup = "drop", 0.5, 0 }, "-sched drop -drop 0.5 -warmup 0"},
+		{func(r *Recipe) { r.LR = 1e-3 }, "-lr 0.001"},
+	}
+	for _, tt := range tests {
+		r := Phase7()
+		tt.change(&r)
+		if got := strings.Join(r.Args(), " "); got != tt.want {
+			t.Errorf("Args of %+v = %q, want %q", r, got, tt.want)
+		}
+	}
+}
+
 // TestShape: the parts of Shape beyond phase 4's appear only where they are
-// not its own, in a fixed order.
+// not its own, in a fixed order, and a GPT says T, d, h and L, and V and an
+// untied head where it has them.
 func TestShape(t *testing.T) {
 	r := small()
 	r.Layers, r.Residual, r.Gain, r.Norm = 3, true, 1, "batch"
 	if got, want := r.Shape(), "n = 2, d = 2, H = 4, L = 3, residual, gain 1, BatchNorm, tanh"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g := smallGPT()
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g.Vocab, g.Untied = 1024, true
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+}
+
+// TestPad: an MLP's prompt is padded to its context, and a GPT's to one id.
+func TestPad(t *testing.T) {
+	if got := small().Pad(); got != 2 {
+		t.Errorf("an MLP's Pad = %d, want its context, 2", got)
+	}
+	if got := smallGPT().Pad(); got != 1 {
+		t.Errorf("a GPT's Pad = %d, want 1", got)
 	}
 }
 
@@ -258,6 +434,172 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+// TestLoadTokens: a corpus on tokens is the token file on its own segments: its
+// ids, the split of dataset.SegmentSplit from FirstTarget, the train segments that
+// KeepSegments keeps, with the tokenizer of the file. The part of the text in val is
+// the same as on characters, byte for byte, and the train bytes kept too.
+func TestLoadTokens(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	toks := tokenFiles(t, dir, abText, tokensV)
+	for _, frac := range []float64{1, 0.5} {
+		r := smallTokens()
+		r.TrainFrac = frac
+		c, err := Load(dir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		split := dataset.SegmentSplit(toks.Starts, len(toks.IDs), 0.1, 0.1, 1).From(mlp.MaxContext)
+		train := dataset.KeepSegments(split.Train, toks.Starts, frac, 1)
+		if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != 16000 || c.Tok.Size() != tokensV || !slices.Equal(c.IDs, toks.IDs) ||
+			!reflect.DeepEqual(c.Split, split) || !slices.Equal(c.Train, train) {
+			t.Errorf("train-frac %v: Load = %q, %q, %d bytes, V = %d, %d ids, %d train positions", frac, c.Name, c.Unit, c.Bytes, c.Tok.Size(), len(c.IDs), len(c.Train))
+		}
+		chars := small()
+		chars.TrainFrac = frac
+		cc, err := Load(dir, chars)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := textAt(t, c, c.Split.Val), textAt(t, cc, cc.Split.Val); got != want {
+			t.Errorf("val on tokens holds %d bytes, on characters %d, or others", len(got), len(want))
+		}
+		if got, want := len(textAt(t, c, c.Train)), len(textAt(t, cc, cc.Train)); got > want || want-got > 2*mlp.MaxContext {
+			t.Errorf("train-frac %v: %d train bytes on tokens, %d on characters: FirstTarget is all that may tell them apart", frac, got, want)
+		}
+	}
+}
+
+// textAt returns the text of c's ids at the positions pos.
+func textAt(t *testing.T, c *Corpus, pos []int) string {
+	t.Helper()
+	ids := make([]int, len(pos))
+	for i, p := range pos {
+		ids[i] = c.IDs[p]
+	}
+	text, err := c.Tok.Decode(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
+}
+
+// TestLoadTokensErrors: what stands between a recipe and its token files. A missing
+// file names the command that writes it, and a token file of another tokenizer or of
+// another V too. A file that does not read names itself, and a corpus too small for
+// a val split, a train fraction or a window are errors as they are on characters.
+func TestLoadTokensErrors(t *testing.T) {
+	const command = "go run ./cmd/tokenize -corpus shakespeare -vocab 258 -out data/tokens"
+	remove := func(name string) func(t *testing.T, dir string) {
+		return func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "tokens", name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	corrupt := func(name string) func(t *testing.T, dir string) {
+		return func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "tokens", name), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tt := range []struct {
+		name    string
+		damage  func(t *testing.T, dir string)
+		change  func(r *Recipe)
+		want    string
+		missing bool // errors.Is(err, fs.ErrNotExist)
+	}{
+		{"no tokenizer", remove("shakespeare-258.bpe"), nil, command, true},
+		{"no tokens", remove("shakespeare-258.shakespeare.tok"), nil, command, true},
+		{"a tokenizer that does not read", corrupt("shakespeare-258.bpe"), nil, "shakespeare-258.bpe: tokenizer: ReadBPE", false},
+		{"tokens that do not read", corrupt("shakespeare-258.shakespeare.tok"), nil, "shakespeare-258.shakespeare.tok: dataset: ReadTokens", false},
+		{"tokens of another tokenizer", func(t *testing.T, dir string) {
+			tokenFiles(t, dir, strings.Repeat("ab cd\n", 2400), tokensV)
+			toks := tokenFiles(t, dir, abText, tokensV)
+			toks.Tokenizer[0] ^= 1
+			writeTokens(t, dir, "shakespeare-258", toks)
+		}, nil, "the tokens of shakespeare-258 were made by the tokenizer", false},
+		{"files of another V", func(t *testing.T, dir string) {
+			toks := tokenFiles(t, dir, abText, 257)
+			writeTokens(t, dir, "shakespeare-258", toks)
+			data, err := os.ReadFile(filepath.Join(dir, "tokens", "shakespeare-257.bpe"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "tokens", "shakespeare-258.bpe"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, "the files of shakespeare-258 have V = 257 and 257, want vocab = 258", false},
+		{"a token file of another V", func(t *testing.T, dir string) {
+			toks := tokenFiles(t, dir, abText, tokensV)
+			toks.V = 300
+			writeTokens(t, dir, "shakespeare-258", toks)
+		}, nil, "the files of shakespeare-258 have V = 258 and 300, want vocab = 258", false},
+		{"a tokenizer of another V", func(t *testing.T, dir string) {
+			toks := tokenFiles(t, dir, abText, 257)
+			toks.V = tokensV
+			writeTokens(t, dir, "shakespeare-258", toks)
+			data, err := os.ReadFile(filepath.Join(dir, "tokens", "shakespeare-257.bpe"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "tokens", "shakespeare-258.bpe"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, "the files of shakespeare-258 have V = 257 and 258, want vocab = 258", false},
+		{"no tokens at all", func(t *testing.T, dir string) {
+			toks := tokenFiles(t, dir, abText, tokensV)
+			toks.Starts, toks.IDs = nil, nil
+			writeTokens(t, dir, "shakespeare-258", toks)
+		}, nil, "shakespeare has 0 tokens, too few for a val split", false},
+		{"an unknown corpus", nil, func(r *Recipe) { r.Corpus = "../shakespeare" }, `unknown corpus "../shakespeare": want one of [pan-tadeusz shakespeare]`, false},
+		{"no train chunk", nil, func(r *Recipe) { r.TrainFrac = 0.09 }, "train-frac = 0.09 keeps none of the train chunks", false},
+		{"no window", nil, func(r *Recipe) { r.Context = 100000 }, "context = 100000: no window", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := testutil.CorpusDir(t, abText)
+			tokenFiles(t, dir, abText, tokensV)
+			if tt.damage != nil {
+				tt.damage(t, dir)
+			}
+			r := smallTokens()
+			if tt.change != nil {
+				tt.change(&r)
+			}
+			_, err := Load(dir, r)
+			if err == nil || !strings.Contains(err.Error(), tt.want) || errors.Is(err, fs.ErrNotExist) != tt.missing {
+				t.Errorf("Load = %v, want an error containing %q", err, tt.want)
+			}
+		})
+	}
+	r := smallTokens()
+	if _, err := Load("bad\x00dir", r); err == nil || strings.Contains(err.Error(), "cmd/tokenize") {
+		t.Errorf("a directory that cannot be opened: Load = %v, want an error without a hint", err)
+	}
+}
+
+// TestLoadGPT: a GPT on characters takes windows from the train chunks, with no
+// limit of its own; at a context past the longest run of train chunks there are none,
+// which is an error, while an MLP never asks.
+func TestLoadGPT(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	r := smallGPT()
+	r.Context = 12000
+	if _, err := Load(dir, r); err == nil || !strings.HasPrefix(err.Error(), "context = 12000: no window of that length") {
+		t.Errorf("Load of a window that does not fit = %v", err)
+	}
+	r.Context = 1000
+	if _, err := Load(dir, r); err != nil {
+		t.Errorf("Load of a window that fits: %v", err)
+	}
+	m := small()
+	m.Context = 12000 // Load reads the context of a GPT alone
+	if _, err := Load(dir, m); err != nil {
+		t.Errorf("Load of an MLP: %v", err)
+	}
+}
+
 // fmtErr returns err's message, or "" for nil.
 func fmtErr(err error) string {
 	if err == nil {
@@ -289,6 +631,38 @@ func TestBitsPerNat(t *testing.T) {
 	for _, tt := range tests {
 		if got := c.BitsPerNat(tt.pos); !(math.Abs(got-tt.want) <= 1e-12) {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestBitsPerNatTokens: on tokens a nat counts the bytes that the tokens at the
+// positions decode to, which differ by token, and half a character counts as the
+// byte it is (D16 of tasks/06-bpe.md).
+func TestBitsPerNatTokens(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	tokenFiles(t, dir, abText, tokensV)
+	c, err := Load(dir, smallTokens())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sizes []int
+	for _, id := range c.IDs[:40] {
+		text, err := c.Tok.Decode([]int{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sizes = append(sizes, len(text))
+	}
+	if slices.Min(sizes) == slices.Max(sizes) {
+		t.Fatalf("every token here has %d bytes, so the test tells nothing", sizes[0])
+	}
+	var n int
+	var pos []int
+	for p, size := range sizes {
+		pos, n = append(pos, p), n+size
+		want := float64(len(pos)) / (math.Ln2 * float64(n))
+		if got := c.BitsPerNat(pos); !(math.Abs(got-want) <= 1e-12) {
+			t.Errorf("the first %d tokens: %v, want %v", len(pos), got, want)
 		}
 	}
 }
@@ -343,7 +717,7 @@ func TestNew(t *testing.T) {
 		t.Fatal(err)
 	}
 	x := New(r, c)
-	if got, want := x.Model.Config, r.config(3); got != want {
+	if got, want := x.Model.(*mlp.Model).Config, r.config(3); got != want {
 		t.Errorf("model config %+v, want %+v", got, want)
 	}
 	if _, ok := x.Opt.(*optim.Adam); !ok || x.Name != "AdamW, β₂ 0.95" || x.Decay != "weight decay 0.1" {
@@ -383,6 +757,81 @@ func TestNew(t *testing.T) {
 	New(bad, c)
 }
 
+// TestNewGPT: a run of a GPT recipe is the model of its shape over the corpus's
+// vocabulary, drawn from its seed at the model's own init, trained on the ends of the
+// windows inside the train chunks, its train column in runs from the seed of the
+// batches at Loss's stride; the same recipe gives the same model and the same log, on
+// tokens too; an untied recipe builds an untied head; and an MLP trains on the corpus's
+// positions, with a random sample.
+func TestNewGPT(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	tokenFiles(t, dir, abText, tokensV)
+	for _, base := range []func() Recipe{smallGPT, smallTokens} {
+		r := base()
+		r.Seed = 7
+		c, err := Load(dir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := New(r, c)
+		shape := gpt.Config{V: c.Tok.Size(), T: 8, D: 8, Heads: 2, L: 2}
+		m, ok := x.Model.(*gpt.Model)
+		if !ok || m.Config != shape {
+			t.Fatalf("model %T, want a GPT of the shape %+v", x.Model, shape)
+		}
+		want := gpt.New(shape, tensor.NewRNG(7))
+		for i, p := range m.Params() {
+			if !slices.Equal(p.W.Data, want.Params()[i].W.Data) {
+				t.Errorf("parameter %d is not what the seed draws", i)
+			}
+		}
+		if !slices.Equal(x.Train, gpt.Windows(c.Train, 8)) {
+			t.Errorf("Train holds %d ends, want the %d windows inside train", len(x.Train), len(gpt.Windows(c.Train, 8)))
+		}
+		if got := x.TC.TrainSample; !slices.Equal(got, gpt.Runs(x.Train, 4, len(c.Split.Val), 8)) {
+			t.Errorf("a train column of %d positions, want gpt.Runs at the stride T/2 from the seed of the batches", len(got))
+		}
+		if x.Recipe != r || x.TC.Batch != 4 || x.TC.Steps != 6 || x.TC.Every != 3 || x.TC.Clip != 2 || x.TC.Seed != 8 || x.TC.Report != nil {
+			t.Errorf("Recipe %+v, TC %+v", x.Recipe, x.TC)
+		}
+		y := New(r, c)
+		a := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
+		b := trainer.Run(y.Model, c.IDs, y.Train, c.Split.Val, y.Opt, y.TC)
+		if fmt.Sprint(a) != fmt.Sprint(b) || len(a) != 3 {
+			t.Errorf("two runs of one recipe log\n%+v\n%+v", a, b)
+		}
+	}
+
+	r := smallGPT()
+	c, err := Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tied := New(r, c).Model
+	r.Untied = true
+	if m := New(r, c).Model; !m.(*gpt.Model).Config.Untied || m.NumParams() != tied.NumParams()+c.Tok.Size()*r.Emb {
+		t.Errorf("an untied recipe has %d parameters, tied %d, want a table V×d more", m.NumParams(), tied.NumParams())
+	}
+
+	r = smallGPT()
+	r.Context, r.Emb = 1, 2 // T/2 = 0, and Loss's stride is 1
+	c, err = Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := New(r, c).TC.TrainSample; len(got) != len(c.Split.Val) {
+		t.Errorf("T = 1: a train column of %d positions, want %d", len(got), len(c.Split.Val))
+	}
+
+	cm, err := Load(dir, small())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x := New(small(), cm); !slices.Equal(x.Train, cm.Train) || x.TC.TrainSample != nil {
+		t.Errorf("an MLP trains on %d positions with a train column of %d, want the corpus's %d and a random sample", len(x.Train), len(x.TC.TrainSample), len(cm.Train))
+	}
+}
+
 // TestRealCorpora: phase 5's recipe on the real files (skipped if they were
 // not fetched) has the shape and the split of step 1 of tasks/04-mlp.md, and
 // the number of parameters of step 10 of tasks/05-deep.md.
@@ -398,5 +847,69 @@ func TestRealCorpora(t *testing.T) {
 	}
 	if n := New(r, c).Model.NumParams(); n != 143569 {
 		t.Errorf("phase 5's model on shakespeare has %d parameters, want 143,569", n)
+	}
+}
+
+// TestRealTokens: phase 7's recipe on the real token files of both corpora (skipped if
+// cmd/tokenize has not written them) has the split of Reference values of
+// tasks/07-gpt.md, whose poem keeps 15 positions that FirstTarget takes, the windows of
+// D7, and the 932,608 parameters of D12. A token holds about 2.4 bytes, so a nat is
+// about 1/2.4 of what it is on characters. Val and a train fraction hold the same text
+// as on characters, byte for byte, here without chunk 0, whose FirstTarget differs.
+func TestRealTokens(t *testing.T) {
+	for _, tt := range []struct {
+		corpus                  string
+		ids, train, ends, val   int
+		firstVal, firstOfTrain  int
+		bitsPerNat, bitsPerChar float64
+	}{
+		{"shakespeare", 460673, 368635, 357169, 46240, 1609, 416, 0.6010, 1.4427},
+		{"pan-tadeusz", 196887, 157865, 153266, 19526, 5710, 16, 0.5940, 1.3384},
+	} {
+		r := Phase7()
+		r.Corpus = tt.corpus
+		c, err := Load(testutil.DataDir, r)
+		if errors.Is(err, fs.ErrNotExist) {
+			t.Skip(err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.IDs) != tt.ids || len(c.Train) != tt.train || len(c.Split.Val) != tt.val || c.Tok.Size() != 1024 ||
+			c.Split.Val[0] != tt.firstVal || c.Train[0] != tt.firstOfTrain {
+			t.Errorf("%s: %d ids, train %d from %d, val %d from %d, V = %d", tt.corpus, len(c.IDs), len(c.Train), c.Train[0],
+				len(c.Split.Val), c.Split.Val[0], c.Tok.Size())
+		}
+		x := New(r, c)
+		if len(x.Train) != tt.ends || x.Model.NumParams() != 932608 {
+			t.Errorf("%s: %d ends, %d parameters", tt.corpus, len(x.Train), x.Model.NumParams())
+		}
+		if got := c.BitsPerNat(c.Split.Val); !(math.Abs(got-tt.bitsPerNat) <= 5e-5) {
+			t.Errorf("%s: a nat on val is %v bits per byte, want %v", tt.corpus, got, tt.bitsPerNat)
+		}
+		r.Vocab = 0
+		chars, err := Load(testutil.DataDir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := chars.BitsPerNat(chars.Split.Val); !(math.Abs(got-tt.bitsPerChar) <= 5e-5) {
+			t.Errorf("%s: a nat on the val of characters is %v bits per byte, want %v", tt.corpus, got, tt.bitsPerChar)
+		}
+		if got, want := textAt(t, c, c.Split.Val), textAt(t, chars, chars.Split.Val); got != want {
+			t.Errorf("%s: val on tokens holds %d bytes, on characters %d, or others", tt.corpus, len(got), len(want))
+		}
+		r.TrainFrac = 0.25
+		fewChars, err := Load(testutil.DataDir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Vocab = 1024
+		few, err := Load(testutil.DataDir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := textAt(t, few, few.Train), textAt(t, fewChars, fewChars.Train); got != want {
+			t.Errorf("%s: a fourth of train on tokens holds %d bytes, on characters %d, or others", tt.corpus, len(got), len(want))
+		}
 	}
 }

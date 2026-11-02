@@ -164,11 +164,15 @@ func (m *Model) LossAt(ids, pos []int, s int) float64 {
 	return sum / float64(len(pos))
 }
 
-// Loss returns the loss of the log, LossAt at S = T/2, or 1 at T = 1: 2·|pos|
-// tokens through the network, at contexts of T/2 + 1 … T (D8 of tasks/07-gpt.md).
-// Panics as LossAt does.
+// LogStride returns the stride of the log, T/2, or 1 at T = 1 (D8 of
+// tasks/07-gpt.md).
+func (c Config) LogStride() int { return max(c.T/2, 1) }
+
+// Loss returns the loss of the log, LossAt at Config.LogStride: 2·|pos| tokens
+// through the network, at contexts of T/2 + 1 … T (D8 of tasks/07-gpt.md). Panics
+// as LossAt does.
 func (m *Model) Loss(ids, pos []int) float64 {
-	return m.LossAt(ids, pos, max(m.Config.T/2, 1))
+	return m.LossAt(ids, pos, m.Config.LogStride())
 }
 
 // Losses returns the loss of every position of pos, in order, at S = 1 (D8 of
