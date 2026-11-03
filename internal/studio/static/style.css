@@ -45,14 +45,20 @@ body {
 
 /* The header runs the window's width, and its content lines up with the
    main's: past --page, the window's margin at each side is half of what is
-   left over, and the gutter comes after it. */
+   left over, and the gutter comes after it. It stays at the top of the
+   window, with the tabs and the session's bar (D3). Its z-index keeps it
+   over a disabled button, which its opacity makes a layer of its own. */
 header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem 2rem;
   padding: 0.75rem max(var(--gutter), (100% - var(--page)) / 2 + var(--gutter));
   border-bottom: 1px solid var(--border);
+  background: var(--background);
 }
 
 header .error {
@@ -75,6 +81,65 @@ h1 img {
   width: auto;
   height: 2rem;
   vertical-align: -0.21875rem;
+}
+
+/* The tabs: a grey track, on which the link of the tab shown is a white
+   pill. Its radius is shadcn's smaller one, so that its corners follow the
+   track's. */
+nav {
+  display: flex;
+  height: 2.25rem;
+  padding: 3px;
+  border-radius: var(--radius);
+  background: var(--muted);
+}
+
+nav a {
+  display: flex;
+  align-items: center;
+  padding: 0 0.75rem;
+  border-radius: calc(var(--radius) - 2px);
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+nav a:hover {
+  color: var(--foreground);
+}
+
+nav a[aria-current="page"] {
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--shadow);
+}
+
+/* The session's bar, after a dot that takes its color from the state:
+   light grey with no model, dark grey with one at rest, and the accent while
+   it trains. */
+#bar {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+#bar::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.5rem;
+  border-radius: 50%;
+  background: var(--input);
+  vertical-align: 0.0625rem;
+}
+
+#bar[data-state="ready"]::before, #bar[data-state="done"]::before {
+  background: var(--muted-foreground);
+}
+
+#bar[data-state="training"]::before, #bar[data-state="stopping"]::before {
+  background: var(--brand);
 }
 
 h2 {
@@ -120,22 +185,31 @@ pre {
   overflow-wrap: anywhere;
 }
 
-/* The recipe, the sample and the score on the left, the run and its charts
-   on the right, and the list of runs below both; one column below 60rem. */
 main {
-  display: grid;
-  grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
-  align-items: start;
-  gap: var(--gutter);
   max-width: var(--page);
   margin: 0 auto;
   padding: var(--gutter);
 }
 
+/* The Train tab: the recipe on the left, the run and its charts on the
+   right, and the list of runs below both; one column below 60rem. */
+[data-tab="train"] {
+  display: grid;
+  grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--gutter);
+}
+
 @media (max-width: 60rem) {
-  main {
+  [data-tab="train"] {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* The Sample tab: the sample over the score, in one column. */
+[data-tab="sample"] {
+  max-width: 48rem;
+  margin: 0 auto;
 }
 
 .column {
@@ -323,13 +397,22 @@ button:disabled {
   width: 8rem;
 }
 
-/* An alert: an error of an action, or the studio that does not answer. */
-.error {
+/* An alert: a note, such as the Sample tab's while there is no model, or in
+   red an error of an action or the studio that does not answer. */
+.alert, .error {
   margin: 0.75rem 0 0;
   padding: 0.5rem 0.75rem;
-  border: 1px solid var(--destructive);
+  border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+.error {
+  border-color: var(--destructive);
   color: var(--destructive);
+}
+
+.column > .alert {
+  margin: 0;
 }
 
 .error:empty {

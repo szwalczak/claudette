@@ -1,8 +1,8 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
 // form's values and the recipe they make, the fields that a choice shows, a
 // status as the text of the run panel, a run that has ended as a row of the
-// list of runs, the pieces of a text scored, an answer's error, and the
-// charts' URLs.
+// list of runs, the pieces of a text scored, an answer's error, the charts'
+// URLs, and the tab that a URL's fragment names.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -301,4 +301,16 @@ export function chartURL(name, version) {
 // studio started again numbers its runs from 1 again.
 export function compareURL(runs, version) {
   return `/chart/compare.svg?runs=${runs.join(",")}&v=${version}`;
+}
+
+// tabs are the page's two tabs (D3 of tasks/07b-studio-ux.md), each shown by
+// the fragment of its name: Train makes and watches a model, Sample uses it.
+const tabs = ["train", "sample"];
+
+// tabOf returns the tab that the URL's fragment hash names, as location.hash
+// has it ("#sample"), and the first, "train", for any other: none (""), an
+// empty one ("#"), or one that the page does not know.
+export function tabOf(hash) {
+  const name = hash.slice(1);
+  return tabs.includes(name) ? name : tabs[0];
 }

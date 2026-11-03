@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
   allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, perByte, reads,
-  recipe, runRow, runText, sampleBody, scorePieces, whole,
+  recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -280,15 +280,29 @@ test("the message of an answer that failed", () => {
 });
 
 test("the page has an element for each thing that logic.mjs gives app.js", () => {
-  const html = read("./index.html"), all = (re, text) => [...text.matchAll(re)].map((m) => m[1]);
-  const form = html.slice(html.indexOf('<form id="recipe">'), html.indexOf("</form>"));
+  const html = read("./index.html"), app = read("./app.js"), all = (re, text) => [...text.matchAll(re)].map((m) => m[1]);
+  // The recipe form's inside: from its tag to its own end.
+  const open = '<form name="recipe">', start = html.indexOf(open) + open.length;
+  const form = html.slice(start, html.indexOf("</form>", start));
   assert.deepEqual(all(/name="([^"]+)"/g, form).sort(), Object.keys(fields).sort(), "the recipe form's inputs");
-  assert.deepEqual(all(/data-run="([^"]+)"/g, html).sort(), Object.keys(runText(page.statuses.training)).sort(),
+  // The session's bar repeats some of the run panel's fields (D3 of tasks/07b-studio-ux.md).
+  assert.deepEqual(new Set(all(/data-run="([^"]+)"/g, html)), new Set(Object.keys(runText(page.statuses.training))),
     "the run panel's elements");
   assert.deepEqual(all(/data-action="([^"]+)"/g, html), ["build", "train", "stop", "sample", "score"], "the buttons");
-  // Every element that app.js finds by its id.
-  for (const id of new Set(all(/\$\("([^"]+)"\)/g, read("./app.js")))) {
+  // A panel for each tab, and a link to each in the nav, in the same order.
+  const tabs = all(/data-tab="([^"]+)"/g, html), nav = html.slice(html.indexOf("<nav"), html.indexOf("</nav>"));
+  assert.deepEqual(tabs, ["train", "sample"], "the tabs");
+  assert.deepEqual(all(/href="#([^"]+)"/g, nav), tabs, "the links to the tabs");
+  assert.deepEqual(tabs.map((tab) => tabOf(`#${tab}`)), tabs, "the tab that each link shows");
+  // The page as served, before the glue runs, shows the tab of no fragment.
+  assert.deepEqual(all(/data-tab="([^"]+)"(?![^>]*hidden)/g, html), [tabOf("")], "the tab shown as served");
+  assert.deepEqual(all(/href="#([^"]+)"[^>]*aria-current="page"/g, nav), [tabOf("")], "the link current as served");
+  // Every element that app.js finds by its id, and every form by its name.
+  for (const id of new Set(all(/\$\("([^"]+)"\)/g, app))) {
     assert.ok(html.includes(`id="${id}"`), `app.js finds #${id}, which index.html does not have`);
+  }
+  for (const name of all(/document\.forms\.(\w+)/g, app)) {
+    assert.ok(html.includes(`<form name="${name}">`), `app.js finds the form ${name}, which index.html does not have`);
   }
   assert.deepEqual(all(/data-field="([^"]+)"/g, html).sort(), Object.keys(runRow(page.statuses.stopped.runs[0])).sort(),
     "the row of a run");
@@ -306,4 +320,13 @@ test("a chart's URL", () => {
   assert.equal(chartURL("rate", 12), "/chart/rate.svg?v=12");
   assert.equal(compareURL([3], 7), "/chart/compare.svg?runs=3&v=7");
   assert.equal(compareURL(["1", "4", "12"], 8), "/chart/compare.svg?runs=1,4,12&v=8");
+});
+
+test("the tab that a URL's fragment names, and Train for any other", () => {
+  for (const [hash, want] of [
+    ["#train", "train"], ["#sample", "sample"], ["", "train"], ["#", "train"], ["#score", "train"], ["#Sample", "train"],
+    ["#sample/", "train"], ["#recipe", "train"],
+  ]) {
+    assert.equal(tabOf(hash), want, hash);
+  }
 });

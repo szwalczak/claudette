@@ -7,11 +7,13 @@
 
 import {
   allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, recipe, runRow, runText,
-  sampleBody, scorePieces,
+  sampleBody, scorePieces, tabOf,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
-const recipeForm = $("recipe"), sampleForm = $("sample"), scoreForm = $("score");
+// The forms go by their names: an id that a tab's fragment named would be
+// scrolled to (D3 of tasks/07b-studio-ux.md).
+const recipeForm = document.forms.recipe, sampleForm = document.forms.sample, scoreForm = document.forms.score;
 
 // call sends a request to the API's path, with body as JSON unless it is
 // undefined, and returns the answer's JSON. It throws an Error with the
@@ -74,9 +76,11 @@ function showFields() {
   }
 }
 
-// show writes the status st into the page: the run panel, the buttons that
-// its state allows, the charts, and the list of runs; the parts that show a
-// model are hidden while the session has none, and what the page shows of a
+// show writes the status st into the page: the run panel, and the session's
+// bar, which repeats three of its fields and whose dot takes its color from
+// the state; the buttons that the state allows, the charts, and the list of
+// runs. While the session has no model, the parts that show one are hidden,
+// and the Sample tab's line that says so is shown. What the page shows of a
 // model that has gone is forgotten.
 function show(st) {
   if (st.built !== built) {
@@ -84,14 +88,19 @@ function show(st) {
     forget();
   }
   for (const [key, text] of Object.entries(runText(st))) {
-    document.querySelector(`[data-run="${key}"]`).textContent = text;
+    for (const field of document.querySelectorAll(`[data-run="${key}"]`)) {
+      field.textContent = text;
+    }
   }
+  $("bar").dataset.state = st.state;
   for (const button of document.querySelectorAll("button[data-action]")) {
     button.disabled = !allows(st.state, button.dataset.action);
   }
+  const empty = st.state === "empty";
   for (const part of document.querySelectorAll(".model")) {
-    part.hidden = st.state === "empty";
+    part.hidden = empty;
   }
+  $("no-model").hidden = !empty;
   charts(st);
   showRuns(st.runs);
 }
@@ -212,6 +221,23 @@ function showScore(sc) {
   $("scored").hidden = false;
 }
 
+// showTab shows the tab that the URL's fragment names (tabOf), hides the
+// other, and marks the link of the tab shown as the page's current one. The
+// fragment is the only place the tab is kept: a reload keeps it, and Back and
+// Forward move between the tabs (D3 of tasks/07b-studio-ux.md).
+function showTab() {
+  const tab = tabOf(location.hash);
+  for (const panel of document.querySelectorAll("[data-tab]")) {
+    panel.hidden = panel.dataset.tab !== tab;
+  }
+  for (const link of document.querySelectorAll("nav a")) {
+    link.ariaCurrent = link.hash === `#${tab}` ? "page" : null;
+  }
+}
+
+showTab();
+window.addEventListener("hashchange", showTab);
+
 // The session's events (D8): each is the whole status. EventSource
 // reconnects by itself; until it has, the page says that the studio does not
 // answer.
@@ -247,7 +273,8 @@ recipeForm.addEventListener("submit", (e) => {
   act($("recipe-error"), () => call("POST", "/api/build", recipe(values())));
 });
 for (const action of ["train", "stop"]) {
-  $(action).addEventListener("click", () => act($("recipe-error"), () => call("POST", `/api/${action}`)));
+  const button = recipeForm.querySelector(`[data-action="${action}"]`);
+  button.addEventListener("click", () => act($("recipe-error"), () => call("POST", `/api/${action}`)));
 }
 sampleForm.addEventListener("submit", (e) => {
   e.preventDefault();

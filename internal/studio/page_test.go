@@ -111,6 +111,33 @@ func TestPageFiles(t *testing.T) {
 	}
 }
 
+// TestPageTabs is D3 of tasks/07b-studio-ux.md: the fragments that the page
+// links to are those of its tabs' panels, and no element has one of them as
+// its id, or the browser would scroll to that element when the tab is shown.
+func TestPageTabs(t *testing.T) {
+	b, err := fs.ReadFile(static, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attr := func(re string) map[string]bool {
+		set := map[string]bool{}
+		for _, m := range regexp.MustCompile(re).FindAllStringSubmatch(string(b), -1) {
+			set[m[1]] = true
+		}
+		return set
+	}
+	tabs, links := attr(`data-tab="([^"]*)"`), attr(`href="#([^"]*)"`)
+	if len(tabs) < 2 || !maps.Equal(tabs, links) {
+		t.Errorf("the page links to the fragments %q, want those of its tabs, %q",
+			slices.Sorted(maps.Keys(links)), slices.Sorted(maps.Keys(tabs)))
+	}
+	for id := range attr(`\sid="([^"]*)"`) {
+		if tabs[id] {
+			t.Errorf("an element's id is %q, a tab's fragment", id)
+		}
+	}
+}
+
 // luminance is WCAG's relative luminance of the sRGB color #rrggbb (design
 // note 2 of tasks/07b-studio-ux.md): each channel c, in [0, 1], linearized,
 // c/12.92 up to 0.04045 and ((c + 0.055)/1.055)^2.4 above, then weighed by
@@ -171,19 +198,20 @@ func TestPageContrast(t *testing.T) {
 		fg, bg string
 		min    float64
 	}{
-		{"foreground", "background", 4.5},          // text
+		{"foreground", "background", 4.5},          // text, and the tab shown
 		{"muted-foreground", "background", 4.5},    // labels of numbers, notes, placeholders
-		{"muted-foreground", "muted", 4.5},         // a sample's prompt, a command in the list of runs
+		{"muted-foreground", "muted", 4.5},         // a sample's prompt, a command in the list of runs, a tab not shown
 		{"foreground", "muted", 4.5},               // code, the run's command
 		{"primary-foreground", "primary", 4.5},     // a primary button
 		{"primary-foreground", "destructive", 4.5}, // Stop
 		{"destructive", "background", 4.5},         // an error line
 		{"brand", "background", 4.5},               // a link, and the focus ring on white
 		{"foreground", "plot-red", 4.5},            // a piece scored at full heat
-		{"brand", "muted", 3},                      // the focus ring on grey
+		{"brand", "muted", 3},                      // the focus ring on the tabs' track
 	}
 	// The hairlines, and the edge of an input, which design note 2 does not
-	// hold to 3:1, draw no text.
+	// hold to 3:1, draw no text; nor does the bar's dot, beside the state in
+	// words.
 	measured := map[string]bool{"border": true, "input": true}
 	for _, p := range pairs {
 		fg, bg := tokens[p.fg], tokens[p.bg]
