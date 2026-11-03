@@ -176,8 +176,8 @@ func TestCharts(t *testing.T) {
 
 // TestCompare is D15: the compare chart is plot.Lines of the val losses of
 // the runs asked for, in bits per byte, at every point that each logged, one
-// line each in the order asked, named by its number, under the title of phase
-// 5's noise. It draws up to 8 of the runs that have ended, while the session's
+// line each in the order asked, named by its number, under the title "Val
+// loss". It draws up to 8 of the runs that have ended, while the session's
 // model trains too. It refuses, with an error that is neither ErrState's nor
 // ErrNoChart's (400 in D10), no runs, more than 8, a number that no run has,
 // and one asked for twice; in a session where no run has ended, every number.
@@ -224,7 +224,7 @@ func TestCompare(t *testing.T) {
 		if err := s.Compare(&got, runs); err != nil {
 			t.Fatalf("Compare(%v) = %v", runs, err)
 		}
-		if err := plot.Lines(&want, "Val loss (a difference below 0.01 is noise)", "step", "val loss (bits per byte)", nil, series); err != nil {
+		if err := plot.Lines(&want, "Val loss", "step", "val loss (bits per byte)", nil, series); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got.Bytes(), want.Bytes()) {
@@ -296,7 +296,7 @@ func TestCompareTokens(t *testing.T) {
 	if err := s.Compare(&got, []int{1, 2, 3}); err != nil {
 		t.Fatal(err)
 	}
-	if err := plot.Lines(&want, "Val loss (a difference below 0.01 is noise)", "step", "val loss (bits per byte)", nil, series); err != nil {
+	if err := plot.Lines(&want, "Val loss", "step", "val loss (bits per byte)", nil, series); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got.Bytes(), want.Bytes()) {

@@ -13,8 +13,11 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
   even if the system Go is older.
 - No ready-made implementations (BLAS, gonum, etc.). If something seems to need a library,
   we write it ourselves or ask first.
-- The studio's page (phase 5b) is plain HTML, CSS and JavaScript, written by hand and embedded
-  with `embed`: no npm, no JavaScript or CSS library, nothing loaded from the network. The
+- The studio's page (phases 5b and 7b) is plain HTML, CSS and JavaScript, written by hand and
+  embedded with `embed`: no npm, no JavaScript or CSS library (its look is shadcn/ui's, in CSS
+  on the tokens of `:root`), nothing loaded from the network. The help's links to the English
+  Wikipedia are the one URL out, opened in a new tab. The page's tests hold that every input
+  has one entry in the help and every text reaches 4.5:1 contrast. The
   JavaScript is glue only; everything that computes, the charts included, is Go. Its pure
   logic (`logic.mjs`) is tested with Node's built-in runner, `node --test`, still without npm
   or a `package.json`; a Go test runs it when Node 20+ is installed and skips otherwise.
@@ -118,7 +121,7 @@ internal/         # library code, importable only from inside this module
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
   recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7)
-  studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7)
+  studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7); the page's two tabs, its help, its look and logo (phase 7b)
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
@@ -126,6 +129,7 @@ internal/         # library code, importable only from inside this module
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
+assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)
 data/             # downloaded datasets, and in data/tokens/ the tokenizers and token files made from them (phase 6), not in git
 checkpoints/      # saved weights, not in git
 ```

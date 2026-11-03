@@ -148,8 +148,10 @@ const maxCompare = 8
 // each, in the order given, drawn up to the step the run ended at, in bits per
 // byte, since a nat of a token is not a nat of a character, nor one of another
 // V (D16 of tasks/06-bpe.md). A val loss that is not finite breaks its line.
-// The title recalls the noise of phase 5's runs (step 10(c) of
-// tasks/05-deep.md): a difference below about 0.01 between two runs is noise.
+// The title names no line of noise, since none fits every model: phase 5 took
+// a difference below 0.01 nats as noise for its MLP, 0.014 bits per byte on
+// Shakespeare's characters, and three seeds of phase 7's GPT end within 0.0044
+// on its tokens. The Runs' help gives both (step 4 of tasks/07b-studio-ux.md).
 // Compare reads only the runs that have ended, so it draws in any state. It
 // returns an error for no runs, more than maxCompare, a number that no run has
 // or one given twice; an error wrapping ErrState once the session is closed; or
@@ -178,5 +180,5 @@ func (s *Session) Compare(w io.Writer, runs []int) error {
 		}
 		series[i] = plot.Series{Name: fmt.Sprintf("run %d", n), X: steps, Y: val}
 	}
-	return plot.Lines(w, "Val loss (a difference below 0.01 is noise)", "step", "val loss (bits per byte)", nil, series)
+	return plot.Lines(w, "Val loss", "step", "val loss (bits per byte)", nil, series)
 }

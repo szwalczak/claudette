@@ -44,9 +44,9 @@ const maxImage = 32 << 10
 // files name no URL with a scheme or one that starts with //, so the page
 // loads nothing from outside the program; the help's links to Wikipedia, which
 // a reader follows and which load nothing, are the one exception
-// (TestPageLinks). None parses text as HTML; and the
-// page shows the charts that Chart draws. The bytes of a PNG may spell any
-// of these by chance, so they are looked for in the text files only.
+// (TestPageLinks). None parses text as HTML; and the page shows the charts
+// that Chart draws. The bytes of a PNG may spell any of these by chance, so
+// they are looked for in the text files only.
 func TestPageFiles(t *testing.T) {
 	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
 	entries, err := fs.ReadDir(static, ".")
@@ -115,17 +115,24 @@ func TestPageFiles(t *testing.T) {
 	}
 }
 
+// pageText returns the text file name of the page as the program embeds it.
+func pageText(t *testing.T, name string) string {
+	t.Helper()
+	b, err := fs.ReadFile(static, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // TestPageTabs is D3 of tasks/07b-studio-ux.md: the fragments that the page
 // links to are those of its tabs' panels, and no element has one of them as
 // its id, or the browser would scroll to that element when the tab is shown.
 func TestPageTabs(t *testing.T) {
-	b, err := fs.ReadFile(static, "index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
+	page := pageText(t, "index.html")
 	attr := func(re string) map[string]bool {
 		set := map[string]bool{}
-		for _, m := range regexp.MustCompile(re).FindAllStringSubmatch(string(b), -1) {
+		for _, m := range regexp.MustCompile(re).FindAllStringSubmatch(page, -1) {
 			set[m[1]] = true
 		}
 		return set
@@ -157,11 +164,7 @@ func TestPageTabs(t *testing.T) {
 //   - each "?" opens the dialog whose heading its label names, and each
 //     dialog is opened by one "?".
 func TestPageHelp(t *testing.T) {
-	b, err := fs.ReadFile(static, "index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	page := string(b)
+	page := pageText(t, "index.html")
 	all := func(re, s string) [][]string { return regexp.MustCompile(re).FindAllStringSubmatch(s, -1) }
 
 	want := map[string]bool{}
@@ -254,11 +257,7 @@ func TestPageHelp(t *testing.T) {
 //   - each lies in a dialog, and no dialog has one link twice: a term is
 //     linked once in each, where it is named first or explained.
 func TestPageLinks(t *testing.T) {
-	b, err := fs.ReadFile(static, "index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	page := string(b)
+	page := pageText(t, "index.html")
 	article := regexp.MustCompile(`^https://en\.wikipedia\.org/wiki/[^\s"#/]+(?:#[^\s"]+)?$`)
 
 	dialogs := regexp.MustCompile(`(?s)<dialog id="([^"]+)".*?</dialog>`).FindAllStringSubmatchIndex(page, -1)
@@ -349,12 +348,8 @@ func TestPageContrast(t *testing.T) {
 			t.Errorf("contrast(%s, %s) = %.4f, want %.2f", c.a, c.b, got, c.want)
 		}
 	}
-	css, err := fs.ReadFile(static, "style.css")
-	if err != nil {
-		t.Fatal(err)
-	}
 	tokens := map[string]string{}
-	for _, m := range regexp.MustCompile(`--([a-z-]+): (#[0-9a-f]{6});`).FindAllStringSubmatch(string(css), -1) {
+	for _, m := range regexp.MustCompile(`--([a-z-]+): (#[0-9a-f]{6});`).FindAllStringSubmatch(pageText(t, "style.css"), -1) {
 		tokens[m[1]] = m[2]
 	}
 	pairs := []struct {

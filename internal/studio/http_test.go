@@ -215,7 +215,7 @@ func TestRoutes(t *testing.T) {
 			`},"shape":"n = 2, d = 2, H = 4, tanh","command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine ` +
 				`-batch 8 -steps 1000000 -every 1000000","note":"stopped at step `, ""},
 		{"the compare chart when done", "GET", "/chart/compare.svg?runs=1&v=2", "", 200, svg,
-			">Val loss (a difference below 0.01 is noise)</text>", ""},
+			">Val loss</text>", ""},
 		{"a compare chart of a run that has not ended", "GET", "/chart/compare.svg?runs=1,2", "", 400, "application/json",
 			"compare run 2, want a run that has ended; the session has 1", ""},
 		{"train when done", "POST", "/api/train", "", 409, "application/json", "train while done", ""},

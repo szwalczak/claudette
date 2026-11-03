@@ -7,7 +7,8 @@
 // commands, and read what it publishes under a mutex. A run's losses reach the
 // page in nats, with what turns them into bits per byte (tasks/06-bpe.md), the
 // unit that cmd/mlp and cmd/train also report, and the only one in which runs on
-// different tokenizers compare.
+// different tokenizers compare. The page that http.go embeds has two tabs, Train
+// and Sample, and a dialog of help for each of its parts (tasks/07b-studio-ux.md).
 package studio
 
 import (

@@ -2,7 +2,8 @@
 // a page on which one builds a model of any recipe that cmd/mlp or cmd/train
 // runs, trains it while its charts grow, stops it, samples from it and scores a
 // text with it, before, during and after its run, and compares the val losses
-// of the runs that have ended.
+// of the runs that have ended. Making a model and using it go on two tabs, and
+// a "?" beside each part of the page explains it (tasks/07b-studio-ux.md).
 //
 // Usage:
 //

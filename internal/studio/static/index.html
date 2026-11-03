@@ -585,10 +585,14 @@
     <p>Every run of this session that has ended, done, stopped or diverged, in the order they ended: its corpus,
       its model's shape, its optimizer and rate, its steps done of its steps, and its last val loss in bits per
       byte, the loss that compares across tokenizers. Under each are its note and its command.</p>
-    <p>Tick a few runs to draw their val losses on one chart. In phase 5, runs that differed only in their
-      <a href="https://en.wikipedia.org/wiki/Random_seed" target="_blank">seed</a> ended about 0.01
-      <a href="https://en.wikipedia.org/wiki/Nat_(unit)" target="_blank">nats</a> apart, 0.014 bits per byte on Shakespeare's characters: a smaller difference is
-      noise. The runs live in memory, and go when the studio ends. D15 of
+    <p>Tick a few runs to draw their val losses on one chart. Runs that differ only in their
+      <a href="https://en.wikipedia.org/wiki/Random_seed" target="_blank">seed</a> still end apart, and a
+      difference that small is noise. How small depends on the model. In phase 5 the MLP's val moved between
+      seeds by a standard deviation of 0.0032
+      <a href="https://en.wikipedia.org/wiki/Nat_(unit)" target="_blank">nats</a>, so a difference below about
+      0.01 nats, 0.014 bits per byte on Shakespeare's characters, is noise. In phase 7 three seeds of the GPT
+      ended within 0.0044 bits per byte of each other on Shakespeare's tokens (step 10 of
+      <code>tasks/07-gpt.md</code>). The runs live in memory, and go when the studio ends. D15 of
       <code>tasks/05b-studio.md</code>.</p>
   </div>
 </dialog>

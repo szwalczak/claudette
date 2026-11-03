@@ -1,9 +1,10 @@
 // The glue of the studio's page (D2 and D12 of tasks/05b-studio.md): it fills
 // and reads the forms, calls the API with fetch, follows the session's
 // events, and writes into the page what logic.mjs makes of them. It computes
-// nothing itself, and is checked by hand (done-when 1). Everything that comes
-// from the server is written as text (textContent), never parsed as HTML: a
-// sample or a text scored may well contain "<".
+// nothing itself. No committed test runs it (D2): the checklists of
+// tasks/05b-studio.md and tasks/07b-studio-ux.md do, in headless Chrome.
+// Everything that comes from the server is written as text (textContent),
+// never parsed as HTML: a sample or a text scored may well contain "<".
 
 import {
   allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, readWith, recipe, runRow,
