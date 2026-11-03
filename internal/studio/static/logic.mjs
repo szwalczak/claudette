@@ -2,7 +2,8 @@
 // form's values and the recipe they make, the fields that a choice shows, a
 // status as the text of the run panel, a run that has ended as a row of the
 // list of runs, the pieces of a text scored, an answer's error, the charts'
-// URLs, and the tab that a URL's fragment names.
+// URLs, the tab that a URL's fragment names, and the help's line of which
+// choices read a field.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -48,6 +49,16 @@ const readBy = {
 export function reads(key, values) {
   const by = readBy[key];
   return by === undefined || by.slice(1).includes(values[by[0]]);
+}
+
+// readWith returns the line that ends the help's entry of the field key, the
+// choices that read it in words: "Read only with model = gpt." or "Read only
+// with opt = adam or adamw.", and "" for a field that every recipe reads. It
+// is made from readBy, as the form's fields are hidden, so that the help and
+// the form never disagree (D4 of tasks/07b-studio-ux.md).
+export function readWith(key) {
+  const by = readBy[key];
+  return by === undefined ? "" : `Read only with ${by[0]} = ${by.slice(1).join(" or ")}.`;
 }
 
 // zero is what a recipe holds in a field of each kind that it does not read,

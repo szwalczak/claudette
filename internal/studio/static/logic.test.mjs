@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
   allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, perByte, reads,
-  recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
+  readWith, recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -107,6 +107,28 @@ test("each optimizer and schedule shows the fields it reads, and sends the other
     // What the form holds in a field that is not read is not even parsed.
     const hidden = Object.fromEntries(settings.filter((key) => want[key] === 0).map((key) => [key, "x"]));
     assert.deepEqual(recipe({...values, ...hidden}), recipe(values), name);
+  }
+});
+
+test("the help's line of the choices that read a field, and none for a field that every recipe reads", () => {
+  const lines = {
+    vocab: "Read only with model = gpt.", heads: "Read only with model = gpt.", untied: "Read only with model = gpt.",
+    dropout: "Read only with model = gpt.", hidden: "Read only with model = mlp.", norm: "Read only with model = mlp.",
+    residual: "Read only with model = mlp.", gain: "Read only with model = mlp.", act: "Read only with model = mlp.",
+    momentum: "Read only with opt = sgd.", beta2: "Read only with opt = adam or adamw.", l2: "Read only with opt = sgd or adam.",
+    wd: "Read only with opt = adamw.", drop: "Read only with sched = drop.", warmup: "Read only with sched = cosine.",
+  };
+  // Every choice of a model, an optimizer and a schedule.
+  const choices = ["mlp", "gpt"].flatMap((model) => ["sgd", "adam", "adamw"].flatMap((opt) =>
+    ["drop", "cosine"].map((sched) => ({model, opt, sched}))));
+  for (const key of Object.keys(fields)) {
+    assert.equal(readWith(key), lines[key] ?? "", key);
+    // The line says what the form does: it shows the field for the values named, and only for them.
+    const [, by, named] = readWith(key).match(/^Read only with (\w+) = (.+)\.$/) ?? [];
+    for (const values of choices) {
+      const want = by === undefined || named.split(" or ").includes(values[by]);
+      assert.equal(reads(key, values), want, `${key} with ${JSON.stringify(values)}`);
+    }
   }
 });
 

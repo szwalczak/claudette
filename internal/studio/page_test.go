@@ -138,6 +138,111 @@ func TestPageTabs(t *testing.T) {
 	}
 }
 
+// TestPageHelp is D4 and D6 of tasks/07b-studio-ux.md, on index.html:
+//   - each input, select and textarea of each form, and each data-run key of
+//     the run panel, is explained by exactly one entry of the help,
+//     data-explains="recipe.lr" or "run.val", and no entry explains anything
+//     else, nor does a title hint, which a pointer at rest shows and a
+//     keyboard never does;
+//   - every dialog is labelled by its heading, has a Close that a form of
+//     method dialog submits, and lies inside no form, where the parser would
+//     drop that one;
+//   - each part of the page, a card or a group of the recipe, has one "?"
+//     after its heading, About it, which is type="button", or it would
+//     submit the recipe from a legend;
+//   - each "?" opens the dialog whose heading its label names, and each
+//     dialog is opened by one "?".
+func TestPageHelp(t *testing.T) {
+	b, err := fs.ReadFile(static, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(b)
+	all := func(re, s string) [][]string { return regexp.MustCompile(re).FindAllStringSubmatch(s, -1) }
+
+	want := map[string]bool{}
+	for _, form := range all(`(?s)<form name="([^"]+)">(.*?)</form>`, page) {
+		for _, m := range all(`<(?:input|select|textarea)\s[^>]*name="([^"]+)"`, form[2]) {
+			want[form[1]+"."+m[1]] = true
+		}
+	}
+	start := strings.Index(page, `<section id="run-part"`)
+	end := strings.Index(page[max(start, 0):], "</section>")
+	if start < 0 || end < 0 {
+		t.Fatal("index.html has no run panel")
+	}
+	for _, m := range all(`data-run="([^"]+)"`, page[start:start+end]) {
+		want["run."+m[1]] = true
+	}
+	explained := map[string]int{}
+	for _, m := range all(`data-explains="([^"]*)"`, page) {
+		explained[m[1]]++
+	}
+	for _, name := range slices.Sorted(maps.Keys(want)) {
+		if explained[name] != 1 {
+			t.Errorf("%s is explained by %d entries, want 1", name, explained[name])
+		}
+	}
+	for name := range explained {
+		if !want[name] {
+			t.Errorf("an entry explains %s, which the page does not have", name)
+		}
+	}
+	if hint := regexp.MustCompile(`\stitle="[^"]*"`).FindString(page); hint != "" {
+		t.Errorf("an element has the hint%s, which the help replaces (D4)", hint)
+	}
+
+	headings := map[string]string{} // each dialog's heading, by its id
+	for _, m := range all(`(?s)<dialog id="([^"]+)" aria-labelledby="([^"]+)">(.*?)</dialog>`, page) {
+		id, label, body := m[1], m[2], m[3]
+		h := regexp.MustCompile(`<h2 id="` + regexp.QuoteMeta(label) + `">([^<]+)</h2>`).FindStringSubmatch(body)
+		if h == nil {
+			t.Errorf("the dialog %s is labelled by %s, which is not its heading", id, label)
+			continue
+		}
+		if !strings.Contains(body, `<form method="dialog"><button class="outline">Close</button></form>`) {
+			t.Errorf("the dialog %s has no Close", id)
+		}
+		headings[id] = h[1]
+	}
+	if n := strings.Count(page, "<dialog"); len(headings) != n || n == 0 {
+		t.Errorf("%d of the %d dialogs have an id and a heading that labels them", len(headings), n)
+	}
+	for _, at := range regexp.MustCompile(`<dialog`).FindAllStringIndex(page, -1) {
+		if before := page[:at[0]]; strings.Count(before, "<form") != strings.Count(before, "</form>") {
+			t.Errorf("a dialog inside a form, at byte %d", at[0])
+		}
+	}
+
+	// A card's heading is an <h2> with no id, which a dialog's has, and a
+	// group's is its <legend>.
+	help := all(`<(?:h2|legend)>([^<]+)</(?:h2|legend)>\s*`+
+		`<button type="button" class="help" data-help="([^"]+)" aria-label="About ([^"]+)">\?</button>`, page)
+	if n := strings.Count(page, "data-help="); len(help) != n {
+		t.Errorf("%d of the %d buttons that open a dialog are a \"?\" of type button with a label, after a heading",
+			len(help), n)
+	}
+	if parts := strings.Count(page, "<section") + strings.Count(page, "<fieldset>"); len(help) != parts {
+		t.Errorf("%d \"?\" for %d parts", len(help), parts)
+	}
+	opened := map[string]int{}
+	for _, m := range help {
+		part, id, about := m[1], m[2], m[3]
+		if about != part {
+			t.Errorf("the \"?\" after the heading %s is About %s", part, about)
+		}
+		if heading, ok := headings[id]; !ok || heading != about {
+			t.Errorf("the \"?\" About %s opens %s, whose heading is %q", about, id, heading)
+		}
+		opened[id]++
+	}
+	for id := range headings {
+		if opened[id] != 1 {
+			t.Errorf("the dialog %s is opened by %d \"?\", want 1", id, opened[id])
+		}
+	}
+}
+
 // luminance is WCAG's relative luminance of the sRGB color #rrggbb (design
 // note 2 of tasks/07b-studio-ux.md): each channel c, in [0, 1], linearized,
 // c/12.92 up to 0.04045 and ((c + 0.055)/1.055)^2.4 above, then weighed by

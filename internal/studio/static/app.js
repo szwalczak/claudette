@@ -6,8 +6,8 @@
 // sample or a text scored may well contain "<".
 
 import {
-  allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, recipe, runRow, runText,
-  sampleBody, scorePieces, tabOf,
+  allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, readWith, recipe, runRow,
+  runText, sampleBody, scorePieces, tabOf,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -237,6 +237,38 @@ function showTab() {
 
 showTab();
 window.addEventListener("hashchange", showTab);
+
+// The help (D4 of tasks/07b-studio-ux.md). Each "?" opens the dialog that
+// its data-help names. A dialog closes by itself on Esc and on its Close, and
+// here on a click on its backdrop: the dialog's padding is on the elements
+// inside it, so a click whose target is the dialog itself landed outside
+// them. The press must have landed there too, since a selection dragged out
+// of the text ends in a click on the dialog as well. Closing gives the focus
+// back to the "?". The entry of a field that only some choices read ends
+// with the line that says which (readWith).
+for (const button of document.querySelectorAll("button[data-help]")) {
+  button.addEventListener("click", () => $(button.dataset.help).showModal());
+}
+for (const dialog of document.querySelectorAll("dialog")) {
+  let pressed = null;
+  dialog.addEventListener("pointerdown", (e) => {
+    pressed = e.target;
+  });
+  dialog.addEventListener("click", (e) => {
+    if (e.target === dialog && pressed === dialog) {
+      dialog.close();
+    }
+  });
+}
+for (const entry of document.querySelectorAll('[data-explains^="recipe."]')) {
+  const line = readWith(entry.dataset.explains.slice("recipe.".length));
+  if (line !== "") {
+    const p = document.createElement("p");
+    p.className = "reads";
+    p.textContent = line;
+    entry.append(p);
+  }
+}
 
 // The session's events (D8): each is the whole status. EventSource
 // reconnects by itself; until it has, the page says that the studio does not

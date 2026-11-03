@@ -23,71 +23,57 @@
 <main>
 <div data-tab="train">
 <section id="recipe-part" class="card">
-  <h2>Recipe</h2>
+  <div class="title"><h2>Recipe</h2>
+    <button type="button" class="help" data-help="help-recipe" aria-label="About Recipe">?</button></div>
   <form name="recipe">
     <p class="presets">Start from <button type="button" id="phase4" class="outline">phase 4's model</button>
       <button type="button" id="phase5" class="outline">phase 5's recipe</button>
-      <button type="button" id="phase7" class="outline" title="the model of phase 7's sweeps, on characters">phase 7's GPT</button></p>
+      <button type="button" id="phase7" class="outline">phase 7's GPT</button></p>
     <fieldset>
       <legend>Corpus</legend>
+      <button type="button" class="help" data-help="help-corpus" aria-label="About Corpus">?</button>
       <label>corpus <select name="corpus"></select></label>
-      <label title="keep only the first cut characters of the corpus; 0: all">cut
-        <input name="cut" inputmode="numeric"></label>
-      <label title="train on this share of the train chunks, in (0, 1], drawn at random and whole">train-frac
-        <input name="train-frac" inputmode="decimal"></label>
-      <label title="V of the BPE tokenizer that cmd/tokenize wrote; 0: characters">vocab V
-        <input name="vocab" inputmode="numeric"></label>
+      <label>cut <input name="cut" inputmode="numeric"></label>
+      <label>train-frac <input name="train-frac" inputmode="decimal"></label>
+      <label>vocab V <input name="vocab" inputmode="numeric"></label>
     </fieldset>
     <fieldset>
       <legend>Model</legend>
+      <button type="button" class="help" data-help="help-model" aria-label="About Model">?</button>
       <label>model <select name="model"><option>mlp</option><option>gpt</option></select></label>
-      <label title="characters of context, 1 to 8; a GPT's window T of ids">context n
-        <input name="context" inputmode="numeric"></label>
-      <label title="numbers per embedding">emb d <input name="emb" inputmode="numeric"></label>
-      <label title="hidden layers; a GPT's blocks">layers L <input name="layers" inputmode="numeric"></label>
-      <label title="heads of attention, a divisor of d">heads h <input name="heads" inputmode="numeric"></label>
-      <label title="give the head a table of its own, not the embedding's">untied
-        <input name="untied" type="checkbox"></label>
-      <label title="the share of the stream's entries dropped in training, in [0, 1)">dropout p
-        <input name="dropout" inputmode="decimal"></label>
-      <label title="hidden units per layer">hidden H <input name="hidden" inputmode="numeric"></label>
-      <label title="normalization of the input of every activation">norm
-        <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>
-      <label title="every layer above the first adds its output into the stream (needs L ≥ 2)">residual
-        <input name="residual" type="checkbox"></label>
-      <label title="the gain of the weights of layers 2 … L; 0: the activation's own">gain
-        <input name="gain" inputmode="decimal"></label>
-      <label title="activation of the hidden layers">act
-        <select name="act"><option>tanh</option><option>gelu</option></select></label>
+      <label>context n <input name="context" inputmode="numeric"></label>
+      <label>emb d <input name="emb" inputmode="numeric"></label>
+      <label>layers L <input name="layers" inputmode="numeric"></label>
+      <label>heads h <input name="heads" inputmode="numeric"></label>
+      <label>untied <input name="untied" type="checkbox"></label>
+      <label>dropout p <input name="dropout" inputmode="decimal"></label>
+      <label>hidden H <input name="hidden" inputmode="numeric"></label>
+      <label>norm <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>
+      <label>residual <input name="residual" type="checkbox"></label>
+      <label>gain <input name="gain" inputmode="decimal"></label>
+      <label>act <select name="act"><option>tanh</option><option>gelu</option></select></label>
     </fieldset>
     <fieldset>
       <legend>Optimizer</legend>
+      <button type="button" class="help" data-help="help-optimizer" aria-label="About Optimizer">?</button>
       <label>opt <select name="opt"><option>sgd</option><option>adam</option><option>adamw</option></select></label>
-      <label title="the learning rate, the peak of the schedule">lr η <input name="lr" inputmode="decimal"></label>
-      <label title="sgd's momentum, in [0, 1)">momentum μ <input name="momentum" inputmode="decimal"></label>
-      <label title="adam's and adamw's β₂, in [0, 1); their β₁ is 0.9">beta2 β₂
-        <input name="beta2" inputmode="decimal"></label>
-      <label title="L2 regularization of sgd and adam, on the weights and embeddings">l2 λ
-        <input name="l2" inputmode="decimal"></label>
-      <label title="adamw's decoupled weight decay, on the weights and embeddings">wd λ
-        <input name="wd" inputmode="decimal"></label>
-      <label title="clip the gradient of every step at this global norm; 0: never">clip
-        <input name="clip" inputmode="decimal"></label>
+      <label>lr η <input name="lr" inputmode="decimal"></label>
+      <label>momentum μ <input name="momentum" inputmode="decimal"></label>
+      <label>beta2 β₂ <input name="beta2" inputmode="decimal"></label>
+      <label>l2 λ <input name="l2" inputmode="decimal"></label>
+      <label>wd λ <input name="wd" inputmode="decimal"></label>
+      <label>clip <input name="clip" inputmode="decimal"></label>
     </fieldset>
     <fieldset>
       <legend>Schedule and steps</legend>
-      <label title="drop: to η/10 after a share of the steps; cosine: after a warmup, to η/10 at the end">sched
-        <select name="sched"><option>drop</option><option>cosine</option></select></label>
-      <label title="the share of the steps before the rate drops to η/10, in (0, 1]">drop
-        <input name="drop" inputmode="decimal"></label>
-      <label title="steps of linear warmup to η before the cosine">warmup
-        <input name="warmup" inputmode="numeric"></label>
-      <label title="positions per minibatch; a GPT's windows">batch B <input name="batch" inputmode="numeric"></label>
-      <label title="the steps of training">steps <input name="steps" inputmode="numeric"></label>
-      <label title="the steps between two points of the log, each of which evaluates train and val">every
-        <input name="every" inputmode="numeric"></label>
-      <label title="draws the initialization; seed + 1 draws the batches">seed
-        <input name="seed" inputmode="numeric"></label>
+      <button type="button" class="help" data-help="help-schedule" aria-label="About Schedule and steps">?</button>
+      <label>sched <select name="sched"><option>drop</option><option>cosine</option></select></label>
+      <label>drop <input name="drop" inputmode="decimal"></label>
+      <label>warmup <input name="warmup" inputmode="numeric"></label>
+      <label>batch B <input name="batch" inputmode="numeric"></label>
+      <label>steps <input name="steps" inputmode="numeric"></label>
+      <label>every <input name="every" inputmode="numeric"></label>
+      <label>seed <input name="seed" inputmode="numeric"></label>
     </fieldset>
     <p class="actions">
       <button data-action="build" disabled>Build</button>
@@ -99,7 +85,8 @@
 </section>
 <div class="column">
 <section id="run-part" class="card">
-  <h2>Run</h2>
+  <div class="title"><h2>Run</h2>
+    <button type="button" class="help" data-help="help-run" aria-label="About Run">?</button></div>
   <p class="state" data-run="state"></p>
   <div class="model" hidden>
     <dl>
@@ -107,12 +94,12 @@
       <dt>speed</dt><dd data-run="perSec"></dd>
       <dt>elapsed</dt><dd data-run="elapsed"></dd>
       <dt>left</dt><dd data-run="left"></dd>
-      <dt title="the share of the time spent evaluating the points of the log">evaluating</dt><dd data-run="evaluating"></dd>
+      <dt>evaluating</dt><dd data-run="evaluating"></dd>
       <dt>parameters</dt><dd data-run="params"></dd>
-      <dt title="on a sample of train as large as val, in bits per byte of the positions scored">train loss</dt><dd data-run="train"></dd>
-      <dt title="in bits per byte of the positions scored, the one loss that compares across tokenizers">val loss</dt><dd data-run="val"></dd>
+      <dt>train loss</dt><dd data-run="train"></dd>
+      <dt>val loss</dt><dd data-run="val"></dd>
       <dt>last point</dt><dd data-run="at"></dd>
-      <dt title="the val loss of the counted bigram: the line to beat">bigram</dt><dd data-run="baseline"></dd>
+      <dt>bigram</dt><dd data-run="baseline"></dd>
       <dt>note</dt><dd class="wide" data-run="note"></dd>
     </dl>
     <p class="muted">The same run from the command line, and its log as <code>-csv</code> writes it
@@ -121,7 +108,8 @@
   </div>
 </section>
 <section id="charts" class="card model" hidden>
-  <h2>Charts</h2>
+  <div class="title"><h2>Charts</h2>
+    <button type="button" class="help" data-help="help-charts" aria-label="About Charts">?</button></div>
   <div class="charts">
     <img data-chart="loss" alt="the loss chart" width="720" height="450">
     <img data-chart="norm" alt="the gradient norm chart" width="720" height="450">
@@ -130,13 +118,14 @@
 </section>
 </div>
 <section id="runs-part" class="card" hidden>
-  <h2>Runs</h2>
+  <div class="title"><h2>Runs</h2>
+    <button type="button" class="help" data-help="help-runs" aria-label="About Runs">?</button></div>
   <p class="muted">The runs of this session, in the order they ended. Tick up to <span id="max-compare"></span> to
     draw their val losses on one chart.</p>
   <table id="runs">
     <thead>
       <tr><th></th><th>run</th><th>corpus</th><th>model</th><th>optimizer</th><th>η</th><th>steps</th>
-        <th title="the val loss of the run's last point, in bits per byte, the one loss that compares across tokenizers">val loss</th></tr>
+        <th>val loss</th></tr>
     </thead>
   </table>
   <template id="run">
@@ -155,12 +144,13 @@
 <p id="no-model" class="alert" hidden>There is no model yet: build one on the <a href="#train">Train</a> tab, and
   sample it here, during its run or after it.</p>
 <section id="sample-part" class="card">
-  <h2>Sample</h2>
+  <div class="title"><h2>Sample</h2>
+    <button type="button" class="help" data-help="help-sample" aria-label="About Sample">?</button></div>
   <form name="sample">
     <label>prompt
       <textarea name="prompt" rows="2" placeholder="empty: from the start of a line"></textarea></label>
     <div class="row">
-      <label title="characters, or tokens on a tokenizer's vocabulary">length <input name="n" value="500" inputmode="numeric"></label>
+      <label>length <input name="n" value="500" inputmode="numeric"></label>
       <label>seed <input name="seed" value="1" inputmode="numeric"></label>
       <button data-action="sample" disabled>Sample</button>
     </div>
@@ -172,7 +162,8 @@
   </div>
 </section>
 <section id="score-part" class="card">
-  <h2>Score</h2>
+  <div class="title"><h2>Score</h2>
+    <button type="button" class="help" data-help="help-score" aria-label="About Score">?</button></div>
   <form name="score">
     <label>text
       <textarea name="text" rows="3" placeholder="a text in the corpus's characters, or any on tokens"></textarea></label>
@@ -190,5 +181,393 @@
 </section>
 </div>
 </main>
+
+<!-- The help (D4 of tasks/07b-studio-ux.md): a dialog for each part of the page, opened by its "?". Each entry
+     says what a field is, the presets' values, what moving it does, and where it is derived. app.js ends the
+     entry of a field that only some choices read with the line that says which. -->
+<dialog id="help-recipe" aria-labelledby="help-recipe-title">
+  <div class="title"><h2 id="help-recipe-title">Recipe</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>A recipe is everything that fixes a run: the corpus, the model, the optimizer, the schedule and the steps.
+      The same recipe trains the same model, number for number, and the run panel shows the command that runs it
+      from the terminal. A field that the model, optimizer or schedule chosen does not read is hidden; its
+      entry in the help says which choice reads it.</p>
+    <dl>
+      <dt>The presets</dt>
+      <dd>They fill the form with the recipe of a phase, and build nothing.
+        <b>phase 4's model</b> is Bengio's MLP of 2003 on Shakespeare's characters: 8 characters of context,
+        one layer of 256 tanh units, plain SGD for 50,000 steps. It has 50,769 parameters, and reached 1.64 nats
+        on val in phase 4. <b>phase 5's recipe</b> makes that MLP deep: 8 layers of 128 GELU units, with
+        LayerNorm and residual connections, trained by AdamW with a warmup and a cosine decay. It reached 1.49
+        nats, in 4 to 5 minutes. <b>phase 7's GPT</b> is the small transformer of phase 7's sweeps, on
+        characters: 4 blocks of 4 heads, a window of 64 characters, 3,000 steps. It reached 1.45 nats, in about 8
+        minutes.</dd>
+      <dt>Build</dt>
+      <dd>Makes a new model from the recipe, its weights drawn from the seed, and counts the bigram that the
+        run has to beat. The model before it, its sample and its score are gone.</dd>
+      <dt>Train</dt>
+      <dd>Runs the recipe's steps on the model built. A model trains once: to train again, build again. While
+        it trains, the Sample tab can sample it and score a text with it, between two steps, which changes no
+        number of the run.</dd>
+      <dt>Stop</dt>
+      <dd>Ends the run before its last step, once it has evaluated a last point. Stopping is not shortening:
+        the rate is still where the schedule had it, not at its end, so a run stopped halfway ends higher than
+        a run planned half as long. Design note 3 of <code>tasks/05b-studio.md</code>.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-corpus" aria-labelledby="help-corpus-title">
+  <div class="title"><h2 id="help-corpus-title">Corpus</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>The text that the model learns from. It is cut into chunks of 1,000 characters, and the chunks are dealt
+      at random, with a fixed seed: 80% to train, 10% to val and 10% to test. Train gives the gradient. Val is
+      text the model never trains on, and is scored at every point of the log. Test is not read here. D1 and
+      derivation 7 of <code>tasks/04-mlp.md</code>.</p>
+    <dl>
+      <dt>corpus</dt>
+      <dd data-explains="recipe.corpus"><b>shakespeare</b> is Tiny Shakespeare: 1,115,394 characters of English
+        plays, 65 of them distinct. <b>pan-tadeusz</b> is Mickiewicz's poem: 445,642 characters of Polish, 87
+        distinct. The poem is less than half as long, so a model overfits it sooner. Every preset takes
+        shakespeare. <code>go run ./cmd/fetch</code> downloads both.</dd>
+      <dt>cut</dt>
+      <dd data-explains="recipe.cut">Keeps only the first cut characters of the text, before it is split; 0
+        keeps all of it, as every preset does. Phase 4 cut Shakespeare to the poem's 445,642 characters, so that
+        the two languages were compared at one size (D12 of <code>tasks/04-mlp.md</code>). A cut counts
+        characters, so on tokens it stays 0.</dd>
+      <dt>train-frac</dt>
+      <dd data-explains="recipe.train-frac">The share of the train chunks that training draws from, in (0, 1]:
+        whole chunks, drawn at random. Val stays whole, and the bigram is counted on the chunks kept. Every
+        preset takes 1. Less text is more parameters for each character, and more to learn by heart: an MLP of
+        134,000 parameters on 3% of Shakespeare took train down to 0.14 nats while val rose to 4.83, worse than a
+        uniform guess. Derivation 8 and step 10 of <code>tasks/04-mlp.md</code>.</dd>
+      <dt>vocab V</dt>
+      <dd data-explains="recipe.vocab">What an id is. At 0, a character: V is then the number of distinct
+        characters, 65 in Shakespeare. Above 0, a token of a byte-level BPE tokenizer of that size, at least the
+        256 bytes: a byte, or a merge of tokens, often a whole word. A window of tokens covers more text, but
+        each token has fewer examples to learn from, and the embedding table grows with V. Phase 7 takes V = 1024
+        on both corpora (D13 of <code>tasks/07-gpt.md</code>), and the studio's GPT preset 0. The tokenizer and
+        its tokens come from <code>go run ./cmd/tokenize -vocab 1024 -out data/tokens</code>, with
+        <code>-corpus pan-tadeusz</code> for the poem; a Build without them names the command. A loss per token and one per character do not compare; in bits per byte they do (derivation 6 of
+        <code>tasks/06-bpe.md</code>).</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-model" aria-labelledby="help-model-title">
+  <div class="title"><h2 id="help-model-title">Model</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>What gives the next id a probability, from the ids before it. Both models end in V numbers, one for each
+      id, which a softmax turns into probabilities. Training lowers the loss, −ln of the probability given to
+      the id that came next.</p>
+    <dl>
+      <dt>model</dt>
+      <dd data-explains="recipe.model"><b>mlp</b> is the multilayer perceptron of phases 4 and 5: the vectors of
+        the last n characters side by side, through L hidden layers, to the V numbers. <b>gpt</b> is phase 7's
+        transformer: each position reads the earlier ones through attention, in L blocks, and a window of T ids
+        trains T predictions at once. Derivation 1 of <code>tasks/04-mlp.md</code>, of
+        <code>tasks/05-deep.md</code> and of <code>tasks/07-gpt.md</code>.</dd>
+      <dt>context n</dt>
+      <dd data-explains="recipe.context">How many ids the model reads before the one it predicts. An MLP reads
+        exactly n, from 1 to 16; phases 4 and 5 take 8, and its first layer grows with n. A GPT reads up to T, its
+        window: each position of a window predicts from the positions before it. Phase 7 takes T = 64. On
+        Shakespeare's characters T = 16 tied it, and T = 128 was 0.056 nats worse (step 7 of
+        <code>tasks/07-gpt.md</code>); attention's cost grows as T² (derivation 9).</dd>
+      <dt>emb d</dt>
+      <dd data-explains="recipe.emb">The length of the vector that stands for each id. The vectors are learned:
+        ids that are used alike end up alike, so that a context never seen borrows from those near it
+        (derivation 1 of <code>tasks/04-mlp.md</code>). Phases 4 and 5 take 16, phase 7's GPT 64, and its main
+        model 128. In a GPT, d is also the width of the stream that every block reads and writes, and a block
+        has 12·d² weights (derivation 1 of <code>tasks/07-gpt.md</code>).</dd>
+      <dt>layers L</dt>
+      <dd data-explains="recipe.layers">An MLP's hidden layers, or a GPT's blocks. Phase 4 takes 1, phase 5 8,
+        phase 7's GPT 4. A deep MLP trains only with a norm and residual connections: from 8 layers to 16, a
+        plain network lost 1.49 nats, and a residual one 0.018. Derivations 2, 3 and 7 of
+        <code>tasks/05-deep.md</code>.</dd>
+      <dt>heads h</dt>
+      <dd data-explains="recipe.heads">Attention is cut into h heads, each over d/h numbers of the stream, so that
+        a position can look back at several others at once, each for a reason of its own: the last letter, the
+        subject of the sentence. h divides d, and it adds no parameter. Phase 7 takes 4, and one head was only 0.015
+        nats worse. Derivation 5 of <code>tasks/07-gpt.md</code>.</dd>
+      <dt>untied</dt>
+      <dd data-explains="recipe.untied">Unticked, as in every preset, the head that turns the stream into V
+        numbers is the embedding table itself: one row says both where an id is used and what predicts it. This
+        is weight tying, as in GPT-2. Ticked, the head has a table of its own, V·d more parameters. On characters
+        tying helped by 0.014 nats. On tokens at V = 1024 the two tied at their best point, and the tied head
+        saved 131,072 parameters and overfit later. Derivation 7 and D5 of <code>tasks/07-gpt.md</code>.</dd>
+      <dt>dropout p</dt>
+      <dd data-explains="recipe.dropout">While training, each number is set to 0 with probability p: of the
+        stream after the embeddings, and of each block's two branches before they add to it. The numbers kept
+        are divided by 1 − p, so their mean stays. The model cannot lean on any one number, and that fights overfitting:
+        train's loss falling while val's rises. Evaluation, samples and scores never drop anything. 0 turns it
+        off, as the presets do. On tokens it decides the result: phase 7 found p = 0.1 best on Shakespeare and
+        0.2 on Pan Tadeusz. Derivation 12 of <code>tasks/07-gpt.md</code>.</dd>
+      <dt>hidden H</dt>
+      <dd data-explains="recipe.hidden">The units of each hidden layer. Phase 4 takes 256, phase 5 128 in each
+        of its 8 layers. A wider layer can learn more, and memorizes more of a small text. On one hidden layer,
+        from 256 units to 512 gained GELU 0.05 nats and tanh under 0.005 (phase 5). Derivations 1 and 2 of <code>tasks/04-mlp.md</code>.</dd>
+      <dt>norm</dt>
+      <dd data-explains="recipe.norm">What rescales the input of each layer's activation. <b>none</b>, as in
+        phase 4. <b>layer</b>, LayerNorm, as in phase 5: each position's H numbers go to a mean of 0 and a
+        variance of 1, then a learned scale and shift. <b>batch</b>, BatchNorm: each unit is rescaled over the
+        positions of the batch, so a position's output depends on the others in its batch. A norm keeps the
+        signal at one scale through a deep network, whatever its weights. BatchNorm was 0.337 nats behind
+        LayerNorm at a batch of 4 and 0.006 at 256. A GPT always takes LayerNorm, on the stream's d numbers
+        before each branch of a block. Derivations 5 and 6 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>residual</dt>
+      <dd data-explains="recipe.residual">Every layer above the first adds its output to its input instead of
+        replacing it, so the network carries a stream that each layer corrects. The gradient then reaches every
+        layer through the additions, unchanged, as well as through the layers. It needs L ≥ 2. Phase 5 takes it,
+        and a GPT's blocks always add. Derivation 7 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>gain</dt>
+      <dd data-explains="recipe.gain">The weights of layers 2 to L are drawn with a spread of gain divided by
+        the square root of their inputs. 0, as in every preset, takes the gain derived for the activation, which
+        keeps a signal at one scale from layer to layer: 1.5925 for tanh and 1.5336 for GELU. A smaller gain
+        shrinks the signal layer after layer, and a larger one saturates tanh. With a norm the signal keeps its
+        scale whatever the gain, and a wrong gain shows only in how fast the weights learn. Derivations 2 to 4
+        and D3 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>act</dt>
+      <dd data-explains="recipe.act">The activation of the hidden layers. <b>tanh</b>, as in Bengio 2003 and
+        phase 4, flattens at −1 and 1, where it passes almost no gradient back. <b>gelu</b>, as in phase 5 and
+        GPT-2, is near 0 for a negative input and near the input for a positive one, and never flattens there.
+        At 8 layers GELU led tanh by 0.044 nats. A GPT's activation is GELU. Derivation 4 of
+        <code>tasks/04-mlp.md</code>.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-optimizer" aria-labelledby="help-optimizer-title">
+  <div class="title"><h2 id="help-optimizer-title">Optimizer</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>How each step moves the weights. The gradient of the loss on a minibatch says which way the loss rises
+      fastest, and a step moves against it.</p>
+    <dl>
+      <dt>opt</dt>
+      <dd data-explains="recipe.opt"><b>sgd</b> moves each weight by the rate times its gradient. <b>adam</b>
+        keeps a running mean of each weight's gradient and of its square, and divides the one by the root of the
+        other: each weight then moves by about the rate, whatever the size of its gradient, and a rare
+        character's vector learns as fast as a busy weight. <b>adamw</b> is Adam with weight decay kept apart
+        from the gradient. Phase 4 takes sgd, phases 5 and 7 adamw. Derivations 8 to 10 of
+        <code>tasks/05-deep.md</code>.</dd>
+      <dt>lr η</dt>
+      <dd data-explains="recipe.lr">The learning rate: how far each step moves the weights against the gradient.
+        With a schedule it is the peak, which the warmup climbs to and the decay leaves. If it is too small, the
+        loss falls slowly. If it is too large, the loss jumps about, or diverges: the loss is no longer a finite
+        number, and the run stops. Phase 4's SGD takes 0.3. AdamW takes 3·10⁻³ (phases 5 and 7), a hundred times less,
+        since Adam divides each step by the gradient's own recent size, so a step moves a weight by about η
+        whatever the gradient. Derivation 9 of <code>tasks/04-mlp.md</code>, and 9 and 11 of
+        <code>tasks/05-deep.md</code>.</dd>
+      <dt>momentum μ</dt>
+      <dd data-explains="recipe.momentum">SGD steps along a sum of past gradients, each weighed μ times less at
+        every step: steps that agree build up, and steps that swing back and forth cancel. It multiplies the rate
+        by about 1/(1 − μ), 10 at μ = 0.9, so η falls by as much. It helps in a long narrow valley, and little
+        near a noisy minimum: in phase 5, momentum 0.9 at η = 0.03 ended where SGD at 0.3 did. It is in [0, 1),
+        and phase 4 takes 0. Derivation 8 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>beta2 β₂</dt>
+      <dd data-explains="recipe.beta2">How long Adam remembers the squares of a weight's gradients: about
+        1/(1 − β₂) steps, 1,000 at 0.999, the presets' value. Its mean of the gradients themselves remembers about
+        10, at β₁ = 0.9, which is fixed. A smaller β₂ follows the size of the gradients sooner, and is noisier.
+        It is in [0, 1). Derivation 9 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>l2 λ</dt>
+      <dd data-explains="recipe.l2">Adds λ/2 times the sum of the squared weights to the loss, so that each step
+        also pulls every weight toward 0: what the data do not hold up fades, which fights overfitting. It
+        covers the embeddings and the matrices, not the vectors: the biases, and a norm's scale and shift. With SGD, each step shrinks a weight by the
+        factor 1 − ηλ, so it fades over about 1/(ηλ) steps: phase 4's best λ on 3% of Shakespeare was 3·10⁻³ at
+        η = 0.3, about 1,100 steps. With Adam the pull is divided like the gradient, and a busy weight is pulled
+        less: AdamW's wd fixes that. Every preset takes 0. Derivation 8 of <code>tasks/04-mlp.md</code> and
+        derivation 10 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>wd λ</dt>
+      <dd data-explains="recipe.wd">AdamW's weight decay: each step shrinks every matrix and embedding by the
+        factor 1 − ηλ, apart from the gradient, so that every weight fades alike, over about 1/(ηλ) steps. Phases
+        5 and 7 take 0.01, which at η = 3·10⁻³ is 33,000 steps: a gentle pull. Derivation 10 of
+        <code>tasks/05-deep.md</code>.</dd>
+      <dt>clip</dt>
+      <dd data-explains="recipe.clip">Before each step, a gradient whose norm, the length of all its numbers as
+        one vector, is above clip is scaled down to it, in the same direction. So one bad minibatch cannot throw
+        the weights far. 0 never clips, as in phase 4. Phases 5 and 7 take 2, a little above the usual norm, so
+        that it acts on outliers only; the norm chart draws its line. Derivation 12 of
+        <code>tasks/05-deep.md</code>.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-schedule" aria-labelledby="help-schedule-title">
+  <div class="title"><h2 id="help-schedule-title">Schedule and steps</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>The rate at each step, how many steps, and how many positions each one learns from. The rate chart draws
+      the whole schedule as soon as the model is built.</p>
+    <dl>
+      <dt>sched</dt>
+      <dd data-explains="recipe.sched"><b>drop</b> keeps η, then divides it by 10 for the rest of the steps, as
+        in phase 4. <b>cosine</b> climbs to η over the warmup, then falls along half a cosine toward η/10, which
+        it reaches as the steps end, as in phases 5 and 7. Both end at about η/10: a minibatch's gradient is noisy, and the loss hovers above
+        its minimum by an amount that grows with the rate, so a small rate at the end removes most of it.
+        Derivation 6 of <code>tasks/04-mlp.md</code> and derivation 11 of <code>tasks/05-deep.md</code>.</dd>
+      <dt>drop</dt>
+      <dd data-explains="recipe.drop">The share of the steps at η before the rate drops to η/10, in (0, 1]; 1
+        never drops. Phase 4 takes 0.8, and its last fifth at η/10 took 0.149 nats off val within 2,500 steps.
+        D7 of <code>tasks/04-mlp.md</code>.</dd>
+      <dt>warmup</dt>
+      <dd data-explains="recipe.warmup">The steps over which the rate climbs in a line to η, from 0 to steps.
+        Adam's first steps move every weight by about η, its largest steps, taken when its running means rest on
+        a handful of gradients; a warmup keeps them small. Phase 5 takes 500, phase 7's GPT 300. Derivation 11
+        of <code>tasks/05-deep.md</code>.</dd>
+      <dt>batch B</dt>
+      <dd data-explains="recipe.batch">The positions of each minibatch, drawn at random, or for a GPT its
+        windows. A larger batch gives a gradient with less noise, for more time per step. Phases 4 and 5 take 64
+        positions, phase 7 32 windows of 64, which is 2,048 predictions. BatchNorm needs at least 2. Derivation 6
+        of <code>tasks/04-mlp.md</code>.</dd>
+      <dt>steps</dt>
+      <dd data-explains="recipe.steps">The steps of training. Each draws its minibatch afresh, so the text is
+        not read in order: 50,000 steps of 64 positions, phases 4 and 5, read Shakespeare's train text about 3.6
+        times over. Phase 7's GPT takes 3,000. The run panel shows the speed and the time left.</dd>
+      <dt>every</dt>
+      <dd data-explains="recipe.every">The steps between two points of the log. At each point the run scores all
+        of val, and a sample of train as large, without learning from them: those are the run panel's losses and
+        the points of the loss chart. Phases 4 and 5 take 2,500, phase 7's GPT 500. A point takes time, and the
+        run panel's evaluating is the share it takes. D17 of <code>tasks/05b-studio.md</code>.</dd>
+      <dt>seed</dt>
+      <dd data-explains="recipe.seed">Draws the first weights, and a GPT's dropout; seed + 1 draws the
+        minibatches. The same recipe with the same seed gives the same run, number for number. Another seed shows
+        how much of a difference between two runs is chance: in phase 5, about 0.01 nats. Every preset takes
+        1.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-run" aria-labelledby="help-run-title">
+  <div class="title"><h2 id="help-run-title">Run</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>The run of the model built. A loss is the mean of −ln p over the positions scored, where p is the
+      probability that the model gave the id that came: 0 for a model always sure and right, ln V for a uniform
+      guess. It is in nats for each id, and in bits per byte of text, the one loss that compares a model on
+      characters with one on tokens (derivation 6 of <code>tasks/06-bpe.md</code>).</p>
+    <dl>
+      <dt>The state</dt>
+      <dd data-explains="run.state">No model yet; built, not trained; training; stopping, while the last point
+        is evaluated; or done. The dot in the header's bar is light grey with no model, dark grey for one at
+        rest, and the logo's magenta while it trains or stops.</dd>
+      <dt>steps</dt>
+      <dd data-explains="run.steps">The steps done, of the recipe's steps.</dd>
+      <dt>speed</dt>
+      <dd data-explains="run.perSec">Steps a second, over the run so far, its points included.</dd>
+      <dt>elapsed</dt>
+      <dd data-explains="run.elapsed">The run's time so far, or the whole run's once it has ended.</dd>
+      <dt>left</dt>
+      <dd data-explains="run.left">The time to the last step at that speed, while training.</dd>
+      <dt>evaluating</dt>
+      <dd data-explains="run.evaluating">The share of the run's time spent scoring the points of the log. A
+        smaller every gives more points, and a larger share.</dd>
+      <dt>parameters</dt>
+      <dd data-explains="run.params">The numbers that the model learns: 50,769 for phase 4's model, 143,569 for
+        phase 5's, 208,320 for phase 7's GPT.</dd>
+      <dt>train loss</dt>
+      <dd data-explains="run.train">The loss on a sample of train as large as val, at the log's last point, with
+        nothing dropped. When it falls while val's rises, the model is learning the train text by heart.</dd>
+      <dt>val loss</dt>
+      <dd data-explains="run.val">The loss on all of val at the last point: text that the model never trained
+        on. It is the number that compares runs; the header's bar shows it too.</dd>
+      <dt>last point</dt>
+      <dd data-explains="run.at">The step of the log's last point, where the two losses were measured.</dd>
+      <dt>bigram</dt>
+      <dd data-explains="run.baseline">The val loss of the bigram counted on the same train text: the line to
+        beat. A model above it has learned less than which id follows which. Phase 3,
+        <code>tasks/03-bigram.md</code>.</dd>
+      <dt>note</dt>
+      <dd data-explains="run.note">Why the run ended: done; stopped, with the rate it still had; or diverged, at
+        a loss that was no longer a finite number.</dd>
+      <dt>The command</dt>
+      <dd data-explains="run.command">The same run from the terminal, <code>cmd/mlp</code> or
+        <code>cmd/train</code> with the recipe's flags. It logs the same numbers. <code>log.csv</code> is the log
+        of points.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-charts" aria-labelledby="help-charts-title">
+  <div class="title"><h2 id="help-charts-title">Charts</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>Three charts of the run, drawn in Go and fetched again at most once a second while it trains. D2 and D9
+      of <code>tasks/05b-studio.md</code>.</p>
+    <dl>
+      <dt>Loss</dt>
+      <dd>The minibatch loss, as a mean over stretches of steps, and train's and val's at every point, in nats;
+        the bigram's val is the line to beat. Train and val parting is overfitting. A minibatch loss that jumps
+        about, or climbs, is a rate too large.</dd>
+      <dt>Gradient norm</dt>
+      <dd>The mean and the largest norm of the gradient over each stretch of steps, and clip's line if the recipe
+        clips. A norm that climbs, or spikes, is a run in trouble.</dd>
+      <dt>Learning rate</dt>
+      <dd>The schedule's rate at every step, drawn once the model is built, and over it the steps done so
+        far.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-runs" aria-labelledby="help-runs-title">
+  <div class="title"><h2 id="help-runs-title">Runs</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>Every run of this session that has ended, done, stopped or diverged, in the order they ended: its corpus,
+      its model's shape, its optimizer and rate, its steps done of its steps, and its last val loss in bits per
+      byte, the loss that compares across tokenizers. Under each are its note and its command.</p>
+    <p>Tick a few runs to draw their val losses on one chart. In phase 5, runs that differed only in their seed
+      ended about 0.01 nats apart, 0.014 bits per byte on Shakespeare's characters: a smaller difference is
+      noise. The runs live in memory, and go when the studio ends. D15 of
+      <code>tasks/05b-studio.md</code>.</p>
+  </div>
+</dialog>
+
+<dialog id="help-sample" aria-labelledby="help-sample-title">
+  <div class="title"><h2 id="help-sample-title">Sample</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>The model writes on from the prompt: it draws the next id from the probabilities it gives, appends it,
+      and draws again. It continues the prompt; it does not answer it. A question is only more text to it, and
+      what follows is more of the play or the poem. A model that answers is trained further on dialogues, in
+      phase 12. A sample can be drawn during a run, between two steps, and changes no number of the run.
+      Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of <code>tasks/04-mlp.md</code>, D14 of
+      <code>tasks/07-gpt.md</code>.</p>
+    <dl>
+      <dt>prompt</dt>
+      <dd data-explains="sample.prompt">The text to continue, up to 10,000 characters; empty starts a line. An
+        MLP reads its last n characters, after line breaks if it has fewer, and a GPT its last T ids. On
+        characters, every character of the prompt must be one of the corpus's: Shakespeare has no ę. A tokenizer
+        takes any text, through its bytes.</dd>
+      <dt>length</dt>
+      <dd data-explains="sample.n">The ids to draw, from 0 to 10,000: characters, or tokens. A token can be half
+        a character, which shows as �. A GPT reads its whole window for each id, so a long sample holds up its
+        run: 10,000 take phase 7's GPT about 21 seconds.</dd>
+      <dt>seed</dt>
+      <dd data-explains="sample.seed">Draws the sample. The same model, prompt and seed give the same text;
+        another seed gives another text, from the same probabilities.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-score" aria-labelledby="help-score-title">
+  <div class="title"><h2 id="help-score-title">Score</h2>
+    <form method="dialog"><button class="outline">Close</button></form></div>
+  <div class="text">
+    <p>How surprised the model is by each piece of a text, given the text before it. A piece is a character, or
+      on tokens the tokens of whole characters. Its loss is −ln p, and its color is that loss as a share of a
+      uniform guess's, ln V for each id: white where the model was sure, full red where it did no better than a
+      guess. Pointing at a piece shows its loss and p. A score can be taken during a run, as a sample can. D18
+      of <code>tasks/05b-studio.md</code>, step 11 of <code>tasks/07-gpt.md</code>.</p>
+    <dl>
+      <dt>text</dt>
+      <dd data-explains="score.text">The text to score, from 1 to 10,000 characters: on characters, the
+        corpus's own; on tokens, any. The first characters are read after line breaks, as the start of a line. A
+        line of the corpus scores pale; a typo, a name, or a word of another language shows red.</dd>
+    </dl>
+  </div>
+</dialog>
 </body>
 </html>

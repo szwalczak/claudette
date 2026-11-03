@@ -23,6 +23,8 @@
   --radius: 0.5rem; /* inputs and buttons */
   --radius-lg: 0.75rem; /* cards */
   --shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+  --shadow-lg: 0 10px 30px rgb(0 0 0 / 0.15); /* dialogs */
+  --backdrop: rgb(0 0 0 / 0.5); /* the page behind a dialog */
   /* The page's content is at most --page wide, with --gutter at its sides. */
   --page: 96rem;
   --gutter: 1.5rem;
@@ -143,10 +145,20 @@ nav a[aria-current="page"] {
 }
 
 h2 {
-  margin: 0 0 1rem;
+  margin: 0;
   font-size: 1rem;
   font-weight: 600;
   line-height: 1.5rem;
+}
+
+/* A card's or a dialog's title: its heading, and at the right the "?" that
+   opens its help, or the dialog's Close. */
+.title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
 }
 
 p {
@@ -243,12 +255,19 @@ fieldset {
 }
 
 /* A legend that floats is an item of the fieldset's grid like any other,
-   and not drawn over its border. */
+   and not drawn over its border. It takes the first row, whose last column
+   its "?" shares. */
 legend {
   float: left;
-  grid-column: 1 / -1;
+  grid-area: 1 / 1 / 2 / -1;
+  align-self: center;
   padding: 0;
   font-weight: 600;
+}
+
+fieldset .help {
+  grid-area: 1 / -2 / 2 / -1;
+  justify-self: end;
 }
 
 label {
@@ -363,6 +382,24 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* The "?" that opens a part's help: a ghost button, the character in a
+   circle. */
+button.help {
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  border-color: var(--border);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-weight: 600;
+}
+
+button.help:enabled:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
 .presets, .actions, .row {
   display: flex;
   flex-wrap: wrap;
@@ -425,18 +462,18 @@ button:disabled {
   font-weight: 600;
 }
 
-dl {
+#run-part dl {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
   gap: 0.375rem 1rem;
   margin: 0;
 }
 
-dt {
+#run-part dt {
   color: var(--muted-foreground);
 }
 
-dd {
+#run-part dd {
   margin: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -530,4 +567,69 @@ td {
   padding: 0.375rem 0.5rem;
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
+}
+
+/* The help's dialogs (D4): at most 36rem wide and 85% of the window tall,
+   with the title fixed and the text scrolling under it. The padding sits on
+   the title and the text, so that a click on the dialog itself is a click
+   on the backdrop, which closes it (app.js). */
+dialog {
+  width: 36rem;
+  max-height: 85vh;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--shadow-lg);
+}
+
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog::backdrop {
+  background: var(--backdrop);
+}
+
+dialog .title {
+  margin: 0;
+  padding: 1.5rem 1.5rem 0.5rem;
+}
+
+dialog .text {
+  overflow-y: auto;
+  padding: 0 1.5rem 1.5rem;
+}
+
+/* Only the text's own first paragraph: a "Read only with" line, alone in an
+   entry with no other element, would lose its margin. */
+dialog .text > p:first-child {
+  margin-top: 0;
+}
+
+dialog dl {
+  margin: 0;
+}
+
+dialog dt {
+  margin-top: 1rem;
+  font-weight: 600;
+}
+
+dialog dd {
+  margin: 0.25rem 0 0;
+}
+
+/* A file named in the help is not broken at its hyphen. */
+dialog code {
+  white-space: nowrap;
+}
+
+/* The line of an entry that says which choices read its field. */
+.reads {
+  margin-top: 0.25rem;
+  color: var(--muted-foreground);
+  font-style: italic;
 }
