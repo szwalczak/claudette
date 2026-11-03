@@ -76,8 +76,13 @@ function showFields() {
 
 // show writes the status st into the page: the run panel, the buttons that
 // its state allows, the charts, and the list of runs; the parts that show a
-// model are hidden while the session has none.
+// model are hidden while the session has none, and what the page shows of a
+// model that has gone is forgotten.
 function show(st) {
+  if (st.built !== built) {
+    built = st.built;
+    forget();
+  }
   for (const [key, text] of Object.entries(runText(st))) {
     document.querySelector(`[data-run="${key}"]`).textContent = text;
   }
@@ -89,6 +94,19 @@ function show(st) {
   }
   charts(st);
   showRuns(st.runs);
+}
+
+// built is the number of the model whose sample and score the page shows
+// (Status.Built). Both, and the errors of their sections, are of that model:
+// a sentence outside its vocabulary may be inside the next one's.
+let built = 0;
+
+// forget hides the sample drawn and the text scored, and empties the error
+// lines of their sections, once the session's model is another. The prompt
+// and the text stay in their forms.
+function forget() {
+  $("drawn").hidden = $("scored").hidden = true;
+  $("sample-error").textContent = $("score-error").textContent = "";
 }
 
 // The charts are fetched again at most once a second (D2): latest is the
@@ -204,6 +222,9 @@ events.addEventListener("status", (e) => {
 });
 events.addEventListener("error", () => {
   $("offline").hidden = false;
+  // A studio started again is a new session, whose models are numbered from 1
+  // again: no status has -1, so the first one after reconnecting forgets.
+  built = -1;
 });
 
 $("max-compare").textContent = maxCompare;

@@ -96,7 +96,14 @@ const maxPrompt, maxSample = 10000, 10000
 // "-": the last point and the numbers that may be NaN, which it writes as
 // null.
 type Status struct {
-	State   State          `json:"state"`
+	State State `json:"state"`
+
+	// Built is the number of the session's model: 1 for the first that Build
+	// built, one more for each later one, and 0 while Empty. A sample, a score
+	// and their errors are of one model, so the page forgets those it shows once
+	// a status has another number (D12).
+	Built int `json:"built"`
+
 	Recipe  *recipe.Recipe `json:"recipe"`  // nil while Empty
 	Command string         `json:"command"` // the command that runs Recipe (commandLine, done-when 2)
 	Params  int            `json:"params"`  // the model's parameters
@@ -191,6 +198,7 @@ type Session struct {
 	mu     sync.Mutex // guards the fields below, and those of m
 	state  State
 	m      *model // nil while Empty
+	built  int    // Status.Built: the models built so far
 	runs   []ended
 	err    string
 	closed bool
@@ -358,9 +366,9 @@ func (s *Session) notify() {
 // Build builds a fresh model from r (D3), in place of the session's model if
 // it has one: r passes Check, its corpus is loaded from the session's data
 // directory, and recipe.New builds its model, optimizer and schedule. It is
-// allowed while Empty, Ready or Done, and leaves the session Ready. It
-// returns Check's error or Load's, and leaves the session as it was, or an
-// error wrapping ErrState.
+// allowed while Empty, Ready or Done, and leaves the session Ready, with the
+// next number in Built. It returns Check's error or Load's, and leaves the
+// session as it was, or an error wrapping ErrState.
 func (s *Session) Build(r recipe.Recipe) error {
 	return s.do(build, func() (func(), error) {
 		if err := r.Check(); err != nil {
@@ -374,7 +382,7 @@ func (s *Session) Build(r recipe.Recipe) error {
 		baseline, _ := c.Baseline()
 		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline,
 			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, c.Split.Val)), valBits: c.BitsPerNat(c.Split.Val)}
-		s.update(func() { s.state, s.m = Ready, m })
+		s.update(func() { s.state, s.m, s.built = Ready, m, s.built+1 })
 		return nil, nil
 	})
 }
@@ -609,7 +617,7 @@ func cut(tok tokenizer.Tokenizer, text string, ids []int, losses []float64) (pie
 func (s *Session) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Status{State: s.state, Left: math.NaN(), Err: s.err, Runs: make([]RunSummary, len(s.runs))}
+	st := Status{State: s.state, Built: s.built, Left: math.NaN(), Err: s.err, Runs: make([]RunSummary, len(s.runs))}
 	for i, r := range s.runs {
 		st.Runs[i] = r.summary
 	}

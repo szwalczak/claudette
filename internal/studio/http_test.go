@@ -154,7 +154,7 @@ func TestRoutes(t *testing.T) {
 		{"a file the page does not have", "GET", "/static/none.js", "", 404, "text/plain", "not found", ""},
 		{"a route that does not exist", "GET", "/api/none", "", 404, "text/plain", "not found", ""},
 		{"a route by another method", "GET", "/api/build", "", 405, "text/plain", "Method Not Allowed", ""},
-		{"the status while empty", "GET", "/api/status", "", 200, "application/json", `{"state":"empty","recipe":null,`, ""},
+		{"the status while empty", "GET", "/api/status", "", 200, "application/json", `{"state":"empty","built":0,"recipe":null,`, ""},
 		{"the presets", "GET", "/api/presets", "", 200, "application/json", `{"corpora":["pan-tadeusz","shakespeare"],`, ""},
 		{"train while empty", "POST", "/api/train", "", 409, "application/json", "train while empty", ""},
 		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},

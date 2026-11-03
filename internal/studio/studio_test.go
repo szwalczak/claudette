@@ -214,6 +214,7 @@ func consistent(st Status) error {
 		want string
 	}{
 		{(st.Recipe == nil) == (st.State == Empty), "a recipe exactly when not empty"},
+		{st.Built >= 0 && (st.Built == 0) == (st.State == Empty), "a model's number exactly when not empty"},
 		{st.State != Empty && st.State != Ready || st.Step == 0 && st.Last == nil && st.Elapsed == 0, "nothing of a run before it"},
 		{st.Step >= 0 && st.Step <= st.Steps || st.State == Empty, "steps done within the recipe's"},
 		{st.Last == nil || st.Last.Step <= st.Step, "the last point at most at the steps done"},
@@ -911,13 +912,14 @@ func TestBuildErrors(t *testing.T) {
 			r    recipe.Recipe
 			want string
 		}{{bad, bad.Check().Error()}, {missing, "(run go run ./cmd/fetch)"}, {recipe.Phase7(), "(run go run ./cmd/tokenize"}} {
+			built := s.Status().Built
 			err := s.Build(tt.r)
 			st := s.Status()
 			if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || st.Err != err.Error() {
 				t.Errorf("%s: Build = %v, want an error with %q", before, err, tt.want)
 			}
-			if st.State != before || before == Ready && *st.Recipe != small() {
-				t.Errorf("%s: Build of a bad recipe leaves %s with %+v", before, st.State, st.Recipe)
+			if st.State != before || before == Ready && *st.Recipe != small() || st.Built != built {
+				t.Errorf("%s: Build of a bad recipe leaves %s with %+v, model %d of %d", before, st.State, st.Recipe, st.Built, built)
 			}
 		}
 	}
@@ -927,11 +929,12 @@ func TestBuildErrors(t *testing.T) {
 // while Empty; the recipe, its command, the model's parameters and the
 // baseline, but no time, once Ready; the steps per second and the time left
 // from the time so far while Training; and the run's time, frozen, once
-// Done. Every status is consistent.
+// Done. The model is number 1 from its Build to the end of its run, and the
+// one built after it number 2. Every status is consistent.
 func TestStatus(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	s := newSession(t, dir)
-	if st := s.Status(); st.State != Empty || st.Recipe != nil || st.Params != 0 || !math.IsNaN(st.Left) || st.Err != "" {
+	if st := s.Status(); st.State != Empty || st.Built != 0 || st.Recipe != nil || st.Params != 0 || !math.IsNaN(st.Left) || st.Err != "" {
 		t.Errorf("empty: %+v", st)
 	}
 	r := long()
@@ -944,7 +947,7 @@ func TestStatus(t *testing.T) {
 	}
 	baseline, _ := c.Baseline()
 	st := s.Status()
-	if st.State != Ready || *st.Recipe != r || st.Params != recipe.New(r, c).Model.NumParams() || st.Baseline != baseline ||
+	if st.State != Ready || st.Built != 1 || *st.Recipe != r || st.Params != recipe.New(r, c).Model.NumParams() || st.Baseline != baseline ||
 		st.Command != "go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000" ||
 		st.Steps != r.Steps || st.Elapsed != 0 || st.PerSec != 0 || !math.IsNaN(st.Left) {
 		t.Errorf("ready: %+v", st)
@@ -954,7 +957,7 @@ func TestStatus(t *testing.T) {
 	}
 	release := hold(t, s)
 	st = s.Status()
-	if st.Step < 1 || st.Last == nil || st.Last.Step != 0 || !(st.Elapsed > 0) || st.PerSec != float64(st.Step)/st.Elapsed ||
+	if st.Built != 1 || st.Step < 1 || st.Last == nil || st.Last.Step != 0 || !(st.Elapsed > 0) || st.PerSec != float64(st.Step)/st.Elapsed ||
 		st.Left != float64(r.Steps-st.Step)/st.PerSec || !(st.Evaluating > 0 && st.Evaluating < 1) {
 		t.Errorf("training: %+v", st)
 	}
@@ -970,6 +973,15 @@ func TestStatus(t *testing.T) {
 	}
 	if err := consistent(st); err != nil {
 		t.Error(err)
+	}
+	if st.Built != 1 {
+		t.Errorf("done: model %d, want 1", st.Built)
+	}
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.Status(); st.State != Ready || st.Built != 2 {
+		t.Errorf("built again: %s, model %d, want ready, model 2", st.State, st.Built)
 	}
 }
 

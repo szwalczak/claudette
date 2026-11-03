@@ -68,9 +68,9 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ## Commands
 
 ```sh
-go test ./...                          # all tests, with the experiments (about a minute and a half)
+go test ./...                          # all tests, with the experiments (under two minutes)
 go test -short ./...                   # skips the experiments
-go test -race -short ./...                     # the race detector over the fast tests (about 3.5 min)
+go test -race -short ./...                     # the race detector over the fast tests (about 4 min)
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
 benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
@@ -93,6 +93,10 @@ go run ./cmd/tokenize -vocab 1024 -out data/tokens  # train a BPE tokenizer on T
 go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096 -show 20  # both corpora, weighing the same; the first merges
 go run ./cmd/tokenize -corpus pan-tadeusz -text 'Zażółć gęślą jaźń'  # the tokens of a text
 go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 10m ./internal/tokenizer  # fuzz one target; also FuzzPieces and FuzzReadBPE here, FuzzReadTokens in ./internal/dataset; under a few minutes add -fuzzminimizetime 10x, or minimizing takes the run
+go run ./cmd/train                             # phase 7's GPT on Shakespeare's tokens at V = 1024, from cmd/tokenize's files: val in bits per byte, a sample (about 27 min)
+go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
+go run ./cmd/train -corpus pan-tadeusz -dropout 0.2 -prompt '🙂\n'  # the poem's tokens (cmd/tokenize -corpus pan-tadeusz first); a sample after a character no corpus has
+LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
 go tool pprof cpu.prof
 ```
 
@@ -102,7 +106,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6); later train, sample
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7); later sample
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
   tensor/         # tensor, matmul, RNG (phase 1)
@@ -113,13 +117,13 @@ internal/         # library code, importable only from inside this module
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
-  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b)
-  studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b)
-  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6)
+  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7)
+  studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7)
+  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
   testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts (phases 3–7)
-  gpt/            # transformer model (phase 7+)
+  gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
 data/             # downloaded datasets, and in data/tokens/ the tokenizers and token files made from them (phase 6), not in git
