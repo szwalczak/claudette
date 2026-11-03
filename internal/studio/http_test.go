@@ -149,7 +149,7 @@ func TestRoutes(t *testing.T) {
 		want                     string // in the body, or in its error's message
 		then                     State  // if not "", wait for the session to be in it
 	}{
-		{"the page", "GET", "/", "", 200, "text/html", "<title>Training studio</title>", ""},
+		{"the page", "GET", "/", "", 200, "text/html", "<title>claudette studio</title>", ""},
 		{"a file of the page", "GET", "/static/style.css", "", 200, "text/css", "background", ""},
 		{"a file the page does not have", "GET", "/static/none.js", "", 404, "text/plain", "not found", ""},
 		{"a route that does not exist", "GET", "/api/none", "", 404, "text/plain", "not found", ""},

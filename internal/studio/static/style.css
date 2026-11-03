@@ -1,12 +1,35 @@
-/* The studio's page (D12): a light theme only, in the palette of plot's charts. */
+/* The studio's page (D1 and D2 of tasks/07b-studio-ux.md): the look of
+   shadcn/ui's components, written by hand, in a light theme only. Every rule
+   takes its colors, radii and shadows from the tokens below (design note 1),
+   and every pair of them that carries text reaches WCAG's AA contrast, 4.5:1
+   (design note 2). */
 :root {
-  --surface: #fcfcfb;
-  --ink: #0b0b0b;
-  --ink-soft: #52514e;
-  --grid: #e1e0d9;
-  --axis: #c3c2b7;
-  --blue: #2a78d6;
-  --red: #e34948;
+  /* Zinc, shadcn's neutral scale, for surfaces, text and borders. */
+  --background: #ffffff;
+  --foreground: #09090b;
+  --muted: #f4f4f5;
+  --muted-foreground: #52525b; /* zinc-600: shadcn's zinc-500 is 4.40 on --muted */
+  --border: #e4e4e7;
+  --input: #a1a1aa; /* zinc-400, twice the contrast of shadcn's hairline */
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --destructive: #dc2626; /* red-600: white on shadcn's red-500 is 3.76 */
+  /* The logo's magenta, the one accent: links, the focus ring. It is a text
+     color on white only (4.90); on --muted it is 4.46. */
+  --brand: #ce15a6;
+  /* plot's red, whose share is a scored piece's heat. It is not named --heat:
+     app.js sets --heat on each piece, to that share. */
+  --plot-red: #e34948;
+  --radius: 0.5rem; /* inputs and buttons */
+  --radius-lg: 0.75rem; /* cards */
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+  /* The page's content is at most --page wide, with --gutter at its sides. */
+  --page: 96rem;
+  --gutter: 1.5rem;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
 }
 
 [hidden] {
@@ -14,26 +37,64 @@
 }
 
 body {
-  margin: 0 auto;
-  max-width: 96rem;
-  padding: 1rem;
-  background: var(--surface);
-  color: var(--ink);
-  font: 15px/1.5 system-ui, sans-serif;
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font: 14px/1.5 system-ui, sans-serif;
+}
+
+/* The header runs the window's width, and its content lines up with the
+   main's: past --page, the window's margin at each side is half of what is
+   left over, and the gutter comes after it. */
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 2rem;
+  padding: 0.75rem max(var(--gutter), (100% - var(--page)) / 2 + var(--gutter));
+  border-bottom: 1px solid var(--border);
+}
+
+header .error {
+  flex: 1 1 100%;
+  margin: 0;
 }
 
 h1 {
-  margin: 0 0 0.5rem;
+  margin: 0;
+  color: var(--muted-foreground);
   font-size: 1.5rem;
+  font-weight: 500;
+  line-height: 2rem;
+}
+
+/* The wordmark, 2rem tall from a picture 64 pixels tall (D5). Its letters
+   end 7 of its rows above its foot, so it is lowered by 7/64 of its height,
+   and they stand on the baseline of "studio". */
+h1 img {
+  width: auto;
+  height: 2rem;
+  vertical-align: -0.21875rem;
 }
 
 h2 {
-  margin: 0 0 0.5rem;
-  font-size: 1.15rem;
+  margin: 0 0 1rem;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.5rem;
+}
+
+p {
+  margin: 0.75rem 0 0;
+}
+
+.muted {
+  color: var(--muted-foreground);
 }
 
 a {
-  color: var(--blue);
+  color: var(--brand);
+  text-underline-offset: 3px;
 }
 
 code, pre {
@@ -41,23 +102,34 @@ code, pre {
   font-size: 13px;
 }
 
+/* Code keeps --foreground inside an error line too: --destructive on --muted
+   is 4.39. */
 code {
-  color: var(--ink-soft);
+  padding: 0.125rem 0.25rem;
+  border-radius: 0.25rem;
+  background: var(--muted);
+  color: var(--foreground);
 }
 
 pre {
-  margin: 0.25rem 0 1rem;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid var(--grid);
+  margin: 0.5rem 0 0;
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius);
+  background: var(--muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-/* The recipe, the sample and the score on the left, the run and its charts on the right. */
+/* The recipe, the sample and the score on the left, the run and its charts
+   on the right, and the list of runs below both; one column below 60rem. */
 main {
   display: grid;
   grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
-  gap: 1rem 2.5rem;
+  align-items: start;
+  gap: var(--gutter);
+  max-width: var(--page);
+  margin: 0 auto;
+  padding: var(--gutter);
 }
 
 @media (max-width: 60rem) {
@@ -66,106 +138,219 @@ main {
   }
 }
 
-fieldset {
-  margin: 0 0 0.75rem;
-  padding: 0.25rem 0.75rem 0.5rem;
-  border: 1px solid var(--grid);
+.column {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
-  gap: 0.25rem 1.5rem;
+  gap: var(--gutter);
 }
 
+#runs-part {
+  grid-column: 1 / -1;
+}
+
+.card {
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--background);
+  box-shadow: var(--shadow);
+}
+
+/* The form: each group of the recipe under a hairline, its fields in a grid,
+   and each label above its input. */
+fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+  gap: 0.75rem 1rem;
+  min-width: 0;
+  margin: 1.25rem 0 0;
+  padding: 1.25rem 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* A legend that floats is an item of the fieldset's grid like any other,
+   and not drawn over its border. */
 legend {
-  color: var(--ink-soft);
+  float: left;
+  grid-column: 1 / -1;
+  padding: 0;
+  font-weight: 600;
 }
 
 label {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
-label.wide {
-  align-items: start;
   flex-direction: column;
+  gap: 0.375rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25;
 }
 
 input, select, textarea {
-  font: inherit;
   color: inherit;
-  background: white;
-  border: 1px solid var(--axis);
-  border-radius: 3px;
-  padding: 0.1rem 0.3rem;
+  background: var(--background);
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+  font: inherit;
+  font-weight: 400;
 }
 
 input:not([type]), select {
-  box-sizing: border-box;
-  width: 8rem;
+  width: 100%;
+  height: 2.25rem;
+  padding: 0 0.75rem;
+}
+
+/* A select adds a few pixels of its own before its text. */
+select {
+  padding-left: 0.5rem;
 }
 
 textarea {
-  box-sizing: border-box;
   width: 100%;
+  min-height: 4rem;
+  padding: 0.5rem 0.75rem;
   font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
 }
 
-#sample label:not(.wide) {
-  display: inline-flex;
-  margin-right: 1.5rem;
+::placeholder {
+  color: var(--muted-foreground);
 }
 
+input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+/* A checkbox of the recipe sits where an input of its row would, in a box
+   of the same 2.25rem. */
+fieldset input[type="checkbox"] {
+  margin: 0.625rem 0;
+}
+
+/* The focus ring is solid: shadcn's, the accent at half opacity, is 2.34 on
+   white, short of the 3:1 that a control's focus needs. */
+:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+/* Buttons: primary by default, outline (the presets) and destructive (Stop).
+   A disabled one is faded, which WCAG's contrast does not ask about. */
 button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 2.25rem;
+  padding: 0 1rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--primary);
+  color: var(--primary-foreground);
   font: inherit;
-  padding: 0.2rem 0.9rem;
-  border: 1px solid var(--blue);
-  border-radius: 3px;
-  background: var(--blue);
-  color: white;
+  font-size: 0.875rem;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-button[type="button"]:not([data-action]) {
-  background: white;
-  color: var(--blue);
+button:enabled:hover {
+  background: color-mix(in srgb, var(--primary) 90%, var(--background));
+}
+
+button.outline {
+  border-color: var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--shadow);
+}
+
+button.outline:enabled:hover {
+  background: var(--muted);
+}
+
+button.destructive {
+  background: var(--destructive);
+}
+
+/* Darker on hover, not lighter as the others: lighter, its text would fall
+   under 4.5:1. */
+button.destructive:enabled:hover {
+  background: color-mix(in srgb, var(--destructive) 85%, var(--foreground));
 }
 
 button:disabled {
-  border-color: var(--axis);
-  background: var(--grid);
-  color: var(--ink-soft);
-  cursor: default;
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
+.presets, .actions, .row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+/* The presets are small buttons, so that the three fit on one line. */
+.presets {
+  align-items: center;
+  margin: 0;
+  color: var(--muted-foreground);
+}
+
+.presets button {
+  height: 2rem;
+  padding: 0 0.75rem;
+}
+
+.actions {
+  margin-top: 1.5rem;
+}
+
+/* The sample's length and seed, and its button, on one row under the
+   prompt. */
+.row {
+  align-items: end;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.row label {
+  width: 8rem;
+}
+
+/* An alert: an error of an action, or the studio that does not answer. */
 .error {
-  margin: 0.5rem 0;
-  padding-left: 0.5rem;
-  border-left: 3px solid var(--red);
+  margin: 0.75rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--destructive);
+  border-radius: var(--radius);
+  color: var(--destructive);
 }
 
 .error:empty {
   display: none;
 }
 
+/* The run panel. */
 .state {
-  margin: 0 0 0.5rem;
+  margin: 0 0 1rem;
   font-weight: 600;
 }
 
 dl {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
-  gap: 0.1rem 1rem;
-  margin: 0 0 0.75rem;
-}
-
-dd.wide {
-  grid-column: span 3;
+  gap: 0.375rem 1rem;
+  margin: 0;
 }
 
 dt {
-  color: var(--ink-soft);
+  color: var(--muted-foreground);
 }
 
 dd {
@@ -173,78 +358,93 @@ dd {
   font-variant-numeric: tabular-nums;
 }
 
+dd.wide {
+  grid-column: span 3;
+}
+
+/* A sample and a text scored are white, so that the prompt's grey shows. */
+pre.sample, pre.score {
+  border: 1px solid var(--border);
+  background: var(--background);
+}
+
 .sample .prompt {
-  color: var(--ink-soft);
-  background: var(--grid);
+  background: var(--muted);
+  color: var(--muted-foreground);
 }
 
 /* A piece scored: its heat, from 0 to 100, is the share of red in its
    background. A loss that is not known has none, and is outlined. On tokens a
-   hairline ends each piece, which is not where a character ends. */
+   line in the inputs' grey, which shows on red, ends each piece, which is not
+   where a character ends. */
 .score span {
-  background: color-mix(in srgb, var(--red) var(--heat), transparent);
+  background: color-mix(in srgb, var(--plot-red) var(--heat), transparent);
 }
 
 .score.tokens span {
-  box-shadow: inset -1px 0 var(--axis);
+  box-shadow: inset -1px 0 var(--input);
 }
 
 .score span.unknown {
-  outline: 1px dashed var(--axis);
+  outline: 1px dashed var(--input);
 }
 
+/* The charts, drawn by plot on its own surface. */
 .charts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 36rem), 1fr));
   gap: 1rem;
 }
 
-.charts img {
+.charts img, #compare {
+  display: block;
   width: 100%;
   height: auto;
-  border: 1px solid var(--grid);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
 }
 
-/* The list of runs, below both columns. */
-#runs-part {
-  grid-column: 1 / -1;
+#compare {
+  width: min(100%, 54rem);
+  margin-top: 1rem;
 }
 
+/* The list of runs: each run is a tbody of two rows, its numbers and its
+   note with its command. */
 table {
+  width: 100%;
+  margin-top: 1rem;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
 }
 
 th {
-  border-bottom: 1px solid var(--axis);
-  color: var(--ink-soft);
-  font-weight: normal;
+  height: 2.5rem;
+  padding: 0 1rem 0 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-weight: 500;
   text-align: left;
 }
 
-th, td {
-  padding: 0.15rem 1rem 0.15rem 0;
+td {
+  padding: 0.5rem 1rem 0 0;
   vertical-align: baseline;
 }
 
 #runs tbody {
-  border-bottom: 1px solid var(--grid);
+  border-bottom: 1px solid var(--border);
 }
 
 .detail td {
-  padding-bottom: 0.4rem;
-  color: var(--ink-soft);
+  padding: 0.25rem 1rem 0.5rem 0;
+  color: var(--muted-foreground);
 }
 
 .detail code {
   display: block;
+  margin-top: 0.25rem;
+  padding: 0.375rem 0.5rem;
+  color: var(--muted-foreground);
   overflow-wrap: anywhere;
-}
-
-#compare {
-  display: block;
-  width: min(100%, 54rem);
-  height: auto;
-  margin-top: 0.75rem;
-  border: 1px solid var(--grid);
 }

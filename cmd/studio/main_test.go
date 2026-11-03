@@ -160,7 +160,7 @@ func TestRun(t *testing.T) {
 		}
 
 		for _, q := range []struct{ method, path, body, want string }{
-			{"GET", "", "", "<title>Training studio</title>"},
+			{"GET", "", "", "<title>claudette studio</title>"},
 			{"POST", "api/build", string(build), `"state":"ready"`},
 			{"POST", "api/train", "", `"state":"training"`},
 		} {

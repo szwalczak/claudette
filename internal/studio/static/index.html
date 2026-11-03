@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Training studio</title>
-<link rel="icon" href="data:,">
+<title>claudette studio</title>
+<link rel="icon" type="image/png" href="/static/icon.png">
 <link rel="stylesheet" href="/static/style.css">
 <script type="module" src="/static/app.js"></script>
 </head>
 <body>
 <header>
-  <h1>Training studio</h1>
+  <h1><img src="/static/logo.png" alt="claudette LLM" width="373" height="64"> studio</h1>
   <p id="offline" class="error" hidden>The studio does not answer. Is <code>go run ./cmd/studio</code> still
     running? The page reconnects by itself.</p>
 </header>
 <main>
 <div class="column">
-<section id="recipe-part">
+<section id="recipe-part" class="card">
   <h2>Recipe</h2>
   <form id="recipe">
-    <p>Start from <button type="button" id="phase4">phase 4's model</button>
-      <button type="button" id="phase5">phase 5's recipe</button>
-      <button type="button" id="phase7" title="the model of phase 7's sweeps, on characters">phase 7's GPT</button></p>
+    <p class="presets">Start from <button type="button" id="phase4" class="outline">phase 4's model</button>
+      <button type="button" id="phase5" class="outline">phase 5's recipe</button>
+      <button type="button" id="phase7" class="outline" title="the model of phase 7's sweeps, on characters">phase 7's GPT</button></p>
     <fieldset>
       <legend>Corpus</legend>
       <label>corpus <select name="corpus"></select></label>
@@ -83,39 +83,41 @@
       <label title="draws the initialization; seed + 1 draws the batches">seed
         <input name="seed" inputmode="numeric"></label>
     </fieldset>
-    <p>
+    <p class="actions">
       <button data-action="build" disabled>Build</button>
       <button type="button" data-action="train" id="train" disabled>Train</button>
-      <button type="button" data-action="stop" id="stop" disabled>Stop</button>
+      <button type="button" data-action="stop" id="stop" class="destructive" disabled>Stop</button>
     </p>
     <p class="error" id="recipe-error"></p>
   </form>
 </section>
-<section id="sample-part">
+<section id="sample-part" class="card">
   <h2>Sample</h2>
   <form id="sample">
-    <label class="wide">prompt
+    <label>prompt
       <textarea name="prompt" rows="2" placeholder="empty: from the start of a line"></textarea></label>
-    <label title="characters, or tokens on a tokenizer's vocabulary">length <input name="n" value="500" inputmode="numeric"></label>
-    <label>seed <input name="seed" value="1" inputmode="numeric"></label>
-    <p><button data-action="sample" disabled>Sample</button></p>
+    <div class="row">
+      <label title="characters, or tokens on a tokenizer's vocabulary">length <input name="n" value="500" inputmode="numeric"></label>
+      <label>seed <input name="seed" value="1" inputmode="numeric"></label>
+      <button data-action="sample" disabled>Sample</button>
+    </div>
     <p class="error" id="sample-error"></p>
   </form>
   <div id="drawn" hidden>
-    <p>Drawn at step <span id="drawn-at"></span>, after the prompt in grey:</p>
+    <p class="muted">Drawn at step <span id="drawn-at"></span>, after the prompt in grey:</p>
     <pre class="sample"><span id="drawn-prompt" class="prompt"></span><span id="drawn-text"></span></pre>
   </div>
 </section>
-<section id="score-part">
+<section id="score-part" class="card">
   <h2>Score</h2>
   <form id="score">
-    <label class="wide">text
+    <label>text
       <textarea name="text" rows="3" placeholder="a text in the corpus's characters, or any on tokens"></textarea></label>
-    <p><button data-action="score" disabled>Score</button></p>
+    <div class="row"><button data-action="score" disabled>Score</button></div>
     <p class="error" id="score-error"></p>
   </form>
   <div id="scored" hidden>
-    <p>Scored at step <span id="scored-at"></span>: on average <span id="scored-mean"></span> a
+    <p class="muted">Scored at step <span id="scored-at"></span>: on average <span id="scored-mean"></span> a
       <span id="scored-unit"></span>, against <span id="scored-uniform"></span> for a uniform guess. The redder a
       piece, the more it surprised the model: its loss, −ln p, as a share of the uniform guess's, full red from it
       on. A piece is a character, or on tokens the tokens of whole characters, and it shows its loss and p when
@@ -125,7 +127,7 @@
 </section>
 </div>
 <div class="column">
-<section id="run-part">
+<section id="run-part" class="card">
   <h2>Run</h2>
   <p class="state" data-run="state"></p>
   <div class="model" hidden>
@@ -142,12 +144,12 @@
       <dt title="the val loss of the counted bigram: the line to beat">bigram</dt><dd data-run="baseline"></dd>
       <dt>note</dt><dd class="wide" data-run="note"></dd>
     </dl>
-    <p>The same run from the command line, and its log as <code>-csv</code> writes it
+    <p class="muted">The same run from the command line, and its log as <code>-csv</code> writes it
       (<a href="/log.csv" download="log.csv">log.csv</a>):</p>
     <pre data-run="command"></pre>
   </div>
 </section>
-<section id="charts" class="model" hidden>
+<section id="charts" class="card model" hidden>
   <h2>Charts</h2>
   <div class="charts">
     <img data-chart="loss" alt="the loss chart" width="720" height="450">
@@ -156,10 +158,10 @@
   </div>
 </section>
 </div>
-<section id="runs-part" hidden>
+<section id="runs-part" class="card" hidden>
   <h2>Runs</h2>
-  <p>The runs of this session, in the order they ended. Tick up to <span id="max-compare"></span> to draw their
-    val losses on one chart.</p>
+  <p class="muted">The runs of this session, in the order they ended. Tick up to <span id="max-compare"></span> to
+    draw their val losses on one chart.</p>
   <table id="runs">
     <thead>
       <tr><th></th><th>run</th><th>corpus</th><th>model</th><th>optimizer</th><th>η</th><th>steps</th>

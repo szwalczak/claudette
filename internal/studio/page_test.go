@@ -19,23 +19,32 @@ import (
 	"llm/internal/trainer"
 )
 
-// pageTypes are the files of the page (D12) and the media types they are
-// served with: a module script needs a JavaScript type, or the browser
-// refuses to run it.
+// pageTypes are the files of the page (D12, and D5 of
+// tasks/07b-studio-ux.md) and the media types they are served with: a module
+// script needs a JavaScript type, or the browser refuses to run it.
 var pageTypes = map[string]string{
 	"index.html": "text/html",
 	"style.css":  "text/css",
 	"app.js":     "text/javascript",
 	"logic.mjs":  "text/javascript",
+	"logo.png":   "image/png",
+	"icon.png":   "image/png",
 }
 
-// TestPageFiles is D12 and done-when 5: the program embeds the page's four
+// maxImage is the most bytes of an image of the page (D6 of
+// tasks/07b-studio-ux.md): the copies made for the screen are a few kB, and
+// the originals in assets/, 53 and 158 kB, must not be embedded instead.
+const maxImage = 32 << 10
+
+// TestPageFiles is D12 and done-when 5: the program embeds the page's six
 // files and no other (not logic.test.mjs), serves each with its type, and
 // everything they load is one of them: the /static/ paths that index.html
 // names and the modules that a script imports. Every file but index.html is
-// loaded. None names a URL with a scheme or one that starts with //, so the
-// page loads nothing from outside the program; none parses text as HTML; and
-// the page shows the charts that Chart draws.
+// loaded. The two images are PNGs of at most maxImage bytes. The four text
+// files name no URL with a scheme or one that starts with //, so the page
+// loads nothing from outside the program; none parses text as HTML; and the
+// page shows the charts that Chart draws. The bytes of a PNG may spell any
+// of these by chance, so they are looked for in the text files only.
 func TestPageFiles(t *testing.T) {
 	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
 	entries, err := fs.ReadDir(static, ".")
@@ -61,16 +70,22 @@ func TestPageFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, re := range []*regexp.Regexp{outside, html} {
-			if i := re.FindIndex(b); i != nil {
-				t.Errorf("%s has %q", name, b[max(0, i[0]-20):min(len(b), i[1]+20)])
+		if typ == "image/png" {
+			if !strings.HasPrefix(string(b), "\x89PNG\r\n\x1a\n") || len(b) > maxImage {
+				t.Errorf("%s: %d bytes, starting %q; want a PNG of at most %d", name, len(b), b[:min(8, len(b))], maxImage)
 			}
-		}
-		for _, m := range ref.FindAllStringSubmatch(string(b), -1) {
-			loaded[m[1]+m[2]] = true
-		}
-		for _, m := range chart.FindAllStringSubmatch(string(b), -1) {
-			drawn[m[1]] = true
+		} else {
+			for _, re := range []*regexp.Regexp{outside, html} {
+				if i := re.FindIndex(b); i != nil {
+					t.Errorf("%s has %q", name, b[max(0, i[0]-20):min(len(b), i[1]+20)])
+				}
+			}
+			for _, m := range ref.FindAllStringSubmatch(string(b), -1) {
+				loaded[m[1]+m[2]] = true
+			}
+			for _, m := range chart.FindAllStringSubmatch(string(b), -1) {
+				drawn[m[1]] = true
+			}
 		}
 		path := "/static/" + name
 		if name == "index.html" {
@@ -93,6 +108,98 @@ func TestPageFiles(t *testing.T) {
 	}
 	if got, want := slices.Sorted(maps.Keys(drawn)), slices.Sorted(maps.Keys(charts)); !slices.Equal(got, want) {
 		t.Errorf("the page shows the charts %q, want those that Chart draws, %q", got, want)
+	}
+}
+
+// luminance is WCAG's relative luminance of the sRGB color #rrggbb (design
+// note 2 of tasks/07b-studio-ux.md): each channel c, in [0, 1], linearized,
+// c/12.92 up to 0.04045 and ((c + 0.055)/1.055)^2.4 above, then weighed by
+// how bright the eye sees it, green ten times as much as blue.
+func luminance(hex string) float64 {
+	var lin [3]float64
+	for i := range lin {
+		v, err := strconv.ParseUint(hex[1+2*i:3+2*i], 16, 8)
+		if err != nil {
+			panic(err)
+		}
+		c := float64(v) / 255
+		if c <= 0.04045 {
+			lin[i] = c / 12.92
+		} else {
+			lin[i] = math.Pow((c+0.055)/1.055, 2.4)
+		}
+	}
+	return 0.2126*lin[0] + 0.7152*lin[1] + 0.0722*lin[2]
+}
+
+// contrast is WCAG's contrast of two colors #rrggbb, (L₁ + 0.05)/(L₂ + 0.05)
+// with the lighter over the darker: from 1 to 21.
+func contrast(a, b string) float64 {
+	la, lb := luminance(a), luminance(b)
+	return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+}
+
+// TestPageContrast is done-when 4 of tasks/07b-studio-ux.md. contrast gives
+// the known values, among them design note 2's for shadcn's own colors. Then,
+// on the color tokens of style.css itself, every pair that the page draws text
+// with reaches WCAG's AA, 4.5:1, and the focus ring on grey 3:1. Every color
+// token is in a pair or draws no text, so a token added later is measured too.
+func TestPageContrast(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want float64
+	}{
+		{"#ffffff", "#000000", 21},
+		{"#000000", "#ffffff", 21},
+		{"#71717a", "#ffffff", 4.83}, // shadcn's zinc-500 on white
+		{"#71717a", "#f4f4f5", 4.40}, // and on zinc-100, where it fails
+		{"#ffffff", "#ef4444", 3.76}, // white on shadcn's red-500
+	} {
+		if got := contrast(c.a, c.b); !(math.Abs(got-c.want) <= 0.005) {
+			t.Errorf("contrast(%s, %s) = %.4f, want %.2f", c.a, c.b, got, c.want)
+		}
+	}
+	css, err := fs.ReadFile(static, "style.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := map[string]string{}
+	for _, m := range regexp.MustCompile(`--([a-z-]+): (#[0-9a-f]{6});`).FindAllStringSubmatch(string(css), -1) {
+		tokens[m[1]] = m[2]
+	}
+	pairs := []struct {
+		fg, bg string
+		min    float64
+	}{
+		{"foreground", "background", 4.5},          // text
+		{"muted-foreground", "background", 4.5},    // labels of numbers, notes, placeholders
+		{"muted-foreground", "muted", 4.5},         // a sample's prompt, a command in the list of runs
+		{"foreground", "muted", 4.5},               // code, the run's command
+		{"primary-foreground", "primary", 4.5},     // a primary button
+		{"primary-foreground", "destructive", 4.5}, // Stop
+		{"destructive", "background", 4.5},         // an error line
+		{"brand", "background", 4.5},               // a link, and the focus ring on white
+		{"foreground", "plot-red", 4.5},            // a piece scored at full heat
+		{"brand", "muted", 3},                      // the focus ring on grey
+	}
+	// The hairlines, and the edge of an input, which design note 2 does not
+	// hold to 3:1, draw no text.
+	measured := map[string]bool{"border": true, "input": true}
+	for _, p := range pairs {
+		fg, bg := tokens[p.fg], tokens[p.bg]
+		if fg == "" || bg == "" {
+			t.Errorf("style.css has no color --%s or no --%s", p.fg, p.bg)
+			continue
+		}
+		measured[p.fg], measured[p.bg] = true, true
+		if c := contrast(fg, bg); !(c >= p.min) {
+			t.Errorf("--%s on --%s: %.2f, want at least %.1f", p.fg, p.bg, c, p.min)
+		}
+	}
+	for name := range tokens {
+		if !measured[name] {
+			t.Errorf("--%s is a color in no pair that this test measures", name)
+		}
 	}
 }
 
