@@ -42,7 +42,9 @@ const maxImage = 32 << 10
 // names and the modules that a script imports. Every file but index.html is
 // loaded. The two images are PNGs of at most maxImage bytes. The four text
 // files name no URL with a scheme or one that starts with //, so the page
-// loads nothing from outside the program; none parses text as HTML; and the
+// loads nothing from outside the program; the help's links to Wikipedia, which
+// a reader follows and which load nothing, are the one exception
+// (TestPageLinks). None parses text as HTML; and the
 // page shows the charts that Chart draws. The bytes of a PNG may spell any
 // of these by chance, so they are looked for in the text files only.
 func TestPageFiles(t *testing.T) {
@@ -61,6 +63,8 @@ func TestPageFiles(t *testing.T) {
 	ref := regexp.MustCompile(`(?:src|href)="/static/([^"]+)"|from "\./([^"]+)"`)
 	// A URL with a scheme, or one that starts with // and takes the page's.
 	outside := regexp.MustCompile(`://|["'(=]//`)
+	// A link of the help, whose URL is taken out before outside looks.
+	wiki := regexp.MustCompile(`<a href="https://en\.wikipedia\.org/wiki/[^"]*"`)
 	// What would parse text as HTML (D12).
 	html := regexp.MustCompile(`innerHTML|outerHTML|insertAdjacentHTML|document\.write`)
 	chart := regexp.MustCompile(`data-chart="([^"]+)"`)
@@ -75,9 +79,9 @@ func TestPageFiles(t *testing.T) {
 				t.Errorf("%s: %d bytes, starting %q; want a PNG of at most %d", name, len(b), b[:min(8, len(b))], maxImage)
 			}
 		} else {
-			for _, re := range []*regexp.Regexp{outside, html} {
-				if i := re.FindIndex(b); i != nil {
-					t.Errorf("%s has %q", name, b[max(0, i[0]-20):min(len(b), i[1]+20)])
+			for re, s := range map[*regexp.Regexp][]byte{outside: wiki.ReplaceAll(b, []byte("<a")), html: b} {
+				if i := re.FindIndex(s); i != nil {
+					t.Errorf("%s has %q", name, s[max(0, i[0]-20):min(len(s), i[1]+20)])
 				}
 			}
 			for _, m := range ref.FindAllStringSubmatch(string(b), -1) {
@@ -144,9 +148,9 @@ func TestPageTabs(t *testing.T) {
 //     data-explains="recipe.lr" or "run.val", and no entry explains anything
 //     else, nor does a title hint, which a pointer at rest shows and a
 //     keyboard never does;
-//   - every dialog is labelled by its heading, has a Close that a form of
-//     method dialog submits, and lies inside no form, where the parser would
-//     drop that one;
+//   - every dialog is labelled by its heading, has a Close, a "×" labelled
+//     so, that a form of method dialog submits, and lies inside no form, where
+//     the parser would drop that one;
 //   - each part of the page, a card or a group of the recipe, has one "?"
 //     after its heading, About it, which is type="button", or it would
 //     submit the recipe from a legend;
@@ -200,7 +204,7 @@ func TestPageHelp(t *testing.T) {
 			t.Errorf("the dialog %s is labelled by %s, which is not its heading", id, label)
 			continue
 		}
-		if !strings.Contains(body, `<form method="dialog"><button class="outline">Close</button></form>`) {
+		if !strings.Contains(body, `<form method="dialog"><button class="close" aria-label="Close">×</button></form>`) {
 			t.Errorf("the dialog %s has no Close", id)
 		}
 		headings[id] = h[1]
@@ -240,6 +244,60 @@ func TestPageHelp(t *testing.T) {
 		if opened[id] != 1 {
 			t.Errorf("the dialog %s is opened by %d \"?\", want 1", id, opened[id])
 		}
+	}
+}
+
+// TestPageLinks holds the help's links out of the page, on index.html:
+//   - each goes to an article of the English Wikipedia, over https, and opens
+//     in a new tab, target="_blank", so that the page keeps its forms; a
+//     browser opens such a tab with noopener, so it cannot reach back;
+//   - each lies in a dialog, and no dialog has one link twice: a term is
+//     linked once in each, where it is named first or explained.
+func TestPageLinks(t *testing.T) {
+	b, err := fs.ReadFile(static, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(b)
+	article := regexp.MustCompile(`^https://en\.wikipedia\.org/wiki/[^\s"#/]+(?:#[^\s"]+)?$`)
+
+	dialogs := regexp.MustCompile(`(?s)<dialog id="([^"]+)".*?</dialog>`).FindAllStringSubmatchIndex(page, -1)
+	in := func(at int) string { // the id of the dialog that holds byte at, or ""
+		for _, d := range dialogs {
+			if d[0] <= at && at < d[1] {
+				return page[d[2]:d[3]]
+			}
+		}
+		return ""
+	}
+	attr := regexp.MustCompile(`\shref="([^"]*)"`)
+	links := 0
+	seen := map[string]bool{} // dialog id and href
+	for _, m := range regexp.MustCompile(`<a\s[^>]*>`).FindAllStringIndex(page, -1) {
+		tag := page[m[0]:m[1]]
+		href := attr.FindStringSubmatch(tag)
+		if href == nil || strings.HasPrefix(href[1], "#") || strings.HasPrefix(href[1], "/") {
+			continue // a tab, or a file the studio serves
+		}
+		links++
+		if !article.MatchString(href[1]) {
+			t.Errorf("a link goes to %s, which is no article of the English Wikipedia", href[1])
+		}
+		if !strings.Contains(tag, ` target="_blank"`) {
+			t.Errorf("the link to %s opens in the page's own tab", href[1])
+		}
+		id := in(m[0])
+		if id == "" {
+			t.Errorf("the link to %s lies outside the help", href[1])
+			continue
+		}
+		if seen[id+" "+href[1]] {
+			t.Errorf("the dialog %s links %s twice", id, href[1])
+		}
+		seen[id+" "+href[1]] = true
+	}
+	if links == 0 {
+		t.Error("the help has no link out of the page")
 	}
 }
 

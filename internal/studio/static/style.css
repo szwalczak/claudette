@@ -382,9 +382,9 @@ button:disabled {
   cursor: not-allowed;
 }
 
-/* The "?" that opens a part's help: a ghost button, the character in a
-   circle. */
-button.help {
+/* The "?" that opens a part's help, and the "×" that closes it: a ghost
+   button, the character in a circle. */
+button.help, button.close {
   width: 1.75rem;
   height: 1.75rem;
   padding: 0;
@@ -395,9 +395,16 @@ button.help {
   font-weight: 600;
 }
 
-button.help:enabled:hover {
+button.help:enabled:hover, button.close:enabled:hover {
   background: var(--muted);
   color: var(--foreground);
+}
+
+/* A "×" is smaller than a "?" at one size, and a thin one reads as a cross. */
+button.close {
+  font-size: 1.25rem;
+  font-weight: 400;
+  line-height: 1;
 }
 
 .presets, .actions, .row {
