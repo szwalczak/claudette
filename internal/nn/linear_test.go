@@ -111,6 +111,9 @@ func TestNewLinear(t *testing.T) {
 	if zero := NewLinear(3, 2, 0, nil); !testutil.IsZero(zero.W.W.Data) {
 		t.Errorf("std = 0 gives W = %v, want zeros", zero.W.W.Data)
 	}
+	if got, want := l.Params(), []*Param{l.W, l.B}; !slices.Equal(got, want) {
+		t.Error("Params are not W and b")
+	}
 }
 
 func TestNewLinearBadArgumentsPanic(t *testing.T) {

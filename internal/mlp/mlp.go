@@ -215,10 +215,10 @@ func New(cfg Config, rng *tensor.RNG) *Model {
 func (m *Model) Params() []*nn.Param {
 	ps := []*nn.Param{m.Emb.Table}
 	for l, layer := range m.Hidden {
-		ps = append(ps, layer.W, layer.B)
+		ps = append(ps, layer.Params()...)
 		ps = append(ps, m.norms[l].Params()...)
 	}
-	return append(ps, m.Out.W, m.Out.B)
+	return append(ps, m.Out.Params()...)
 }
 
 // NumParams returns the number of trained numbers (derivation 1):

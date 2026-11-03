@@ -43,6 +43,9 @@ func NewLinear(in, out int, std float32, rng *tensor.RNG) *Linear {
 	return &Linear{W: NewParam(w), B: NewParam(tensor.New(out))}
 }
 
+// Params returns W and b, in that order.
+func (l *Linear) Params() []*Param { return []*Param{l.W, l.B} }
+
 // Forward returns Y = X·W + 1·bᵀ (B×O) for x (B×I), a new tensor, and keeps
 // x, not a copy, for Backward: x must not change until then. A view is read
 // through MatMul, which copies it.

@@ -76,6 +76,5 @@ func (b *Block) Backward(dy *tensor.Tensor) *tensor.Tensor {
 // Params returns the parameters in the order of the data: LN₁'s, Attn's (Proj,
 // Out), LN₂'s, then the weights and biases of Fc₁ and Fc₂.
 func (b *Block) Params() []*nn.Param {
-	return slices.Concat(b.LN1.Params(), b.Attn.Params(), b.LN2.Params(),
-		[]*nn.Param{b.Fc1.W, b.Fc1.B, b.Fc2.W, b.Fc2.B})
+	return slices.Concat(b.LN1.Params(), b.Attn.Params(), b.LN2.Params(), b.Fc1.Params(), b.Fc2.Params())
 }

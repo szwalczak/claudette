@@ -82,7 +82,8 @@ func loadRecipe(t *testing.T, r recipe.Recipe) *recipe.Corpus {
 // start returns the model of r on c, drawn from seed, the ends of its training
 // windows, and the trainer.Config of D12 at the peak rate lr: a warmup and a cosine
 // to lr/10, clipping at 2, and a train column from gpt.Runs, whose cost is val's
-// (D9). Every point goes to t.Logf, so a long run shows its progress.
+// (D9), drawn with the batches' seed as recipe.New draws it. Every point goes to
+// t.Logf, so a long run shows its progress.
 func (r row) start(t *testing.T, c *recipe.Corpus, lr float32, seed uint64) (*gpt.Model, []int, trainer.Config) {
 	shape := r.shape
 	shape.V = c.Tok.Size()

@@ -2,6 +2,7 @@ package diag
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -168,7 +169,8 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errBoom }
 // TestTenths: ratios recorded at steps 0, 10, …, 90 of a run of 100 steps,
 // one per tenth, are their own means; of a run of 200 steps, two per tenth until
 // step 100, and none after. +Inf, −Inf and NaN are left out, so at 100 steps
-// each leaves its tenth with no mean.
+// each leaves its tenth with no mean. A step outside the run panics with Tenths'
+// own message: the last at 90 of 90 steps or of none, and one below 0.
 func TestTenths(t *testing.T) {
 	u := &Updates{Names: []string{"W"}, Ratios: [][]float64{nil}}
 	for s := 0; s < 100; s += 10 {
@@ -188,6 +190,21 @@ func TestTenths(t *testing.T) {
 		if got := u.Tenths(tt.steps)[0]; !slices.EqualFunc(got, tt.want, testutil.Same) {
 			t.Errorf("Tenths of %d steps = %v, want %v", tt.steps, got, tt.want)
 		}
+	}
+	below := &Updates{Names: []string{"W"}, Steps: []int{-1}, Ratios: [][]float64{{0}}}
+	for _, tt := range []struct {
+		u     *Updates
+		steps int
+	}{{u, 90}, {u, 0}, {below, 10}} {
+		func() {
+			defer func() {
+				if r := recover(); !strings.HasPrefix(fmt.Sprint(r), "diag: Tenths") {
+					t.Errorf("Tenths of %d steps with steps %d to %d recorded: panic %v, want Tenths' own",
+						tt.steps, tt.u.Steps[0], tt.u.Steps[len(tt.u.Steps)-1], r)
+				}
+			}()
+			tt.u.Tenths(tt.steps)
+		}()
 	}
 }
 

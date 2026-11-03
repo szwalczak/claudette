@@ -57,9 +57,7 @@ func NewAttention(d, heads int, std, outStd float32, rng *tensor.RNG) *Attention
 }
 
 // Params returns the weights and biases of Proj and of Out, in that order.
-func (a *Attention) Params() []*Param {
-	return []*Param{a.Proj.W, a.Proj.B, a.Out.W, a.Out.B}
-}
+func (a *Attention) Params() []*Param { return slices.Concat(a.Proj.Params(), a.Out.Params()) }
 
 // Forward returns Y ((B·t)×d) for x ((B·t)×d), windows of t rows, a new tensor.
 // It keeps x, not a copy, for Backward: x must not change until then. A view

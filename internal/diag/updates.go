@@ -83,7 +83,15 @@ func (u *Updates) Step(lr float32) {
 // ⌊10·s/steps⌋ = j, leaving out the values that are not finite (a matrix at 0
 // at step 0 gives +Inf), and is NaN where none is left. A mean of logarithms is
 // the logarithm of the geometric mean of the ratios.
+//
+// Panics unless every recorded step is in [0, steps): a step past the run has
+// no tenth.
 func (u *Updates) Tenths(steps int) [][]float64 {
+	for _, s := range u.Steps {
+		if s < 0 || s >= steps {
+			panic(fmt.Sprintf("diag: Tenths: step %d recorded, want every step in [0, %d)", s, steps))
+		}
+	}
 	means := make([][]float64, len(u.Ratios))
 	for k, rs := range u.Ratios {
 		var sum [10]float64
