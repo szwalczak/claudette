@@ -178,10 +178,15 @@ dd {
   background: var(--grid);
 }
 
-/* A character scored: its heat, from 0 to 100, is the share of red in its
-   background. A loss that is not known has none, and is outlined. */
+/* A piece scored: its heat, from 0 to 100, is the share of red in its
+   background. A loss that is not known has none, and is outlined. On tokens a
+   hairline ends each piece, which is not where a character ends. */
 .score span {
   background: color-mix(in srgb, var(--red) var(--heat), transparent);
+}
+
+.score.tokens span {
+  box-shadow: inset -1px 0 var(--axis);
 }
 
 .score span.unknown {

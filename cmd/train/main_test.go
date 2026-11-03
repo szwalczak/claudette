@@ -15,12 +15,12 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/recipe"
+	"llm/internal/studio"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
 
@@ -29,44 +29,9 @@ import (
 // have it.
 var abText = strings.Repeat("ąb\n", 4000)
 
-// tokensV is the V of the tokenizer of tokenFiles: the 256 bytes and 2 merges.
+// tokensV is the V of the tokenizer of the tests on tokens: the 256 bytes and 2
+// merges.
 const tokensV = 258
-
-// tokenFiles writes what cmd/tokenize -vocab tokensV -out dir/tokens writes of
-// text, a corpus "shakespeare": a tokenizer trained on the whole text and the tokens
-// of its chunks, each encoded on its own.
-func tokenFiles(t *testing.T, dir, text string) {
-	t.Helper()
-	segs := dataset.Segments(text, dataset.Chunk)
-	words := tokenizer.NewWords(tokenizer.SplitGPT2)
-	for _, seg := range segs {
-		words.Add(seg, 1)
-	}
-	tok, _, err := tokenizer.TrainBPE(words, tokensV-256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids, starts, err := tokenizer.EncodeSegments(tok, segs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var bpe, toks bytes.Buffer
-	if _, err := tok.WriteTo(&bpe); err != nil {
-		t.Fatal(err)
-	}
-	if err := dataset.WriteTokens(&toks, dataset.Tokens{V: tokensV, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}); err != nil {
-		t.Fatal(err)
-	}
-	base := filepath.Join(dir, "tokens", fmt.Sprintf("shakespeare-%d", tokensV))
-	if err := os.MkdirAll(filepath.Dir(base), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for path, data := range map[string][]byte{base + ".bpe": bpe.Bytes(), base + ".shakespeare.tok": toks.Bytes()} {
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
 
 // smallConfig is a small GPT on the characters of the corpus in dir, trained for 6
 // steps, and a sample of 20 characters after the default prompt.
@@ -92,7 +57,7 @@ func output(t *testing.T, cfg config) string {
 // give the same output to the byte, and another seed another.
 func TestRun(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	tokenFiles(t, dir, abText)
+	tokentest.Files(t, dir, abText, tokensV)
 	for _, tt := range []struct {
 		name  string
 		vocab int
@@ -249,7 +214,8 @@ func TestRecipeArgs(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		r    recipe.Recipe
-	}{{"phase 7", recipe.Phase7()}, {"characters", chars}, {"shape", shape}, {"sgd", sgd}, {"adam", adam}, {"drop", drop}} {
+	}{{"phase 7", recipe.Phase7()}, {"the sweep model", recipe.Phase7Sweep()}, {"characters", chars}, {"shape", shape},
+		{"sgd", sgd}, {"adam", adam}, {"drop", drop}} {
 		if err := tt.r.Check(); err != nil {
 			t.Fatalf("%s: Check = %v", tt.name, err)
 		}
@@ -267,7 +233,7 @@ func TestRecipeArgs(t *testing.T) {
 // first link of done-when 6 of tasks/07-gpt.md, on tokens.
 func TestRecipeCSV(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	tokenFiles(t, dir, abText)
+	tokentest.Files(t, dir, abText, tokensV)
 	r := smallConfig(dir).recipe
 	r.Vocab = tokensV
 	path := filepath.Join(t.TempDir(), "loss.csv")
@@ -289,6 +255,53 @@ func TestRecipeCSV(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want.Bytes()) {
 		t.Errorf("cmd/train %q wrote\n%s (%v)\nwant recipe.New's log:\n%s", r.Args(), got, err, want.Bytes())
+	}
+}
+
+// TestStudioCommand is done-when 6 of tasks/07-gpt.md, end to end: a run of the
+// studio, built from the form's recipe, and the command line its page shows give
+// the same log to the byte, for a small GPT on characters and on tokens.
+func TestStudioCommand(t *testing.T) {
+	for _, v := range []int{0, tokensV} {
+		t.Run(fmt.Sprintf("vocab %d", v), func(t *testing.T) {
+			dir := testutil.CorpusDir(t, abText)
+			r := smallConfig(dir).recipe
+			if r.Vocab = v; v > 0 {
+				tokentest.Files(t, dir, abText, v)
+			}
+			s := studio.NewSession(dir)
+			defer s.Close()
+			changed, cancel := s.Subscribe()
+			defer cancel()
+			if err := s.Build(r); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Train(); err != nil {
+				t.Fatal(err)
+			}
+			for s.Status().State != studio.Done {
+				<-changed
+			}
+			var page bytes.Buffer
+			if err := s.WriteCSV(&page); err != nil {
+				t.Fatal(err)
+			}
+			command, ok := strings.CutPrefix(s.Status().Command, "go run ./cmd/train")
+			if !ok {
+				t.Fatalf("the page shows %q, want cmd/train's command", s.Status().Command)
+			}
+			path := filepath.Join(t.TempDir(), "loss.csv")
+			cfg, err := parse(append(strings.Fields(command), "-data", dir, "-csv", path, "-n", "0"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := run(io.Discard, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, page.Bytes()) {
+				t.Errorf("%q wrote\n%s (%v)\nwant the studio's log:\n%s", command, got, err, page.Bytes())
+			}
+		})
 	}
 }
 
@@ -324,7 +337,7 @@ func TestRunErrors(t *testing.T) {
 		})
 	}
 	tokens := t.TempDir()
-	tokenFiles(t, tokens, abText)
+	tokentest.Files(t, tokens, abText, tokensV)
 	cfg := smallConfig(tokens)
 	cfg.recipe.Vocab = tokensV
 	cfg.prompt = "😀"

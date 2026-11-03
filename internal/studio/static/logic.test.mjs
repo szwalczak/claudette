@@ -5,7 +5,7 @@
 // They read ../testdata/page.json, which TestPageData keeps equal to what the
 // server sends and decides: the fields of a recipe with their kinds, the
 // presets, a status in each state with its runs, the states that each action
-// needs, the most runs that the compare chart draws, and two scores of a
+// needs, the most runs that the compare chart draws, and three scores of a
 // text. They also read index.html, whose elements app.js fills from what
 // logic.mjs returns.
 
@@ -14,17 +14,18 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
   allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, perByte, reads,
-  recipe, runRow, runText, sampleBody, scoreChars, whole,
+  recipe, runRow, runText, sampleBody, scorePieces, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const page = JSON.parse(read("../testdata/page.json"));
-const {phase4, phase5} = page.presets;
+const {phase4, phase5, phase7} = page.presets;
 
-// The settings that only some optimizers or schedules read (D4), and those that
-// only a GPT reads (D10 of tasks/07-gpt.md).
+// The settings that only some optimizers or schedules read (D4), those that only
+// a GPT reads and those that only an MLP reads (D10 of tasks/07-gpt.md).
 const settings = ["momentum", "beta2", "l2", "wd", "drop", "warmup"];
 const gptOnly = ["vocab", "heads", "untied", "dropout"];
+const mlpOnly = {hidden: 0, norm: "", residual: false, gain: 0, act: ""};
 
 test("the form's fields are those of recipe.Recipe, in its order, each of its kind", () => {
   assert.deepEqual(Object.entries(fields), page.fields);
@@ -35,7 +36,8 @@ test("a recipe goes through the form and back unchanged", () => {
     ...phase4, cut: 1000, "train-frac": 0.123456789012345678, gain: 1e-7, lr: 0.1 + 0.2, clip: 1e21,
     residual: true, seed: Number.MAX_SAFE_INTEGER,
   };
-  for (const r of [phase4, phase5, edges]) {
+  const tokens = {...phase7, vocab: 1024, dropout: 0.1, untied: true};
+  for (const r of [phase4, phase5, phase7, edges, tokens]) {
     assert.deepEqual(Object.keys(r), Object.keys(fields));
     assert.deepEqual(recipe(formValues(r)), r);
   }
@@ -58,7 +60,32 @@ test("a GPT's fields are hidden from an MLP, and sent as 0", () => {
   }
   assert.deepEqual(recipe(values), phase4);
   assert.equal(formValues(phase4).untied, false);
-  assert.deepEqual(recipe({...values, model: "gpt"}), {...phase4, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2});
+  assert.deepEqual(recipe({...values, model: "gpt"}),
+    {...phase4, ...mlpOnly, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2});
+});
+
+test("an MLP's fields are hidden from a GPT, and sent as what a recipe holds there, whatever the form has", () => {
+  assert.deepEqual(Object.fromEntries(Object.keys(mlpOnly).map((key) => [key, phase7[key]])), mlpOnly);
+  const typed = {hidden: "x", norm: "layer", residual: true, gain: "x", act: "gelu"};
+  const values = {...formValues(phase7), ...typed};
+  for (const key of Object.keys(mlpOnly)) {
+    assert.equal(reads(key, values), false, key);
+    assert.equal(reads(key, {...values, model: "mlp"}), true, key);
+  }
+  assert.deepEqual(recipe(values), phase7);
+});
+
+test("choosing the other model starts from its defaults, which its inputs can hold", () => {
+  const shown = (r, keys) => Object.fromEntries(keys.map((key) => [key, formValues(r)[key]]));
+  assert.deepEqual(shown(phase7, Object.keys(mlpOnly)), {hidden: "256", norm: "none", residual: false, gain: "0", act: "tanh"});
+  assert.deepEqual(shown(phase4, gptOnly), {vocab: "0", heads: "4", untied: false, dropout: "0"});
+  assert.deepEqual(recipe({...formValues(phase7), model: "mlp"}),
+    {...phase7, model: "mlp", vocab: 0, heads: 0, hidden: 256, norm: "none", act: "tanh"});
+  assert.deepEqual(recipe({...formValues(phase4), model: "gpt"}), {...phase4, ...mlpOnly, model: "gpt", heads: 4});
+  const html = read("./index.html");
+  for (const option of ["gpt", "none", "tanh"]) {
+    assert.ok(html.includes(`<option>${option}</option>`), option);
+  }
 });
 
 test("each optimizer and schedule shows the fields it reads, and sends the others as 0", () => {
@@ -74,7 +101,7 @@ test("each optimizer and schedule shows the fields it reads, and sends the other
     const values = {...formValues(phase5), ...typed, opt, sched};
     const name = `${opt}, ${sched}`;
     assert.deepEqual(recipe(values), {...phase5, ...want, opt, sched}, name);
-    for (const key of Object.keys(fields).filter((key) => !gptOnly.includes(key))) {
+    for (const key of Object.keys(fields).filter((key) => !gptOnly.includes(key) && !(key in mlpOnly))) {
       assert.equal(reads(key, values), !settings.includes(key) || want[key] !== 0, `${name}: ${key}`);
     }
     // What the form holds in a field that is not read is not even parsed.
@@ -103,7 +130,7 @@ test("whole and float take numbers as people type them", () => {
 
 test("recipe parses each field as its kind, and names the field whose text is not one", () => {
   for (const [key, kind] of Object.entries(fields)) {
-    const r = reads(key, phase5) ? phase5 : reads(key, phase4) ? phase4 : {...phase5, model: "gpt"}; // a recipe that reads key
+    const r = reads(key, phase5) ? phase5 : reads(key, phase4) ? phase4 : phase7; // a recipe that reads key
     const values = formValues(r);
     if (kind === "int") {
       assert.equal(recipe({...values, [key]: "12"})[key], 12, key);
@@ -182,6 +209,7 @@ test("the run panel of a status in each state", () => {
   ]) {
     assert.deepEqual(runText(statuses[name]), want, name);
   }
+  assert.equal(runText(statuses.gpt).command, "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000");
   assert.equal(runText({...statuses.training, state: "stopping"}).state, "stopping: evaluating the last point");
   assert.equal(runText({...statuses.empty, state: "paused"}).state, "paused"); // a state the page does not know
 });
@@ -191,11 +219,11 @@ test("the row of each run that has ended, and the most runs that can be ticked",
   assert.deepEqual(stopped.runs.map(runRow), [
     {
       n: "1", corpus: "shakespeare", shape: "n = 8, d = 16, H = 256, tanh", opt: "sgd", lr: "0.3",
-      steps: "50,000 of 50,000", val: "1.7689", note: "done: 50000 steps", command: "go run ./cmd/mlp",
+      steps: "50,000 of 50,000", val: "2.6533", note: "done: 50000 steps", command: "go run ./cmd/mlp",
     },
     {
       n: "2", corpus: "shakespeare", shape: "n = 8, d = 16, H = 128, L = 8, residual, LayerNorm, gelu", opt: "adamw",
-      lr: "0.003", steps: "1,234 of 50,000", val: "1.6125", note: stopped.note, command: stopped.command,
+      lr: "0.003", steps: "1,234 of 50,000", val: "2.4188", note: stopped.note, command: stopped.command,
     },
   ]);
   assert.deepEqual(runRow(diverged.runs[0]), {
@@ -205,8 +233,8 @@ test("the row of each run that has ended, and the most runs that can be ticked",
   assert.equal(maxCompare, page.maxCompare);
 });
 
-test("the characters of a score: a line break shown, the heat up to ln V, and null as a dash", () => {
-  assert.deepEqual(scoreChars(page.scores.trained), [
+test("the pieces of a score: a line break shown, the heat up to ln V, and null as a dash", () => {
+  assert.deepEqual(scorePieces(page.scores.trained), [
     {text: "T", heat: 60, title: '"T": 2.50 nats, p = 0.082'},
     {text: "o", heat: 18, title: '"o": 0.75 nats, p = 0.47'},
     {text: " ", heat: 3, title: '" ": 0.13 nats, p = 0.88'},
@@ -214,13 +242,27 @@ test("the characters of a score: a line break shown, the heat up to ln V, and nu
     {text: "e", heat: 12, title: '"e": 0.50 nats, p = 0.61'},
     {text: "↵\n", heat: 100, title: '"\\n": 6.00 nats, p = 0.0025'},
   ]);
-  assert.deepEqual(scoreChars(page.scores.diverged), [
+  assert.deepEqual(scorePieces(page.scores.diverged), [
     {text: "T", heat: null, title: '"T": –'},
     {text: "o", heat: null, title: '"o": –'},
   ]);
   const {uniform} = page.scores.trained;
-  const heat = (loss) => scoreChars({chars: ["a"], loss: [loss], uniform})[0].heat;
+  const heat = (loss) => scorePieces({pieces: ["a"], tokens: [1], loss: [loss], uniform})[0].heat;
   assert.deepEqual([0, uniform / 2, uniform, 2 * uniform, 1e-3].map(heat), [0, 50, 100, 100, 0]);
+});
+
+test("the pieces of a score on tokens: several tokens over a piece, its heat a share of as many guesses", () => {
+  const {tokens} = page.scores;
+  assert.equal(tokens.unit, "token");
+  assert.deepEqual(scorePieces(tokens), [
+    {text: "the", heat: 7, title: '"the": 0.50 nats, p = 0.61'},
+    {text: "ł", heat: 36, title: '"ł": 5.00 nats, p = 0.0067, 2 tokens'},
+    {text: "↵\n", heat: 14, title: '"\\n": 1.00 nats, p = 0.37'},
+    {text: "↵\n↵\n", heat: 7, title: '"\\n\\n": 0.50 nats, p = 0.61'},
+    {text: "🙂", heat: 100, title: '"🙂": 40.00 nats, p = 4.2e-18, 4 tokens'},
+  ]);
+  const nulled = {...tokens, loss: tokens.loss.map(() => null)};
+  assert.deepEqual(scorePieces(nulled)[1], {text: "ł", heat: null, title: '"ł": –, 2 tokens'});
 });
 
 test("the message of an answer that failed", () => {

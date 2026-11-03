@@ -40,8 +40,8 @@ const eventGap = 250 * time.Millisecond
 //   - GET / is the page, and GET /static/{file} its other files.
 //   - GET /api/status is s.Status() as JSON, and GET /api/events the same
 //     after every change, as server-sent events (events).
-//   - GET /api/presets is {"corpora", "phase4", "phase5"}: the corpora that
-//     dataset.Load knows, and the two recipes the form starts from.
+//   - GET /api/presets is {"corpora", "phase4", "phase5", "phase7"}: the corpora
+//     that dataset.Load knows, and the recipes the form starts from.
 //   - POST /api/build takes a recipe, POST /api/train and /api/stop no body,
 //     and they answer with the status after the action.
 //   - POST /api/sample takes {"prompt", "n", "seed"} and answers {"text",
@@ -74,7 +74,8 @@ func Handler(s *Session) http.Handler {
 			Corpora []string      `json:"corpora"`
 			Phase4  recipe.Recipe `json:"phase4"`
 			Phase5  recipe.Recipe `json:"phase5"`
-		}{dataset.Corpora(), recipe.Phase4(), recipe.Phase5()})
+			Phase7  recipe.Recipe `json:"phase7"`
+		}{dataset.Corpora(), recipe.Phase4(), recipe.Phase5(), recipe.Phase7Sweep()})
 	})
 	mux.HandleFunc("POST /api/build", func(w http.ResponseWriter, r *http.Request) {
 		var rc recipe.Recipe

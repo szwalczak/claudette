@@ -13,6 +13,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/recipe"
 	"llm/internal/testutil"
+	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
 
@@ -174,13 +175,12 @@ func TestCharts(t *testing.T) {
 }
 
 // TestCompare is D15: the compare chart is plot.Lines of the val losses of
-// the runs asked for, at every point that each logged, one line each in the
-// order asked, named by its number, under the title of phase 5's noise. It
-// draws up to 8 of the runs that have ended, while the session's model
-// trains too. It refuses, with an error that is neither ErrState's nor
+// the runs asked for, in bits per byte, at every point that each logged, one
+// line each in the order asked, named by its number, under the title of phase
+// 5's noise. It draws up to 8 of the runs that have ended, while the session's
+// model trains too. It refuses, with an error that is neither ErrState's nor
 // ErrNoChart's (400 in D10), no runs, more than 8, a number that no run has,
-// and one asked for twice; in a session where no run has ended, every
-// number.
+// and one asked for twice; in a session where no run has ended, every number.
 func TestCompare(t *testing.T) {
 	err := newSession(t, t.TempDir()).Compare(io.Discard, []int{1})
 	if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "compare run 1, want a run that has ended; the session has 0") {
@@ -216,7 +216,7 @@ func TestCompare(t *testing.T) {
 		for _, n := range runs {
 			var steps, val []float64
 			for _, p := range logs[n-1] {
-				steps, val = append(steps, float64(p.Step)), append(val, p.Val)
+				steps, val = append(steps, float64(p.Step)), append(val, p.Val*s.Status().ValBits)
 			}
 			series = append(series, plot.Series{Name: fmt.Sprintf("run %d", n), X: steps, Y: val})
 		}
@@ -224,7 +224,7 @@ func TestCompare(t *testing.T) {
 		if err := s.Compare(&got, runs); err != nil {
 			t.Fatalf("Compare(%v) = %v", runs, err)
 		}
-		if err := plot.Lines(&want, "Val loss (a difference below 0.01 is noise)", "step", "val loss (nats)", nil, series); err != nil {
+		if err := plot.Lines(&want, "Val loss (a difference below 0.01 is noise)", "step", "val loss (bits per byte)", nil, series); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got.Bytes(), want.Bytes()) {
@@ -248,6 +248,62 @@ func TestCompare(t *testing.T) {
 		if err == nil || errors.Is(err, ErrState) || errors.Is(err, ErrNoChart) || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("Compare(%v) = %v, want an error with %q", tt.runs, err, tt.want)
 		}
+	}
+}
+
+// TestCompareTokens: a run on characters, a run on tokens and one at another V
+// have a nat each of its own, so the compare chart scales each log by its run's
+// ValBits, which is the status's, and leaves the log as it was (step 11 of
+// tasks/07-gpt.md).
+func TestCompareTokens(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	tokentest.Files(t, dir, abText, tokensV)
+	tokentest.Files(t, dir, abText, tokensV-1)
+	other := smallTokens()
+	other.Vocab = tokensV - 1
+	s := newSession(t, dir)
+	var series []plot.Series
+	var bits []float64
+	for i, r := range []recipe.Recipe{smallGPT(), smallTokens(), other} {
+		if err := s.Build(r); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Train(); err != nil {
+			t.Fatal(err)
+		}
+		st := wait(t, s, Done)
+		if got := st.Runs[i].ValBits; got != st.ValBits {
+			t.Errorf("run %d: ValBits = %v, the status's %v", i+1, got, st.ValBits)
+		}
+		bits = append(bits, st.ValBits)
+		m, err := s.snapshot(csv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var steps, val []float64
+		for _, p := range m.log {
+			steps, val = append(steps, float64(p.Step)), append(val, p.Val*st.ValBits)
+		}
+		series = append(series, plot.Series{Name: fmt.Sprintf("run %d", i+1), X: steps, Y: val})
+	}
+	if bits[0] == bits[1] || bits[1] == bits[2] {
+		t.Fatalf("bits per nat %v: want each run's own", bits)
+	}
+	var before, got, want, after bytes.Buffer
+	if err := s.WriteCSV(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compare(&got, []int{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plot.Lines(&want, "Val loss (a difference below 0.01 is noise)", "step", "val loss (bits per byte)", nil, series); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Error("Compare: not plot.Lines of the runs' val losses in bits per byte")
+	}
+	if err := s.WriteCSV(&after); err != nil || !bytes.Equal(before.Bytes(), after.Bytes()) {
+		t.Errorf("the log after Compare (%v):\n%s\nwant\n%s", err, after.Bytes(), before.Bytes())
 	}
 }
 

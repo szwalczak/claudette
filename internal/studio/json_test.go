@@ -45,12 +45,12 @@ func TestStatusJSON(t *testing.T) {
 		{"every number unknown", Status{State: Done, Command: "go run ./cmd/mlp", Params: 41, Step: 7, Steps: 30,
 			Last:    &trainer.Point{Step: 7, Batch: inf, Train: nan, Val: -inf, Norm: nan, MaxNorm: inf, Clipped: 2},
 			Elapsed: nan, PerSec: inf, Left: nan, Evaluating: -inf, Baseline: nan, TrainBits: 1.25, ValBits: 1.5, Note: "diverged at step 7", Err: "x",
-			Runs: []RunSummary{{N: 1, Shape: "n = 2", Command: "go run ./cmd/mlp", Note: "diverged at step 7", Steps: 7, Val: nan},
+			Runs: []RunSummary{{N: 1, Shape: "n = 2", Command: "go run ./cmd/mlp", Note: "diverged at step 7", Steps: 7, Val: nan, ValBits: 1.5},
 				{N: 2, Val: -inf}}},
 			`{"state":"done","recipe":null,"command":"go run ./cmd/mlp","params":41,"step":7,"steps":30,` +
 				`"trainBits":1.25,"valBits":1.5,"note":"diverged at step 7","err":"x",` +
 				`"runs":[{"n":1,"recipe":` + zero + `,"shape":"n = 2","command":"go run ./cmd/mlp","note":"diverged at step 7",` +
-				`"steps":7,"val":null},{"n":2,"recipe":` + zero + `,"shape":"","command":"","note":"","steps":0,"val":null}],` +
+				`"steps":7,"valBits":1.5,"val":null},{"n":2,"recipe":` + zero + `,"shape":"","command":"","note":"","steps":0,"valBits":0,"val":null}],` +
 				`"last":{"step":7,"batch":null,"train":null,"val":null,"norm":null,"maxNorm":null,"clipped":2},` +
 				`"elapsed":null,"perSec":null,"left":null,"evaluating":null,"baseline":null}`},
 		{"every number known", Status{State: Training, Params: 41, Step: 12, Steps: 30,
@@ -59,7 +59,7 @@ func TestStatusJSON(t *testing.T) {
 			Runs: []RunSummary{{N: 3, Steps: 5, Val: 1.125}}},
 			`{"state":"training","recipe":null,"command":"","params":41,"step":12,"steps":30,` +
 				`"trainBits":1.125,"valBits":1.0625,"note":"","err":"",` +
-				`"runs":[{"n":3,"recipe":` + zero + `,"shape":"","command":"","note":"","steps":5,"val":1.125}],` +
+				`"runs":[{"n":3,"recipe":` + zero + `,"shape":"","command":"","note":"","steps":5,"valBits":0,"val":1.125}],` +
 				`"last":{"step":10,"batch":1.5,"train":1.25,"val":1.375,"norm":0.75,"maxNorm":0.875,"clipped":3},` +
 				`"elapsed":0.125,"perSec":96,"left":0.1875,"evaluating":0.0625,"baseline":2.5}`},
 		{"empty", Status{State: Empty, Left: nan, Runs: []RunSummary{}},
@@ -128,11 +128,12 @@ func TestScoreJSON(t *testing.T) {
 		sc   Score
 		json string
 	}{
-		{"known", Score{Chars: []string{"ą", "\n", "<"}, Losses: []float64{0.125, 2.5, 0.1234567890123456789}, Mean: 0.9,
-			Uniform: math.Log(65), Step: 1234},
-			`{"chars":["ą","\n","\u003c"],"uniform":4.174387269895637,"step":1234,"loss":[0.125,2.5,0.12345678901234568],"mean":0.9}`},
-		{"unknown", Score{Chars: []string{"a", "b", "c"}, Losses: []float64{nan, inf, -inf}, Mean: nan, Uniform: 1},
-			`{"chars":["a","b","c"],"uniform":1,"step":0,"loss":[null,null,null],"mean":null}`},
+		{"known", Score{Pieces: []string{"ą", "\n", "<"}, Tokens: []int{2, 1, 1}, Losses: []float64{0.125, 2.5, 0.1234567890123456789}, Mean: 0.9,
+			Uniform: math.Log(65), Unit: "token", Step: 1234},
+			`{"pieces":["ą","\n","\u003c"],"tokens":[2,1,1],"uniform":4.174387269895637,"unit":"token","step":1234,` +
+				`"loss":[0.125,2.5,0.12345678901234568],"mean":0.9}`},
+		{"unknown", Score{Pieces: []string{"a", "b", "c"}, Tokens: []int{1, 1, 1}, Losses: []float64{nan, inf, -inf}, Mean: nan, Uniform: 1, Unit: "character"},
+			`{"pieces":["a","b","c"],"tokens":[1,1,1],"uniform":1,"unit":"character","step":0,"loss":[null,null,null],"mean":null}`},
 	} {
 		b, err := json.Marshal(c.sc)
 		if err != nil || string(b) != c.json {
@@ -155,7 +156,7 @@ func TestScoreJSON(t *testing.T) {
 		}
 	}
 	var sc Score
-	for _, bad := range []string{`{"loss":[1,"2"]}`, `{"mean":"1"}`, `{"chars":"ab"}`, `[`} {
+	for _, bad := range []string{`{"loss":[1,"2"]}`, `{"mean":"1"}`, `{"pieces":"ab"}`, `[`} {
 		if err := json.Unmarshal([]byte(bad), &sc); err == nil {
 			t.Errorf("Unmarshal(%s): no error", bad)
 		}

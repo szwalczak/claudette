@@ -7,7 +7,7 @@
 
 import {
   allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, recipe, runRow, runText,
-  sampleBody, scoreChars,
+  sampleBody, scorePieces,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -169,14 +169,17 @@ function compare() {
   }
 }
 
-// showScore writes the score sc into the page (D18): its step, its mean
-// and a uniform guess's loss, and each character in a span of its own, as
-// scoreChars has it, red by its heat.
+// showScore writes the score sc into the page (D18): its step, its mean per
+// id and a uniform guess's loss, and each piece in a span of its own, as
+// scorePieces has it, red by its heat, with the edges of the pieces marked on
+// tokens, where they are not those of the characters.
 function showScore(sc) {
   $("scored-at").textContent = grouped(sc.step);
   $("scored-mean").textContent = nats(sc.mean);
+  $("scored-unit").textContent = sc.unit;
   $("scored-uniform").textContent = nats(sc.uniform);
-  const spans = scoreChars(sc).map(({text, heat, title}) => {
+  $("scored-text").classList.toggle("tokens", sc.unit === "token");
+  const spans = scorePieces(sc).map(({text, heat, title}) => {
     const span = document.createElement("span");
     span.textContent = text;
     span.title = title;
@@ -216,6 +219,7 @@ fill(formValues((await call("GET", "/api/status")).recipe ?? presets.phase4));
 
 $("phase4").addEventListener("click", () => fill(formValues(presets.phase4)));
 $("phase5").addEventListener("click", () => fill(formValues(presets.phase5)));
+$("phase7").addEventListener("click", () => fill(formValues(presets.phase7)));
 recipeForm.addEventListener("change", showFields);
 recipeForm.addEventListener("submit", (e) => {
   e.preventDefault();

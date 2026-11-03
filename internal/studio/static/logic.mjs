@@ -1,7 +1,7 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
 // form's values and the recipe they make, the fields that a choice shows, a
 // status as the text of the run panel, a run that has ended as a row of the
-// list of runs, the characters of a text scored, an answer's error, and the
+// list of runs, the pieces of a text scored, an answer's error, and the
 // charts' URLs.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
@@ -28,6 +28,11 @@ const readBy = {
   heads: ["model", "gpt"],
   untied: ["model", "gpt"],
   dropout: ["model", "gpt"],
+  hidden: ["model", "mlp"],
+  norm: ["model", "mlp"],
+  residual: ["model", "mlp"],
+  gain: ["model", "mlp"],
+  act: ["model", "mlp"],
   momentum: ["opt", "sgd"],
   beta2: ["opt", "adam", "adamw"],
   l2: ["opt", "sgd", "adam"],
@@ -45,27 +50,33 @@ export function reads(key, values) {
   return by === undefined || by.slice(1).includes(values[by[0]]);
 }
 
+// zero is what a recipe holds in a field of each kind that it does not read,
+// and recipe.Check refuses anything else (D4). A "choice" is "", since JSON's 0
+// does not decode as a string.
+const zero = {choice: "", bool: false, int: 0, float: 0};
+
 // unread is what the form shows in a field that its recipe does not read,
-// so that choosing the optimizer or schedule that reads it starts from
-// cmd/mlp's default: 0.999 for β₂ (optim.AdamBeta2) and 0.8 for drop, the two
-// flags whose default is not 0 (D4), false for a checkbox, and 0 for the others.
-const unread = {beta2: 0.999, drop: 0.8, untied: false};
+// so that choosing the model, optimizer or schedule that reads it starts from
+// that choice's default, for the fields whose default is not zero's (D4):
+// 0.999 for β₂ (optim.AdamBeta2), 0.8 for drop, 4 heads (recipe.Phase7), and
+// phase 4's H, norm and activation.
+const unread = {beta2: 0.999, drop: 0.8, heads: 4, hidden: 256, norm: "none", act: "tanh"};
 
 // formValues returns the form's values for the recipe r, as its inputs hold
 // them: true or false for a "bool", and text for the others, which recipe
-// reads back as r. A field that r does not read, and so holds 0, shows
-// unread's value instead.
+// reads back as r. A field that r does not read, and so holds zero's value,
+// shows unread's value instead, or zero's if it has none.
 export function formValues(r) {
   const values = {};
   for (const [key, kind] of Object.entries(fields)) {
-    const v = reads(key, r) ? r[key] : unread[key] ?? 0;
+    const v = reads(key, r) ? r[key] : unread[key] ?? zero[kind];
     values[key] = kind === "bool" ? v : String(v);
   }
   return values;
 }
 
 // recipe returns the recipe of the form's values (formValues): each field
-// that the choices read as a value of its kind, and 0, or false for a "bool",
+// that the choices read as a value of its kind, and zero's value of that kind
 // for each that they do not, whatever the form holds there (D4). It throws an
 // Error that names the field for text that is not a number of its kind, and
 // checks nothing else: the ranges are recipe.Check's, which the server answers
@@ -74,7 +85,7 @@ export function recipe(values) {
   const r = {};
   for (const [key, kind] of Object.entries(fields)) {
     if (!reads(key, values)) {
-      r[key] = kind === "bool" ? false : 0;
+      r[key] = zero[kind];
     } else if (kind === "int") {
       r[key] = whole(key, values[key]);
     } else if (kind === "float") {
@@ -224,8 +235,8 @@ export const maxCompare = 8;
 // Status.Runs sends it (D15): a text for each of the row's fields, under the
 // keys of its elements' data-field. They are the run's number, its corpus,
 // its model's shape, its optimizer and rate, its steps done of its recipe's,
-// its last val loss in nats (a dash for null: a run that diverged), its note
-// and its command line.
+// its last val loss in bits per byte, as the compare chart draws it (a dash for
+// null: a run that diverged), its note and its command line.
 export function runRow(run) {
   return {
     n: String(run.n),
@@ -234,28 +245,30 @@ export function runRow(run) {
     opt: run.recipe.opt,
     lr: String(run.recipe.lr),
     steps: progress(run.steps, run.recipe.steps),
-    val: run.val === null ? dash : run.val.toFixed(4),
+    val: run.val === null ? dash : (run.val * run.valBits).toFixed(4),
     note: run.note,
     command: run.command,
   };
 }
 
-// scoreChars returns what the page shows of each character of a score, as
-// /api/score sends it (D18):
-//   - text: the character, a line break as "↵" before the break itself, so
-//     that its color shows;
-//   - heat: how red it shows, its loss as a share of a uniform guess's, ln V,
-//     in whole percent from 0 to 100, at which it stays past ln V; null for a
-//     loss of null (a model that diverged);
-//   - title: the character in quotes, its loss in nats and the probability
-//     that the model gave it, p = e^−loss: "\"e\": 0.42 nats, p = 0.66".
-export function scoreChars(score) {
-  return score.chars.map((c, i) => {
-    const loss = score.loss[i], quoted = JSON.stringify(c);
+// scorePieces returns what the page shows of each piece of a score, as
+// /api/score sends it (D18, step 11 of tasks/07-gpt.md):
+//   - text: the piece, each line break as "↵" before the break itself, so that
+//     its color shows;
+//   - heat: how red it shows, its loss as a share of a uniform guess's, which is
+//     ln V for each of its tokens, in whole percent from 0 to 100, at which it
+//     stays past that; null for a loss of null (a model that diverged);
+//   - title: the piece in quotes, its loss in nats and the probability that the
+//     model gave it, p = e^−loss, and its tokens if it has several: "\"e\": 0.42
+//     nats, p = 0.66" or "\"ł\": 5.00 nats, p = 0.0067, 2 tokens".
+export function scorePieces(score) {
+  return score.pieces.map((piece, i) => {
+    const loss = score.loss[i], tokens = score.tokens[i], quoted = JSON.stringify(piece);
+    const several = tokens > 1 ? `, ${tokens} tokens` : "";
     return {
-      text: c === "\n" ? "↵\n" : c,
-      heat: loss === null ? null : Math.round(100 * Math.min(1, loss / score.uniform)),
-      title: loss === null ? `${quoted}: ${dash}` : `${quoted}: ${loss.toFixed(2)} nats, p = ${Math.exp(-loss).toPrecision(2)}`,
+      text: piece.replaceAll("\n", "↵\n"),
+      heat: loss === null ? null : Math.round(100 * Math.min(1, loss / (tokens * score.uniform))),
+      title: `${quoted}: ${loss === null ? dash : `${loss.toFixed(2)} nats, p = ${Math.exp(-loss).toPrecision(2)}`}${several}`,
     };
   });
 }

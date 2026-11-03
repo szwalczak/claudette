@@ -13,6 +13,7 @@ import (
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
 
@@ -34,7 +35,7 @@ func reported(t *testing.T, r Recipe, c *Corpus) (string, []trainer.Point) {
 // a position is a token.
 func TestReportGPT(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	tokenFiles(t, dir, abText, tokensV)
+	tokentest.Files(t, dir, abText, tokensV)
 	for _, tt := range []struct {
 		name string
 		base func() Recipe
@@ -143,7 +144,7 @@ func TestReportDiverges(t *testing.T) {
 // emits half of a character, which shows as U+FFFD, so what a report prints is UTF-8.
 func TestPrintSample(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	tokenFiles(t, dir, abText, tokensV)
+	tokentest.Files(t, dir, abText, tokensV)
 	for _, tt := range []struct {
 		name  string
 		base  func() Recipe

@@ -189,6 +189,38 @@
       "steps": 50000,
       "every": 2500,
       "seed": 1
+    },
+    "phase7": {
+      "corpus": "shakespeare",
+      "cut": 0,
+      "train-frac": 1,
+      "vocab": 0,
+      "model": "gpt",
+      "context": 64,
+      "emb": 64,
+      "layers": 4,
+      "heads": 4,
+      "untied": false,
+      "dropout": 0,
+      "hidden": 0,
+      "norm": "",
+      "residual": false,
+      "gain": 0,
+      "act": "",
+      "opt": "adamw",
+      "lr": 0.003,
+      "momentum": 0,
+      "beta2": 0.999,
+      "l2": 0,
+      "wd": 0.01,
+      "sched": "cosine",
+      "drop": 0,
+      "warmup": 300,
+      "clip": 2,
+      "batch": 32,
+      "steps": 3000,
+      "every": 500,
+      "seed": 1
     }
   },
   "needs": {
@@ -315,6 +347,7 @@
           "command": "go run ./cmd/mlp -lr 30",
           "note": "diverged at step 7: the minibatch loss is not finite",
           "steps": 7,
+          "valBits": 1.5,
           "val": null
         }
       ],
@@ -351,6 +384,64 @@
       "left": null,
       "evaluating": 0,
       "baseline": 0
+    },
+    "gpt": {
+      "state": "training",
+      "recipe": {
+        "corpus": "shakespeare",
+        "cut": 0,
+        "train-frac": 1,
+        "vocab": 0,
+        "model": "gpt",
+        "context": 64,
+        "emb": 64,
+        "layers": 4,
+        "heads": 4,
+        "untied": false,
+        "dropout": 0,
+        "hidden": 0,
+        "norm": "",
+        "residual": false,
+        "gain": 0,
+        "act": "",
+        "opt": "adamw",
+        "lr": 0.003,
+        "momentum": 0,
+        "beta2": 0.999,
+        "l2": 0,
+        "wd": 0.01,
+        "sched": "cosine",
+        "drop": 0,
+        "warmup": 300,
+        "clip": 2,
+        "batch": 32,
+        "steps": 3000,
+        "every": 500,
+        "seed": 1
+      },
+      "command": "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000",
+      "params": 208320,
+      "step": 1234,
+      "steps": 3000,
+      "trainBits": 1.25,
+      "valBits": 1.5,
+      "note": "",
+      "err": "",
+      "runs": [],
+      "last": {
+        "step": 1000,
+        "batch": 1.75,
+        "train": 1.6,
+        "val": 1.65,
+        "norm": 0.5,
+        "maxNorm": 1.25,
+        "clipped": 0
+      },
+      "elapsed": 150,
+      "perSec": 8.226666666666667,
+      "left": 214.68,
+      "evaluating": 0.2,
+      "baseline": 2.4547
     },
     "ready": {
       "state": "ready",
@@ -483,6 +574,7 @@
           "command": "go run ./cmd/mlp",
           "note": "done: 50000 steps",
           "steps": 50000,
+          "valBits": 1.5,
           "val": 1.7689
         },
         {
@@ -523,6 +615,7 @@
           "command": "go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2",
           "note": "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003",
           "steps": 1234,
+          "valBits": 1.5,
           "val": 1.6125
         }
       ],
@@ -622,6 +715,7 @@
           "command": "go run ./cmd/mlp",
           "note": "done: 50000 steps",
           "steps": 50000,
+          "valBits": 1.5,
           "val": 1.7689
         }
       ],
@@ -643,11 +737,16 @@
   },
   "scores": {
     "diverged": {
-      "chars": [
+      "pieces": [
         "T",
         "o"
       ],
+      "tokens": [
+        1,
+        1
+      ],
       "uniform": 4.174387269895637,
+      "unit": "character",
       "step": 7,
       "loss": [
         null,
@@ -655,8 +754,35 @@
       ],
       "mean": null
     },
+    "tokens": {
+      "pieces": [
+        "the",
+        "ł",
+        "\n",
+        "\n\n",
+        "🙂"
+      ],
+      "tokens": [
+        1,
+        2,
+        1,
+        1,
+        4
+      ],
+      "uniform": 6.931471805599453,
+      "unit": "token",
+      "step": 1234,
+      "loss": [
+        0.5,
+        5,
+        1,
+        0.5,
+        40
+      ],
+      "mean": 5.222222222222222
+    },
     "trained": {
-      "chars": [
+      "pieces": [
         "T",
         "o",
         " ",
@@ -664,7 +790,16 @@
         "e",
         "\n"
       ],
+      "tokens": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
       "uniform": 4.174387269895637,
+      "unit": "character",
       "step": 1234,
       "loss": [
         2.5,

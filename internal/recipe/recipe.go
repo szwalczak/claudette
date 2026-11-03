@@ -121,6 +121,16 @@ func Phase7() Recipe {
 		Batch: 32, Steps: 4000, Every: 500, Seed: 1}
 }
 
+// Phase7Sweep returns the first row of D12 of tasks/07-gpt.md, the model of the
+// sweeps of steps 6 and 7, and the GPT the studio starts from, where the last row's
+// steps are too long to watch: Phase7 at d = 64 on Shakespeare's characters, without
+// dropout, for 3000 steps with a warmup of 300.
+func Phase7Sweep() Recipe {
+	r := Phase7()
+	r.Vocab, r.Emb, r.Dropout, r.Warmup, r.Steps = 0, 64, 0, 300, 3000
+	return r
+}
+
 // config returns the shape of r's MLP over a vocabulary of v ids.
 func (r Recipe) config(v int) mlp.Config {
 	return mlp.Config{V: v, Context: r.Context, Emb: r.Emb, Hidden: r.Hidden, Layers: r.Layers,

@@ -24,6 +24,7 @@ import (
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
 
@@ -182,11 +183,12 @@ func TestRoutes(t *testing.T) {
 		{"the end of that status", "GET", "/api/status", "", 200, "application/json",
 			`"note":"","err":"","runs":[],"last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
 		{"a sample at step 0", "POST", "/api/sample", `{"prompt":"ą","n":5,"seed":1}`, 200, "application/json", `"step":0}`, ""},
-		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 characters", ""},
+		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 ids", ""},
 		{"a prompt outside the vocabulary", "POST", "/api/sample", `{"prompt":"x","n":1}`, 400, "application/json", `'x' (U+0078) at byte 0 is not in the vocabulary`, ""},
 		{"the err of the last action", "GET", "/api/status", "", 200, "application/json", `is not in the vocabulary"`, ""},
 		{"a score at step 0", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json",
-			`{"chars":["ą","b"],"uniform":1.0986122886681096,"step":0,"loss":[1.0986122886681096,1.0986122886681096],"mean":1.0986122886681096}`, ""},
+			`{"pieces":["ą","b"],"tokens":[1,1],"uniform":1.0986122886681096,"unit":"character","step":0,` +
+				`"loss":[1.0986122886681096,1.0986122886681096],"mean":1.0986122886681096}`, ""},
 		{"a score of no text", "POST", "/api/score", `{}`, 400, "application/json", "score a text of 0 characters, want 1 to 10000", ""},
 		{"a text outside the vocabulary", "POST", "/api/score", `{"text":"ąx"}`, 400, "application/json",
 			`score: tokenizer: Encode: character 'x' (U+0078) at byte 2 is not in the vocabulary`, ""},
@@ -202,7 +204,7 @@ func TestRoutes(t *testing.T) {
 		{"train while training", "POST", "/api/train", "", 409, "application/json", "train while training", ""},
 		{"build while training", "POST", "/api/build", jsonOf(t, r), 409, "application/json", "build while training", ""},
 		{"a sample while training", "POST", "/api/sample", `{"prompt":"ąb","n":5}`, 200, "application/json", `"text":"`, ""},
-		{"a score while training", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json", `{"chars":["ą","b"],`, ""},
+		{"a score while training", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json", `{"pieces":["ą","b"],`, ""},
 		{"a chart while training", "GET", "/chart/loss.svg", "", 200, svg, "<svg", ""},
 		{"stop", "POST", "/api/stop", "", 200, "application/json", `"state":"`, Done},
 
@@ -218,7 +220,7 @@ func TestRoutes(t *testing.T) {
 			"compare run 2, want a run that has ended; the session has 1", ""},
 		{"train when done", "POST", "/api/train", "", 409, "application/json", "train while done", ""},
 		{"a sample when done", "POST", "/api/sample", `{"n":5}`, 200, "application/json", `"text":"`, ""},
-		{"a score when done", "POST", "/api/score", `{"text":"b"}`, 200, "application/json", `{"chars":["b"],`, ""},
+		{"a score when done", "POST", "/api/score", `{"text":"b"}`, 200, "application/json", `{"pieces":["b"],`, ""},
 		{"the log when done", "GET", "/log.csv", "", 200, csvType, "\n0,NaN,", ""},
 		{"build again", "POST", "/api/build", jsonOf(t, r), 200, "application/json", `"state":"ready"`, ""},
 	} {
@@ -254,8 +256,8 @@ func TestRoutes(t *testing.T) {
 }
 
 // TestPresets: /api/presets reads back as the corpora that dataset.Load
-// knows and the recipes of phases 4 and 5, which /api/build builds as they
-// are, as the page will send them.
+// knows and the recipes of phases 4 and 5 and phase 7's sweep model, which
+// /api/build builds as they are, as the page will send them.
 func TestPresets(t *testing.T) {
 	s := newSession(t, testutil.CorpusDir(t, abText))
 	srv := serve(t, s)
@@ -264,8 +266,8 @@ func TestPresets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p struct {
-		Corpora        []string
-		Phase4, Phase5 json.RawMessage
+		Corpora                []string
+		Phase4, Phase5, Phase7 json.RawMessage
 	}
 	if err := json.Unmarshal([]byte(body), &p); err != nil {
 		t.Fatal(err)
@@ -277,7 +279,7 @@ func TestPresets(t *testing.T) {
 		name string
 		raw  json.RawMessage
 		want recipe.Recipe
-	}{{"phase4", p.Phase4, recipe.Phase4()}, {"phase5", p.Phase5, recipe.Phase5()}} {
+	}{{"phase4", p.Phase4, recipe.Phase4()}, {"phase5", p.Phase5, recipe.Phase5()}, {"phase7", p.Phase7, recipe.Phase7Sweep()}} {
 		var r recipe.Recipe
 		if err := json.Unmarshal(c.raw, &r); err != nil || r != c.want {
 			t.Errorf("%s = %+v (%v), want %+v", c.name, r, err, c.want)
@@ -285,6 +287,64 @@ func TestPresets(t *testing.T) {
 		if code, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/build", string(c.raw)); err != nil || code != 200 {
 			t.Errorf("build %s: %d %s %v", c.name, code, body, err)
 		}
+	}
+}
+
+// TestGPT: a GPT over the API, as the page drives it (done-when 6 of
+// tasks/07-gpt.md), on characters and on tokens: a recipe that the page's form
+// sends, in which a choice the model does not read is "", builds with the
+// command of cmd/train; it trains, and a sample and a score are served while it
+// does and once it is done; its charts are drawn and its log is written.
+func TestGPT(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		r        recipe.Recipe
+		score    string // the keys that a score of "ąb\n" starts with
+		answered string // how its status's unit shows in the score
+	}{
+		{"characters", smallGPT(), `{"pieces":["ą","b","\n"],"tokens":[1,1,1],`, `"unit":"character"`},
+		{"tokens", smallTokens(), `{"pieces":["ąb","\n"],"tokens":[1,1],`, `"unit":"token"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := testutil.CorpusDir(t, abText)
+			if tt.r.Vocab > 0 {
+				tokentest.Files(t, dir, abText, tt.r.Vocab)
+			}
+			s := newSession(t, dir)
+			srv := serve(t, s)
+			r := tt.r
+			r.Steps, r.Every = 200, 100
+			steps := []struct {
+				method, path, body string
+				code               int
+				has                string
+			}{
+				{"POST", "/api/build", jsonOf(t, r), 200, `"command":"go run ./cmd/train -`},
+				{"POST", "/api/train", "", 200, `"state":"training"`},
+				{"POST", "/api/sample", `{"prompt":"ąb","n":5,"seed":1}`, 200, `"text":"`},
+				{"POST", "/api/score", `{"text":"ąb\n"}`, 200, tt.score},
+			}
+			for _, c := range steps {
+				code, _, body, err := request(srv.Client(), c.method, srv.URL+c.path, c.body)
+				if err != nil || code != c.code || !strings.Contains(body, c.has) {
+					t.Errorf("%s %s: %d %s (%v), want %d with %s", c.method, c.path, code, body, err, c.code, c.has)
+				}
+			}
+			wait(t, s, Done)
+			for _, c := range []struct{ method, path, body, has string }{
+				{"POST", "/api/sample", `{"n":5}`, `"step":200`},
+				{"POST", "/api/score", `{"text":"ąb\n"}`, tt.answered},
+				{"GET", "/chart/loss.svg", "", ">Loss</text>"},
+				{"GET", "/chart/compare.svg?runs=1", "", "bits per byte"},
+				{"GET", "/log.csv", "", "\n200,"},
+				{"GET", "/api/status", "", `"note":"done: 200 steps"`},
+			} {
+				code, _, body, err := request(srv.Client(), c.method, srv.URL+c.path, c.body)
+				if err != nil || code != 200 || !strings.Contains(body, c.has) {
+					t.Errorf("%s %s: %d %s (%v), want 200 with %s", c.method, c.path, code, body, err, c.has)
+				}
+			}
+		})
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
+	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
 
@@ -45,64 +46,21 @@ func smallGPT() Recipe {
 	return r
 }
 
-// smallTokens is smallGPT on the tokens of tokenFiles.
+// smallTokens is smallGPT on the tokens of tokentest.Files at tokensV.
 func smallTokens() Recipe {
 	r := smallGPT()
 	r.Vocab = tokensV
 	return r
 }
 
-// tokensV is the V of the tokenizer of tokenFiles: the 256 bytes and 2 merges.
+// tokensV is the V of the tokenizer of the tests on tokens: the 256 bytes and 2
+// merges.
 const tokensV = 258
-
-// tokenFiles writes what cmd/tokenize -vocab v -out dir/tokens writes of text, a
-// corpus "shakespeare": a tokenizer trained on the whole text and the tokens of its
-// chunks, each encoded on its own. It returns the tokens as they were written.
-func tokenFiles(t *testing.T, dir, text string, v int) dataset.Tokens {
-	t.Helper()
-	segs := dataset.Segments(text, dataset.Chunk)
-	words := tokenizer.NewWords(tokenizer.SplitGPT2)
-	for _, seg := range segs {
-		words.Add(seg, 1)
-	}
-	tok, _, err := tokenizer.TrainBPE(words, v-256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids, starts, err := tokenizer.EncodeSegments(tok, segs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}
-	writeTokens(t, dir, fmt.Sprintf("shakespeare-%d", v), toks)
-	var bpe strings.Builder
-	if _, err := tok.WriteTo(&bpe); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tokens", fmt.Sprintf("shakespeare-%d.bpe", v)), []byte(bpe.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return toks
-}
-
-// writeTokens writes toks as the token file of the tokenizer base in dir/tokens.
-func writeTokens(t *testing.T, dir, base string, toks dataset.Tokens) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "tokens"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var b strings.Builder
-	if err := dataset.WriteTokens(&b, toks); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tokens", base+".shakespeare.tok"), []byte(b.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // TestPresets: the presets pass Check and have the shapes of their phases;
 // phase 4's flags are cmd/mlp's defaults, none, phase 7's are cmd/train's, none,
-// and phase 5's are the command in CLAUDE.md, with its rate written as 0.003.
+// phase 5's are the command in CLAUDE.md, with its rate written as 0.003, and the
+// sweep model's are what it changes in phase 7's.
 func TestPresets(t *testing.T) {
 	for _, tt := range []struct {
 		r     Recipe
@@ -113,6 +71,7 @@ func TestPresets(t *testing.T) {
 		{Phase5(), "n = 8, d = 16, H = 128, L = 8, residual, LayerNorm, gelu",
 			"-layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2"},
 		{Phase7(), "T = 64, d = 128, h = 4, L = 4, V = 1024, dropout 0.1", ""},
+		{Phase7Sweep(), "T = 64, d = 64, h = 4, L = 4", "-vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000"},
 	} {
 		if err := tt.r.Check(); err != nil {
 			t.Errorf("%s: Check = %v", tt.shape, err)
@@ -450,7 +409,7 @@ func TestLoad(t *testing.T) {
 // the same as on characters, byte for byte, and the train bytes kept too.
 func TestLoadTokens(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	toks := tokenFiles(t, dir, abText, tokensV)
+	toks := tokentest.Files(t, dir, abText, tokensV)
 	for _, frac := range []float64{1, 0.5} {
 		r := smallTokens()
 		r.TrainFrac = frac
@@ -525,14 +484,14 @@ func TestLoadTokensErrors(t *testing.T) {
 		{"a tokenizer that does not read", corrupt("shakespeare-258.bpe"), nil, "shakespeare-258.bpe: tokenizer: ReadBPE", false},
 		{"tokens that do not read", corrupt("shakespeare-258.shakespeare.tok"), nil, "shakespeare-258.shakespeare.tok: dataset: ReadTokens", false},
 		{"tokens of another tokenizer", func(t *testing.T, dir string) {
-			tokenFiles(t, dir, strings.Repeat("ab cd\n", 2400), tokensV)
-			toks := tokenFiles(t, dir, abText, tokensV)
+			tokentest.Files(t, dir, strings.Repeat("ab cd\n", 2400), tokensV)
+			toks := tokentest.Files(t, dir, abText, tokensV)
 			toks.Tokenizer[0] ^= 1
-			writeTokens(t, dir, "shakespeare-258", toks)
+			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
 		}, nil, "the tokens of shakespeare-258 were made by the tokenizer", false},
 		{"files of another V", func(t *testing.T, dir string) {
-			toks := tokenFiles(t, dir, abText, 257)
-			writeTokens(t, dir, "shakespeare-258", toks)
+			toks := tokentest.Files(t, dir, abText, 257)
+			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
 			data, err := os.ReadFile(filepath.Join(dir, "tokens", "shakespeare-257.bpe"))
 			if err != nil {
 				t.Fatal(err)
@@ -542,14 +501,14 @@ func TestLoadTokensErrors(t *testing.T) {
 			}
 		}, nil, "the files of shakespeare-258 have V = 257 and 257, want vocab = 258", false},
 		{"a token file of another V", func(t *testing.T, dir string) {
-			toks := tokenFiles(t, dir, abText, tokensV)
+			toks := tokentest.Files(t, dir, abText, tokensV)
 			toks.V = 300
-			writeTokens(t, dir, "shakespeare-258", toks)
+			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
 		}, nil, "the files of shakespeare-258 have V = 258 and 300, want vocab = 258", false},
 		{"a tokenizer of another V", func(t *testing.T, dir string) {
-			toks := tokenFiles(t, dir, abText, 257)
+			toks := tokentest.Files(t, dir, abText, 257)
 			toks.V = tokensV
-			writeTokens(t, dir, "shakespeare-258", toks)
+			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
 			data, err := os.ReadFile(filepath.Join(dir, "tokens", "shakespeare-257.bpe"))
 			if err != nil {
 				t.Fatal(err)
@@ -559,9 +518,9 @@ func TestLoadTokensErrors(t *testing.T) {
 			}
 		}, nil, "the files of shakespeare-258 have V = 257 and 258, want vocab = 258", false},
 		{"no tokens at all", func(t *testing.T, dir string) {
-			toks := tokenFiles(t, dir, abText, tokensV)
+			toks := tokentest.Files(t, dir, abText, tokensV)
 			toks.Starts, toks.IDs = nil, nil
-			writeTokens(t, dir, "shakespeare-258", toks)
+			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
 		}, nil, "shakespeare has 0 tokens, too few for a val split", false},
 		{"an unknown corpus", nil, func(r *Recipe) { r.Corpus = "../shakespeare" }, `unknown corpus "../shakespeare": want one of [pan-tadeusz shakespeare]`, false},
 		{"no train chunk", nil, func(r *Recipe) { r.TrainFrac = 0.09 }, "train-frac = 0.09 keeps none of the train chunks", false},
@@ -569,7 +528,7 @@ func TestLoadTokensErrors(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := testutil.CorpusDir(t, abText)
-			tokenFiles(t, dir, abText, tokensV)
+			tokentest.Files(t, dir, abText, tokensV)
 			if tt.damage != nil {
 				tt.damage(t, dir)
 			}
@@ -650,7 +609,7 @@ func TestBitsPerNat(t *testing.T) {
 // byte it is (D16 of tasks/06-bpe.md).
 func TestBitsPerNatTokens(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	tokenFiles(t, dir, abText, tokensV)
+	tokentest.Files(t, dir, abText, tokensV)
 	c, err := Load(dir, smallTokens())
 	if err != nil {
 		t.Fatal(err)
@@ -775,7 +734,7 @@ func TestNew(t *testing.T) {
 // positions, with a random sample.
 func TestNewGPT(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	tokenFiles(t, dir, abText, tokensV)
+	tokentest.Files(t, dir, abText, tokensV)
 	dropped := func() Recipe {
 		r := smallTokens()
 		r.Dropout = 0.25

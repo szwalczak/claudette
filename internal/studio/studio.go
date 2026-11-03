@@ -1,11 +1,13 @@
 // Package studio is the training studio of phase 5b (tasks/05b-studio.md): a
-// session that holds one model of internal/mlp at a time, built from a
-// recipe, trains it while others read its status, its log and its charts,
-// stops it, and samples from it and scores a text with it before, during and
-// after its run. One goroutine, the owner, runs every use of the model (D7,
-// design note 2); the others send it commands, and read what it publishes
-// under a mutex. A run's losses reach the page in nats, with what turns them
-// into bits per byte (tasks/06-bpe.md), the unit that cmd/mlp also reports.
+// session that holds one model at a time, of internal/mlp or of internal/gpt
+// (step 11 of tasks/07-gpt.md), built from a recipe, trains it while others
+// read its status, its log and its charts, stops it, and samples from it and
+// scores a text with it before, during and after its run. One goroutine, the
+// owner, runs every use of the model (D7, design note 2); the others send it
+// commands, and read what it publishes under a mutex. A run's losses reach the
+// page in nats, with what turns them into bits per byte (tasks/06-bpe.md), the
+// unit that cmd/mlp and cmd/train also report, and the only one in which runs on
+// different tokenizers compare.
 package studio
 
 import (
@@ -22,6 +24,7 @@ import (
 	"llm/internal/optim"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
+	"llm/internal/tokenizer"
 	"llm/internal/trainer"
 )
 
@@ -81,7 +84,10 @@ var (
 // request cannot hold the owner for long: 10,000 characters take 0.18 s to
 // sample with phase 4's model and 0.63 s with phase 5's recipe, a forward
 // pass each, and 0.04 s and 0.19 s to score, in batches (BenchmarkScore). A
-// text to score is bounded as a prompt is.
+// GPT reads T ids for each of them, so it holds the owner, and its run, for
+// longer: 21 s to sample and 17 s to score with recipe.Phase7Sweep, and 43 s and
+// 37 s at phase 7's d = 128, which is why the page's GPT is the first. A text to
+// score is bounded as a prompt is.
 const maxPrompt, maxSample = 10000, 10000
 
 // Status is a copy of what the page shows of a session (D12), taken at one
@@ -92,7 +98,7 @@ const maxPrompt, maxSample = 10000, 10000
 type Status struct {
 	State   State          `json:"state"`
 	Recipe  *recipe.Recipe `json:"recipe"`  // nil while Empty
-	Command string         `json:"command"` // the command of cmd/mlp that runs Recipe: "go run ./cmd/mlp" and Recipe.Args (done-when 2)
+	Command string         `json:"command"` // the command that runs Recipe (commandLine, done-when 2)
 	Params  int            `json:"params"`  // the model's parameters
 	Step    int            `json:"step"`    // the steps done
 	Steps   int            `json:"steps"`   // the recipe's steps
@@ -135,23 +141,29 @@ type RunSummary struct {
 	Note    string        `json:"note"`    // why it ended, as Status.Note
 	Steps   int           `json:"steps"`   // the steps done: the step of its last point
 	Val     float64       `json:"-"`       // the val loss of its last point; NaN or ±Inf if it diverged there
+	ValBits float64       `json:"valBits"` // what 1 nat of Val is in bits per byte, as Status.ValBits
 }
 
-// Score is what a model makes of a text (D18): the loss of each of its
-// characters, the surprise of the model at it,
+// Score is what a model makes of a text (D18, step 11 of tasks/07-gpt.md): the
+// loss of each of its pieces, the surprise of the model at it,
 //
-//	ℓ_t = −ln p(x_t | x_{t−n}, …, x_{t−1})   (nats, mlp.Model.Losses)
+//	ℓ_t = −ln p(x_t | x_{t−n}, …, x_{t−1})   (nats, recipe.Model's Losses)
 //
-// at the steps done when it was scored. The context of the first characters
-// reaches before the text, into the n line breaks that pad a short prompt
-// (recipe.Corpus.Prompt), so that every character is scored and the first
-// as the start of a line. Its JSON (json.go) writes Losses as "loss", and a
-// loss or a Mean that is not finite as null.
+// at the steps done when it was scored. On characters a piece is one character
+// and one id. On tokens it is as few tokens as make whole characters (cut), and
+// its loss the sum over them, so a character whose token is half of it has two
+// tokens over it. The context of the first ids reaches before the text, into the
+// line breaks of recipe.Recipe.Pad, as those of a short prompt (recipe.Corpus.Prompt),
+// so that every piece is scored and the first as the start of a line. Its JSON
+// (json.go) writes Losses as "loss", and a loss or a Mean that is not finite as
+// null.
 type Score struct {
-	Chars   []string  `json:"chars"`   // the text's characters, one rune each
-	Losses  []float64 `json:"-"`       // ℓ of each character; NaN or +Inf where the logits are not finite
-	Mean    float64   `json:"-"`       // their mean: the text's loss, as the val loss is the val split's
-	Uniform float64   `json:"uniform"` // ln V: the loss of every character under a uniform guess
+	Pieces  []string  `json:"pieces"`  // the text's pieces, in order, which join to the text
+	Tokens  []int     `json:"tokens"`  // the ids of each piece, 1 each on characters
+	Losses  []float64 `json:"-"`       // ℓ of each piece; NaN or +Inf where the logits are not finite
+	Mean    float64   `json:"-"`       // the mean loss of an id: the text's loss, as the val loss is the val split's
+	Uniform float64   `json:"uniform"` // ln V: the loss of every id under a uniform guess
+	Unit    string    `json:"unit"`    // what an id is: "character" or "token" (recipe.Corpus.Unit)
 	Step    int       `json:"step"`    // the steps done
 }
 
@@ -347,16 +359,12 @@ func (s *Session) notify() {
 // it has one: r passes Check, its corpus is loaded from the session's data
 // directory, and recipe.New builds its model, optimizer and schedule. It is
 // allowed while Empty, Ready or Done, and leaves the session Ready. It
-// returns Check's error or Load's, or an error for a GPT, which the studio
-// learns in step 11 of tasks/07-gpt.md, and leaves the session as it was, or
-// an error wrapping ErrState.
+// returns Check's error or Load's, and leaves the session as it was, or an
+// error wrapping ErrState.
 func (s *Session) Build(r recipe.Recipe) error {
 	return s.do(build, func() (func(), error) {
 		if err := r.Check(); err != nil {
 			return nil, err
-		}
-		if r.Model == recipe.GPT {
-			return nil, errors.New("studio: does not train a GPT yet: go run ./cmd/train does")
 		}
 		c, err := recipe.Load(s.dataDir, r)
 		if err != nil {
@@ -365,16 +373,20 @@ func (s *Session) Build(r recipe.Recipe) error {
 		x := recipe.New(r, c)
 		baseline, _ := c.Baseline()
 		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline,
-			trainBits: c.BitsPerNat(x.TC.Sample(c.Train, c.Split.Val)), valBits: c.BitsPerNat(c.Split.Val)}
+			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, c.Split.Val)), valBits: c.BitsPerNat(c.Split.Val)}
 		s.update(func() { s.state, s.m = Ready, m })
 		return nil, nil
 	})
 }
 
-// commandLine returns the command of cmd/mlp that runs r (done-when 2):
-// "go run ./cmd/mlp" and r.Args.
+// commandLine returns the command that runs r (done-when 2, done-when 6 of
+// tasks/07-gpt.md): "go run" of the program of r's model, and r.Args.
 func commandLine(r recipe.Recipe) string {
-	return strings.Join(append([]string{"go run ./cmd/mlp"}, r.Args()...), " ")
+	program := "go run ./cmd/mlp"
+	if r.Model == recipe.GPT {
+		program = "go run ./cmd/train"
+	}
+	return strings.Join(append([]string{program}, r.Args()...), " ")
 }
 
 // Train starts training the model just built, for its recipe's steps, and
@@ -421,13 +433,13 @@ func (s *Session) run(m *model) {
 			m.evaluating += d
 		})
 	}
-	log := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, tc)
+	log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	s.update(func() {
 		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()
 		s.state = Done
 		s.runs = append(s.runs, ended{RunSummary{N: len(s.runs) + 1, Recipe: m.recipe, Shape: m.recipe.Shape(),
-			Command: m.command, Note: m.note, Steps: last.Step, Val: last.Val}, m.log})
+			Command: m.command, Note: m.note, Steps: last.Step, Val: last.Val, ValBits: m.valBits}, m.log})
 	})
 }
 
@@ -466,24 +478,25 @@ func (s *Session) stopRun() {
 	}
 }
 
-// Sample draws n characters after prompt from the session's model (D9 of
-// tasks/04-mlp.md), with the RNG of seed, and returns them with the steps
-// done when they were drawn. The prompt is padded as recipe.Corpus.Prompt
-// does. While Training it is served between two steps, and changes no number
-// of the run (design note 2). It returns an error for n outside 0 … 10,000,
-// a prompt of more than 10,000 characters or one that the vocabulary cannot
-// encode, and an error wrapping ErrState before the first Build or for a
-// model that diverged.
+// Sample draws n ids after prompt from the session's model (D9 of
+// tasks/04-mlp.md), with the RNG of seed, and returns them as text, with the
+// steps done when they were drawn. A token can be half a character, so what is
+// not UTF-8 shows as U+FFFD (D14 of tasks/07-gpt.md). The prompt is padded to
+// recipe.Recipe.Pad as recipe.Corpus.Prompt does. While Training it is served
+// between two steps, and changes no number of the run (design note 2). It
+// returns an error for n outside 0 … 10,000, a prompt of more than 10,000
+// characters or one that the vocabulary cannot encode, and an error wrapping
+// ErrState before the first Build or for a model that diverged.
 func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step int, err error) {
 	if n < 0 || n > maxSample || utf8.RuneCountInString(prompt) > maxPrompt {
-		err = fmt.Errorf("studio: a sample of %d characters after a prompt of %d, want 0 to %d characters after at most %d",
+		err = fmt.Errorf("studio: a sample of %d ids after a prompt of %d characters, want 0 to %d ids after at most %d characters",
 			n, utf8.RuneCountInString(prompt), maxSample, maxPrompt)
 		s.record(err)
 		return "", 0, err
 	}
 	err = s.do(sample, func() (func(), error) {
 		m, at := s.current()
-		ids, err := m.corpus.Prompt(prompt, m.recipe.Context)
+		ids, err := m.corpus.Prompt(prompt, m.recipe.Pad())
 		if err != nil {
 			return nil, err
 		}
@@ -492,7 +505,7 @@ func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step i
 			return nil, err
 		}
 		text, err = m.corpus.Tok.Decode(out) // no error: Sample's ids are of the vocabulary
-		step = at
+		text, step = strings.ToValidUTF8(text, "\uFFFD"), at
 		return nil, err
 	})
 	return text, step, err
@@ -522,17 +535,23 @@ func drawSample(m recipe.Model, rng *tensor.RNG, prompt []int, n int) (ids []int
 }
 
 // Score scores text with the session's model (Score): the loss of each of
-// its characters. While Training it is served between two steps, as a
-// sample is, and changes no number of the run (design note 2): the model
-// evaluates, as Loss does. It returns an error for a text of no character
-// or of more than 10,000, or one that the vocabulary cannot encode, and an
-// error wrapping ErrState before the first Build. A model whose logits are
+// its pieces. While Training it is served between two steps, as a sample is,
+// and changes no number of the run (design note 2): the model evaluates, as
+// Loss does. It returns an error for a text of no character or of more than
+// 10,000, one that is not UTF-8 or one that the vocabulary cannot encode, and
+// an error wrapping ErrState before the first Build. A model whose logits are
 // not finite, as those of a model that diverged may be, scores NaN or +Inf.
 func (s *Session) Score(text string) (Score, error) {
-	if n := utf8.RuneCountInString(text); n < 1 || n > maxPrompt {
-		err := fmt.Errorf("studio: score a text of %d characters, want 1 to %d", n, maxPrompt)
-		s.record(err)
-		return Score{}, err
+	var bad error
+	switch n := utf8.RuneCountInString(text); {
+	case n < 1 || n > maxPrompt:
+		bad = fmt.Errorf("studio: score a text of %d characters, want 1 to %d", n, maxPrompt)
+	case !utf8.ValidString(text):
+		bad = errors.New("studio: score: a text that is not valid UTF-8")
+	}
+	if bad != nil {
+		s.record(bad)
+		return Score{}, bad
 	}
 	var sc Score
 	err := s.do(score, func() (func(), error) {
@@ -541,7 +560,7 @@ func (s *Session) Score(text string) (Score, error) {
 		if err != nil {
 			return nil, fmt.Errorf("studio: score: %w", err)
 		}
-		pad, err := m.corpus.Prompt("", m.recipe.Context) // n line breaks
+		pad, err := m.corpus.Prompt("", m.recipe.Pad()) // line breaks
 		if err != nil {
 			return nil, err
 		}
@@ -554,11 +573,36 @@ func (s *Session) Score(text string) (Score, error) {
 		for _, l := range losses {
 			sum += l
 		}
-		sc = Score{Chars: strings.Split(text, ""), Losses: losses, Mean: sum / float64(len(losses)),
-			Uniform: math.Log(float64(m.corpus.Tok.Size())), Step: at}
+		pieces, tokens, summed := cut(m.corpus.Tok, text, ids, losses)
+		sc = Score{Pieces: pieces, Tokens: tokens, Losses: summed, Mean: sum / float64(len(losses)),
+			Uniform: math.Log(float64(m.corpus.Tok.Size())), Unit: m.corpus.Unit, Step: at}
 		return nil, nil
 	})
 	return sc, err
+}
+
+// cut cuts text, valid UTF-8 that encodes to ids, into the pieces of a Score, and
+// sums the loss of each id into its piece. A piece ends after an id that ends a
+// character of text: on tokens that is not every id, since a token can be half a
+// character (D5 of tasks/06-bpe.md), and then the piece runs on to the first token
+// that ends one. So the pieces join to text, and each is at most as long as it has
+// to be. On characters every id is a piece.
+//
+// Panics for an id outside tok's vocabulary, which no id of Encode is.
+func cut(tok tokenizer.Tokenizer, text string, ids []int, losses []float64) (pieces []string, tokens []int, summed []float64) {
+	start, end, n, sum := 0, 0, 0, 0.0
+	for i, id := range ids {
+		part, err := tok.Decode([]int{id})
+		if err != nil {
+			panic("studio: cut: " + err.Error()) // it cannot be: Score's ids are Encode's
+		}
+		end, n, sum = end+len(part), n+1, sum+losses[i]
+		if end == len(text) || utf8.RuneStart(text[end]) {
+			pieces, tokens, summed = append(pieces, text[start:end]), append(tokens, n), append(summed, sum)
+			start, n, sum = end, 0, 0
+		}
+	}
+	return pieces, tokens, summed
 }
 
 // Status returns a copy of the session's status.

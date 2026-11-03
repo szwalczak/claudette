@@ -12,11 +12,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"llm/internal/dataset"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/tokenizer"
+	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
 
@@ -42,6 +45,33 @@ func long() recipe.Recipe {
 	return r
 }
 
+// smallGPT is phase 7's recipe, with its dropout, on the characters of abText, at
+// a size that trains in a moment: 30 steps of 4 windows of 8, a point every 10.
+func smallGPT() recipe.Recipe {
+	r := recipe.Phase7()
+	r.Vocab, r.Context, r.Emb, r.Heads, r.Layers = 0, 8, 8, 2, 1
+	r.Batch, r.Steps, r.Warmup, r.Every = 4, 30, 2, 10
+	return r
+}
+
+// tokensV is the V of the tokenizer of the tests on tokens: the 256 bytes and 2
+// merges, the second of which makes "ąb" one token.
+const tokensV = 258
+
+// smallTokens is smallGPT on the tokens of tokentest.Files at tokensV.
+func smallTokens() recipe.Recipe {
+	r := smallGPT()
+	r.Vocab = tokensV
+	return r
+}
+
+// longGPT is smallGPT as long is small.
+func longGPT() recipe.Recipe {
+	r := smallGPT()
+	r.Steps, r.Every = 1_000_000, 1_000_000
+	return r
+}
+
 // timeout is how long a test waits for a session before it fails: long
 // enough for the slowest run of these tests under -race.
 const timeout = 2 * time.Minute
@@ -54,11 +84,14 @@ func newSession(t *testing.T, dir string) *Session {
 	return s
 }
 
-// built returns a session on abText with a model built from r, and the
-// data directory.
+// built returns a session on abText, and on its tokens if r reads them, with a
+// model built from r, and the data directory.
 func built(t *testing.T, r recipe.Recipe) (*Session, string) {
 	t.Helper()
 	dir := testutil.CorpusDir(t, abText)
+	if r.Vocab > 0 {
+		tokentest.Files(t, dir, abText, r.Vocab)
+	}
 	s := newSession(t, dir)
 	if err := s.Build(r); err != nil {
 		t.Fatal(err)
@@ -119,8 +152,16 @@ func hold(t *testing.T, s *Session) (release func()) {
 // TestStatusBits: what 1 nat is in bits per byte, on a text whose val chunks
 // hold one byte per character, its train chunks 1.9 and its test chunks 1.5. So
 // val's is 1/ln 2, train's about 10/19 of that, on the sample that the log's
-// train loss scores, and neither is the ratio of the whole text or of test.
+// train loss scores, and neither is the ratio of the whole text or of test. A
+// GPT's sample is its TrainSample, runs that end where its windows do.
 func TestStatusBits(t *testing.T) {
+	for _, r := range []recipe.Recipe{small(), smallGPT()} {
+		t.Run(r.Model, func(t *testing.T) { checkStatusBits(t, r) })
+	}
+}
+
+// checkStatusBits is TestStatusBits of the recipe r.
+func checkStatusBits(t *testing.T, r recipe.Recipe) {
 	_, val, test := dataset.Parts(12, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
 	var text strings.Builder
 	for k := range 12 {
@@ -135,7 +176,6 @@ func TestStatusBits(t *testing.T) {
 	}
 	dir := testutil.CorpusDir(t, text.String())
 	s := newSession(t, dir)
-	r := small()
 	if err := s.Build(r); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +190,8 @@ func TestStatusBits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := c.BitsPerNat(recipe.New(r, c).TC.Sample(c.Train, c.Split.Val)); st.TrainBits != want {
+	x := recipe.New(r, c)
+	if want := c.BitsPerNat(x.TC.Sample(x.Train, c.Split.Val)); st.TrainBits != want {
 		t.Errorf("TrainBits = %v, the report's %v", st.TrainBits, want)
 	}
 }
@@ -328,17 +369,19 @@ func TestCheckedAgain(t *testing.T) {
 
 // TestSessionIsTrain is the second link of done-when 2, and done-when 3: a
 // run of the session has the log of recipe.New and Train, to the byte as
-// CSV, for phase 4's main model and for phase 5's recipe at short lengths,
-// although a subscriber draws a sample and scores a text after every change
-// it is told of. At least one sample is drawn between two steps. The status
-// at the end has the run's steps, its last point and its note.
+// CSV, for phase 4's main model, phase 5's recipe and a small GPT with dropout
+// on characters and on tokens at short lengths, although a subscriber draws a
+// sample and scores a text after every change it is told of. At least one
+// sample is drawn between two steps. The status at the end has the run's steps,
+// its last point and its note.
 func TestSessionIsTrain(t *testing.T) {
 	phase5 := recipe.Phase5()
 	phase5.Warmup = 20 // of the 60 steps below, as the 500 of phase 5's 50,000
 	for _, tt := range []struct {
-		name string
-		r    recipe.Recipe
-	}{{"phase 4", recipe.Phase4()}, {"phase 5", phase5}} {
+		name   string
+		r      recipe.Recipe
+		pieces int // of "ąb\nąb"
+	}{{"phase 4", recipe.Phase4(), 5}, {"phase 5", phase5, 5}, {"a GPT", smallGPT(), 5}, {"a GPT on tokens", smallTokens(), 3}} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := tt.r
 			r.Steps, r.Every = 60, 20 // short enough for -race
@@ -357,11 +400,11 @@ func TestSessionIsTrain(t *testing.T) {
 						continue
 					}
 					text, step, err := s.Sample("ąb", 20, 3)
-					if err != nil || len([]rune(text)) != 20 {
+					if err != nil || r.Vocab == 0 && len([]rune(text)) != 20 {
 						t.Errorf("Sample = %q, %v; want 20 characters", text, err)
 					}
-					if sc, err := s.Score("ąb\nąb"); err != nil || len(sc.Losses) != 5 {
-						t.Errorf("Score = %+v, %v; want 5 losses", sc, err)
+					if sc, err := s.Score("ąb\nąb"); err != nil || len(sc.Losses) != tt.pieces {
+						t.Errorf("Score = %+v, %v; want %d losses", sc, err, tt.pieces)
 					}
 					steps = append(steps, step)
 				}
@@ -386,7 +429,7 @@ func TestSessionIsTrain(t *testing.T) {
 			if err := s.WriteCSV(&got); err != nil {
 				t.Fatal(err)
 			}
-			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(got.Bytes(), want.Bytes()) {
@@ -402,34 +445,37 @@ func TestSessionIsTrain(t *testing.T) {
 	}
 }
 
-// TestStop: a run stopped between two steps is Stopping, which Stop
-// notifies, and ends Done after the steps it has done, with its last point
-// there and the note of design note 3, which gives the rate it would have
-// trained at next and the schedule's last.
+// TestStop: a run stopped between two steps, of an MLP and in the middle of a
+// GPT's, is Stopping, which Stop notifies, and ends Done after the steps it has
+// done, with its last point there and the note of design note 3, which gives the
+// rate it would have trained at next and the schedule's last.
 func TestStop(t *testing.T) {
-	r := long()
-	s, dir := training(t, r)
-	release := hold(t, s)
-	at := s.Status().Step
-	changed, cancel := s.Subscribe()
-	defer cancel()
-	s.Stop()
-	if got := s.Status().State; got != Stopping || len(changed) != 1 {
-		t.Errorf("after Stop: %s, %d notifications; want stopping, 1", got, len(changed))
-	}
-	release()
-	st := wait(t, s, Done)
-	c, err := recipe.Load(dir, r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lr := recipe.New(r, c).TC.LR
-	want := fmt.Sprintf("stopped at step %d of 1000000; the rate is still %.3g, not the schedule's end, %.3g", at, lr(at), lr(r.Steps-1))
-	if st.Step != at || st.Last == nil || st.Last.Step != at || st.Note != want {
-		t.Errorf("status %+v, last %+v; want the point of step %d and the note %q", st, st.Last, at, want)
-	}
-	if err := consistent(st); err != nil {
-		t.Error(err)
+	for _, r := range []recipe.Recipe{long(), longGPT()} {
+		t.Run(r.Model, func(t *testing.T) {
+			s, dir := training(t, r)
+			release := hold(t, s)
+			at := s.Status().Step
+			changed, cancel := s.Subscribe()
+			defer cancel()
+			s.Stop()
+			if got := s.Status().State; got != Stopping || len(changed) != 1 {
+				t.Errorf("after Stop: %s, %d notifications; want stopping, 1", got, len(changed))
+			}
+			release()
+			st := wait(t, s, Done)
+			c, err := recipe.Load(dir, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lr := recipe.New(r, c).TC.LR
+			want := fmt.Sprintf("stopped at step %d of 1000000; the rate is still %.3g, not the schedule's end, %.3g", at, lr(at), lr(r.Steps-1))
+			if st.Step != at || st.Last == nil || st.Last.Step != at || st.Note != want {
+				t.Errorf("status %+v, last %+v; want the point of step %d and the note %q", st, st.Last, at, want)
+			}
+			if err := consistent(st); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -466,31 +512,35 @@ func TestDiverged(t *testing.T) {
 
 // TestSampleNotFinite: a model whose logits are not finite, which an update
 // can leave between two ticks before any loss shows it, refuses Sample with
-// an error wrapping ErrState instead of the panic of mlp's Sample, and scores
-// NaN for every character of a text and for their mean; the owner goes on
+// an error wrapping ErrState instead of the panic of the model's Sample, and
+// scores NaN for every character of a text and for their mean; the owner goes on
 // serving: the next model built samples.
 func TestSampleNotFinite(t *testing.T) {
-	s, _ := built(t, small())
-	s.mu.Lock()
-	m := s.m.run.Model // the owner is idle while Ready
-	s.mu.Unlock()
-	for _, p := range m.Params() {
-		for i := range p.W.Data {
-			p.W.Data[i] = float32(math.NaN())
-		}
-	}
-	if _, _, err := s.Sample("ąb", 7, 1); !errors.Is(err, ErrState) {
-		t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
-	}
-	if sc, err := s.Score("ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
-		!math.IsNaN(sc.Mean) {
-		t.Errorf("NaN parameters: Score = %+v, %v; want 3 losses of NaN, and a mean of NaN", sc, err)
-	}
-	if err := s.Build(small()); err != nil {
-		t.Fatal(err)
-	}
-	if text, _, err := s.Sample("ąb", 7, 1); err != nil || len([]rune(text)) != 7 {
-		t.Errorf("then a model built afresh: Sample = %q, %v; want 7 characters", text, err)
+	for _, r := range []recipe.Recipe{small(), smallGPT()} {
+		t.Run(r.Model, func(t *testing.T) {
+			s, _ := built(t, r)
+			s.mu.Lock()
+			m := s.m.run.Model // the owner is idle while Ready
+			s.mu.Unlock()
+			for _, p := range m.Params() {
+				for i := range p.W.Data {
+					p.W.Data[i] = float32(math.NaN())
+				}
+			}
+			if _, _, err := s.Sample("ąb", 7, 1); !errors.Is(err, ErrState) {
+				t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
+			}
+			if sc, err := s.Score("ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
+				!math.IsNaN(sc.Mean) {
+				t.Errorf("NaN parameters: Score = %+v, %v; want 3 losses of NaN, and a mean of NaN", sc, err)
+			}
+			if err := s.Build(r); err != nil {
+				t.Fatal(err)
+			}
+			if text, _, err := s.Sample("ąb", 7, 1); err != nil || len([]rune(text)) != 7 {
+				t.Errorf("then a model built afresh: Sample = %q, %v; want 7 characters", text, err)
+			}
+		})
 	}
 }
 
@@ -574,9 +624,9 @@ func TestSampleErrors(t *testing.T) {
 		n      int
 		want   string // a substring of the error
 	}{
-		{"ąb", -1, "a sample of -1 characters"},
-		{"ąb", maxSample + 1, "a sample of 10001 characters"},
-		{strings.Repeat("a", maxPrompt+1), 1, "after a prompt of 10001"},
+		{"ąb", -1, "a sample of -1 ids"},
+		{"ąb", maxSample + 1, "a sample of 10001 ids"},
+		{strings.Repeat("a", maxPrompt+1), 1, "after a prompt of 10001 characters"},
 		{"abc", 1, `prompt "abc"`},
 	} {
 		_, _, err := s.Sample(tt.prompt, tt.n, 1)
@@ -597,14 +647,23 @@ func TestSampleErrors(t *testing.T) {
 }
 
 // TestScore is D18: the score of a text is the losses of its characters
-// under the session's model, to the bit those of mlp.Model.Losses of the
-// model that recipe.New and Train make (TestSessionIsTrain), after n line
-// breaks, and their mean, summed in order: before training, at step 0, and
-// once the run is done, at its steps. A character is one rune, and Uniform
-// is ln V. Training on lines of "ąb" lowers the loss of a text of them, and
-// leaves that of a text against them higher.
+// under the session's model, to the bit those of the model's Losses of the
+// model that recipe.New and Train make (TestSessionIsTrain), after the line
+// breaks of Pad, n of them for an MLP and one for a GPT, and their mean, summed
+// in order: before training, at step 0, and once the run is done, at its steps.
+// A piece is one rune and one id, and Uniform is ln V. Training on lines of "ąb"
+// lowers the loss of a text of them, and leaves that of a text against them
+// higher.
 func TestScore(t *testing.T) {
-	r := small()
+	gptRun := smallGPT()
+	gptRun.Dropout, gptRun.Steps = 0, 300 // long enough to learn the pattern, on no masks
+	for _, r := range []recipe.Recipe{small(), gptRun} {
+		t.Run(r.Model, func(t *testing.T) { checkScore(t, r) })
+	}
+}
+
+// checkScore is TestScore of the recipe r, on characters.
+func checkScore(t *testing.T, r recipe.Recipe) {
 	s, dir := built(t, r)
 	c, err := recipe.Load(dir, r)
 	if err != nil {
@@ -621,15 +680,16 @@ func TestScore(t *testing.T) {
 		ids, _ := c.Tok.Encode(text)
 		pos := make([]int, len(ids))
 		for i := range pos {
-			pos[i] = r.Context + i
+			pos[i] = r.Pad() + i
 		}
-		want := x.Model.Losses(append(slices.Repeat(newline, r.Context), ids...), pos)
+		want := x.Model.Losses(append(slices.Repeat(newline, r.Pad()), ids...), pos)
 		var sum float64
 		for _, l := range want {
 			sum += l
 		}
-		if !slices.Equal(sc.Chars, strings.Split(text, "")) || len(sc.Chars) != len([]rune(text)) || !slices.Equal(sc.Losses, want) ||
-			sc.Mean != sum/float64(len(want)) || sc.Uniform != math.Log(3) || sc.Step != step {
+		if !slices.Equal(sc.Pieces, strings.Split(text, "")) || len(sc.Pieces) != len([]rune(text)) || !slices.Equal(sc.Losses, want) ||
+			!slices.Equal(sc.Tokens, slices.Repeat([]int{1}, len(ids))) ||
+			sc.Mean != sum/float64(len(want)) || sc.Uniform != math.Log(3) || sc.Unit != "character" || sc.Step != step {
 			t.Errorf("Score(%q) = %+v, want the characters, losses %v, mean %v, uniform ln 3 and step %d", text, sc, want, sum/float64(len(want)), step)
 		}
 		return sc
@@ -641,13 +701,155 @@ func TestScore(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
-	trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+	trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
 	after, worse := check(pattern, r.Steps), check(against, r.Steps)
 	t.Logf("the mean loss of %q: %.4f before training, %.4f after; of %q after: %.4f; ln 3 = %.4f",
 		pattern, before.Mean, after.Mean, against, worse.Mean, math.Log(3))
 	if !(after.Mean < before.Mean && after.Mean < worse.Mean) {
 		t.Errorf("trained on lines of ąb, the mean loss of %q went from %v to %v, and that of %q is %v; want lower, and lower than it",
 			pattern, before.Mean, after.Mean, against, worse.Mean)
+	}
+}
+
+// TestScoreTokens is step 11 of tasks/07-gpt.md: a score on tokens, each row a
+// corpus, its tokenizer and a text, with the pieces and the tokens of each that
+// the text has to give. "ł" is not in the corpus, so it is two byte tokens under
+// one character; the emoji is four; a token that holds whole characters stays one
+// piece; and in "bą" of the last corpus, whose first merge is b and the first byte
+// of ą, neither token is a character, so that piece has two characters. Each
+// piece's loss is the sum, in order, over its tokens of the model's Losses after
+// one line break, to the bit, the mean is over the tokens, as the val loss is, and
+// Uniform is ln V. The rows put a piece of several tokens at the first id and at
+// the last.
+func TestScoreTokens(t *testing.T) {
+	straddling := strings.Repeat("bą bć bč\n", 2000) // the merge "b\xc4" tops each of ą, ć and č
+	for _, tt := range []struct {
+		name   string
+		corpus string
+		v      int
+		text   string
+		pieces []string
+		tokens []int
+	}{
+		{"a character in two tokens", abText, tokensV, "ł", []string{"ł"}, []int{2}},
+		{"an emoji", abText, tokensV, "🙂", []string{"🙂"}, []int{4}},
+		{"a token of two characters", abText, tokensV, "ąb", []string{"ąb"}, []int{1}},
+		{"all of them", abText, tokensV, "ąb\nł🙂", []string{"ąb", "\n", "ł", "🙂"}, []int{1, 1, 2, 4}},
+		{"one merge", abText, tokensV - 1, "ąb\nł", []string{"ą", "b", "\n", "ł"}, []int{1, 1, 1, 2}},
+		{"no merge", abText, 256, "ąb", []string{"ą", "b"}, []int{2, 1}},
+		{"a token that ends inside a character", straddling, 257, "bąb", []string{"bą", "b"}, []int{2, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := testutil.CorpusDir(t, tt.corpus)
+			tokentest.Files(t, dir, tt.corpus, tt.v)
+			r := smallTokens()
+			r.Vocab = tt.v
+			s := newSession(t, dir)
+			if err := s.Build(r); err != nil {
+				t.Fatal(err)
+			}
+			sc, err := s.Score(tt.text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(sc.Pieces, tt.pieces) || !slices.Equal(sc.Tokens, tt.tokens) {
+				t.Fatalf("pieces %q of %v tokens, want %q of %v", sc.Pieces, sc.Tokens, tt.pieces, tt.tokens)
+			}
+			if got := strings.Join(sc.Pieces, ""); got != tt.text {
+				t.Errorf("the pieces join to %q, want %q", got, tt.text)
+			}
+			c, err := recipe.Load(dir, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids, _ := c.Tok.Encode(tt.text)
+			newline, _ := c.Tok.Encode("\n")
+			pos := make([]int, len(ids))
+			for i := range pos {
+				pos[i] = 1 + i
+			}
+			x := recipe.New(r, c)
+			losses := x.Model.Losses(append(newline, ids...), pos)
+			var sum float64
+			for _, l := range losses {
+				sum += l
+			}
+			var want []float64
+			for _, n := range tt.tokens {
+				var piece float64
+				for _, l := range losses[:n] {
+					piece += l
+				}
+				want, losses = append(want, piece), losses[n:]
+			}
+			if !slices.Equal(sc.Losses, want) {
+				t.Errorf("losses %v, want %v", sc.Losses, want)
+			}
+			if mean := sum / float64(len(ids)); sc.Mean != mean {
+				t.Errorf("mean %v, want %v, per token", sc.Mean, mean)
+			}
+			if sc.Uniform != math.Log(float64(tt.v)) || sc.Unit != "token" {
+				t.Errorf("uniform %v, unit %q; want ln %d, token", sc.Uniform, sc.Unit, tt.v)
+			}
+		})
+	}
+}
+
+// TestCutPanics: an id outside the vocabulary is no id of Encode, and cut panics.
+func TestCutPanics(t *testing.T) {
+	testutil.MustPanic(t, "cut of an id outside the vocabulary", func() {
+		cut(tokenizer.NewChar("ab"), "a", []int{2}, []float64{1})
+	})
+}
+
+// TestSampleTokens: a sample on tokens is the model's ids decoded, with what is
+// not UTF-8 replaced (D14 of tasks/07-gpt.md), which an untrained model on bytes
+// draws at once. The prompt is padded by one line break and may hold a character
+// outside the corpus. The bits that the sample holds as they are stay as they are.
+func TestSampleTokens(t *testing.T) {
+	r := smallTokens()
+	s, dir := built(t, r)
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := recipe.New(r, c)
+	for _, prompt := range []string{"", "ł"} {
+		text, _, err := s.Sample(prompt, 200, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, err := c.Prompt(prompt, r.Pad())
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(1), start, 200))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if utf8.ValidString(raw) {
+			t.Fatalf("prompt %q: the sample %q is valid UTF-8, so this tests nothing", prompt, raw)
+		}
+		if want := strings.ToValidUTF8(raw, "\uFFFD"); text != want {
+			t.Errorf("prompt %q: Sample = %q, want %q", prompt, text, want)
+		}
+	}
+}
+
+// TestCommandLine: the command of a recipe is that of the program of its model,
+// which the page shows (done-when 2, done-when 6 of tasks/07-gpt.md).
+func TestCommandLine(t *testing.T) {
+	for _, tt := range []struct {
+		r    recipe.Recipe
+		want string
+	}{
+		{recipe.Phase4(), "go run ./cmd/mlp"},
+		{recipe.Phase7(), "go run ./cmd/train"},
+		{recipe.Phase7Sweep(), "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000"},
+	} {
+		if got := commandLine(tt.r); got != tt.want {
+			t.Errorf("commandLine(%s) = %q, want %q", tt.r.Shape(), got, tt.want)
+		}
 	}
 }
 
@@ -684,10 +886,14 @@ func TestScoreErrors(t *testing.T) {
 	if _, err := unbroken.Score("ąb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), `padding it needs "\n"`) {
 		t.Errorf("a vocabulary without \"\\n\": Score = %v, want an error about padding", err)
 	}
+	tokens, _ := built(t, smallTokens())
+	if _, err := tokens.Score("ą\xffb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "not valid UTF-8") {
+		t.Errorf("on tokens, which encode any bytes: Score = %v, want an error about UTF-8", err)
+	}
 }
 
-// TestBuildErrors: a recipe that fails Check, or whose corpus cannot be
-// loaded, is an error that is not ErrState's, and leaves the session as it
+// TestBuildErrors: a recipe that fails Check, or whose corpus or tokens cannot
+// be loaded, is an error that is not ErrState's, and leaves the session as it
 // was: Empty, or Ready with the model it had.
 func TestBuildErrors(t *testing.T) {
 	bad := small()
@@ -704,7 +910,7 @@ func TestBuildErrors(t *testing.T) {
 		for _, tt := range []struct {
 			r    recipe.Recipe
 			want string
-		}{{bad, bad.Check().Error()}, {missing, "(run go run ./cmd/fetch)"}, {recipe.Phase7(), "does not train a GPT yet"}} {
+		}{{bad, bad.Check().Error()}, {missing, "(run go run ./cmd/fetch)"}, {recipe.Phase7(), "(run go run ./cmd/tokenize"}} {
 			err := s.Build(tt.r)
 			st := s.Status()
 			if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || st.Err != err.Error() {
@@ -821,7 +1027,7 @@ func TestRuns(t *testing.T) {
 			t.Errorf("note %q, want %q…", st.Note, tt.note)
 		}
 		want = append(want, RunSummary{N: len(want) + 1, Recipe: tt.r, Shape: tt.r.Shape(), Command: commandLine(tt.r),
-			Note: st.Note, Steps: st.Step, Val: st.Last.Val})
+			Note: st.Note, Steps: st.Step, Val: st.Last.Val, ValBits: st.ValBits})
 		if !sameRuns(st.Runs, want) {
 			t.Errorf("done: runs %+v, want %+v", st.Runs, want)
 		}
@@ -978,15 +1184,19 @@ func TestRace(t *testing.T) {
 
 // BenchmarkScore scores the first 10,000 characters of Tiny Shakespeare, the
 // longest text that Score takes, and draws a sample as long, with phase 4's
-// main model and phase 5's recipe, untrained: their time does not depend on
-// the weights. The prediction of D18 is about 0.15 s for a score with phase
-// 5's recipe, a quarter of a sample. It skips without the corpus.
+// main model, phase 5's recipe, and phase 7's sweep and main models on characters,
+// untrained: their time does not depend on the weights. The prediction of D18 is
+// about 0.15 s for a score with phase 5's recipe, a quarter of a sample, and the
+// plan of step 11 of tasks/07-gpt.md has about 40 s at d = 128. It skips without
+// the corpus. Run the GPTs with -benchtime 1x.
 func BenchmarkScore(b *testing.B) {
 	text := string([]rune(testutil.Corpus(b, "shakespeare"))[:maxPrompt])
+	main := recipe.Phase7()
+	main.Vocab = 0
 	for _, tt := range []struct {
 		name string
 		r    recipe.Recipe
-	}{{"phase4", recipe.Phase4()}, {"phase5", recipe.Phase5()}} {
+	}{{"phase4", recipe.Phase4()}, {"phase5", recipe.Phase5()}, {"sweep", recipe.Phase7Sweep()}, {"main", main}} {
 		s := NewSession(testutil.DataDir)
 		if err := s.Build(tt.r); err != nil {
 			b.Fatal(err)

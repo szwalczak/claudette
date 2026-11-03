@@ -114,10 +114,10 @@ func kinds() [][2]string {
 // (kinds), the body of /api/presets, statuses in each state as JSON (D10)
 // with their runs (D15), the states that each action needs (needs), the
 // most runs that the compare chart draws (maxCompare), and the scores of a
-// text by a model that has trained and by one that diverged (D18). So the
-// page's tests run on the server's keys, kinds and nulls, its buttons follow
-// the server's states, and it lets no more runs be ticked than Compare
-// draws. The statuses' numbers are made up, but each is a status that a
+// text by a model that has trained, by one that diverged (D18) and by a GPT on
+// tokens. So the page's tests run on the server's keys, kinds and nulls, its
+// buttons follow the server's states, and it lets no more runs be ticked than
+// Compare draws. The statuses' numbers are made up, but each is a status that a
 // session can show (consistent); so are the scores' losses, of which one is
 // past ln V.
 func TestPageData(t *testing.T) {
@@ -127,10 +127,10 @@ func TestPageData(t *testing.T) {
 		t.Fatal(err)
 	}
 	nan, inf := math.NaN(), math.Inf(1)
-	p4, p5, fast := recipe.Phase4(), recipe.Phase5(), recipe.Phase4()
+	p4, p5, p7, fast := recipe.Phase4(), recipe.Phase5(), recipe.Phase7Sweep(), recipe.Phase4()
 	fast.LR = 30
 	run := func(n int, r recipe.Recipe, note string, steps int, val float64) RunSummary {
-		return RunSummary{N: n, Recipe: r, Shape: r.Shape(), Command: commandLine(r), Note: note, Steps: steps, Val: val}
+		return RunSummary{N: n, Recipe: r, Shape: r.Shape(), Command: commandLine(r), Note: note, Steps: steps, Val: val, ValBits: 1.5}
 	}
 	done := run(1, p4, "done: 50000 steps", 50000, 1.7689)
 	stopped := "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003"
@@ -146,6 +146,9 @@ func TestPageData(t *testing.T) {
 			Last:    &trainer.Point{Step: 1234, Batch: 1.7, Train: 1.55, Val: 1.6125, Norm: 0.5, MaxNorm: 1, Clipped: 3},
 			Elapsed: 14.6, PerSec: 1234 / 14.6, Left: nan, Evaluating: 0.2534, Baseline: 2.4547, Note: stopped,
 			Runs: []RunSummary{done, run(2, p5, stopped, 1234, 1.6125)}},
+		"gpt": {State: Training, Recipe: &p7, Command: commandLine(p7), Params: 208320, Step: 1234, Steps: 3000,
+			Last:    &trainer.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
+			Elapsed: 150, PerSec: 1234.0 / 150, Left: 214.68, Evaluating: 0.2, Baseline: 2.4547, Runs: []RunSummary{}},
 		"diverged": {State: Done, Recipe: &fast, Command: commandLine(fast), Params: 50769, Step: 7, Steps: 50000,
 			Last:    &trainer.Point{Step: 7, Batch: inf, Train: nan, Val: nan, Norm: nan, MaxNorm: inf},
 			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547, Note: diverged,
@@ -162,9 +165,12 @@ func TestPageData(t *testing.T) {
 	}
 	uniform := math.Log(65)
 	scores := map[string]Score{
-		"trained": {Chars: strings.Split("To be\n", ""), Losses: []float64{2.5, 0.75, 0.125, 3, 0.5, 6}, Mean: 12.875 / 6,
-			Uniform: uniform, Step: 1234},
-		"diverged": {Chars: []string{"T", "o"}, Losses: []float64{nan, nan}, Mean: nan, Uniform: uniform, Step: 7},
+		"trained": {Pieces: strings.Split("To be\n", ""), Tokens: []int{1, 1, 1, 1, 1, 1}, Losses: []float64{2.5, 0.75, 0.125, 3, 0.5, 6},
+			Mean: 12.875 / 6, Uniform: uniform, Unit: "character", Step: 1234},
+		"diverged": {Pieces: []string{"T", "o"}, Tokens: []int{1, 1}, Losses: []float64{nan, nan}, Mean: nan, Uniform: uniform,
+			Unit: "character", Step: 7},
+		"tokens": {Pieces: []string{"the", "ł", "\n", "\n\n", "🙂"}, Tokens: []int{1, 2, 1, 1, 4}, Losses: []float64{0.5, 5, 1, 0.5, 40},
+			Mean: 47 / 9.0, Uniform: math.Log(1024), Unit: "token", Step: 1234},
 	}
 	b, err := json.MarshalIndent(struct {
 		Fields     [][2]string        `json:"fields"`
