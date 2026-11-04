@@ -252,3 +252,35 @@ func TestNewAdamPanics(t *testing.T) {
 		testutil.MustPanic(t, "NewAdamW"+args, func() { NewAdamW(params, tt.beta1, tt.beta2, tt.lambda) })
 	}
 }
+
+// TestAdamParallel: D9 of tasks/08-tinystories.md. A matrix of three chunks of
+// tensor.Chunk elements and a short one runs on every core, a vector of seven on
+// the caller. Three steps of Adam with L2 and of AdamW, each with gradients of its
+// own, give the serial loop's weights and moments to the bit at 1, 2, 3 and 8
+// workers.
+func TestAdamParallel(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		new  func(params []*nn.Param, beta1, beta2, lambda float64) *Adam
+	}{
+		{"Adam", NewAdam},
+		{"AdamW", NewAdamW},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testutil.SameAtWorkers(t, func() []float64 {
+				rng := tensor.NewRNG(1)
+				params := []*nn.Param{param(rng, 3, tensor.Chunk+5), param(rng, 7)}
+				opt := tt.new(params, AdamBeta1, AdamBeta2, 0.1)
+				for range 3 {
+					opt.Step(1e-2)
+					redraw(rng, params)
+				}
+				xs := testutil.Float64s(params[0].W, params[1].W)
+				for k := range params {
+					xs = append(xs, testutil.Float64s(tensor.FromSlice(opt.m[k], len(opt.m[k])), tensor.FromSlice(opt.v[k], len(opt.v[k])))...)
+				}
+				return xs
+			})
+		})
+	}
+}

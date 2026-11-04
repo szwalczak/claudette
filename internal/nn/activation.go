@@ -15,7 +15,8 @@ import (
 // with |x| > 2.65 has |y| > 0.99 and passes back less than 2% of its gradient:
 // it is saturated. Both passes compute in float64 and round once to float32,
 // so 1 − y² is exact for the float32 y near |y| = 1, where it is small and
-// float32 would cancel most of its digits.
+// float32 would cancel most of its digits. Both run in chunks, through
+// tensor.ForChunks (D9 of tasks/08-tinystories.md).
 type Tanh struct {
 	y *tensor.Tensor // the output of the last Forward, for Backward
 }
@@ -26,9 +27,11 @@ type Tanh struct {
 func (a *Tanh) Forward(x *tensor.Tensor) *tensor.Tensor {
 	y := tensor.New(x.Shape...)
 	xs := x.Contiguous().Data
-	for i := range y.Data {
-		y.Data[i] = float32(math.Tanh(float64(xs[i])))
-	}
+	tensor.ForChunks(len(y.Data), func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			y.Data[i] = float32(math.Tanh(float64(xs[i])))
+		}
+	})
 	a.y = y
 	return y
 }
@@ -40,10 +43,12 @@ func (a *Tanh) Forward(x *tensor.Tensor) *tensor.Tensor {
 func (a *Tanh) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	g := checkedDY("Tanh", a.y, dy)
 	dx := tensor.New(dy.Shape...)
-	for i := range dx.Data {
-		y := float64(a.y.Data[i])
-		dx.Data[i] = float32(float64(g[i]) * (1 - y*y))
-	}
+	tensor.ForChunks(len(dx.Data), func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			y := float64(a.y.Data[i])
+			dx.Data[i] = float32(float64(g[i]) * (1 - y*y))
+		}
+	})
 	return dx
 }
 
@@ -57,8 +62,8 @@ func (a *Tanh) Backward(dy *tensor.Tensor) *tensor.Tensor {
 // The derivative is computed from the input, which Forward keeps (D3). g(0) = 0
 // and g′(0) = ½; g(x) → x for large x and → 0 for very negative x, through a
 // minimum of about −0.17 near x = −0.75. Both passes compute in float64 and
-// round once to float32. For every finite x both are finite: x³ fits in
-// float64, and where |x| is large, t is exactly ±1.
+// round once to float32, in chunks as Tanh does. For every finite x both are
+// finite: x³ fits in float64, and where |x| is large, t is exactly ±1.
 type GELU struct {
 	x *tensor.Tensor // the input of the last Forward, contiguous, for Backward
 }
@@ -81,10 +86,12 @@ func geluT(x float64) float64 {
 func (a *GELU) Forward(x *tensor.Tensor) *tensor.Tensor {
 	x = x.Contiguous()
 	y := tensor.New(x.Shape...)
-	for i := range y.Data {
-		v := float64(x.Data[i])
-		y.Data[i] = float32(0.5 * v * (1 + geluT(v)))
-	}
+	tensor.ForChunks(len(y.Data), func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			v := float64(x.Data[i])
+			y.Data[i] = float32(0.5 * v * (1 + geluT(v)))
+		}
+	})
 	a.x = x
 	return y
 }
@@ -96,12 +103,14 @@ func (a *GELU) Forward(x *tensor.Tensor) *tensor.Tensor {
 func (a *GELU) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	g := checkedDY("GELU", a.x, dy)
 	dx := tensor.New(dy.Shape...)
-	for i := range dx.Data {
-		v := float64(a.x.Data[i])
-		t := geluT(v)
-		d := 0.5*(1+t) + 0.5*v*(1-t*t)*geluS*(1+3*geluK*v*v)
-		dx.Data[i] = float32(float64(g[i]) * d)
-	}
+	tensor.ForChunks(len(dx.Data), func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			v := float64(a.x.Data[i])
+			t := geluT(v)
+			d := 0.5*(1+t) + 0.5*v*(1-t*t)*geluS*(1+3*geluK*v*v)
+			dx.Data[i] = float32(float64(g[i]) * d)
+		}
+	})
 	return dx
 }
 

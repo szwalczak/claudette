@@ -19,9 +19,11 @@ import (
 //	dX = dY·Wᵀ   (B×I)
 //
 // The products go through tensor.MatMul and transposed views (D4), and sum
-// in float32; the bias add and the column sums are plain loops. A forward and
-// a backward pass cost 6 FLOPs per weight per example: 2·B·I·O for the
-// product, and 4·B·I·O for the two of Backward.
+// in float32. The bias add runs in blocks of rows, and the column sums in
+// blocks of columns, each column summed over the rows in order: on every core
+// for a large batch, to the same bits (D8 and D9 of tasks/08-tinystories.md).
+// A forward and a backward pass cost 6 FLOPs per weight per example: 2·B·I·O
+// for the product, and 4·B·I·O for the two of Backward.
 type Linear struct {
 	W, B *Param
 	x    *tensor.Tensor // the input of the last Forward, for Backward (D3)
@@ -56,13 +58,15 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 	if len(x.Shape) != 2 || x.Shape[1] != in {
 		panic(fmt.Sprintf("nn: Linear.Forward: x has shape %v, want B×%d", x.Shape, in))
 	}
-	y := tensor.MatMul(x, l.W.W)
-	for r := range x.Shape[0] {
-		row := y.Data[r*out : (r+1)*out]
-		for o, b := range l.B.W.Data {
-			row[o] += b
+	y, rows := tensor.MatMul(x, l.W.W), x.Shape[0]
+	byRows(rows, out, func(lo, hi int) {
+		for r := lo; r < hi; r++ {
+			row := y.Data[r*out : (r+1)*out]
+			for o, b := range l.B.W.Data {
+				row[o] += b
+			}
 		}
-	}
+	})
 	l.x = x
 	return y
 }
@@ -88,14 +92,16 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	for i, g := range tensor.MatMul(l.x.Transpose(0, 1), dy).Data {
 		l.W.Grad.Data[i] += g
 	}
-	sums := make([]float64, out)
-	for r := range b {
-		for o, g := range dy.Data[r*out : (r+1)*out] {
-			sums[o] += float64(g)
+	byCols(b, out, func(lo, hi int) {
+		sums := make([]float64, hi-lo) // of the columns [lo, hi)
+		for r := range b {
+			for o, g := range dy.Data[r*out+lo : r*out+hi] {
+				sums[o] += float64(g)
+			}
 		}
-	}
-	for o, s := range sums {
-		l.B.Grad.Data[o] += float32(s)
-	}
+		for o, s := range sums {
+			l.B.Grad.Data[lo+o] += float32(s)
+		}
+	})
 	return tensor.MatMul(dy, l.W.W.Transpose(0, 1))
 }

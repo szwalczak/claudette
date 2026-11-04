@@ -15,7 +15,11 @@ import (
 // so E[Y] = X, and the next layer sees the same mean in training and in
 // evaluation, where Y = X and dX = dY. The variance of an entry grows by
 // X²·p/(1 − p). The layer stores no RNG: Forward takes one, and a nil one means
-// evaluation, which is what lets a model tell the two apart without a flag.
+// evaluation, which is what lets a model tell the two apart without a flag. The
+// masks are drawn on the calling goroutine, one stream in the order of the
+// entries, and the scaling is tensor.Mul, which runs on every core for a large
+// tensor: the same masks and bits at any number of cores (derivation 2 of
+// tasks/08-tinystories.md).
 type Dropout struct {
 	p    float32
 	x    *tensor.Tensor // the input of the last Forward, whose shape Backward checks

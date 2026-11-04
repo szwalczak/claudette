@@ -35,8 +35,11 @@ import (
 //   - no order: swapping rows of X before row i changes row i by rounding only
 //   - only Forward knows T, so T and B may change from one call to the next
 //
-// The heads run in plain loops on one goroutine (D1). They cost 12·B·T²·d FLOPs
-// per forward and backward pass, and Proj and Out 24·B·T·d² (derivation 10).
+// The heads cost 12·B·T²·d FLOPs per forward and backward pass, and Proj and Out
+// 24·B·T·d² (derivation 10). Each (window, head) is one unit of
+// tensor.ForBlocks, with plain loops and serial products inside, so the B·Heads
+// units run on every core (D9 of tasks/08-tinystories.md). A unit writes only
+// its attend and its own columns of the rows of its window.
 type Attention struct {
 	Proj, Out *Linear // d → 3d (GPT-2's c_attn), d → d (c_proj)
 	Heads     int
@@ -73,15 +76,13 @@ func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 	dh := d / a.Heads
 	a.t, a.attends = t, make([]attend, windows*a.Heads)
 	o := tensor.New(x.Shape[0], d)
-	for b := range windows {
-		for h := range a.Heads {
-			r, c := b*t, h*dh
-			q := cut(z, r, c, t, dh)
-			k := cut(z, r, d+c, t, dh)
-			v := cut(z, r, 2*d+c, t, dh)
-			paste(o, r, c, a.head(b, h).forward(q, k, v))
-		}
-	}
+	a.eachHead(func(b, h int) {
+		r, c := b*t, h*dh
+		q := cut(z, r, c, t, dh)
+		k := cut(z, r, d+c, t, dh)
+		v := cut(z, r, 2*d+c, t, dh)
+		paste(o, r, c, a.head(b, h).forward(q, k, v))
+	})
 	return a.Out.Forward(o)
 }
 
@@ -97,16 +98,26 @@ func (a *Attention) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	d, t := do.Shape[1], a.t
 	dh := d / a.Heads
 	dz := tensor.New(do.Shape[0], 3*d)
-	for b := range len(a.attends) / a.Heads {
-		for h := range a.Heads {
-			r, c := b*t, h*dh
-			dq, dk, dv := a.head(b, h).backward(cut(do, r, c, t, dh))
-			paste(dz, r, c, dq)
-			paste(dz, r, d+c, dk)
-			paste(dz, r, 2*d+c, dv)
-		}
-	}
+	a.eachHead(func(b, h int) {
+		r, c := b*t, h*dh
+		dq, dk, dv := a.head(b, h).backward(cut(do, r, c, t, dh))
+		paste(dz, r, c, dq)
+		paste(dz, r, d+c, dk)
+		paste(dz, r, 2*d+c, dv)
+	})
 	return a.Proj.Backward(dz)
+}
+
+// eachHead runs fn(b, h) for every window b and head h of the last Forward, as
+// one unit each of tensor.ForBlocks. Their work is the entries of the B·Heads
+// matrices A, each T×T.
+func (a *Attention) eachHead(fn func(b, h int)) {
+	units := len(a.attends)
+	tensor.ForBlocks(units, 1, units*a.t*a.t, func(lo, hi int) {
+		for u := lo; u < hi; u++ {
+			fn(u/a.Heads, u%a.Heads)
+		}
+	})
 }
 
 // Weights returns A (T×T) of window b and head h from the last Forward (D15).
@@ -175,8 +186,9 @@ func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
 //   - a NaN is not hidden. In row r of Q it makes row r of A NaN, and in row r of
 //     K rows ≥ r, leaving the rows before r alone; in V it reaches every row of
 //     O, as O = A·V multiplies the rest of V by 0 and 0·NaN = NaN
-//   - the products go through tensor.MatMul and sum in float32; the softmax and
-//     its backward run in float64 and round once (derivation 3)
+//   - the products go through tensor.MatMulSerial, since an attend is one unit
+//     of a parallel loop, and sum in float32; the softmax and its backward run
+//     in float64 and round once (derivation 3)
 //
 // The zero value is ready to use, and a forward pass replaces all it holds, so
 // T and d_h may change from one call to the next.
@@ -188,7 +200,7 @@ type attend struct {
 
 // forward returns O = A·V (T×d_h) for q, k and v (T×d_h each), a new tensor,
 // and keeps A. It keeps q, k and v, not copies, for backward: they must not
-// change until then. Views are read through MatMul, which copies them.
+// change until then. Views are read through MatMulSerial, which copies them.
 //
 // Panics unless q, k and v have one shape T×d_h with T ≥ 1 and d_h ≥ 1.
 func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
@@ -198,23 +210,23 @@ func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
 	}
 	h.q, h.k, h.v = q, k, v
 	h.c = float32(1 / math.Sqrt(float64(q.Shape[1])))
-	h.a = causalSoftmax(tensor.MatMul(q, k.Transpose(0, 1)).Scale(h.c))
-	return tensor.MatMul(h.a, v)
+	h.a = causalSoftmax(tensor.MatMulSerial(q, k.Transpose(0, 1)).Scale(h.c))
+	return tensor.MatMulSerial(h.a, v)
 }
 
 // backward takes do = ∂L/∂O (T×d_h) for the inputs of the last forward and
 // returns dQ, dK and dV (T×d_h each), new tensors, in the order of derivation
 // 4. It holds no parameters, so it adds to nothing, and two calls give the same
-// result. A view is read through MatMul.
+// result. A view is read through MatMulSerial.
 //
 // Panics if no forward came before, or unless do has the shape of O.
 func (h *attend) backward(do *tensor.Tensor) (dq, dk, dv *tensor.Tensor) {
 	checkedDY("attend", h.v, do)
-	dv = tensor.MatMul(h.a.Transpose(0, 1), do)
-	da := tensor.MatMul(do, h.v.Transpose(0, 1))
+	dv = tensor.MatMulSerial(h.a.Transpose(0, 1), do)
+	da := tensor.MatMulSerial(do, h.v.Transpose(0, 1))
 	ds := causalSoftmaxBackward(h.a, da)
-	dq = tensor.MatMul(ds, h.k).Scale(h.c)
-	dk = tensor.MatMul(ds.Transpose(0, 1), h.q).Scale(h.c)
+	dq = tensor.MatMulSerial(ds, h.k).Scale(h.c)
+	dk = tensor.MatMulSerial(ds.Transpose(0, 1), h.q).Scale(h.c)
 	return dq, dk, dv
 }
 

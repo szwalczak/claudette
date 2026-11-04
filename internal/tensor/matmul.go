@@ -3,8 +3,6 @@ package tensor
 import (
 	"fmt"
 	"runtime"
-	"sync"
-	"sync/atomic"
 )
 
 // Matrix multiplication (derivations 5 and 6). MatMul checks shapes and makes
@@ -27,15 +25,24 @@ import (
 // depend on the choice, nor on the number of cores (derivation 6).
 //
 // Panics unless a and b are 2-D and a.Shape[1] == b.Shape[0].
-func MatMul(a, b *Tensor) *Tensor {
+func MatMul(a, b *Tensor) *Tensor { return matmul(a, b, true) }
+
+// MatMulSerial is MatMul on the calling goroutine, with matmulBlocked at every
+// size (D7 of tasks/08-tinystories.md): for the products inside a unit of
+// ParallelFor, which other goroutines already run in parallel. Its result is
+// MatMul's, to the bit. Panics as MatMul does.
+func MatMulSerial(a, b *Tensor) *Tensor { return matmul(a, b, false) }
+
+// matmul is MatMul, which may run on every core if parallel, and MatMulSerial.
+func matmul(a, b *Tensor, parallel bool) *Tensor {
 	if len(a.Shape) != 2 || len(b.Shape) != 2 || a.Shape[1] != b.Shape[0] {
 		panic(fmt.Sprintf("tensor: cannot multiply %v by %v: want shapes (m,k) and (k,n)", a.Shape, b.Shape))
 	}
 	m, k, n := a.Shape[0], a.Shape[1], b.Shape[1]
 	c := New(m, n)
-	kernel := matmulParallel
-	if m*k*n < parallelMin {
-		kernel = matmulBlocked
+	kernel := matmulBlocked
+	if parallel && m*k*n >= parallelMin {
+		kernel = matmulParallel
 	}
 	// A contiguous tensor's elements are Data[:Size()]; Data itself may be longer.
 	kernel(c.Data, a.Contiguous().Data[:m*k], b.Contiguous().Data[:k*n], m, k, n)
@@ -252,35 +259,18 @@ func matmulParallel(c, a, b []float32, m, k, n int) {
 // a[i₀k : i₁k], so matmulBlocked computes them unchanged. The workers write
 // disjoint rows of C and only read A and B, so they need no locks. A worker
 // that finishes a block takes the next one from a shared counter, so faster
-// cores do more blocks (dynamic scheduling). The caller is one of the workers,
-// and returns when every block is done.
+// cores do more blocks (dynamic scheduling): parallelForBy, whose caller is one
+// of the workers, and returns when every block is done.
 //
 // Each cᵢⱼ is computed by matmulBlocked, so its terms come in the order
 // p = 0, 1, …, k−1, starting from 0, as in matmulNaive.
 //
 // Panics if w < 1.
 func matmulParallelBy(c, a, b []float32, m, k, n, w int) {
-	if w < 1 {
-		panic(fmt.Sprintf("tensor: %d workers, want at least 1", w))
-	}
-	var next atomic.Int64 // the first row of the next block to take
-	work := func() {
-		for {
-			i0 := int(next.Add(parallelRows)) - parallelRows // Add returns the new value
-			if i0 >= m {
-				return
-			}
-			i1 := min(i0+parallelRows, m)
-			matmulBlocked(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n)
-		}
-	}
-	// The caller is one of the workers. No more workers than blocks: the
-	// others would only start and find nothing left to take.
 	blocks := (m + parallelRows - 1) / parallelRows
-	var wg sync.WaitGroup
-	for range min(w, blocks) - 1 {
-		wg.Go(work)
-	}
-	work()
-	wg.Wait()
+	parallelForBy(blocks, w, func(i int) {
+		i0 := i * parallelRows
+		i1 := min(i0+parallelRows, m)
+		matmulBlocked(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n)
+	})
 }

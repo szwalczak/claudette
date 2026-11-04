@@ -49,7 +49,9 @@ func (t *Tensor) Scale(s float32) *Tensor {
 // a' and b' are a and b broadcast to that shape.
 //
 // When a and b are contiguous with the same shape, element i of each is
-// Data[i], and a flat loop suffices. Otherwise an odometer walks the indices
+// Data[i], and a flat loop suffices. It runs in chunks, through ForChunks: on
+// every core for a large tensor, such as the skips of a GPT (D9 of
+// tasks/08-tinystories.md). Otherwise an odometer walks the indices
 // in row-major order and keeps both offsets Σ iₖ·sₖ up to date (derivation 2).
 //
 // Panics if the shapes cannot be broadcast together.
@@ -57,9 +59,11 @@ func elementwise(a, b *Tensor, f func(x, y float32) float32) *Tensor {
 	shape := broadcastShape(a.Shape, b.Shape)
 	out := New(shape...)
 	if slices.Equal(a.Shape, b.Shape) && a.IsContiguous() && b.IsContiguous() {
-		for i := range out.Data {
-			out.Data[i] = f(a.Data[i], b.Data[i])
-		}
+		ForChunks(len(out.Data), func(lo, hi int) {
+			for i := lo; i < hi; i++ {
+				out.Data[i] = f(a.Data[i], b.Data[i])
+			}
+		})
 		return out
 	}
 

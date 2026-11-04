@@ -3,8 +3,9 @@
 // corpora and a data directory with a small one, a writer that fails, a row of
 // an experiment's table and the writer of its chart, one-hot matrices,
 // comparisons of numbers, a mean over the standard normal by quadrature, the
-// gradient check of float32 parameters (gradcheck.go), and a reader of CPU
-// profiles (pprof.go). Only tests import it.
+// gradient check of float32 parameters (gradcheck.go), a reader of CPU
+// profiles (pprof.go), and the check that an op gives the same bits at any
+// number of workers (parallel.go). Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
@@ -14,7 +15,7 @@
 // recipe, and in tasks/06-bpe.md for Chunks and FailAfter, which moved here from
 // the tests of the programs, and for DrawChart, from the tests of mlp, in
 // tasks/07-gpt.md for FormatRow, from the tests of mlp too, and in
-// tasks/08-tinystories.md for ReadProfile.
+// tasks/08-tinystories.md for ReadProfile and SameAtWorkers.
 package testutil
 
 import (

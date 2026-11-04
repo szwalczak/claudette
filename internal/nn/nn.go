@@ -15,6 +15,10 @@
 //     until ZeroGrad (D3).
 //   - A shape that does not fit and an id outside the vocabulary are programmer
 //     errors and panic.
+//   - A large op runs on every core, by units of rows, columns, chunks or
+//     (window, head) pairs that the data fixes, through tensor.ForBlocks. Its
+//     result is the same to the bit at any number of cores (D8 and derivation 2
+//     of tasks/08-tinystories.md).
 package nn
 
 import (
@@ -23,6 +27,23 @@ import (
 
 	"llm/internal/tensor"
 )
+
+// The units of the parallel ops (D8 of tasks/08-tinystories.md). A unit runs
+// the serial loop on its rows or columns, so neither size changes a result.
+const (
+	rowBlock = 16 // rows per unit of an op over rows
+	colBlock = 32 // columns per unit of a sum down the columns: a 128-byte cache line of float32
+)
+
+// byRows runs fn(lo, hi) over the rows [lo, hi) of a B×H op in blocks of
+// rowBlock, through tensor.ForBlocks: on every core once B·H reaches
+// tensor.ParallelWork.
+func byRows(b, h int, fn func(lo, hi int)) { tensor.ForBlocks(b, rowBlock, b*h, fn) }
+
+// byCols runs fn(lo, hi) over the columns [lo, hi) of a B×H op in blocks of
+// colBlock, as byRows does over its rows: for a sum down the columns, each of
+// which one unit sums over the rows in order.
+func byCols(b, h int, fn func(lo, hi int)) { tensor.ForBlocks(h, colBlock, b*h, fn) }
 
 // Param is a trainable tensor W and the gradient of the loss with respect to
 // it, Grad, of the same shape (D3 of tasks/04-mlp.md). Backward passes add

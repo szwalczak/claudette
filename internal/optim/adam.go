@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"llm/internal/nn"
+	"llm/internal/tensor"
 )
 
 // The constants of Adam (D8; Kingma & Ba 2014): the decay rates of the two
@@ -36,7 +37,9 @@ const (
 //
 // The arithmetic of an element runs in float64, since m̂/√v̂ divides two small
 // numbers, and m, v and w are stored in float32: the state is twice the size
-// of the model.
+// of the model. Every element is updated alone, so a parameter runs in chunks,
+// through tensor.ForChunks: on every core for a large one (D9 of
+// tasks/08-tinystories.md).
 type Adam struct {
 	params       []*nn.Param
 	beta1, beta2 float64
@@ -92,14 +95,16 @@ func (o *Adam) Step(lr float32) {
 			}
 		}
 		m, v := o.m[k], o.v[k]
-		for i, g32 := range p.Grad.Data {
-			w := float64(p.W.Data[i])
-			g := float64(g32) + l2*w
-			mi := o.beta1*float64(m[i]) + (1-o.beta1)*g
-			vi := o.beta2*float64(v[i]) + (1-o.beta2)*g*g
-			m[i], v[i] = float32(mi), float32(vi)
-			p.W.Data[i] = float32(w - eta*(mi/c1/(math.Sqrt(vi/c2)+AdamEps)+decay*w))
-		}
+		tensor.ForChunks(len(p.Grad.Data), func(lo, hi int) {
+			for i := lo; i < hi; i++ {
+				w := float64(p.W.Data[i])
+				g := float64(p.Grad.Data[i]) + l2*w
+				mi := o.beta1*float64(m[i]) + (1-o.beta1)*g
+				vi := o.beta2*float64(v[i]) + (1-o.beta2)*g*g
+				m[i], v[i] = float32(mi), float32(vi)
+				p.W.Data[i] = float32(w - eta*(mi/c1/(math.Sqrt(vi/c2)+AdamEps)+decay*w))
+			}
+		})
 	}
 }
 

@@ -29,7 +29,11 @@ import (
 //     2 counts like the example twice (D7 of tasks/03-bigram.md)
 //   - every row of dz sums to 0 (up to float32 rounding): its target entry is
 //     ≤ 0 and the others ≥ 0
-//   - the sums run left to right, so two calls give the same bits
+//   - the sums run left to right, so two calls give the same bits. The rows run
+//     in blocks of rowBlock, on every core for large logits (D9 of
+//     tasks/08-tinystories.md), and each block keeps its rows' terms wₖℓₖ, which
+//     are then summed in the order of the rows: the same bits at any number of
+//     cores (D8)
 //   - a logit of −Inf has p = 0: a loss of +Inf if it is the target, and no
 //     effect on the row otherwise; a logit of NaN or +Inf, or a row of −Inf,
 //     gives NaN
@@ -75,23 +79,29 @@ func SoftmaxCrossEntropy(logits *tensor.Tensor, y []int, w []float32, dz *tensor
 	}
 
 	z := logits.Contiguous().Data
-	e := make([]float64, v) // e^(zⱼ−m) of the current row
-	var sum float64         // Σₖ wₖ ℓₖ
-	for k, target := range y {
-		row := z[k*v : (k+1)*v]
-		m, s := expShifted(row, e)
-		sum += weight(k) * (m + math.Log(s) - float64(row[target]))
-		if dz != nil {
-			c := weight(k) / total
-			out := dz.Data[k*v : (k+1)*v]
-			for j := range out {
-				g := e[j] / s
-				if j == target {
-					g--
+	losses := make([]float64, b) // ℓₖ
+	byRows(b, v, func(lo, hi int) {
+		e := make([]float64, v) // e^(zⱼ−m) of the current row
+		for k := lo; k < hi; k++ {
+			row, target := z[k*v:(k+1)*v], y[k]
+			m, s := expShifted(row, e)
+			losses[k] = m + math.Log(s) - float64(row[target])
+			if dz != nil {
+				c := weight(k) / total
+				out := dz.Data[k*v : (k+1)*v]
+				for j := range out {
+					g := e[j] / s
+					if j == target {
+						g--
+					}
+					out[j] = float32(c * g)
 				}
-				out[j] = float32(c * g)
 			}
 		}
+	})
+	var sum float64 // Σₖ wₖ ℓₖ
+	for k, l := range losses {
+		sum += weight(k) * l
 	}
 	return sum / total
 }

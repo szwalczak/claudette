@@ -23,7 +23,10 @@ import (
 // position q of every context, so dC = Σ_q X_qᵀ·dE_q: the lookup is the
 // product without its zeros (phase 3, derivation 7). The ids are not
 // differentiable, so Backward returns nothing. Forward keeps the ids for
-// Backward (D3).
+// Backward (D3). The lookup runs in blocks of ids, and the scatter-add in
+// blocks of the table's columns, each entry getting its blocks in the order of
+// the ids: on every core for a large batch, to the same bits (D8 and D9 of
+// tasks/08-tinystories.md).
 type Embedding struct {
 	Table *Param
 	ids   []int // the ids of the last Forward
@@ -61,13 +64,17 @@ func (e *Embedding) Forward(ids []int, n int) *tensor.Tensor {
 	if n < 1 || len(ids)%n != 0 {
 		panic(fmt.Sprintf("nn: Embedding.Forward: %d ids in contexts of n = %d, want n ≥ 1 and a multiple of n", len(ids), n))
 	}
-	out := tensor.New(len(ids)/n, n*d)
 	for k, id := range ids {
 		if id < 0 || id >= v {
 			panic(fmt.Sprintf("nn: Embedding.Forward: id %d at index %d is outside [0, %d)", id, k, v))
 		}
-		copy(out.Data[k*d:(k+1)*d], e.Table.W.Data[id*d:(id+1)*d])
 	}
+	out := tensor.New(len(ids)/n, n*d)
+	byRows(len(ids), d, func(lo, hi int) {
+		for k, id := range ids[lo:hi] {
+			copy(out.Data[(lo+k)*d:(lo+k+1)*d], e.Table.W.Data[id*d:(id+1)*d])
+		}
+	})
 	e.ids, e.n = ids, n
 	return out
 }
@@ -89,10 +96,12 @@ func (e *Embedding) Backward(dy *tensor.Tensor) {
 		panic(fmt.Sprintf("nn: Embedding.Backward: dy has shape %v, want %d×%d", dy.Shape, b, e.n*d))
 	}
 	g := dy.Contiguous().Data
-	for k, id := range e.ids {
-		row := e.Table.Grad.Data[id*d : (id+1)*d]
-		for j, x := range g[k*d : (k+1)*d] {
-			row[j] += x
+	byCols(len(e.ids), d, func(lo, hi int) {
+		for k, id := range e.ids {
+			row := e.Table.Grad.Data[id*d+lo : id*d+hi]
+			for j, x := range g[k*d+lo : k*d+hi] {
+				row[j] += x
+			}
 		}
-	}
+	})
 }

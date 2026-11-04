@@ -32,7 +32,10 @@ const NormEps = 1e-5
 // Both passes compute each row in float64 and round once to float32, as Tanh
 // does: σ² is a sum of squares about the mean, whose cancellation float32
 // would feel. An example is normalized by its own numbers, so a LayerNorm is
-// the same in training and in evaluation, at any B.
+// the same in training and in evaluation, at any B. Y and dX run in blocks of
+// rows, and the sums of dγ and dβ in blocks of columns, each column summed over
+// the rows in order: on every core for a large batch, to the same bits (D8 and
+// D9 of tasks/08-tinystories.md).
 type LayerNorm struct {
 	Gain, Bias *Param         // γ and β, H each
 	xhat       *tensor.Tensor // x̂ of the last Forward, B×H, for Backward
@@ -73,24 +76,26 @@ func (l *LayerNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 	xs := x.Contiguous().Data
 	y, xhat, r := tensor.New(b, h), tensor.New(b, h), make([]float64, b)
 	gamma, beta := l.Gain.W.Data, l.Bias.W.Data
-	for i := range b {
-		row := xs[i*h : (i+1)*h]
-		var mean, variance float64
-		for _, v := range row {
-			mean += float64(v)
+	byRows(b, h, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			row := xs[i*h : (i+1)*h]
+			var mean, variance float64
+			for _, v := range row {
+				mean += float64(v)
+			}
+			mean /= float64(h)
+			for _, v := range row {
+				d := float64(v) - mean
+				variance += d * d
+			}
+			r[i] = 1 / math.Sqrt(variance/float64(h)+NormEps)
+			for j, v := range row {
+				n := (float64(v) - mean) * r[i]
+				xhat.Data[i*h+j] = float32(n)
+				y.Data[i*h+j] = float32(float64(gamma[j])*n + float64(beta[j]))
+			}
 		}
-		mean /= float64(h)
-		for _, v := range row {
-			d := float64(v) - mean
-			variance += d * d
-		}
-		r[i] = 1 / math.Sqrt(variance/float64(h)+NormEps)
-		for j, v := range row {
-			n := (float64(v) - mean) * r[i]
-			xhat.Data[i*h+j] = float32(n)
-			y.Data[i*h+j] = float32(float64(gamma[j])*n + float64(beta[j]))
-		}
-	}
+	})
 	l.xhat, l.r = xhat, r
 	return y
 }
@@ -108,27 +113,37 @@ func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	b, h := l.xhat.Shape[0], l.xhat.Shape[1]
 	gamma := l.Gain.W.Data
 	dx := tensor.New(b, h)
-	dgamma, dbeta, dxhat := make([]float64, h), make([]float64, h), make([]float64, h)
-	for i := range b {
-		var meanD, meanDX float64 // mean(dx̂) and mean(dx̂ ⊙ x̂)
-		for j := range h {
-			gy, xh := float64(g[i*h+j]), float64(l.xhat.Data[i*h+j])
-			dgamma[j] += gy * xh
-			dbeta[j] += gy
-			dxhat[j] = gy * float64(gamma[j])
-			meanD += dxhat[j]
-			meanDX += dxhat[j] * xh
+	byRows(b, h, func(lo, hi int) {
+		dxhat := make([]float64, h)
+		for i := lo; i < hi; i++ {
+			var meanD, meanDX float64 // mean(dx̂) and mean(dx̂ ⊙ x̂)
+			for j := range h {
+				gy, xh := float64(g[i*h+j]), float64(l.xhat.Data[i*h+j])
+				dxhat[j] = gy * float64(gamma[j])
+				meanD += dxhat[j]
+				meanDX += dxhat[j] * xh
+			}
+			meanD /= float64(h)
+			meanDX /= float64(h)
+			for j := range h {
+				dx.Data[i*h+j] = float32(l.r[i] * (dxhat[j] - meanD - float64(l.xhat.Data[i*h+j])*meanDX))
+			}
 		}
-		meanD /= float64(h)
-		meanDX /= float64(h)
-		for j := range h {
-			dx.Data[i*h+j] = float32(l.r[i] * (dxhat[j] - meanD - float64(l.xhat.Data[i*h+j])*meanDX))
+	})
+	byCols(b, h, func(lo, hi int) {
+		dgamma, dbeta := make([]float64, hi-lo), make([]float64, hi-lo) // of the columns [lo, hi)
+		for i := range b {
+			for j := lo; j < hi; j++ {
+				gy, xh := float64(g[i*h+j]), float64(l.xhat.Data[i*h+j])
+				dgamma[j-lo] += gy * xh
+				dbeta[j-lo] += gy
+			}
 		}
-	}
-	for j := range h {
-		l.Gain.Grad.Data[j] += float32(dgamma[j])
-		l.Bias.Grad.Data[j] += float32(dbeta[j])
-	}
+		for j := lo; j < hi; j++ {
+			l.Gain.Grad.Data[j] += float32(dgamma[j-lo])
+			l.Bias.Grad.Data[j] += float32(dbeta[j-lo])
+		}
+	})
 	return dx
 }
 
