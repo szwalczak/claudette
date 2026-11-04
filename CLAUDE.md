@@ -100,6 +100,9 @@ go run ./cmd/train                             # phase 7's GPT on Shakespeare's 
 go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
 go run ./cmd/train -corpus pan-tadeusz -dropout 0.2 -prompt '🙂\n'  # the poem's tokens (cmd/tokenize -corpus pan-tadeusz first); a sample after a character no corpus has
 LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
+go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training step at two shapes: phase 8's baseline, before and after each change (about 15 s)
+go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)
+GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```
 
@@ -125,7 +128,7 @@ internal/         # library code, importable only from inside this module
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
-  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts (phases 3–7)
+  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles (phases 3–8)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

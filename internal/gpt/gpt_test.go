@@ -732,3 +732,52 @@ func BenchmarkLossGrad(b *testing.B) {
 		m.LossGrad(ids, ends)
 	}
 }
+
+// stepShapes are the two models whose training step phase 8 times (D1 of
+// tasks/08-tinystories.md), each at its batch: phase 7's main model on
+// Shakespeare's tokens, and M of D14, phase 8's main model, at its micro-batch.
+// Both are without dropout, as Reference values timed them.
+var stepShapes = []struct {
+	name string
+	c    Config
+	b    int // windows per step
+}{
+	{"phase7", mainModel(1024), 32},
+	{"M", Config{V: 4096, T: 256, D: 192, Heads: 6, L: 6}, 8},
+}
+
+// newStep returns one whole training step of a model of the shape c, seeded 1,
+// on b windows of a random text, as trainer.Run takes a step: ZeroGrad,
+// LossGrad, the global norm clipped at 2, and a step of AdamW at phase 7's
+// recipe (η = 3·10⁻³, λ = 0.01). Every step takes the same batch, and costs what
+// any other does.
+func newStep(c Config, b int) func() {
+	m := New(c, tensor.NewRNG(1))
+	ids, ends := batch(2, c, b)
+	params := m.Params()
+	opt := optim.NewAdamW(params, optim.AdamBeta1, optim.AdamBeta2, 0.01)
+	return func() {
+		m.ZeroGrad()
+		m.LossGrad(ids, ends)
+		optim.ClipGradNorm(params, 2)
+		opt.Step(3e-3)
+	}
+}
+
+// BenchmarkStep times a whole training step of each model of stepShapes, with
+// its allocations, and reports its tokens per second, B·T over the time of a
+// step: the benchmark that every optimization of phase 8 reports before and
+// after (D1). A step of M takes about a second, so -benchtime 10x gives a
+// steadier number than the default.
+func BenchmarkStep(b *testing.B) {
+	for _, s := range stepShapes {
+		b.Run(s.name, func(b *testing.B) {
+			step := newStep(s.c, s.b)
+			b.ReportAllocs()
+			for b.Loop() {
+				step()
+			}
+			b.ReportMetric(float64(b.N*s.b*s.c.T)/b.Elapsed().Seconds(), "tokens/s")
+		})
+	}
+}

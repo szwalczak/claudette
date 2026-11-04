@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"testing"
@@ -49,6 +50,14 @@ func output(t *testing.T, cfg config) string {
 		t.Fatalf("run(%+v): %v", cfg, err)
 	}
 	return b.String()
+}
+
+// openFiles returns the number of files the process has open, from /dev/fd,
+// which darwin and linux have; 0 where there is none, so a comparison of two
+// counts passes there.
+func openFiles() int {
+	fds, _ := os.ReadDir("/dev/fd")
+	return len(fds)
 }
 
 // TestRun: the report of a small GPT, on characters and on tokens, ends as a report
@@ -170,7 +179,7 @@ func TestRecipeFlags(t *testing.T) {
 	if err := json.Unmarshal(b, &keys); err != nil {
 		t.Fatal(err)
 	}
-	own := map[string]bool{"data": true, "n": true, "prompt": true, "csv": true, "svg": true}
+	own := map[string]bool{"data": true, "n": true, "prompt": true, "csv": true, "svg": true, "cpuprofile": true, "memprofile": true}
 	unread := map[string]bool{"model": true, "hidden": true, "norm": true, "residual": true, "gain": true, "act": true}
 	var flags, fields []string
 	newFlags(&config{}).VisitAll(func(f *flag.Flag) {
@@ -191,8 +200,56 @@ func TestRecipeFlags(t *testing.T) {
 	if err != nil || cfg.recipe != recipe.Phase7() || cfg.recipe.Check() != nil {
 		t.Errorf("no flags: %v, recipe %+v; want phase 7's", err, cfg.recipe)
 	}
-	if cfg.data != "data" || cfg.n != 500 || cfg.prompt != "\n" || cfg.csv != "" || cfg.svg != "" {
+	if cfg.data != "data" || cfg.n != 500 || cfg.prompt != "\n" || cfg.csv != "" || cfg.svg != "" || cfg.cpuprofile != "" || cfg.memprofile != "" {
 		t.Errorf("no flags: %+v", cfg)
+	}
+}
+
+// TestRunProfiles: -cpuprofile writes a CPU profile that testutil.ReadProfile reads,
+// and -memprofile a profile of the allocations, gzipped as runtime/pprof writes every
+// profile, and the report is the one without them. A CPU profile that is already
+// running is an error before anything is printed. Either way the run leaves no
+// file open.
+func TestRunProfiles(t *testing.T) {
+	if err := pprof.StartCPUProfile(io.Discard); err != nil {
+		t.Skip(err) // go test -cpuprofile holds the profiler
+	}
+	pprof.StopCPUProfile()
+	dir := testutil.CorpusDir(t, abText)
+	cfg := smallConfig(dir)
+	plain := output(t, cfg)
+	out := t.TempDir()
+	cfg.cpuprofile, cfg.memprofile = filepath.Join(out, "cpu.prof"), filepath.Join(out, "mem.prof")
+	files := openFiles()
+	if got := output(t, cfg); got != plain {
+		t.Errorf("with profiles the report is\n%s\nwant\n%s", got, plain)
+	}
+	if n := openFiles(); n != files {
+		t.Errorf("%d files open after a run with profiles, %d before", n, files)
+	}
+	f, err := os.Open(cfg.cpuprofile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := testutil.ReadProfile(f); err != nil {
+		t.Errorf("the CPU profile: %v", err)
+	}
+	if mem, err := os.ReadFile(cfg.memprofile); err != nil || !bytes.HasPrefix(mem, []byte{0x1f, 0x8b}) {
+		t.Errorf("the profile of allocations starts %x (%v), want gzip's 1f8b", mem[:min(len(mem), 2)], err)
+	}
+
+	if err := pprof.StartCPUProfile(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	defer pprof.StopCPUProfile()
+	files = openFiles()
+	var b strings.Builder
+	if err := run(&b, cfg); err == nil || !strings.Contains(err.Error(), "cpu profiling already in use") || b.Len() != 0 {
+		t.Errorf("a second CPU profile: run = %v, printed %q", err, b.String())
+	}
+	if n := openFiles(); n != files {
+		t.Errorf("%d files open after a second CPU profile, %d before", n, files)
 	}
 }
 
@@ -322,6 +379,7 @@ func TestRunErrors(t *testing.T) {
 		{"tokens", func(cfg *config) { cfg.recipe.Vocab = 1024 }, "(run go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens)"},
 		{"window", func(cfg *config) { cfg.recipe.Context = 12000 }, "context = 12000: no window"},
 		{"prompt", func(cfg *config) { cfg.prompt = "x" }, `prompt "x"`},
+		{"cpuprofile", func(cfg *config) { cfg.cpuprofile = filepath.Join(dir, "missing", "cpu.prof") }, "cpu.prof"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := smallConfig(dir)
@@ -378,5 +436,9 @@ func TestRunWriteErrors(t *testing.T) {
 	cfg.csv = filepath.Join(path, "missing")
 	if err := run(io.Discard, cfg); err == nil {
 		t.Error("a CSV in a missing directory: no error")
+	}
+	cfg.csv, cfg.memprofile = "", filepath.Join(path, "missing")
+	if err := run(io.Discard, cfg); err == nil {
+		t.Error("a profile of allocations in a missing directory: no error")
 	}
 }

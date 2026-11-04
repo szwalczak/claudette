@@ -2,8 +2,9 @@
 // the gates for experiments and long experiments, the loader of the real
 // corpora and a data directory with a small one, a writer that fails, a row of
 // an experiment's table and the writer of its chart, one-hot matrices,
-// comparisons of numbers, a mean over the standard normal by quadrature, and
-// the gradient check of float32 parameters (gradcheck.go). Only tests import it.
+// comparisons of numbers, a mean over the standard normal by quadrature, the
+// gradient check of float32 parameters (gradcheck.go), and a reader of CPU
+// profiles (pprof.go). Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
@@ -11,8 +12,9 @@
 // moved here from the tests of nn, and for Larger, in tasks/05b-studio.md for
 // CorpusDir, which moved here from the tests of cmd/bigram, cmd/mlp and
 // recipe, and in tasks/06-bpe.md for Chunks and FailAfter, which moved here from
-// the tests of the programs, and for DrawChart, from the tests of mlp, and in
-// tasks/07-gpt.md for FormatRow, from the tests of mlp too.
+// the tests of the programs, and for DrawChart, from the tests of mlp, in
+// tasks/07-gpt.md for FormatRow, from the tests of mlp too, and in
+// tasks/08-tinystories.md for ReadProfile.
 package testutil
 
 import (

@@ -38,13 +38,24 @@
 // the seed -seed + 2 after -prompt, in which \n stands for a newline (D14); a model
 // that diverged gets neither of the last two. -csv
 // writes the log, as cmd/mlp's, and -svg draws its losses. The test split stays closed
-// until phase 9. For example:
+// until phase 9. -cpuprofile writes a CPU profile of the run, from the model's
+// initialization to the end, and -memprofile, at the end, a profile of the
+// allocations since the program started, a sample of about one per 512 KB; both
+// are runtime/pprof's, for go tool pprof (D1 of tasks/08-tinystories.md).
+// The val at a stride of 1 takes about 3 minutes, most of a short run, so a profile of
+// training wants a run of thousands of steps. pprof's -focus on a caller cannot leave
+// it out, since the goroutines of a parallel product do not have their caller on
+// their stacks. On macOS a profile on more than one core books a third to a half of
+// its samples to the runtime's waits, most of them work done elsewhere (step 1 of
+// tasks/08-tinystories.md), so where the time goes is read at GOMAXPROCS=1, and what
+// the cores give from the wall times. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
 //	go run ./cmd/train -corpus pan-tadeusz -dropout 0.2
 //	go run ./cmd/train -vocab 0 -dropout 0.1 -corpus pan-tadeusz
 //	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
+//	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
 import (
@@ -53,6 +64,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"runtime/pprof"
 	"strings"
 
 	"llm/internal/cli"
@@ -62,11 +75,12 @@ import (
 
 // config holds the flag values.
 type config struct {
-	data     string
-	recipe   recipe.Recipe
-	n        int    // the length of the sample
-	prompt   string // the text the sample continues, with \n for a newline
-	csv, svg string // files for the log and its chart; "" for none
+	data                   string
+	recipe                 recipe.Recipe
+	n                      int    // the length of the sample
+	prompt                 string // the text the sample continues, with \n for a newline
+	csv, svg               string // files for the log and its chart; "" for none
+	cpuprofile, memprofile string // files for the profiles of the run; "" for none
 }
 
 func main() {
@@ -128,16 +142,20 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
 	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
 	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
+	fs.StringVar(&cfg.cpuprofile, "cpuprofile", "", "write a CPU profile of the run to this file, for go tool pprof")
+	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
 	return fs
 }
 
 // run trains the GPT of cfg's recipe on its corpus and writes the report to w,
 // the progress lines as training goes, val at a stride of 1 and a sample at the
-// end; with -csv and -svg it also writes the log and its chart to those files. It
-// returns an error for a recipe that fails Check, a negative -n, a corpus that
-// cannot be loaded (recipe.Load), a prompt that the vocabulary cannot encode, or
-// the first failed write.
-func run(w io.Writer, cfg config) error {
+// end; with -csv and -svg it also writes the log and its chart to those files,
+// and with -cpuprofile and -memprofile the profiles. It returns an error for a
+// recipe that fails Check, a negative -n, a corpus that cannot be loaded
+// (recipe.Load), a prompt that the vocabulary cannot encode, a CPU profile that
+// cannot start, or the first failed write. All but the last come before
+// anything is printed.
+func run(w io.Writer, cfg config) (err error) {
 	r := cfg.recipe
 	if err := r.Check(); err != nil {
 		return err
@@ -154,6 +172,11 @@ func run(w io.Writer, cfg config) error {
 	if err != nil {
 		return err
 	}
+	stop, err := startCPUProfile(cfg.cpuprofile)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, stop()) }()
 	x := recipe.New(r, c)
 	out := cli.NewPrinter(w)
 	log := x.TrainAndReport(out, c)
@@ -168,5 +191,43 @@ func run(w io.Writer, cfg config) error {
 	if err := out.Err(); err != nil {
 		return err
 	}
-	return x.WriteFiles(cfg.csv, cfg.svg, c, log)
+	if err := x.WriteFiles(cfg.csv, cfg.svg, c, log); err != nil {
+		return err
+	}
+	return writeMemProfile(cfg.memprofile)
+}
+
+// startCPUProfile starts runtime/pprof's CPU profile into the file path, and
+// returns stop, which stops it and closes the file, with the error of closing:
+// the profile is flushed when it stops. An error is that of creating the file,
+// or of a profile that is already running, and then no file is left open. With
+// path "" it starts nothing, and stop does nothing.
+func startCPUProfile(path string) (stop func() error, err error) {
+	if path == "" {
+		return func() error { return nil }, nil
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return func() error {
+		pprof.StopCPUProfile()
+		return f.Close()
+	}, nil
+}
+
+// writeMemProfile writes runtime/pprof's profile of the allocations since the
+// program started into the file path: a sample of about one per 512 KB
+// (runtime.MemProfileRate), which go tool pprof scales back up. It collects
+// first, which brings the profile up to date, as go test -memprofile does.
+// With path "" it writes nothing.
+func writeMemProfile(path string) error {
+	if path == "" {
+		return nil
+	}
+	runtime.GC()
+	return cli.WriteFile(path, func(w io.Writer) error { return pprof.Lookup("allocs").WriteTo(w, 0) })
 }
