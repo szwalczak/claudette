@@ -110,7 +110,8 @@ func walk(pos []int, n, t, s int) []window {
 // scored runs the windows of walk forward, lossBatch at a time, in evaluation
 // mode, and calls score with the logits z (R×V) of the R rows each batch scores
 // and their R targets, the positions in the order of pos. Only those rows go
-// through the head (D8). It panics as LossAt does, but on an empty pos it calls
+// through the head (D8). z and the targets are the model's buffers, valid until
+// the next batch. It panics as LossAt does, but on an empty pos it calls
 // nothing.
 func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
 	if s < 1 || s > m.Config.T {
@@ -125,8 +126,7 @@ func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []i
 	}
 	t := min(m.Config.T, len(ids)-1)
 	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
-		x := make([]int, 0, len(batch)*t)
-		var rows, y []int
+		x, rows, y := m.inputs[:0], m.rows[:0], m.targets[:0]
 		for b, w := range batch {
 			x = append(x, ids[w.e-t:w.e]...)
 			for _, p := range pos[w.from:w.to] {
@@ -134,6 +134,7 @@ func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []i
 				y = append(y, ids[p])
 			}
 		}
+		m.inputs, m.rows, m.targets = x, rows, y
 		score(m.logits(m.stream(x, t, nil, nil), rows), y)
 	}
 }
@@ -159,7 +160,7 @@ func (m *Model) LossAt(ids, pos []int, s int) float64 {
 	}
 	var sum float64
 	m.scored(ids, pos, s, func(z *tensor.Tensor, y []int) {
-		sum += float64(len(y)) * nn.SoftmaxCrossEntropy(z, y, nil, nil)
+		sum += float64(len(y)) * m.ce.Loss(z, y, nil, nil)
 	})
 	return sum / float64(len(pos))
 }

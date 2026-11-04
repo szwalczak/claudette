@@ -723,6 +723,28 @@ func TestInspect(t *testing.T) {
 	}
 }
 
+// TestTraceOutlivesThePass: a pass on another batch of the same size, which
+// writes into the layers' tensors of the last one, changes no number of a
+// Trace, as its contract says: they are copies (D10 of tasks/08-tinystories.md).
+// With every norm, and without one, where In is Z itself.
+func TestTraceOutlivesThePass(t *testing.T) {
+	numbers := func(tr Trace) []float32 { return slices.Concat(tr.Z.Data, tr.In.Data, tr.Out.Data, tr.Grad.Data) }
+	for _, norm := range norms {
+		m, ids, pos := newSmall(5, withNorm(smallDeep("tanh", 3), norm))
+		_, traces := m.Inspect(ids, pos)
+		var kept [][]float32
+		for _, tr := range traces {
+			kept = append(kept, numbers(tr))
+		}
+		m.LossGrad(ids, randomPositions(tensor.NewRNG(9), len(pos), m.Config.Context, len(ids)))
+		for l, tr := range traces {
+			if !slices.Equal(kept[l], numbers(tr)) {
+				t.Errorf("norm %s, layer %d: another pass changed its Trace", norm, l+1)
+			}
+		}
+	}
+}
+
 // gradPair returns the step and the tolerance of the gradient check of a
 // model of the shape cfg: with BatchNorm, GradStepBatch and GradTolDeep at
 // any depth (step 6 of tasks/05-deep.md); otherwise phase 4's GradStep32 and
@@ -1062,7 +1084,7 @@ func TestContextAcrossSplits(t *testing.T) {
 			continue
 		}
 		crossing++
-		got := m.Forward(ids, []int{t0})
+		got := tensor.CopyInto(nil, m.Forward(ids, []int{t0})) // the model's own, until its next pass
 		want := m.Forward(slices.Clone(ids[t0-n:t0]), []int{n})
 		if !slices.Equal(got.Data, want.Data) {
 			t.Errorf("position %d: logits %v, from its context alone %v", t0, got.Data, want.Data)
@@ -1373,3 +1395,7 @@ func TestSampleDraws(t *testing.T) {
 		}
 	}
 }
+
+// targets returns ids[t] for every t of pos, a new slice: Model.targets
+// without a model's buffer.
+func targets(ids, pos []int) []int { return new(Model).targets(ids, pos) }

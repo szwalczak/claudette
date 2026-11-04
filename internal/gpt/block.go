@@ -19,15 +19,17 @@ import (
 //	dU = dY + LN₂.Backward(Fc₁.Backward(GELU.Backward(Fc₂.Backward(R₂.Backward(dY)))))
 //	dX = dU + LN₁.Backward(Attn.Backward(R₁.Backward(dU)))
 //
-// R is the dropout of D11, at the end of each branch. The skips are tensor.Add, so a
-// block leaves its input as it was.
+// R is the dropout of D11, at the end of each branch. The skips are tensor.AddInto, so
+// a block leaves its input as it was, and they write into the block's own buffers (D10
+// of tasks/08-tinystories.md).
 type Block struct {
 	LN1, LN2 *nn.LayerNorm
 	Attn     *nn.Attention
 	Fc1, Fc2 *nn.Linear  // d → 4d, 4d → d
 	R1, R2   *nn.Dropout // at Config.Dropout
 
-	act nn.GELU
+	act          nn.GELU
+	u, y, du, dx *tensor.Tensor // the skips' sums, kept from call to call
 }
 
 // NewBlock returns a block of the shape c (D6), drawn from rng in the order of
@@ -52,25 +54,27 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 	}
 }
 
-// Forward returns Y ((B·t)×d) for x ((B·t)×d), B windows of t rows, a new tensor.
-// The masks come from drop, R₁'s and then R₂'s, and a nil drop means evaluation
-// (D11).
+// Forward returns Y ((B·t)×d) for x ((B·t)×d), B windows of t rows, the block's own
+// tensor until the next Forward. The masks come from drop, R₁'s and then R₂'s, and a
+// nil drop means evaluation (D11).
 //
 // Panics as nn.Attention.Forward does.
 func (b *Block) Forward(x *tensor.Tensor, t int, drop *tensor.RNG) *tensor.Tensor {
-	u := tensor.Add(x, b.R1.Forward(b.Attn.Forward(b.LN1.Forward(x, true), t), drop)) // LayerNorm ignores the mode
-	return tensor.Add(u, b.R2.Forward(b.Fc2.Forward(b.act.Forward(b.Fc1.Forward(b.LN2.Forward(u, true)))), drop))
+	b.u = tensor.AddInto(b.u, x, b.R1.Forward(b.Attn.Forward(b.LN1.Forward(x, true), t), drop)) // LayerNorm ignores the mode
+	b.y = tensor.AddInto(b.y, b.u, b.R2.Forward(b.Fc2.Forward(b.act.Forward(b.Fc1.Forward(b.LN2.Forward(b.u, true)))), drop))
+	return b.y
 }
 
 // Backward takes dy = ∂L/∂Y ((B·t)×d) for the input of the last Forward, adds
-// into the gradients of the block's layers, and returns dX ((B·t)×d), a new
-// tensor. Gradients accumulate.
+// into the gradients of the block's layers, and returns dX ((B·t)×d), the block's
+// own tensor until the next Backward. Gradients accumulate.
 //
 // Panics, in R₂, with nothing added, if no Forward came before, or unless dy has
 // the shape of Y.
 func (b *Block) Backward(dy *tensor.Tensor) *tensor.Tensor {
-	du := tensor.Add(dy, b.LN2.Backward(b.Fc1.Backward(b.act.Backward(b.Fc2.Backward(b.R2.Backward(dy))))))
-	return tensor.Add(du, b.LN1.Backward(b.Attn.Backward(b.R1.Backward(du))))
+	b.du = tensor.AddInto(b.du, dy, b.LN2.Backward(b.Fc1.Backward(b.act.Backward(b.Fc2.Backward(b.R2.Backward(dy))))))
+	b.dx = tensor.AddInto(b.dx, b.du, b.LN1.Backward(b.Attn.Backward(b.R1.Backward(b.du))))
+	return b.dx
 }
 
 // Params returns the parameters in the order of the data: LN₁'s, Attn's (Proj,

@@ -44,6 +44,21 @@ import (
 // has B weights, each finite and ≥ 0, with W > 0, and dz is nil or a
 // contiguous B×V matrix. All of it is checked before anything is computed.
 func SoftmaxCrossEntropy(logits *tensor.Tensor, y []int, w []float32, dz *tensor.Tensor) float64 {
+	var c CrossEntropy
+	return c.Loss(logits, y, w, dz)
+}
+
+// CrossEntropy is SoftmaxCrossEntropy with the buffers of its rows, which it
+// keeps from one call to the next, so that a model's loss allocates nothing
+// after its first (D10 of tasks/08-tinystories.md). The zero value is ready to
+// use. A model keeps one, and calls it from one goroutine at a time.
+type CrossEntropy struct {
+	losses []float64 // ℓₖ of every row
+	e      []float64 // e^(zⱼ−m) of the current row of every block of rows (byRowsScratch), for dz
+}
+
+// Loss is SoftmaxCrossEntropy: the same contract, bits and panics.
+func (ce *CrossEntropy) Loss(logits *tensor.Tensor, y []int, w []float32, dz *tensor.Tensor) float64 {
 	if len(logits.Shape) != 2 {
 		panic(fmt.Sprintf("nn: SoftmaxCrossEntropy: logits have shape %v, want B×V", logits.Shape))
 	}
@@ -79,9 +94,14 @@ func SoftmaxCrossEntropy(logits *tensor.Tensor, y []int, w []float32, dz *tensor
 	}
 
 	z := logits.Contiguous().Data
-	losses := make([]float64, b) // ℓₖ
-	byRows(b, v, func(lo, hi int) {
-		e := make([]float64, v) // e^(zⱼ−m) of the current row
+	ce.losses = floats(ce.losses, b)
+	losses := ce.losses // ℓₖ
+	// The scratch of a row is e^(zⱼ−m), which only dz needs.
+	width := 0
+	if dz != nil {
+		width = v
+	}
+	ce.e = byRowsScratch(ce.e, b, v, width, func(lo, hi int, e []float64) {
 		for k := lo; k < hi; k++ {
 			row, target := z[k*v:(k+1)*v], y[k]
 			m, s := expShifted(row, e)
@@ -148,12 +168,16 @@ func Softmax(logits *tensor.Tensor) *tensor.Tensor {
 // (derivation 5 of tasks/03-bigram.md): it fills e with e^(zⱼ−m), m = maxⱼ zⱼ,
 // and returns m and s = Σⱼ e^(zⱼ−m), summed left to right. Then pⱼ = eⱼ/s and
 // LSE(z) = m + ln s. Every exponent is ≤ 0 and the largest term is 1, so
-// nothing overflows and s ≥ 1. len(e) must be len(z) ≥ 1.
+// nothing overflows and s ≥ 1. len(e) must be len(z) ≥ 1, or 0 for a loss
+// alone: the same m and s, with no term stored.
 func expShifted(z []float32, e []float64) (m, s float64) {
 	m = float64(slices.Max(z))
 	for j, x := range z {
-		e[j] = math.Exp(float64(x) - m)
-		s += e[j]
+		t := math.Exp(float64(x) - m)
+		if len(e) > 0 {
+			e[j] = t
+		}
+		s += t
 	}
 	return m, s
 }

@@ -267,7 +267,7 @@ func TestActivationShapes(t *testing.T) {
 		x := tensor.Randn(tensor.NewRNG(7), shape...)
 		flat := tensor.FromSlice(x.Data, x.Size())
 		for _, c := range newActivations() {
-			y, dx := c.a.Forward(x), c.a.Backward(x)
+			y, dx := clone(c.a.Forward(x)), clone(c.a.Backward(x)) // the layer's own, until its next call
 			yFlat, dxFlat := c.a.Forward(flat), c.a.Backward(flat)
 			if !slices.Equal(y.Shape, shape) || !slices.Equal(dx.Shape, shape) ||
 				!slices.Equal(y.Data, yFlat.Data) || !slices.Equal(dx.Data, dxFlat.Data) {

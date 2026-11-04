@@ -25,21 +25,35 @@ import (
 // depend on the choice, nor on the number of cores (derivation 6).
 //
 // Panics unless a and b are 2-D and a.Shape[1] == b.Shape[0].
-func MatMul(a, b *Tensor) *Tensor { return matmul(a, b, true) }
+func MatMul(a, b *Tensor) *Tensor { return matmul(nil, a, b, true) }
 
 // MatMulSerial is MatMul on the calling goroutine, with matmulBlocked at every
 // size (D7 of tasks/08-tinystories.md): for the products inside a unit of
 // ParallelFor, which other goroutines already run in parallel. Its result is
 // MatMul's, to the bit. Panics as MatMul does.
-func MatMulSerial(a, b *Tensor) *Tensor { return matmul(a, b, false) }
+func MatMulSerial(a, b *Tensor) *Tensor { return matmul(nil, a, b, false) }
 
-// matmul is MatMul, which may run on every core if parallel, and MatMulSerial.
-func matmul(a, b *Tensor, parallel bool) *Tensor {
+// MatMulInto is MatMul into Reuse(c, m, n), which it returns: the same kernel
+// and the same bits, in a buffer that a layer keeps (D10 of
+// tasks/08-tinystories.md). Every entry is written, so c's old numbers do not
+// matter. Views are read through Contiguous, which copies them; a layer copies
+// a transposed operand into a buffer of its own with TransposeInto instead,
+// and so allocates nothing. c must not share memory with a or b. Panics as
+// MatMul does.
+func MatMulInto(c, a, b *Tensor) *Tensor { return matmul(c, a, b, true) }
+
+// MatMulSerialInto is MatMulSerial into Reuse(c, m, n), as MatMulInto is
+// MatMul's: for the products inside a unit of ParallelFor.
+func MatMulSerialInto(c, a, b *Tensor) *Tensor { return matmul(c, a, b, false) }
+
+// matmul is MatMul into Reuse(c, m, n), which may run on every core if
+// parallel, and MatMulSerial if not.
+func matmul(c, a, b *Tensor, parallel bool) *Tensor {
 	if len(a.Shape) != 2 || len(b.Shape) != 2 || a.Shape[1] != b.Shape[0] {
 		panic(fmt.Sprintf("tensor: cannot multiply %v by %v: want shapes (m,k) and (k,n)", a.Shape, b.Shape))
 	}
 	m, k, n := a.Shape[0], a.Shape[1], b.Shape[1]
-	c := New(m, n)
+	c = Reuse(c, m, n)
 	kernel := matmulBlocked
 	if parallel && m*k*n >= parallelMin {
 		kernel = matmulParallel

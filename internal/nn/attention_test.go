@@ -24,6 +24,21 @@ func clone(x *tensor.Tensor) *tensor.Tensor {
 	return tensor.FromSlice(slices.Clone(x.Data), x.Shape...)
 }
 
+// softmaxOf returns causalSoftmax of a copy of s, and leaves s as it is.
+func softmaxOf(s *tensor.Tensor) *tensor.Tensor {
+	a := clone(s)
+	causalSoftmax(a, make([]float64, s.Shape[0]))
+	return a
+}
+
+// backwardOf returns causalSoftmaxBackward of a and a copy of da, and leaves da
+// as it is.
+func backwardOf(a, da *tensor.Tensor) *tensor.Tensor {
+	ds := clone(da)
+	causalSoftmaxBackward(a, ds)
+	return ds
+}
+
 // TestAttendHandComputed: 3 positions, d_h = 2, so c = 1/√2.
 //
 //	Q = | 1 0 |   K = | 1  1 |   V = | 1 2 |
@@ -113,10 +128,10 @@ func TestCausalSoftmaxIsMaskedSoftmax(t *testing.T) {
 			nans.Set(float32(math.NaN()), i, j)
 		}
 	}
-	if got, want := causalSoftmax(s), Softmax(masked); !slices.Equal(got.Data, want.Data) {
+	if got, want := softmaxOf(s), Softmax(masked); !slices.Equal(got.Data, want.Data) {
 		t.Errorf("causalSoftmax = %v, the masked Softmax %v", got, want)
 	}
-	if got, want := causalSoftmax(nans), causalSoftmax(s); !slices.Equal(got.Data, want.Data) {
+	if got, want := softmaxOf(nans), softmaxOf(s); !slices.Equal(got.Data, want.Data) {
 		t.Errorf("with NaN above the diagonal: %v, want %v", got, want)
 	}
 }
@@ -154,7 +169,7 @@ func TestAttendCausal(t *testing.T) {
 	const n, dh = 7, 4
 	q, k, v, _ := attendInputs(3, n, dh)
 	var h attend
-	want := h.forward(q, k, v)
+	want := clone(h.forward(q, k, v)) // the attend's own, until its next forward
 	for i := range n {
 		changed := []*tensor.Tensor{clone(q), clone(k), clone(v)}
 		for _, x := range changed {
@@ -183,9 +198,9 @@ func TestAttendCausal(t *testing.T) {
 func TestCausalSoftmaxBackwardRows(t *testing.T) {
 	const n = 16
 	rng := tensor.NewRNG(4)
-	a := causalSoftmax(tensor.Randn(rng, n, n))
+	a := softmaxOf(tensor.Randn(rng, n, n))
 	da := tensor.Randn(rng, n, n).Scale(3)
-	ds := causalSoftmaxBackward(a, da)
+	ds := backwardOf(a, da)
 	nans := clone(da)
 	for i := range n {
 		var m, sum, bound float64
@@ -209,7 +224,7 @@ func TestCausalSoftmaxBackwardRows(t *testing.T) {
 			t.Errorf("row %d of dS sums to %v, against a bound of %v", i, sum, 0x1p-22*bound)
 		}
 	}
-	if got := causalSoftmaxBackward(a, nans); !slices.Equal(got.Data, ds.Data) {
+	if got := backwardOf(a, nans); !slices.Equal(got.Data, ds.Data) {
 		t.Errorf("with NaN above the diagonal of dA: %v, want %v", got, ds)
 	}
 }
@@ -225,13 +240,13 @@ func TestCausalSoftmaxShift(t *testing.T) {
 	for i := range s.Data {
 		s.Data[i] = float32(rng.IntN(4096)-2048) / 256
 	}
-	want := causalSoftmax(s)
+	want := softmaxOf(s)
 	for i := range n {
 		shifted := clone(s)
 		for j := range n {
 			shifted.Set(s.At(i, j)+1024, i, j)
 		}
-		if got := causalSoftmax(shifted); !slices.Equal(got.Data, want.Data) {
+		if got := softmaxOf(shifted); !slices.Equal(got.Data, want.Data) {
 			t.Errorf("shifting row %d: %v, want %v", i, got, want)
 		}
 	}
@@ -281,7 +296,7 @@ func TestAttendGradCheckCatchesBugs(t *testing.T) {
 	h.forward(q, k, v)
 	dq, dk, _ := h.backward(r)
 	da := tensor.MatMul(r, v.Transpose(0, 1))
-	ds := causalSoftmaxBackward(h.a, da)
+	ds := backwardOf(h.a, da)
 	f := func() float64 { return testutil.Probe(r, h.forward(q, k, v)) }
 	for _, bug := range []checked{
 		{"dQ without c", q.Data, dq.Scale(1 / h.c).Data},
@@ -338,7 +353,7 @@ func TestAttendHugeScores(t *testing.T) {
 	for i := range s.Data {
 		s.Data[i] = 2000*float32(rng.Float64()) - 1000
 	}
-	if a := causalSoftmax(s); slices.ContainsFunc(a.Data, notFinite) {
+	if a := softmaxOf(s); slices.ContainsFunc(a.Data, notFinite) {
 		t.Errorf("scores of ±1000 give A = %v", a)
 	}
 }
@@ -357,7 +372,7 @@ func TestAttendNonFinite(t *testing.T) {
 	const n, dh, r = 5, 2, 2
 	q, k, v, _ := attendInputs(11, n, dh)
 	var h attend
-	wantO, wantA := h.forward(q, k, v), clone(h.a)
+	wantO, wantA := clone(h.forward(q, k, v)), clone(h.a) // the attend's own, until its next forward
 	nan := float32(math.NaN())
 	notNaN := func(x float32) bool { return !math.IsNaN(float64(x)) }
 	for _, tt := range []struct {
@@ -428,19 +443,21 @@ func TestAttendReadsViews(t *testing.T) {
 }
 
 // TestAttendReuse: a forward pass replaces all that an attend holds, T and d_h
-// included, so one used before gives what a fresh one gives, and a backward
-// repeated gives the same.
+// included, so one used before, whose buffers are larger, gives what a fresh one
+// gives, and a backward repeated gives the same.
 func TestAttendReuse(t *testing.T) {
 	q, k, v, r := attendInputs(9, 3, 2)
 	var used, fresh attend
-	earlierQ, earlierK, earlierV, _ := attendInputs(10, 5, 4)
+	earlierQ, earlierK, earlierV, earlierR := attendInputs(10, 5, 4)
 	used.forward(earlierQ, earlierK, earlierV)
+	used.backward(earlierR)
 	got := used.forward(q, k, v)
 	want := fresh.forward(q, k, v)
 	if !slices.Equal(got.Data, want.Data) {
 		t.Errorf("after an earlier call O = %v, want %v", got, want)
 	}
 	gotQ, gotK, gotV := used.backward(r)
+	gotQ, gotK, gotV = clone(gotQ), clone(gotK), clone(gotV) // the attend's own, until its next backward
 	againQ, againK, againV := used.backward(r)
 	wantQ, wantK, wantV := fresh.backward(r)
 	for i, pair := range [][3]*tensor.Tensor{{gotQ, againQ, wantQ}, {gotK, againK, wantK}, {gotV, againV, wantV}} {
@@ -554,7 +571,7 @@ func TestAttentionShapes(t *testing.T) {
 func TestAttentionOneRow(t *testing.T) {
 	const windows, d, heads = 3, 8, 2
 	a, x, r := newTestAttention(3, windows, 1, d, heads, attentionStd)
-	y := a.Forward(x, 1)
+	y := clone(a.Forward(x, 1)) // Out's own, until its next Forward
 	a.Backward(r)
 	z := a.Proj.Forward(x)
 	v := tensor.New(windows, d)
@@ -632,7 +649,7 @@ func TestAttentionIsItsHeads(t *testing.T) {
 func TestAttentionWindowsDoNotMix(t *testing.T) {
 	const windows, n, d, heads = 3, 4, 6, 2
 	a, x, _ := newTestAttention(4, windows, n, d, heads, attentionStd)
-	want := a.Forward(x, n)
+	want := clone(a.Forward(x, n)) // Out's own, until its next Forward
 	for b := range windows {
 		changed := clone(x)
 		for i := b * n * d; i < (b+1)*n*d; i++ {
@@ -654,7 +671,7 @@ func TestAttentionWindowsDoNotMix(t *testing.T) {
 func TestAttentionNaN(t *testing.T) {
 	const windows, n, d, heads = 3, 5, 6, 2
 	a, x, _ := newTestAttention(5, windows, n, d, heads, attentionStd)
-	want := a.Forward(x, n)
+	want := clone(a.Forward(x, n)) // Out's own, until its next Forward
 	x.Set(float32(math.NaN()), 1*n+3, 2)
 	got := a.Forward(x, n)
 	for r := range windows * n {
@@ -676,7 +693,7 @@ func TestAttentionCausal(t *testing.T) {
 	const windows, n, d = 2, 6, 12
 	for _, heads := range []int{1, 3} {
 		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
-		want := a.Forward(x, n)
+		want := clone(a.Forward(x, n)) // Out's own, until its next Forward
 		for b := range windows {
 			for i := range n {
 				changed := clone(x)
@@ -706,7 +723,7 @@ func TestAttentionHasNoOrder(t *testing.T) {
 	const windows, n, d, heads, tol = 3, 6, 12, 3, 5e-6
 	for seed := range uint64(4) {
 		a, x, _ := newTestAttention(seed, windows, n, d, heads, attentionStd)
-		want := a.Forward(x, n)
+		want := clone(a.Forward(x, n)) // Out's own, until its next Forward
 		swapped := clone(x)
 		for b := range windows {
 			row0, row1 := swapped.Data[b*n*d:(b*n+1)*d], swapped.Data[(b*n+1)*d:(b*n+2)*d]
@@ -778,7 +795,7 @@ func TestAttentionGradCheck(t *testing.T) {
 func TestAttentionAccumulates(t *testing.T) {
 	a, x, r := newTestAttention(6, 2, 4, 8, 2, attentionStd)
 	a.Forward(x, 4)
-	dx := a.Backward(r)
+	dx := clone(a.Backward(r)) // Proj's own, until its next Backward
 	once := make([]*tensor.Tensor, 4)
 	for i, p := range a.Params() {
 		once[i] = clone(p.Grad)
@@ -828,8 +845,8 @@ func TestAttentionReadsViews(t *testing.T) {
 		t.Fatal("the transpose is contiguous; the test needs a view")
 	}
 	savedX, savedR := slices.Clone(x.Data), slices.Clone(r.Data)
-	gotY := a.Forward(x, n)
-	gotDX := a.Backward(r)
+	gotY := clone(a.Forward(x, n)) // the layers' own, until their next call
+	gotDX := clone(a.Backward(r))
 	wantY := a.Forward(x.Contiguous(), n)
 	wantDX := a.Backward(r.Contiguous())
 	if !slices.Equal(gotY.Data, wantY.Data) || !slices.Equal(gotDX.Data, wantDX.Data) {

@@ -172,7 +172,7 @@ func TestLinearGradCheckCatchesBugs(t *testing.T) {
 // last Forward: after Forward(x₁) and Forward(x₂) it is the gradient of x₂.
 func TestLinearGradientsAccumulate(t *testing.T) {
 	l, x, r := newTestLinear(3, 5, 4, 3)
-	dx := linearGrads(l, x, r)
+	dx := clone(linearGrads(l, x, r)) // the layer's own, until its next Backward
 	once := slices.Concat(l.W.Grad.Data, l.B.Grad.Data)
 	again := l.Backward(r)
 	for i, g := range slices.Concat(l.W.Grad.Data, l.B.Grad.Data) {
@@ -200,7 +200,7 @@ func TestLinearGradientsAccumulate(t *testing.T) {
 func TestLinearReadsViews(t *testing.T) {
 	l, x, r := newTestLinear(5, 5, 4, 3)
 	run := func(x, r *tensor.Tensor) []float32 {
-		y := l.Forward(x).Data
+		y := slices.Clone(l.Forward(x).Data) // the layer's own, until its next Forward
 		dx := linearGrads(l, x, r).Data
 		return slices.Concat(y, dx, l.W.Grad.Data, l.B.Grad.Data)
 	}

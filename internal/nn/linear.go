@@ -18,8 +18,9 @@ import (
 //	db = 1ᵀ·dY   (O: the column sums of dY)
 //	dX = dY·Wᵀ   (B×I)
 //
-// The products go through tensor.MatMul and transposed views (D4), and sum
-// in float32. The bias add runs in blocks of rows, and the column sums in
+// The products go through tensor.MatMulInto, Xᵀ and Wᵀ as copies made by
+// tensor.TransposeInto (D4 here, D10 of tasks/08-tinystories.md), and sum in
+// float32. The bias add runs in blocks of rows, and the column sums in
 // blocks of columns, each column summed over the rows in order: on every core
 // for a large batch, to the same bits (D8 and D9 of tasks/08-tinystories.md).
 // A forward and a backward pass cost 6 FLOPs per weight per example: 2·B·I·O
@@ -27,6 +28,12 @@ import (
 type Linear struct {
 	W, B *Param
 	x    *tensor.Tensor // the input of the last Forward, for Backward (D3)
+
+	// The buffers of D10 of tasks/08-tinystories.md, kept from call to call.
+	y, dx  *tensor.Tensor // the results of Forward and Backward
+	xT, wT *tensor.Tensor // Xᵀ and Wᵀ, the copies that the products of Backward read
+	dw     *tensor.Tensor // Xᵀ·dY, before it is added into W.Grad
+	sums   []float64      // the column sums of dY
 }
 
 // NewLinear returns a layer with in inputs and out outputs: W (in×out) drawn
@@ -48,9 +55,9 @@ func NewLinear(in, out int, std float32, rng *tensor.RNG) *Linear {
 // Params returns W and b, in that order.
 func (l *Linear) Params() []*Param { return []*Param{l.W, l.B} }
 
-// Forward returns Y = X·W + 1·bᵀ (B×O) for x (B×I), a new tensor, and keeps
-// x, not a copy, for Backward: x must not change until then. A view is read
-// through MatMul, which copies it.
+// Forward returns Y = X·W + 1·bᵀ (B×O) for x (B×I), the layer's own tensor
+// until the next Forward, and keeps x, not a copy, for Backward: x must not
+// change until then. A view is read through MatMul, which copies it.
 //
 // Panics unless x is a B×I matrix.
 func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
@@ -58,7 +65,8 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 	if len(x.Shape) != 2 || x.Shape[1] != in {
 		panic(fmt.Sprintf("nn: Linear.Forward: x has shape %v, want B×%d", x.Shape, in))
 	}
-	y, rows := tensor.MatMul(x, l.W.W), x.Shape[0]
+	l.y = tensor.MatMulInto(l.y, x, l.W.W)
+	y, rows := l.y, x.Shape[0]
 	byRows(rows, out, func(lo, hi int) {
 		for r := lo; r < hi; r++ {
 			row := y.Data[r*out : (r+1)*out]
@@ -73,9 +81,10 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 
 // Backward takes dy = ∂L/∂Y (B×O) for the input of the last Forward, adds
 // Xᵀ·dY into W.Grad and the column sums of dY into B.Grad, and returns
-// dX = dY·Wᵀ (B×I), a new tensor. The column sums run in float64 and are
-// rounded once before they are added. Gradients accumulate (D3): two calls
-// with the same dy add twice, exactly. A view is read through Contiguous.
+// dX = dY·Wᵀ (B×I), the layer's own tensor until the next Backward. The column
+// sums run in float64 and are rounded once before they are added. Gradients
+// accumulate (D3): two calls with the same dy add twice, exactly. A view is read
+// through Contiguous.
 //
 // Panics if no Forward came before, or unless dy is B×O for the B of that
 // Forward; both are checked before anything is added.
@@ -89,11 +98,15 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	}
 	dy = dy.Contiguous()
 
-	for i, g := range tensor.MatMul(l.x.Transpose(0, 1), dy).Data {
+	l.xT = tensor.TransposeInto(l.xT, l.x)
+	l.dw = tensor.MatMulInto(l.dw, l.xT, dy)
+	for i, g := range l.dw.Data {
 		l.W.Grad.Data[i] += g
 	}
+	l.sums = floats(l.sums, out)
 	byCols(b, out, func(lo, hi int) {
-		sums := make([]float64, hi-lo) // of the columns [lo, hi)
+		sums := l.sums[lo:hi] // of the columns [lo, hi)
+		clear(sums)
 		for r := range b {
 			for o, g := range dy.Data[r*out+lo : r*out+hi] {
 				sums[o] += float64(g)
@@ -103,5 +116,7 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 			l.B.Grad.Data[lo+o] += float32(s)
 		}
 	})
-	return tensor.MatMul(dy, l.W.W.Transpose(0, 1))
+	l.wT = tensor.TransposeInto(l.wT, l.W.W)
+	l.dx = tensor.MatMulInto(l.dx, dy, l.wT)
+	return l.dx
 }

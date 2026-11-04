@@ -29,8 +29,9 @@ import (
 // tasks/08-tinystories.md).
 type Embedding struct {
 	Table *Param
-	ids   []int // the ids of the last Forward
-	n     int   // its context length; 0 before the first Forward
+	ids   []int          // the ids of the last Forward
+	n     int            // its context length; 0 before the first Forward
+	out   *tensor.Tensor // the result of Forward, kept from call to call (D10 of tasks/08-tinystories.md)
 }
 
 // NewEmbedding returns a table of v rows of d numbers drawn from N(0, 1)
@@ -53,10 +54,10 @@ func NewEmbeddingStd(v, d int, std float32, rng *tensor.RNG) *Embedding {
 	return &Embedding{Table: NewParam(tensor.Randn(rng, v, d).Scale(std))}
 }
 
-// Forward returns E (B×(n·d)) for the B·n ids of B contexts of n ids, a new
-// tensor. Row by row, E is the rows of C for the ids in order, so its data is
-// the B·n looked-up rows one after the other. It keeps ids, not a copy, for
-// Backward: ids must not change until then.
+// Forward returns E (B×(n·d)) for the B·n ids of B contexts of n ids, the
+// layer's own tensor until the next Forward. Row by row, E is the rows of C for
+// the ids in order, so its data is the B·n looked-up rows one after the other.
+// It keeps ids, not a copy, for Backward: ids must not change until then.
 //
 // Panics unless n ≥ 1, len(ids) is a multiple of n and every id is in [0, V).
 func (e *Embedding) Forward(ids []int, n int) *tensor.Tensor {
@@ -69,7 +70,8 @@ func (e *Embedding) Forward(ids []int, n int) *tensor.Tensor {
 			panic(fmt.Sprintf("nn: Embedding.Forward: id %d at index %d is outside [0, %d)", id, k, v))
 		}
 	}
-	out := tensor.New(len(ids)/n, n*d)
+	e.out = tensor.Reuse(e.out, len(ids)/n, n*d)
+	out := e.out
 	byRows(len(ids), d, func(lo, hi int) {
 		for k, id := range ids[lo:hi] {
 			copy(out.Data[(lo+k)*d:(lo+k+1)*d], e.Table.W.Data[id*d:(id+1)*d])

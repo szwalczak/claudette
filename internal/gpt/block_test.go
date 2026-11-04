@@ -72,7 +72,7 @@ func TestBlockBranches(t *testing.T) {
 
 	// movesRow2 returns whether changing row 0 of X changes row 2 of Y.
 	movesRow2 := func(block *Block, x *tensor.Tensor) bool {
-		before := block.Forward(x, n, nil).Data[2*d : 3*d]
+		before := slices.Clone(block.Forward(x, n, nil).Data[2*d : 3*d]) // the block's own, until its next Forward
 		moved := tensor.FromSlice(slices.Clone(x.Data), x.Shape...)
 		copy(moved.Data[:d], x.Data[d:2*d]) // another row, as LN₁ removes a constant added to one
 		return !slices.Equal(block.Forward(moved, n, nil).Data[2*d:3*d], before)

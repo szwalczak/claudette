@@ -105,9 +105,14 @@ func (cfg Config) Check() error {
 // D7). With L = 1 and no norm it is phase 4's model (its derivation 1, where
 // W_out is W₂), operation for operation. Backward runs the layers' Backward
 // in reverse order. Each layer keeps what its Backward needs (D3 of
-// tasks/04-mlp.md); the model keeps nothing of its own. Config is a field,
-// not embedded: embedded, m.Hidden would name both the number of units and
-// the layers, and Go would pick the layers without a word.
+// tasks/04-mlp.md); the model keeps nothing of its own but buffers. Config is
+// a field, not embedded: embedded, m.Hidden would name both the number of
+// units and the layers, and Go would pick the layers without a word.
+//
+// Every layer keeps its results from one pass to the next, and so does the
+// model (D10 of tasks/08-tinystories.md): a training step allocates no tensor
+// after its first. The logits that Forward returns are the Out layer's, valid
+// until the model's next pass.
 type Model struct {
 	Config Config
 	Emb    *nn.Embedding // C: V×d
@@ -115,6 +120,11 @@ type Model struct {
 	Out    *nn.Linear    // W_out: H×V and b_out: V
 	norms  []norm        // N_l of each hidden layer: identity, or *nn.LayerNorm or *nn.BatchNorm with γ_l and β_l: H, by Norm
 	acts   []activation  // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
+
+	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
+	ctx, tgt []int          // the contexts and the targets of a batch
+	dz       *tensor.Tensor // ∂L/∂Z of LossGrad
+	ce       nn.CrossEntropy
 }
 
 // activation is what the model calls of nn.Tanh and nn.GELU, the one kind of
@@ -242,8 +252,9 @@ func (m *Model) ZeroGrad() {
 	}
 }
 
-// Forward returns the logits Z (B×V) of the B positions pos of the text ids, a
-// new tensor: row k comes from the context ids[t−n : t] of t = pos[k]. The
+// Forward returns the logits Z (B×V) of the B positions pos of the text ids,
+// the model's own tensor until its next pass: row k comes from the context
+// ids[t−n : t] of t = pos[k]. The
 // position after the text, t = len(ids), is allowed: its logits predict the
 // next id, as sampling needs (D9). The layers keep what Backward needs, so a
 // Backward goes with the last Forward, also one that Loss ran. It runs the
@@ -278,8 +289,9 @@ func (m *Model) forward(ids, pos []int, train bool, trace []Trace) *tensor.Tenso
 }
 
 // addInto adds x into y, entry by entry, in place: the skip of a residual
-// network (D7), forward and backward. y is a fresh tensor of a layer's
-// Forward or Backward, which nothing else reads, of x's shape.
+// network (D7), forward and backward. y is the result of a layer's Forward or
+// Backward, of x's shape, which nothing reads before the layer's next call
+// but the model.
 func addInto(y, x *tensor.Tensor) {
 	for i, v := range x.Data {
 		y.Data[i] += v
@@ -287,11 +299,11 @@ func addInto(y, x *tensor.Tensor) {
 }
 
 // contexts returns the contexts of the positions pos one after the other, the
-// B·n ids that Embedding.Forward takes: ids[t−n : t] for every t of pos.
-// Panics unless n ≤ t ≤ len(ids).
+// B·n ids that Embedding.Forward takes: ids[t−n : t] for every t of pos, in
+// the model's buffer until its next pass. Panics unless n ≤ t ≤ len(ids).
 func (m *Model) contexts(ids, pos []int) []int {
 	n := m.Config.Context
-	ctx := make([]int, 0, len(pos)*n)
+	ctx := m.ctx[:0]
 	for k, t := range pos {
 		if t < n || t > len(ids) {
 			panic(fmt.Sprintf("mlp: position %d (index %d of the batch) in a text of %d ids, want %d ≤ t ≤ %d",
@@ -299,6 +311,7 @@ func (m *Model) contexts(ids, pos []int) []int {
 		}
 		ctx = append(ctx, ids[t-n:t]...)
 	}
+	m.ctx = ctx
 	return ctx
 }
 
@@ -359,9 +372,9 @@ func (m *Model) LossGrad(ids, pos []int) float64 { return m.lossGrad(ids, pos, n
 // forward and backward.
 func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
 	z := m.forward(ids, pos, true, trace)
-	dz := tensor.New(z.Shape...)
-	loss := nn.SoftmaxCrossEntropy(z, targets(ids, pos), nil, dz)
-	m.backward(dz, trace)
+	m.dz = tensor.Reuse(m.dz, z.Shape...) // every entry written by the loss
+	loss := m.ce.Loss(z, m.targets(ids, pos), nil, m.dz)
+	m.backward(m.dz, trace)
 	return loss
 }
 
@@ -373,8 +386,9 @@ func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
 //	Out  = h_l = φ(In)  its output
 //	Grad = ∂L/∂h_l      the gradient of the batch's mean loss at that output
 //
-// They are the tensors of the pass, not copies; nothing changes them
-// afterwards, since every pass makes new ones.
+// Inspect's are copies, the caller's own: the next pass of the model writes
+// into the tensors of this one (D10 of tasks/08-tinystories.md). Without a
+// norm, In is Z itself, one copy.
 type Trace struct{ Z, In, Out, Grad *tensor.Tensor }
 
 // Inspect returns the loss of the positions pos and the Trace of every hidden
@@ -392,7 +406,16 @@ type Trace struct{ Z, In, Out, Grad *tensor.Tensor }
 func (m *Model) Inspect(ids, pos []int) (loss float64, layers []Trace) {
 	layers = make([]Trace, len(m.Hidden))
 	m.ZeroGrad()
-	return m.lossGrad(ids, pos, layers), layers
+	loss = m.lossGrad(ids, pos, layers)
+	for l, tr := range layers {
+		c := Trace{Z: tensor.CopyInto(nil, tr.Z), Out: tensor.CopyInto(nil, tr.Out), Grad: tensor.CopyInto(nil, tr.Grad)}
+		c.In = c.Z // Z itself without a norm
+		if tr.In != tr.Z {
+			c.In = tensor.CopyInto(nil, tr.In)
+		}
+		layers[l] = c
+	}
+	return loss, layers
 }
 
 // lossBatch is the number of positions in one forward pass of Loss: the
@@ -417,7 +440,7 @@ func (m *Model) Loss(ids, pos []int) float64 {
 	}
 	var sum float64
 	for batch := range slices.Chunk(pos, lossBatch) {
-		loss := nn.SoftmaxCrossEntropy(m.forward(ids, batch, false, nil), targets(ids, batch), nil, nil)
+		loss := m.ce.Loss(m.forward(ids, batch, false, nil), m.targets(ids, batch), nil, nil)
 		sum += float64(len(batch)) * loss
 	}
 	return sum / float64(len(pos))
@@ -450,7 +473,7 @@ func (m *Model) Losses(ids, pos []int) []float64 {
 	v, losses := m.Config.V, make([]float64, 0, len(pos))
 	for batch := range slices.Chunk(pos, lossBatch) {
 		z := m.forward(ids, batch, false, nil) // Linear's, from MatMul: contiguous, so row k is z.Data[k·V : (k+1)·V]
-		for k, y := range targets(ids, batch) {
+		for k, y := range m.targets(ids, batch) {
 			row := tensor.FromSlice(z.Data[k*v:(k+1)*v], 1, v)
 			losses = append(losses, nn.SoftmaxCrossEntropy(row, []int{y}, nil, nil))
 		}
@@ -495,15 +518,17 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
 	return text[ctx:]
 }
 
-// targets returns ids[t] for every t of pos. Panics unless t < len(ids):
-// the position after the text has a context but no target.
-func targets(ids, pos []int) []int {
-	y := make([]int, len(pos))
+// targets returns ids[t] for every t of pos, in the model's buffer until its
+// next pass. Panics unless t < len(ids): the position after the text has a
+// context but no target.
+func (m *Model) targets(ids, pos []int) []int {
+	y := m.tgt[:0]
 	for k, t := range pos {
 		if t >= len(ids) {
 			panic(fmt.Sprintf("mlp: position %d (index %d of the batch) has no target in a text of %d ids", t, k, len(ids)))
 		}
-		y[k] = ids[t]
+		y = append(y, ids[t])
 	}
+	m.tgt = y
 	return y
 }

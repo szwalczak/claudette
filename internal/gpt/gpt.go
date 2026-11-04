@@ -111,6 +111,11 @@ func (c Config) branchStd() float32 {
 // bias (D5). Backward runs the layers' Backward in reverse order. Each layer
 // keeps what its Backward needs, and the model keeps Y. Config is a field, not
 // embedded, as in mlp.Model.
+//
+// Every layer keeps its results from one pass to the next, and so does the model
+// (D10 of tasks/08-tinystories.md): a training step allocates no tensor after its
+// first, nor an evaluation after its first. The logits that Forward returns are
+// the model's own, valid until its next pass.
 type Model struct {
 	Config   Config
 	Tok, Pos *nn.Embedding // C: V×d, P: T×d
@@ -121,6 +126,17 @@ type Model struct {
 
 	y    *tensor.Tensor // Y of the last Forward, for Backward
 	drop *tensor.RNG    // the masks of every R (D11); nil at p = 0
+
+	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
+	inputs, targets []int          // the ids and targets of a batch's windows (cut, scored)
+	pos, rows       []int          // the place of each row in its window; the rows an evaluation scores
+	e               *tensor.Tensor // E = C[x] + P[…]
+	picked          *tensor.Tensor // the rows of Y that an evaluation scores
+	hT              *tensor.Tensor // Hᵀ (d×V), the copy that the logits read
+	z, dz           *tensor.Tensor // the logits and ∂L/∂Z
+	dzT             *tensor.Tensor // dZᵀ, the copy that dH reads
+	dh, dy          *tensor.Tensor // dZᵀ·Y before it is added into Head.Grad, and dY = dZ·H
+	ce              nn.CrossEntropy
 }
 
 // New returns a model of the shape c, initialized from rng by D6: C and then P
@@ -194,11 +210,12 @@ func (m *Model) ZeroGrad() {
 	}
 }
 
-// Forward returns the logits Z ((B·t)×V) of the B windows of t ids in ids, a
-// new tensor: row b·t + i predicts the id after position i of window b, from the
-// positions up to i of that window alone (causality, as in nn.Attention). It
-// keeps ids, not a copy, for Backward: ids must not change until then. It is the
-// evaluation's pass, without masks: only LossGrad draws them (D11).
+// Forward returns the logits Z ((B·t)×V) of the B windows of t ids in ids, the
+// model's own tensor until its next pass: row b·t + i predicts the id after
+// position i of window b, from the positions up to i of that window alone
+// (causality, as in nn.Attention). It keeps ids, not a copy, for Backward: ids
+// must not change until then. It is the evaluation's pass, without masks: only
+// LossGrad draws them (D11).
 //
 // Panics unless 1 ≤ t ≤ T, ids holds B ≥ 1 windows of t, and every id is in
 // [0, V).
@@ -206,7 +223,15 @@ func (m *Model) Forward(ids []int, t int) *tensor.Tensor { return m.forward(ids,
 
 // forward is Forward, with the masks of drop, filling in trace as stream does.
 func (m *Model) forward(ids []int, t int, drop *tensor.RNG, trace []Trace) *tensor.Tensor {
-	return tensor.MatMul(m.stream(ids, t, drop, trace), m.Head.W.Transpose(0, 1))
+	return m.head(m.stream(ids, t, drop, trace))
+}
+
+// head returns Z = Y·Hᵀ for the rows of y, in the model's buffer of the logits:
+// the last line of forward, and of logits.
+func (m *Model) head(y *tensor.Tensor) *tensor.Tensor {
+	m.hT = tensor.TransposeInto(m.hT, m.Head.W)
+	m.z = tensor.MatMulInto(m.z, y, m.hT)
+	return m.z
 }
 
 // stream returns Y ((B·t)×d) of the B windows of t ids in ids, and keeps it for
@@ -218,11 +243,12 @@ func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tenso
 	if t < 1 || t > m.Config.T || len(ids) == 0 || len(ids)%t != 0 {
 		panic(fmt.Sprintf("gpt: Forward: %d ids in windows of t = %d, want B ≥ 1 windows and 1 ≤ t ≤ %d", len(ids), t, m.Config.T))
 	}
-	pos := make([]int, len(ids))
-	for k := range pos {
-		pos[k] = k % t
+	m.pos = m.pos[:0]
+	for k := range ids {
+		m.pos = append(m.pos, k%t)
 	}
-	x := m.R.Forward(tensor.Add(m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1)), drop)
+	m.e = tensor.AddInto(m.e, m.Tok.Forward(ids, 1), m.Pos.Forward(m.pos, 1))
+	x := m.R.Forward(m.e, drop)
 	for l, b := range m.Blocks {
 		x = b.Forward(x, t, drop)
 		if trace != nil {
@@ -233,16 +259,16 @@ func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tenso
 	return m.y
 }
 
-// logits returns Z of the given rows of y, a new len(rows)×V tensor: row k is
-// y[rows[k]]·Hᵀ. Forward's last line on fewer rows, whose logits are the same
-// (D8).
+// logits returns Z of the given rows of y, a len(rows)×V tensor, the model's
+// own until its next pass: row k is y[rows[k]]·Hᵀ. Forward's last line on fewer
+// rows, whose logits are the same (D8).
 func (m *Model) logits(y *tensor.Tensor, rows []int) *tensor.Tensor {
 	d := m.Config.D
-	picked := make([]float32, 0, len(rows)*d)
-	for _, r := range rows {
-		picked = append(picked, y.Data[r*d:(r+1)*d]...) // LayerNorm's, a new contiguous matrix
+	m.picked = tensor.Reuse(m.picked, len(rows), d)
+	for k, r := range rows {
+		copy(m.picked.Data[k*d:(k+1)*d], y.Data[r*d:(r+1)*d]) // LayerNorm's, contiguous
 	}
-	return tensor.MatMul(tensor.FromSlice(picked, len(rows), d), m.Head.W.Transpose(0, 1))
+	return m.head(m.picked)
 }
 
 // Backward takes dZ = ∂L/∂Z ((B·t)×V) for the last Forward and adds the gradient
@@ -269,10 +295,13 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 	if !slices.Equal(dz.Shape, []int{m.y.Shape[0], m.Config.V}) {
 		panic(fmt.Sprintf("gpt: Backward: dz has shape %v, want %d×%d", dz.Shape, m.y.Shape[0], m.Config.V))
 	}
-	for i, g := range tensor.MatMul(dz.Transpose(0, 1), m.y).Data {
+	m.dzT = tensor.TransposeInto(m.dzT, dz)
+	m.dh = tensor.MatMulInto(m.dh, m.dzT, m.y)
+	for i, g := range m.dh.Data {
 		m.Head.Grad.Data[i] += g
 	}
-	dx := m.Norm.Backward(tensor.MatMul(dz, m.Head.W))
+	m.dy = tensor.MatMulInto(m.dy, dz, m.Head.W)
+	dx := m.Norm.Backward(m.dy)
 	for l, b := range slices.Backward(m.Blocks) {
 		if trace != nil {
 			trace[l].Grad = dx
@@ -305,9 +334,9 @@ func (m *Model) LossGrad(ids, ends []int) float64 { return m.lossGrad(ids, ends,
 func (m *Model) lossGrad(ids, ends []int, drop *tensor.RNG, trace []Trace) float64 {
 	x, y := m.cut(ids, ends)
 	z := m.forward(x, m.Config.T, drop, trace)
-	dz := tensor.New(z.Shape...)
-	loss := nn.SoftmaxCrossEntropy(z, y, nil, dz)
-	m.backward(dz, trace)
+	m.dz = tensor.Reuse(m.dz, z.Shape...) // every entry written by the loss
+	loss := m.ce.Loss(z, y, nil, m.dz)
+	m.backward(m.dz, trace)
 	return loss
 }
 
@@ -317,8 +346,8 @@ func (m *Model) lossGrad(ids, ends []int, drop *tensor.RNG, trace []Trace) float
 //	Stream = X_ℓ    the residual stream after the block
 //	Grad   = dX_ℓ   ∂L/∂X_ℓ, the gradient of the batch's mean loss at it
 //
-// They are the tensors of the pass, not copies; nothing changes them afterwards,
-// since every pass makes new ones.
+// They are copies, the caller's own: the next pass of the model writes into the
+// tensors of this one (D10 of tasks/08-tinystories.md).
 type Trace struct{ Stream, Grad *tensor.Tensor }
 
 // Inspect returns the loss of the windows that end at ends and the Trace of every
@@ -333,15 +362,19 @@ type Trace struct{ Stream, Grad *tensor.Tensor }
 func (m *Model) Inspect(ids, ends []int) (loss float64, blocks []Trace) {
 	blocks = make([]Trace, len(m.Blocks))
 	m.ZeroGrad()
-	return m.lossGrad(ids, ends, nil, blocks), blocks
+	loss = m.lossGrad(ids, ends, nil, blocks)
+	for l, b := range blocks {
+		blocks[l] = Trace{Stream: tensor.CopyInto(nil, b.Stream), Grad: tensor.CopyInto(nil, b.Grad)}
+	}
+	return loss, blocks
 }
 
 // cut returns the inputs and the targets of the windows that end at ends,
 // one window after the other: ids[e−T : e] and ids[e−T+1 : e+1] for each end e
-// (D7). Panics unless T ≤ e < len(ids).
+// (D7), in the model's buffers until its next pass. Panics unless T ≤ e < len(ids).
 func (m *Model) cut(ids, ends []int) (x, y []int) {
 	t := m.Config.T
-	x, y = make([]int, 0, len(ends)*t), make([]int, 0, len(ends)*t)
+	x, y = m.inputs[:0], m.targets[:0]
 	for k, e := range ends {
 		if e < t || e >= len(ids) {
 			panic(fmt.Sprintf("gpt: window end %d (index %d of the batch) in a text of %d ids, want %d ≤ e < %d", e, k, len(ids), t, len(ids)))
@@ -349,5 +382,6 @@ func (m *Model) cut(ids, ends []int) (x, y []int) {
 		x = append(x, ids[e-t:e]...)
 		y = append(y, ids[e-t+1:e+1]...)
 	}
+	m.inputs, m.targets = x, y
 	return x, y
 }

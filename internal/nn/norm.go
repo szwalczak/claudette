@@ -40,6 +40,11 @@ type LayerNorm struct {
 	Gain, Bias *Param         // γ and β, H each
 	xhat       *tensor.Tensor // x̂ of the last Forward, B×H, for Backward
 	r          []float64      // r of every row of the last Forward
+
+	// The buffers of D10 of tasks/08-tinystories.md, kept from call to call.
+	y, dx  *tensor.Tensor // the results of Forward and Backward
+	dxhat  []float64      // dx̂ of the current row of every block of rows (byRowsScratch)
+	dg, db []float64      // the column sums of dγ and dβ
 }
 
 // NewLayerNorm returns a LayerNorm of rows of h numbers with γ = 1 and β = 0,
@@ -60,11 +65,11 @@ func NewLayerNorm(h int) *LayerNorm {
 // Params returns γ and β, in that order.
 func (l *LayerNorm) Params() []*Param { return []*Param{l.Gain, l.Bias} }
 
-// Forward returns Y (B×H) for x (B×H), each row normalized, a new tensor, and
-// keeps x̂ and r for Backward. train is the mode that BatchNorm needs; a
-// LayerNorm ignores it (D5), so that the model calls both alike. A view is read
-// through Contiguous. A row of equal numbers gives β, and a row with a NaN or
-// an infinity gives NaN in every entry.
+// Forward returns Y (B×H) for x (B×H), each row normalized, the layer's own
+// tensor until the next Forward, and keeps x̂ and r for Backward. train is the
+// mode that BatchNorm needs; a LayerNorm ignores it (D5), so that the model
+// calls both alike. A view is read through Contiguous. A row of equal numbers
+// gives β, and a row with a NaN or an infinity gives NaN in every entry.
 //
 // Panics unless x is a B×H matrix.
 func (l *LayerNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
@@ -74,7 +79,8 @@ func (l *LayerNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 	}
 	b := x.Shape[0]
 	xs := x.Contiguous().Data
-	y, xhat, r := tensor.New(b, h), tensor.New(b, h), make([]float64, b)
+	l.y, l.xhat, l.r = tensor.Reuse(l.y, b, h), tensor.Reuse(l.xhat, b, h), floats(l.r, b)
+	y, xhat, r := l.y, l.xhat, l.r
 	gamma, beta := l.Gain.W.Data, l.Bias.W.Data
 	byRows(b, h, func(lo, hi int) {
 		for i := lo; i < hi; i++ {
@@ -96,15 +102,14 @@ func (l *LayerNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 			}
 		}
 	})
-	l.xhat, l.r = xhat, r
 	return y
 }
 
 // Backward takes dy = ∂L/∂Y (B×H) for the input of the last Forward, adds
 // Σ_rows dY ⊙ x̂ into Gain.Grad and the column sums of dY into Bias.Grad, and
-// returns dX (B×H), a new tensor. The sums run in float64 and are rounded once
-// before they are added; gradients accumulate (D3). A view is read through
-// Contiguous.
+// returns dX (B×H), the layer's own tensor until the next Backward. The sums
+// run in float64 and are rounded once before they are added; gradients
+// accumulate (D3). A view is read through Contiguous.
 //
 // Panics if no Forward came before, or unless dy has the shape of that
 // Forward's x; both are checked before anything is added.
@@ -112,9 +117,9 @@ func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	g := checkedDY("LayerNorm", l.xhat, dy)
 	b, h := l.xhat.Shape[0], l.xhat.Shape[1]
 	gamma := l.Gain.W.Data
-	dx := tensor.New(b, h)
-	byRows(b, h, func(lo, hi int) {
-		dxhat := make([]float64, h)
+	l.dx = tensor.Reuse(l.dx, b, h)
+	dx := l.dx
+	l.dxhat = byRowsScratch(l.dxhat, b, h, h, func(lo, hi int, dxhat []float64) {
 		for i := lo; i < hi; i++ {
 			var meanD, meanDX float64 // mean(dx̂) and mean(dx̂ ⊙ x̂)
 			for j := range h {
@@ -130,8 +135,11 @@ func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 			}
 		}
 	})
+	l.dg, l.db = floats(l.dg, h), floats(l.db, h)
 	byCols(b, h, func(lo, hi int) {
-		dgamma, dbeta := make([]float64, hi-lo), make([]float64, hi-lo) // of the columns [lo, hi)
+		dgamma, dbeta := l.dg[lo:hi], l.db[lo:hi] // of the columns [lo, hi)
+		clear(dgamma)
+		clear(dbeta)
 		for i := range b {
 			for j := lo; j < hi; j++ {
 				gy, xh := float64(g[i*h+j]), float64(l.xhat.Data[i*h+j])
@@ -180,8 +188,14 @@ type BatchNorm struct {
 	Gain, Bias *Param         // γ and β, H each
 	Mean, Var  []float64      // the running averages μ̄ and σ̄², H each
 	Momentum   float64        // m, in (0, 1]
-	xhat       *tensor.Tensor // x̂ of the last Forward if it trained, B×H, for Backward; nil after an evaluation
-	r          []float64      // r of every column of that Forward
+	trained    bool           // whether the last Forward trained, so that Backward may follow it
+	xhat       *tensor.Tensor // x̂ of the last Forward that trained, B×H, for Backward
+	r          []float64      // r of every column of the last Forward
+
+	// The buffers of D10 of tasks/08-tinystories.md, kept from call to call.
+	y, dx          *tensor.Tensor // the results of Forward and Backward
+	mean, variance []float64      // the statistics of the batch, or the running ones in evaluation
+	dgamma, dbeta  []float64      // the column sums of dγ and dβ
 }
 
 // NewBatchNorm returns a BatchNorm of rows of h numbers with γ = 1 and β = 0,
@@ -204,14 +218,14 @@ func NewBatchNorm(h int) *BatchNorm {
 // parameters: no gradient moves them.
 func (bn *BatchNorm) Params() []*Param { return []*Param{bn.Gain, bn.Bias} }
 
-// Forward returns Y (B×H) for x (B×H), each column normalized, a new tensor.
-// In training (train) it normalizes with the statistics of the batch, moves
-// the running averages towards them and keeps x̂ and r for Backward; a column
-// of equal numbers gives β, and a column with a NaN or an infinity gives NaN
-// in every entry of it, and its running averages stop being finite. In
-// evaluation it normalizes with the running averages and keeps nothing, so
-// that a Backward after it panics; a NaN gives NaN in its own entry alone. A
-// view is read through Contiguous.
+// Forward returns Y (B×H) for x (B×H), each column normalized, the layer's own
+// tensor until the next Forward. In training (train) it normalizes with the
+// statistics of the batch, moves the running averages towards them and keeps
+// x̂ and r for Backward; a column of equal numbers gives β, and a column with a
+// NaN or an infinity gives NaN in every entry of it, and its running averages
+// stop being finite. In evaluation it normalizes with the running averages and
+// keeps nothing for Backward, so that a Backward after it panics; a NaN gives
+// NaN in its own entry alone. A view is read through Contiguous.
 //
 // Panics unless x is a B×H matrix, and in training unless B ≥ 2: a batch of
 // one row has a variance of 0, and its unbiased variance divides by 0 (D6).
@@ -225,11 +239,16 @@ func (bn *BatchNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 		panic(fmt.Sprintf("nn: BatchNorm.Forward: a training batch of %d rows, want ≥ 2 for a variance", b))
 	}
 	xs := x.Contiguous().Data
-	y := tensor.New(b, h)
+	bn.y = tensor.Reuse(bn.y, b, h)
+	y := bn.y
 	gamma, beta := bn.Gain.W.Data, bn.Bias.W.Data
-	mean, r := make([]float64, h), make([]float64, h)
+	bn.mean, bn.r = floats(bn.mean, h), floats(bn.r, h)
+	mean, r := bn.mean, bn.r
 	if train {
-		variance := make([]float64, h)
+		bn.variance = floats(bn.variance, h)
+		variance := bn.variance
+		clear(mean)
+		clear(variance)
 		for i := range b {
 			for j, v := range xs[i*h : (i+1)*h] {
 				mean[j] += float64(v)
@@ -256,9 +275,9 @@ func (bn *BatchNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 			mean[j], r[j] = bn.Mean[j], 1/math.Sqrt(bn.Var[j]+NormEps)
 		}
 	}
-	bn.xhat, bn.r = nil, nil // an evaluation keeps nothing
+	bn.trained = train // an evaluation keeps nothing for Backward
 	if train {
-		bn.xhat, bn.r = tensor.New(b, h), r
+		bn.xhat = tensor.Reuse(bn.xhat, b, h)
 	}
 	for i := range b {
 		for j, v := range xs[i*h : (i+1)*h] {
@@ -274,20 +293,23 @@ func (bn *BatchNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 
 // Backward takes dy = ∂L/∂Y (B×H) for the input of the last Forward, which
 // trained, adds Σᵣ dY ⊙ x̂ into Gain.Grad and the column sums of dY into
-// Bias.Grad, and returns dX (B×H), a new tensor. The sums run in float64 and
-// are rounded once before they are added; gradients accumulate (D3). A view
-// is read through Contiguous.
+// Bias.Grad, and returns dX (B×H), the layer's own tensor until the next
+// Backward. The sums run in float64 and are rounded once before they are added;
+// gradients accumulate (D3). A view is read through Contiguous.
 //
 // Panics if no Forward came before or the last one evaluated (D6), or unless
 // dy has the shape of that Forward's x; both are checked before anything is
 // added.
 func (bn *BatchNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
-	if bn.xhat == nil {
+	if !bn.trained {
 		panic("nn: BatchNorm.Backward: no training Forward before it")
 	}
 	g := checkedDY("BatchNorm", bn.xhat, dy)
 	b, h := bn.xhat.Shape[0], bn.xhat.Shape[1]
-	dgamma, dbeta := make([]float64, h), make([]float64, h)
+	bn.dgamma, bn.dbeta = floats(bn.dgamma, h), floats(bn.dbeta, h)
+	dgamma, dbeta := bn.dgamma, bn.dbeta
+	clear(dgamma)
+	clear(dbeta)
 	for i := range b {
 		for j := range h {
 			gy := float64(g[i*h+j])
@@ -296,7 +318,8 @@ func (bn *BatchNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 		}
 	}
 	gamma := bn.Gain.W.Data
-	dx := tensor.New(b, h)
+	bn.dx = tensor.Reuse(bn.dx, b, h)
+	dx := bn.dx
 	for i := range b {
 		for j := range h {
 			k := i*h + j

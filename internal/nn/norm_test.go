@@ -135,7 +135,7 @@ func TestLayerNormScaleInvariance(t *testing.T) {
 	stds := []float64{1, 1e-2}
 	x := scaledRows(3, b, h, stds)
 	l, _, _ := newTestLayerNorm(4, b, h)
-	y := l.Forward(x, true)
+	y := clone(l.Forward(x, true)) // the layer's own, until its next Forward
 	for _, a := range []float64{1e-2, 1e2} {
 		ya := l.Forward(x.Scale(float32(a)), true)
 		for i := range b {
@@ -182,7 +182,7 @@ func TestLayerNormConstantRow(t *testing.T) {
 // every entry of that row, and the other rows are what they are without it.
 func TestLayerNormNonFinite(t *testing.T) {
 	l, x, _ := newTestLayerNorm(6, 3, 4)
-	want := l.Forward(x, true).Data[8:]
+	want := slices.Clone(l.Forward(x, true).Data[8:]) // the layer's own, until its next Forward
 	for _, bad := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
 		xb := tensor.FromSlice(slices.Clone(x.Data), 3, 4)
 		xb.Data[1], xb.Data[6] = bad, bad
@@ -359,7 +359,7 @@ var testNorms = []struct {
 func TestNormGradientsAccumulate(t *testing.T) {
 	for _, tn := range testNorms {
 		n, gain, bias, x, r := tn.new(12, 5, 6)
-		dx := normGrads(n, gain, bias, x, r)
+		dx := clone(normGrads(n, gain, bias, x, r)) // the layer's own, until its next Backward
 		once := slices.Concat(gain.Grad.Data, bias.Grad.Data)
 		again := n.Backward(r)
 		for i, g := range slices.Concat(gain.Grad.Data, bias.Grad.Data) {
@@ -389,7 +389,7 @@ func TestNormReadsViews(t *testing.T) {
 	for _, tn := range testNorms {
 		n, gain, bias, x, r := tn.new(14, 5, 6)
 		run := func(x, r *tensor.Tensor) []float32 {
-			y := n.Forward(x, true).Data
+			y := slices.Clone(n.Forward(x, true).Data) // the layer's own, until its next Forward
 			dx := normGrads(n, gain, bias, x, r).Data
 			return slices.Concat(y, dx, gain.Grad.Data, bias.Grad.Data)
 		}
@@ -556,7 +556,7 @@ func TestBatchNormRunningStatistics(t *testing.T) {
 func TestBatchNormEvaluation(t *testing.T) {
 	const b, h = 5, 6
 	bn, x, _ := newTestBatchNorm(15, b, h)
-	y := bn.Forward(x, false)
+	y := clone(bn.Forward(x, false)) // the layer's own, until its next Forward
 	for i := range b {
 		for j := range h {
 			w := float64(bn.Gain.W.Data[j])*(float64(x.Data[i*h+j])-bn.Mean[j])/math.Sqrt(bn.Var[j]+NormEps) + float64(bn.Bias.W.Data[j])
@@ -576,7 +576,8 @@ func TestBatchNormEvaluation(t *testing.T) {
 	if got := bn.Forward(tensor.FromSlice(slices.Clone(x.Data[:h]), 1, h), false).Data; !slices.Equal(got, y.Data[:h]) {
 		t.Errorf("in evaluation, row 0 alone gives %v, in its batch %v", got, y.Data[:h])
 	}
-	trained, again := bn.Forward(x, true).Data[:h], bn.Forward(changed, true).Data[:h]
+	trained := slices.Clone(bn.Forward(x, true).Data[:h])
+	again := bn.Forward(changed, true).Data[:h]
 	for j := range h {
 		if trained[j] == again[j] {
 			t.Errorf("in training, changing row 2 leaves row 0's output in column %d at %v", j, trained[j])
@@ -614,7 +615,7 @@ func TestBatchNormNonFinite(t *testing.T) {
 	const b, h = 4, 3
 	bn, x, _ := newTestBatchNorm(17, b, h)
 	start := slices.Concat(bn.Mean, bn.Var)
-	want := bn.Forward(x, true)
+	want := clone(bn.Forward(x, true)) // the layer's own, until its next Forward
 	wantStats := slices.Concat(bn.Mean, bn.Var)
 	isNaN := func(v float32) bool { return math.IsNaN(float64(v)) }
 	isFinite := func(v float64) bool { return !math.IsInf(v, 0) && !math.IsNaN(v) }
@@ -636,7 +637,7 @@ func TestBatchNormNonFinite(t *testing.T) {
 	}
 
 	bn, x, _ = newTestBatchNorm(17, b, h)
-	want = bn.Forward(x, false)
+	want = clone(bn.Forward(x, false))
 	x.Data[1*h+1] = float32(math.NaN())
 	y := bn.Forward(x, false)
 	for k, v := range y.Data {

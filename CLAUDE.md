@@ -115,7 +115,7 @@ that are not libraries: programs in `cmd/`, all other code in `internal/`.
 cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7); later sample
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0)
-  tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op (phase 8)
+  tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, and the buffers a layer keeps (phase 8)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7)
@@ -128,7 +128,7 @@ internal/         # library code, importable only from inside this module
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6), the token file (phase 6), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6)
-  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers (phases 3–8)
+  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

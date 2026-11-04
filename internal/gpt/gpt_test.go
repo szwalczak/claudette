@@ -312,7 +312,7 @@ func TestCausal(t *testing.T) {
 		const windows = 2
 		m := New(c, tensor.NewRNG(1))
 		ids := testutil.RandomText(tensor.NewRNG(2), windows*c.T, c.V)
-		base := m.Forward(ids, c.T)
+		base := tensor.CopyInto(nil, m.Forward(ids, c.T)) // the model's own, until its next pass
 		row := func(z *tensor.Tensor, r int) []float32 { return z.Data[r*c.V : (r+1)*c.V] }
 		for w := range windows {
 			for p := range c.T {
@@ -588,8 +588,9 @@ func TestInspect(t *testing.T) {
 	}
 }
 
-// TestTraceOutlivesThePass: a pass on another batch changes no number of a Trace,
-// as its contract says: they are the tensors of their pass, and no pass reuses them.
+// TestTraceOutlivesThePass: a pass on another batch of as many windows, which
+// writes into the tensors of the last one, changes no number of a Trace, as its
+// contract says: they are copies (D10 of tasks/08-tinystories.md).
 func TestTraceOutlivesThePass(t *testing.T) {
 	c := small(2)
 	m := New(c, tensor.NewRNG(1))
@@ -598,7 +599,7 @@ func TestTraceOutlivesThePass(t *testing.T) {
 	for _, tr := range traces {
 		kept = append(kept, slices.Clone(tr.Stream.Data), slices.Clone(tr.Grad.Data))
 	}
-	m.LossGrad(batch(2, c, 4))
+	m.LossGrad(batch(4, c, 3))
 	for l, tr := range traces {
 		if !slices.Equal(kept[2*l], tr.Stream.Data) || !slices.Equal(kept[2*l+1], tr.Grad.Data) {
 			t.Errorf("block %d: another pass changed its Trace", l+1)
@@ -768,11 +769,13 @@ func newStep(c Config, b int) func() {
 // its allocations, and reports its tokens per second, B·T over the time of a
 // step: the benchmark that every optimization of phase 8 reports before and
 // after (D1). A step of M takes about a second, so -benchtime 10x gives a
-// steadier number than the default.
+// steadier number than the default. The first step, which grows every buffer
+// of the model (D10), runs before the loop, so that B/op is a step's after it.
 func BenchmarkStep(b *testing.B) {
 	for _, s := range stepShapes {
 		b.Run(s.name, func(b *testing.B) {
 			step := newStep(s.c, s.b)
+			step()
 			b.ReportAllocs()
 			for b.Loop() {
 				step()

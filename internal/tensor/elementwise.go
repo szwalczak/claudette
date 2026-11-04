@@ -6,7 +6,8 @@ import (
 )
 
 // Elementwise ops with broadcasting (derivation 2). Each op reads its inputs
-// and returns a new contiguous tensor (decision D3).
+// and returns a new contiguous tensor (decision D3), or with Into, writes it
+// into a buffer that a layer keeps (D10 of tasks/08-tinystories.md).
 
 // Add returns a + b elementwise, with broadcasting:
 //
@@ -16,25 +17,34 @@ import (
 // where a' and b' are a and b broadcast to out.Shape.
 //
 // Panics if the shapes cannot be broadcast together.
-func Add(a, b *Tensor) *Tensor {
-	return elementwise(a, b, func(x, y float32) float32 { return x + y })
+func Add(a, b *Tensor) *Tensor { return AddInto(nil, a, b) }
+
+// AddInto is Add into Reuse(dst, out.Shape...), which it returns: the same
+// bits, in a buffer that a layer keeps, such as a skip of a GPT's block. Every
+// entry is written. dst must not share memory with a or b. Panics as Add does.
+func AddInto(dst, a, b *Tensor) *Tensor {
+	return elementwise(dst, a, b, func(x, y float32) float32 { return x + y })
 }
 
 // Sub returns a − b elementwise. Shapes, broadcasting and panics as in Add.
 func Sub(a, b *Tensor) *Tensor {
-	return elementwise(a, b, func(x, y float32) float32 { return x - y })
+	return elementwise(nil, a, b, func(x, y float32) float32 { return x - y })
 }
 
 // Mul returns a · b elementwise (not the matrix product). Shapes, broadcasting
 // and panics as in Add.
-func Mul(a, b *Tensor) *Tensor {
-	return elementwise(a, b, func(x, y float32) float32 { return x * y })
+func Mul(a, b *Tensor) *Tensor { return MulInto(nil, a, b) }
+
+// MulInto is Mul into Reuse(dst, out.Shape...), as AddInto is Add's: for the
+// scaling of a dropout.
+func MulInto(dst, a, b *Tensor) *Tensor {
+	return elementwise(dst, a, b, func(x, y float32) float32 { return x * y })
 }
 
 // Div returns a / b elementwise. Shapes, broadcasting and panics as in Add.
 // Division by zero follows IEEE 754 (±Inf, or NaN for 0/0) and does not panic.
 func Div(a, b *Tensor) *Tensor {
-	return elementwise(a, b, func(x, y float32) float32 { return x / y })
+	return elementwise(nil, a, b, func(x, y float32) float32 { return x / y })
 }
 
 // Scale returns s·t as a new contiguous tensor of t's shape. It is Mul by a
@@ -44,9 +54,10 @@ func (t *Tensor) Scale(s float32) *Tensor {
 	return Mul(t, FromSlice([]float32{s}))
 }
 
-// elementwise returns a new contiguous tensor of shape
-// broadcastShape(a.Shape, b.Shape) with out[idx] = f(a'[idx], b'[idx]), where
-// a' and b' are a and b broadcast to that shape.
+// elementwise returns Reuse(dst, shape...), a contiguous tensor of shape
+// broadcastShape(a.Shape, b.Shape), with out[idx] = f(a'[idx], b'[idx]), where
+// a' and b' are a and b broadcast to that shape. With a nil dst it is a new
+// tensor.
 //
 // When a and b are contiguous with the same shape, element i of each is
 // Data[i], and a flat loop suffices. It runs in chunks, through ForChunks: on
@@ -55,9 +66,9 @@ func (t *Tensor) Scale(s float32) *Tensor {
 // in row-major order and keeps both offsets Σ iₖ·sₖ up to date (derivation 2).
 //
 // Panics if the shapes cannot be broadcast together.
-func elementwise(a, b *Tensor, f func(x, y float32) float32) *Tensor {
+func elementwise(dst, a, b *Tensor, f func(x, y float32) float32) *Tensor {
 	shape := broadcastShape(a.Shape, b.Shape)
-	out := New(shape...)
+	out := Reuse(dst, shape...)
 	if slices.Equal(a.Shape, b.Shape) && a.IsContiguous() && b.IsContiguous() {
 		ForChunks(len(out.Data), func(lo, hi int) {
 			for i := lo; i < hi; i++ {

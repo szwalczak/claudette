@@ -39,6 +39,34 @@ func New(shape ...int) *Tensor {
 	return FromSlice(make([]float32, numel(shape)), shape...)
 }
 
+// Reuse returns a contiguous tensor of shape (d₀, …, dₙ₋₁) in t's memory, for
+// a layer that keeps its result from one call to the next (D10 of
+// tasks/08-tinystories.md). If the capacity of t.Data holds the shape, that is
+// t itself: its Data resliced to the shape's size, and its Shape and Strides
+// set to the shape's, in their own memory where it suffices. Otherwise, or if t
+// is nil, it is New(shape...). So a buffer grows to the largest shape it has
+// held, and then stops allocating.
+//
+// The contents are undefined: t's old numbers, or zeros. A caller writes every
+// entry before it reads one. A tensor that shares t, such as a caller that kept
+// it, sees the new shape and numbers.
+//
+// t must own its Data up to its capacity, as a tensor that New or Reuse made
+// does: not a view, nor FromSlice of the start of a longer slice, whose
+// capacity Reuse would take for its own.
+//
+// Panics if any dimension is negative.
+func Reuse(t *Tensor, shape ...int) *Tensor {
+	n := numel(shape)
+	if t == nil || cap(t.Data) < n {
+		return New(shape...)
+	}
+	t.Data = t.Data[:n]
+	t.Shape = append(t.Shape[:0], shape...)
+	t.Strides = appendRowMajor(t.Strides[:0], shape)
+	return t
+}
+
 // FromSlice wraps data in a contiguous tensor of shape (d₀, …, dₙ₋₁) without
 // copying it: writes through the tensor are visible in data and vice versa.
 // The shape is copied.
@@ -46,7 +74,7 @@ func New(shape ...int) *Tensor {
 // Panics if any dimension is negative or len(data) != d₀·…·dₙ₋₁.
 func FromSlice(data []float32, shape ...int) *Tensor {
 	if n := numel(shape); len(data) != n {
-		panic(fmt.Sprintf("tensor: FromSlice: len(data) = %d, but shape %v has %d elements", len(data), shape, n))
+		panic(fmt.Sprintf("tensor: FromSlice: len(data) = %d, but shape %v has %d elements", len(data), slices.Clone(shape), n)) // a copy, as in numel
 	}
 	return &Tensor{
 		Data:    data,
@@ -178,13 +206,20 @@ func (t *Tensor) String() string {
 // tensor has no elements to address, and this keeps stride 0 meaning only
 // "broadcast". Shape (2,0,3) → strides (3,3,1), not (0,3,1).
 func rowMajorStrides(shape []int) []int {
-	strides := make([]int, len(shape))
+	return appendRowMajor(make([]int, 0, len(shape)), shape)
+}
+
+// appendRowMajor appends the row-major strides of shape to dst, which Reuse
+// passes empty with the memory of a tensor's old strides.
+func appendRowMajor(dst, shape []int) []int {
+	out := append(dst, shape...) // as many entries as dimensions, set below
+	strides := out[len(dst):]
 	s := 1
 	for k := len(shape) - 1; k >= 0; k-- {
 		strides[k] = s
 		s *= max(shape[k], 1)
 	}
-	return strides
+	return out
 }
 
 // numel returns d₀·…·dₙ₋₁, the number of elements in a tensor of this shape
@@ -195,7 +230,9 @@ func numel(shape []int) int {
 	n := 1
 	for _, d := range shape {
 		if d < 0 {
-			panic(fmt.Sprintf("tensor: negative dimension in shape %v", shape))
+			// A copy: shape itself in a message would escape to the heap, and
+			// so would the shape that every call of New and Reuse passes.
+			panic(fmt.Sprintf("tensor: negative dimension in shape %v", slices.Clone(shape)))
 		}
 		n *= d
 	}

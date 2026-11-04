@@ -115,7 +115,7 @@ func TestDropoutBackward(t *testing.T) {
 		}
 	}
 	check()
-	first := d.Backward(dy).Data
+	first := slices.Clone(d.Backward(dy).Data) // the layer's own, until its next Backward
 	check()
 	if slices.Equal(first, d.Backward(dy).Data) {
 		t.Error("two passes gave the same dX, so no second mask reached it")
@@ -130,7 +130,7 @@ func TestDropoutBackward(t *testing.T) {
 func TestDropoutSeed(t *testing.T) {
 	x := tensor.Randn(tensor.NewRNG(1), 20, 20)
 	d, rng := NewDropout(0.5), tensor.NewRNG(2)
-	first := d.Forward(x, rng).Data
+	first := slices.Clone(d.Forward(x, rng).Data) // the layer's own, until its next Forward
 	if !slices.Equal(first, d.Forward(x, tensor.NewRNG(2)).Data) {
 		t.Error("one seed gave two masks")
 	}

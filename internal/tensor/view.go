@@ -51,22 +51,37 @@ func (t *Tensor) IsContiguous() bool {
 // Contiguous returns t itself if it is contiguous, so the result may share
 // Data with t. Otherwise it returns a new contiguous tensor c of the same
 // shape: c.At(idx) = t.At(idx) for every index, with the elements copied in
-// row-major order.
+// row-major order, CopyInto(nil, t).
+func (t *Tensor) Contiguous() *Tensor {
+	if t.IsContiguous() {
+		return t
+	}
+	return CopyInto(nil, t)
+}
+
+// CopyInto returns a contiguous copy of t in dst's memory, Reuse(dst,
+// t.Shape...), with c.At(idx) = t.At(idx) for every index, copied in row-major
+// order (D10 of tasks/08-tinystories.md). It copies a contiguous t too, so the
+// result is always dst's memory, never t's. CopyInto(nil, t) is a new copy.
+// dst must not share memory with t.
 //
 // The rows along the last axis are copied by a plain loop, and only their
 // starts are visited by forEachOffset, whose two closure calls per element
 // made the transposed copies of a linear layer's backward pass cost 3 ns an
 // element, 35% of the layer's time (step 3 of tasks/04-mlp.md).
-func (t *Tensor) Contiguous() *Tensor {
+//
+// Panics as Reuse does.
+func CopyInto(dst, t *Tensor) *Tensor {
+	c := Reuse(dst, t.Shape...)
 	if t.IsContiguous() {
-		return t
+		copy(c.Data, t.Data) // a contiguous tensor's elements are Data[:Size()]; Data itself may be longer
+		return c
 	}
 	// A view that is not contiguous has a dimension of 2 or more, so it has a
 	// last axis.
 	last := len(t.Shape) - 1
 	n, stride := t.Shape[last], t.Strides[last]
 	starts := &Tensor{Data: t.Data, Shape: t.Shape[:last], Strides: t.Strides[:last]}
-	c := New(t.Shape...)
 	out := c.Data
 	starts.forEachOffset(func(off int) {
 		for j := range out[:n] {
@@ -74,6 +89,32 @@ func (t *Tensor) Contiguous() *Tensor {
 		}
 		out = out[n:]
 	})
+	return c
+}
+
+// TransposeInto returns Aᵀ for a matrix t = A (m×n), contiguous in dst's memory,
+// Reuse(dst, n, m): CopyInto(dst, t.Transpose(0, 1)), the same copy, without
+// the view. A layer copies the transposed operand of a product so into a buffer
+// it keeps (D10 of tasks/08-tinystories.md). A view's header and its two slices
+// were three allocations, and the heads of attention make four transposes each
+// per pass, so the views alone were three quarters of what a step allocated.
+// Row i of the result is column i of A, read down its rows. dst must not share
+// memory with t.
+//
+// Panics unless t is 2-D.
+func TransposeInto(dst, t *Tensor) *Tensor {
+	if len(t.Shape) != 2 {
+		panic(fmt.Sprintf("tensor: TransposeInto of shape %v, want a matrix", t.Shape))
+	}
+	m, n := t.Shape[0], t.Shape[1]
+	c := Reuse(dst, n, m)
+	rows, cols := t.Strides[0], t.Strides[1]
+	for i := range n {
+		out := c.Data[i*m : (i+1)*m]
+		for j := range out {
+			out[j] = t.Data[i*cols+j*rows]
+		}
+	}
 	return c
 }
 

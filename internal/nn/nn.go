@@ -19,6 +19,12 @@
 //     (window, head) pairs that the data fixes, through tensor.ForBlocks. Its
 //     result is the same to the bit at any number of cores (D8 and derivation 2
 //     of tasks/08-tinystories.md).
+//   - A layer keeps its results and its scratch from one call to the next, and
+//     grows them to the largest batch it has seen, so that a training step
+//     allocates no tensor after its first (D10 there). The tensor that a
+//     Forward or a Backward returns is the layer's own, valid until the next
+//     call of the same method: a caller that keeps two results of one layer
+//     copies the first.
 package nn
 
 import (
@@ -44,6 +50,28 @@ func byRows(b, h int, fn func(lo, hi int)) { tensor.ForBlocks(b, rowBlock, b*h, 
 // colBlock, as byRows does over its rows: for a sum down the columns, each of
 // which one unit sums over the rows in order.
 func byCols(b, h int, fn func(lo, hi int)) { tensor.ForBlocks(h, colBlock, b*h, fn) }
+
+// floats returns n float64s in s's memory if its capacity holds them, or new
+// ones: Reuse for the float64 buffers of a layer. The contents are undefined.
+func floats(s []float64, n int) []float64 {
+	if cap(s) < n {
+		return make([]float64, n)
+	}
+	return s[:n]
+}
+
+// byRowsScratch is byRows for an op whose rows each need w numbers while they
+// run, such as a row's exponentials in the softmax (D10 of
+// tasks/08-tinystories.md). It grows s to hold w numbers for every block of
+// rows, and fn gets its block's w as scratch, whose contents are undefined.
+// Each block has its own, so the blocks that run at once share none; below the
+// threshold, the one call of fn takes the first block's. It returns s, which
+// the layer keeps for its next call.
+func byRowsScratch(s []float64, b, h, w int, fn func(lo, hi int, scratch []float64)) []float64 {
+	s = floats(s, (b+rowBlock-1)/rowBlock*w)
+	byRows(b, h, func(lo, hi int) { fn(lo, hi, s[lo/rowBlock*w:][:w]) })
+	return s
+}
 
 // Param is a trainable tensor W and the gradient of the loss with respect to
 // it, Grad, of the same shape (D3 of tasks/04-mlp.md). Backward passes add

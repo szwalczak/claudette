@@ -18,31 +18,34 @@ import (
 // float32 would cancel most of its digits. Both run in chunks, through
 // tensor.ForChunks (D9 of tasks/08-tinystories.md).
 type Tanh struct {
-	y *tensor.Tensor // the output of the last Forward, for Backward
+	y  *tensor.Tensor // the output of the last Forward, for Backward
+	dx *tensor.Tensor // the result of Backward, kept from call to call (D10 of tasks/08-tinystories.md)
 }
 
-// Forward returns Y = tanh(X), a new tensor of x's shape, and keeps it for
-// Backward: the caller must not change Y until then. A view is read through
-// Contiguous. ±Inf give ±1 and NaN gives NaN.
+// Forward returns Y = tanh(X), the layer's own tensor of x's shape until the
+// next Forward, and keeps it for Backward: the caller must not change Y until
+// then. A view is read through Contiguous. ±Inf give ±1 and NaN gives NaN.
 func (a *Tanh) Forward(x *tensor.Tensor) *tensor.Tensor {
-	y := tensor.New(x.Shape...)
 	xs := x.Contiguous().Data
+	a.y = tensor.Reuse(a.y, x.Shape...)
+	y := a.y
 	tensor.ForChunks(len(y.Data), func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			y.Data[i] = float32(math.Tanh(float64(xs[i])))
 		}
 	})
-	a.y = y
 	return y
 }
 
-// Backward returns dX = dY ⊙ (1 − Y²) for the Y of the last Forward, a new
-// tensor. A view is read through Contiguous.
+// Backward returns dX = dY ⊙ (1 − Y²) for the Y of the last Forward, the
+// layer's own tensor until the next Backward. A view is read through
+// Contiguous.
 //
 // Panics if no Forward came before, or unless dy has the shape of Y.
 func (a *Tanh) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	g := checkedDY("Tanh", a.y, dy)
-	dx := tensor.New(dy.Shape...)
+	a.dx = tensor.Reuse(a.dx, dy.Shape...)
+	dx := a.dx
 	tensor.ForChunks(len(dx.Data), func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			y := float64(a.y.Data[i])
@@ -65,7 +68,8 @@ func (a *Tanh) Backward(dy *tensor.Tensor) *tensor.Tensor {
 // round once to float32, in chunks as Tanh does. For every finite x both are
 // finite: x³ fits in float64, and where |x| is large, t is exactly ±1.
 type GELU struct {
-	x *tensor.Tensor // the input of the last Forward, contiguous, for Backward
+	x     *tensor.Tensor // the input of the last Forward, contiguous, for Backward
+	y, dx *tensor.Tensor // the results of Forward and Backward, kept from call to call (D10 of tasks/08-tinystories.md)
 }
 
 // The constants of GELU's tanh form.
@@ -79,13 +83,14 @@ func geluT(x float64) float64 {
 	return math.Tanh(geluS * (x + geluK*x*x*x))
 }
 
-// Forward returns g(X), a new tensor of x's shape, and keeps x for Backward,
-// not a copy: x must not change until then. A view is read through
-// Contiguous, and its copy is kept. NaN gives NaN, +Inf gives +Inf, and −Inf
-// gives NaN (½·x·(1 + t) is then −∞·0).
+// Forward returns g(X), the layer's own tensor of x's shape until the next
+// Forward, and keeps x for Backward, not a copy: x must not change until then.
+// A view is read through Contiguous, and its copy is kept. NaN gives NaN, +Inf
+// gives +Inf, and −Inf gives NaN (½·x·(1 + t) is then −∞·0).
 func (a *GELU) Forward(x *tensor.Tensor) *tensor.Tensor {
 	x = x.Contiguous()
-	y := tensor.New(x.Shape...)
+	a.y = tensor.Reuse(a.y, x.Shape...)
+	y := a.y
 	tensor.ForChunks(len(y.Data), func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			v := float64(x.Data[i])
@@ -96,13 +101,14 @@ func (a *GELU) Forward(x *tensor.Tensor) *tensor.Tensor {
 	return y
 }
 
-// Backward returns dX = dY ⊙ g′(X) for the X of the last Forward, a new
-// tensor. A view is read through Contiguous.
+// Backward returns dX = dY ⊙ g′(X) for the X of the last Forward, the layer's
+// own tensor until the next Backward. A view is read through Contiguous.
 //
 // Panics if no Forward came before, or unless dy has the shape of X.
 func (a *GELU) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	g := checkedDY("GELU", a.x, dy)
-	dx := tensor.New(dy.Shape...)
+	a.dx = tensor.Reuse(a.dx, dy.Shape...)
+	dx := a.dx
 	tensor.ForChunks(len(dx.Data), func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			v := float64(a.x.Data[i])
