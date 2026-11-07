@@ -27,7 +27,10 @@
 // which it creates if it has to, the tokenizer's file <name>.bpe (D11) and one
 // token file <name>.<corpus>.tok per corpus (D13), which holds all its chunks.
 // The name says what fixes the tokenizer: the corpora joined by +, then the
-// size, then -balanced or -none when given. For example:
+// size, then -balanced or -none when given. Each file is written beside its
+// name and renamed to it (cli.ReplaceFile), so that a process which maps the old
+// token file reads on (D5 of tasks/08-tinystories.md). A token file holds ids as
+// uint16, so -out takes a -vocab of at most 65,536. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096
@@ -88,6 +91,8 @@ func validate(cfg config) error {
 	switch {
 	case cfg.vocab < 256:
 		return fmt.Errorf("vocab = %d, want at least the 256 bytes", cfg.vocab)
+	case cfg.out != "" && cfg.vocab > dataset.MaxVocab:
+		return fmt.Errorf("vocab = %d, but a token file holds at most %d ids", cfg.vocab, dataset.MaxVocab)
 	case cfg.split != tokenizer.SplitGPT2 && cfg.split != tokenizer.SplitNone:
 		return fmt.Errorf("unknown split %q: want %s or %s", cfg.split, tokenizer.SplitGPT2, tokenizer.SplitNone)
 	case cfg.show < 0:
@@ -255,14 +260,16 @@ func run(w io.Writer, cfg config) error {
 
 // writeFiles writes t and the tokens of each corpus of cs into dir, under name
 // (D14), and reports each file to out. The tokenizer's file comes first, and
-// each token file names it by its hash (D13). It returns the first error of
-// making the directory or writing a file; files written before it stay.
+// each token file names it by its hash (D13). Each file replaces the old one by
+// a rename (cli.ReplaceFile). It returns the first error of making the directory
+// or writing a file; files written before it stay, and the file it failed on
+// stays as it was.
 func writeFiles(out *cli.Printer, dir, name string, t *tokenizer.BPE, cs []*corpus) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, name+".bpe")
-	err := cli.WriteFile(path, func(w io.Writer) error {
+	err := cli.ReplaceFile(path, func(w io.Writer) error {
 		_, err := t.WriteTo(w)
 		return err
 	})
@@ -273,8 +280,8 @@ func writeFiles(out *cli.Printer, dir, name string, t *tokenizer.BPE, cs []*corp
 	out.Printf("\n%s: sha256 %x\n", path, hash)
 	for _, c := range cs {
 		path := filepath.Join(dir, name+"."+c.name+".tok")
-		toks := dataset.Tokens{V: t.Size(), Tokenizer: hash, Starts: c.starts, IDs: c.ids}
-		err := cli.WriteFile(path, func(w io.Writer) error { return dataset.WriteTokens(w, toks) })
+		toks := dataset.Tokens{V: t.Size(), Tokenizer: hash, Starts: c.starts, IDs: dataset.Uint16s(c.ids)}
+		err := cli.ReplaceFile(path, func(w io.Writer) error { return dataset.WriteTokens(w, toks) })
 		if err != nil {
 			return err
 		}

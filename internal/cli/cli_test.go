@@ -157,3 +157,108 @@ func TestWriteFileKeepsPart(t *testing.T) {
 		t.Errorf("the file holds %q, want %q", got, "part")
 	}
 }
+
+// writeString returns a write function that writes text and then returns err.
+func writeString(text string, err error) func(io.Writer) error {
+	return func(w io.Writer) error {
+		if _, werr := io.WriteString(w, text); werr != nil {
+			return werr
+		}
+		return err
+	}
+}
+
+// noPart fails t if path has a .part file beside it.
+func noPart(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path + ".part"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s.part is there (%v)", path, err)
+	}
+}
+
+// TestReplaceFile: the file holds what write wrote, a file that exists is
+// replaced, longer or shorter, and no .part file stays. A file opened before
+// the replace still reads its old bytes, since the rename gave the name to a new
+// file (D5 of tasks/08-tinystories.md).
+func TestReplaceFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	var old *os.File
+	for _, text := range []string{"a longer text", "short", "longer again"} {
+		if err := ReplaceFile(path, writeString(text, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, path); got != text {
+			t.Errorf("the file holds %q, want %q", got, text)
+		}
+		noPart(t, path)
+		if old == nil {
+			var err error
+			if old, err = os.Open(path); err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close()
+		}
+	}
+	if b, err := io.ReadAll(old); err != nil || string(b) != "a longer text" {
+		t.Errorf("the file opened first reads %q (%v), want its own %q", b, err, "a longer text")
+	}
+}
+
+// TestReplaceFileCreateError: a .part file that cannot be created is an error,
+// and write is not called.
+func TestReplaceFileCreateError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "no such directory", "f")
+	called := false
+	err := ReplaceFile(path, func(io.Writer) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("error = %v, want one of a missing directory", err)
+	}
+	if called {
+		t.Error("write was called without a file")
+	}
+}
+
+// TestReplaceFileKeepsTheOld: when write fails, or the rename does, the error
+// comes back, the .part file is gone, and path is as it was: the old file, no
+// file, or a directory that a file cannot replace.
+func TestReplaceFileKeepsTheOld(t *testing.T) {
+	t.Run("write fails over a file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		if err := ReplaceFile(path, writeString("old", nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReplaceFile(path, writeString("part", testutil.ErrWrite)); !errors.Is(err, testutil.ErrWrite) {
+			t.Errorf("error = %v, want %v", err, testutil.ErrWrite)
+		}
+		if got := readFile(t, path); got != "old" {
+			t.Errorf("the file holds %q, want the old %q", got, "old")
+		}
+		noPart(t, path)
+	})
+	t.Run("write fails with no file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		if err := ReplaceFile(path, writeString("part", testutil.ErrWrite)); !errors.Is(err, testutil.ErrWrite) {
+			t.Errorf("error = %v, want %v", err, testutil.ErrWrite)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is there (%v), want no file", path, err)
+		}
+		noPart(t, path)
+	})
+	t.Run("the rename fails", func(t *testing.T) {
+		path := t.TempDir()
+		if err := os.WriteFile(filepath.Join(path, "inside"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReplaceFile(path, writeString("new", nil)); err == nil {
+			t.Error("a file replaced a directory")
+		}
+		if info, err := os.Stat(filepath.Join(path, "inside")); err != nil || info.Size() != 0 {
+			t.Errorf("the directory changed: %v", err)
+		}
+		noPart(t, path)
+	})
+}

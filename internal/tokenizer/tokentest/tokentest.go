@@ -6,11 +6,12 @@ package tokentest
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
+	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/tokenizer"
 )
@@ -18,6 +19,8 @@ import (
 // Files writes what cmd/tokenize -vocab v -out dir/tokens writes of text, a corpus
 // "shakespeare": a tokenizer trained on the whole text and the tokens of its
 // chunks, each encoded on its own. It returns the tokens as they were written.
+// Each file replaces the old one by a rename, as cmd/tokenize's do, so a corpus
+// loaded before reads on from its mapping (D5 of tasks/08-tinystories.md).
 func Files(t testing.TB, dir, text string, v int) dataset.Tokens {
 	t.Helper()
 	segs := dataset.Segments(text, dataset.Chunk)
@@ -33,29 +36,29 @@ func Files(t testing.TB, dir, text string, v int) dataset.Tokens {
 	if err != nil {
 		t.Fatal(err)
 	}
-	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}
+	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: dataset.Uint16s(ids)}
 	WriteTokens(t, dir, fmt.Sprintf("shakespeare-%d", v), toks)
-	var bpe strings.Builder
-	if _, err := tok.WriteTo(&bpe); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tokens", fmt.Sprintf("shakespeare-%d.bpe", v)), []byte(bpe.String()), 0o644); err != nil {
+	err = cli.ReplaceFile(filepath.Join(dir, "tokens", fmt.Sprintf("shakespeare-%d.bpe", v)), func(w io.Writer) error {
+		_, err := tok.WriteTo(w)
+		return err
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	return toks
 }
 
-// WriteTokens writes toks as the token file of the tokenizer base in dir/tokens.
+// WriteTokens writes toks as the token file of the tokenizer base in dir/tokens,
+// replacing the old one by a rename.
 func WriteTokens(t testing.TB, dir, base string, toks dataset.Tokens) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(dir, "tokens"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	var b strings.Builder
-	if err := dataset.WriteTokens(&b, toks); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tokens", base+".shakespeare.tok"), []byte(b.String()), 0o644); err != nil {
+	err := cli.ReplaceFile(filepath.Join(dir, "tokens", base+".shakespeare.tok"), func(w io.Writer) error {
+		return dataset.WriteTokens(w, toks)
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 }

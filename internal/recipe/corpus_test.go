@@ -1,7 +1,9 @@
 package recipe
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -10,9 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"llm/internal/bigram"
+	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/testutil"
@@ -116,7 +120,7 @@ func TestLoadTokens(t *testing.T) {
 		}
 		split := dataset.SegmentSplit(toks.Starts, len(toks.IDs), 0.1, 0.1, 1).From(mlp.MaxContext)
 		train := dataset.KeepSegments(split.Train, toks.Starts, frac, 1)
-		if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != 16000 || c.Tok.Size() != tokensV || !slices.Equal(c.IDs, dataset.Uint16s(toks.IDs)) ||
+		if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != 16000 || c.Tok.Size() != tokensV || !slices.Equal(c.IDs, toks.IDs) ||
 			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) {
 			t.Errorf("train-frac %v: Load = %q, %q, %d bytes, V = %d, %d ids, %d train positions", frac, c.Name, c.Unit, c.Bytes, c.Tok.Size(), len(c.IDs), c.Train.Len())
 		}
@@ -132,6 +136,93 @@ func TestLoadTokens(t *testing.T) {
 		if got, want := len(textAt(t, c, c.Train)), len(textAt(t, cc, cc.Train)); got > want || want-got > 2*mlp.MaxContext {
 			t.Errorf("train-frac %v: %d train bytes on tokens, %d on characters: FirstTarget is all that may tell them apart", frac, got, want)
 		}
+	}
+}
+
+// TestLoadTokensMapped: a token file is mapped once for the process (D5 of
+// tasks/08-tinystories.md). Two loads of a corpus share its ids, and a file
+// replaced since is mapped anew, while the corpus loaded before reads on from
+// the old mapping.
+func TestLoadTokensMapped(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	toks := tokentest.Files(t, dir, abText, tokensV)
+	load := func() *Corpus {
+		t.Helper()
+		c, err := Load(dir, smallTokens())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	first, again := load(), load()
+	if &first.IDs[0] != &again.IDs[0] || !slices.Equal(first.IDs, toks.IDs) {
+		t.Error("two loads of a token file do not share its ids")
+	}
+	other := tokentest.Files(t, dir, strings.Repeat("ab cd\n", 2400), tokensV)
+	replaced := load()
+	if &replaced.IDs[0] == &first.IDs[0] || !slices.Equal(replaced.IDs, other.IDs) {
+		t.Error("a replaced token file loads its old ids")
+	}
+	if !slices.Equal(first.IDs, toks.IDs) {
+		t.Error("the corpus loaded before the replace no longer reads its ids")
+	}
+}
+
+// TestLoadTokensChanged: a token file that changed since it was mapped is
+// mapped anew, whichever of the three tells: another file renamed over its name
+// with the same size and time of modification, or the same file rewritten in
+// place, its inode kept, with only a new size (its time set back) or only a new
+// time. Each new file is refused, so the error shows that Load read it. Nothing
+// reads the old mapping afterwards: an in-place write may have taken its pages.
+func TestLoadTokensChanged(t *testing.T) {
+	inPlace := func(path string, write func(io.Writer) error) error {
+		var b bytes.Buffer
+		if err := write(&b); err != nil {
+			return err
+		}
+		return os.WriteFile(path, b.Bytes(), 0o644)
+	}
+	flipHash := func(b []byte) []byte { b[24] ^= 1; return b } // a byte of the tokenizer's hash
+	for _, tt := range []struct {
+		name    string
+		replace func(string, func(io.Writer) error) error
+		change  func([]byte) []byte
+		later   time.Duration // added to the old time of modification
+		want    string
+	}{
+		{"another file, the old size and time", cli.ReplaceFile, flipHash, 0, "were made by the tokenizer"},
+		{"in place, a new size, the old time", inPlace, func(b []byte) []byte { return append(b, 0, 0) }, 0, "2 for each of"},
+		{"in place, the old size, a new time", inPlace, flipHash, time.Second, "were made by the tokenizer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := testutil.CorpusDir(t, abText)
+			tokentest.Files(t, dir, abText, tokensV)
+			if _, err := Load(dir, smallTokens()); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "tokens", "shakespeare-258.shakespeare.tok")
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = tt.replace(path, func(w io.Writer) error {
+				_, err := w.Write(tt.change(file))
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, time.Time{}, info.ModTime().Add(tt.later)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(dir, smallTokens()); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Load = %v, want an error containing %q", err, tt.want)
+			}
+		})
 	}
 }
 
@@ -179,7 +270,7 @@ func TestLoadTokensErrors(t *testing.T) {
 		{"no tokenizer", remove("shakespeare-258.bpe"), nil, command, true},
 		{"no tokens", remove("shakespeare-258.shakespeare.tok"), nil, command, true},
 		{"a tokenizer that does not read", corrupt("shakespeare-258.bpe"), nil, "shakespeare-258.bpe: tokenizer: ReadBPE", false},
-		{"tokens that do not read", corrupt("shakespeare-258.shakespeare.tok"), nil, "shakespeare-258.shakespeare.tok: dataset: ReadTokens", false},
+		{"tokens that do not read", corrupt("shakespeare-258.shakespeare.tok"), nil, "shakespeare-258.shakespeare.tok: 1 bytes, too short for a header of 56", false},
 		{"tokens of another tokenizer", func(t *testing.T, dir string) {
 			tokentest.Files(t, dir, strings.Repeat("ab cd\n", 2400), tokensV)
 			toks := tokentest.Files(t, dir, abText, tokensV)

@@ -237,7 +237,7 @@ func checkTokens(t *testing.T, path string, b *tokenizer.BPE, text string) {
 		if k+1 < len(segs) {
 			end = toks.Starts[k+1]
 		}
-		if got, err := b.Decode(toks.IDs[toks.Starts[k]:end]); err != nil || got != seg {
+		if got, err := b.Decode(dataset.Ints(toks.IDs[toks.Starts[k]:end])); err != nil || got != seg {
 			t.Errorf("%s: segment %d decodes to %q, %v, want %q", path, k, got, err, seg)
 		}
 	}
@@ -281,6 +281,50 @@ func TestRunFiles(t *testing.T) {
 		if !bytes.Equal(again, data) {
 			t.Errorf("%s changed from one run to the next", path)
 		}
+	}
+}
+
+// TestRunReplacesFiles: a second run into the same directory replaces each file
+// by a rename (D5 of tasks/08-tinystories.md), so a file opened before it, as a
+// process that maps the tokens holds it, still reads the first run's bytes,
+// while the name gives the second run's. No .part file stays.
+func TestRunReplacesFiles(t *testing.T) {
+	out := t.TempDir()
+	cfg := lineConfig(testutil.CorpusDir(t, lineText))
+	cfg.out = out
+	output(t, cfg)
+	paths := []string{filepath.Join(out, "shakespeare-260.bpe"), filepath.Join(out, "shakespeare-260.shakespeare.tok")}
+	first := map[string][]byte{}
+	opened := map[string]*os.File{}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		first[path], opened[path] = data, f
+	}
+
+	cfg = lineConfig(testutil.CorpusDir(t, strings.Repeat("abab cdcd\n", 1100)))
+	cfg.out = out
+	output(t, cfg)
+	for _, path := range paths {
+		old, err := io.ReadAll(opened[path])
+		if err != nil || !bytes.Equal(old, first[path]) {
+			t.Errorf("%s, opened before the second run, reads %d bytes (%v), want the first run's %d", path, len(old), err, len(first[path]))
+		}
+		now, err := os.ReadFile(path)
+		if err != nil || bytes.Equal(now, first[path]) {
+			t.Errorf("%s holds the first run's bytes (%v), want the second run's", path, err)
+		}
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil || len(entries) != len(paths) {
+		t.Errorf("%d files in -out (%v), want the %d written", len(entries), err, len(paths))
 	}
 }
 
@@ -390,6 +434,7 @@ func TestRunBadFlags(t *testing.T) {
 		wantErr string
 	}{
 		{"a vocabulary below the bytes", func(c *config) { c.vocab = 255 }, "vocab = 255"},
+		{"-out with more ids than a uint16 holds", func(c *config) { c.vocab, c.out = 65537, "out" }, "vocab = 65537, but a token file holds at most 65536 ids"},
 		{"an unknown split", func(c *config) { c.split = "bert" }, `unknown split "bert"`},
 		{"negative -show", func(c *config) { c.show = -1 }, "show = -1"},
 		{"a corpus twice", func(c *config) { c.corpus = "shakespeare,pan-tadeusz,shakespeare" }, "names a corpus twice"},
@@ -442,6 +487,8 @@ func TestRunDataErrors(t *testing.T) {
 		{"an empty text", testutil.CorpusDir(t, ""), func(*config) {}, "shakespeare has 0 chunks"},
 		{"invalid UTF-8", testutil.CorpusDir(t, "\xff"), func(*config) {}, "not valid UTF-8"},
 		{"more merges than pairs", testutil.CorpusDir(t, lineText), func(c *config) { c.vocab = 265 }, "no pair left after 8 of 9 merges"},
+		{"the largest V of a token file", testutil.CorpusDir(t, lineText), func(c *config) { c.vocab, c.out = 65536, "out" }, "no pair left after 8 of 65280 merges"},
+		{"a V above it, and no token file", testutil.CorpusDir(t, lineText), func(c *config) { c.vocab = 65537 }, "no pair left after 8 of 65281 merges"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

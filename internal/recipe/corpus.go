@@ -3,11 +3,11 @@ package recipe
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	"llm/internal/bigram"
 	"llm/internal/dataset"
@@ -18,7 +18,8 @@ import (
 // Corpus is a recipe's text, cleaned, cut and split: its ids, characters or
 // tokens, as the uint16 that a model reads (D5 of tasks/08-tinystories.md), with
 // the split of D1 of tasks/04-mlp.md and the train positions that the recipe's
-// TrainFrac keeps, as runs (D6 there).
+// TrainFrac keeps, as runs (D6 there). The ids are read only: on tokens they are
+// a mapped file's (mapTokens).
 type Corpus struct {
 	Name  string // the corpus, and its cut if any: "shakespeare, its first 10003 characters"
 	Unit  string // what an id is: "character" or "token"
@@ -94,7 +95,8 @@ func readText(dir string, r Recipe) (*Corpus, error) {
 // files of cmd/tokenize in dir/tokens: the tokenizer <corpus>-<V>.bpe and the
 // tokens <corpus>-<V>.<corpus>.tok, split by their segments. Segment c is the
 // tokens of chunk c, so each part holds the bytes of the same chunks as on
-// characters, and so does Train. An unknown corpus is an error, as dataset.Load's
+// characters, and so does Train. The ids are the token file's, mapped once for
+// the process (mapTokens). An unknown corpus is an error, as dataset.Load's
 // is, since r.Corpus goes into a path and the command of a hint; a missing file, a
 // token file of another tokenizer and files of another V than r.Vocab are errors
 // that name the command which writes them.
@@ -105,14 +107,15 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 	base := fmt.Sprintf("%s-%d", r.Corpus, r.Vocab)
 	path := filepath.Join(dir, "tokens", base)
 	command := fmt.Sprintf("go run ./cmd/tokenize -corpus %s -vocab %d -out data/tokens", r.Corpus, r.Vocab)
-	tok, err := readFile(path+".bpe", command, tokenizer.ReadBPE)
+	tok, err := readBPE(path+".bpe", command)
 	if err != nil {
 		return nil, err
 	}
-	toks, err := readFile(path+"."+r.Corpus+".tok", command, dataset.ReadTokens)
+	file, err := mapTokens(path + "." + r.Corpus + ".tok")
 	if err != nil {
-		return nil, err
+		return nil, hint(err, command)
 	}
+	toks := file.Tokens
 	if hash := tokenizer.Hash(tok); toks.Tokenizer != hash {
 		return nil, fmt.Errorf("the tokens of %s were made by the tokenizer %x, not by %x, which %s.bpe holds (run %s)",
 			base, toks.Tokenizer, hash, base, command)
@@ -120,32 +123,83 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 	if toks.V != r.Vocab || tok.Size() != r.Vocab {
 		return nil, fmt.Errorf("the files of %s have V = %d and %d, want vocab = %d (run %s)", base, tok.Size(), toks.V, r.Vocab, command)
 	}
-	text, err := tok.Decode(toks.IDs)
+	text, err := tok.Decode(dataset.Ints(toks.IDs))
 	if err != nil {
 		return nil, err
 	}
 	split := dataset.SegmentSplit(toks.Starts, len(toks.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(FirstTarget)
 	train := dataset.KeepSegments(split.Train, toks.Starts, r.TrainFrac, dataset.SplitSeed)
-	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: dataset.Uint16s(toks.IDs), Bytes: len(text), Split: split, Train: train}, nil
+	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: len(text), Split: split, Train: train}, nil
 }
 
-// readFile reads the file path with parse. A missing file gets a hint to run
-// command, and an error of parse names the file.
-func readFile[T any](path, command string, parse func(io.Reader) (T, error)) (T, error) {
-	var none T
+// readBPE reads the tokenizer's file at path. A missing file gets a hint to run
+// command, and an error of tokenizer.ReadBPE names the file.
+func readBPE(path, command string) (*tokenizer.BPE, error) {
 	f, err := os.Open(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return none, fmt.Errorf("%w (run %s)", err, command)
-	}
 	if err != nil {
-		return none, err
+		return nil, hint(err, command)
 	}
 	defer f.Close()
-	v, err := parse(f)
+	tok, err := tokenizer.ReadBPE(f)
 	if err != nil {
-		return none, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return v, nil
+	return tok, nil
+}
+
+// hint returns err, with a hint to run command if it is of a missing file.
+func hint(err error, command string) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w (run %s)", err, command)
+	}
+	return err
+}
+
+// mapped holds the token files that mapTokens has mapped, by path.
+var mapped = struct {
+	sync.Mutex
+	files map[string]mappedFile
+}{files: map[string]mappedFile{}}
+
+// mappedFile is a token file as mapTokens mapped it, and what the file system
+// said of it then.
+type mappedFile struct {
+	info fs.FileInfo
+	file *dataset.TokenFile
+}
+
+// mapTokens returns the token file at path, mapped once for the life of the
+// process (D5 of tasks/08-tinystories.md). A corpus's ids are a slice of the
+// mapping, which must outlive every corpus and model that reads them, so
+// nothing unmaps it, and a corpus loaded again shares it: the studio builds and
+// drops corpora for as long as it runs. A file replaced since, a new file under
+// the same path or the same file changed, is mapped anew, and the old mapping
+// stays for whoever still reads it. It is safe for concurrent use.
+//
+// Errors are dataset.MapTokens's and os.Stat's.
+func mapTokens(path string) (*dataset.TokenFile, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	mapped.Lock()
+	defer mapped.Unlock()
+	if m, ok := mapped.files[path]; ok && unchanged(m.info, info) {
+		return m.file, nil
+	}
+	file, err := dataset.MapTokens(path)
+	if err != nil {
+		return nil, err
+	}
+	mapped.files[path] = mappedFile{info, file}
+	return file, nil
+}
+
+// unchanged reports whether now describes the file that was, as it was: the
+// same file, not another renamed over its name, of the same size and time of
+// modification, so not rewritten in place.
+func unchanged(was, now fs.FileInfo) bool {
+	return os.SameFile(was, now) && was.Size() == now.Size() && was.ModTime().Equal(now.ModTime())
 }
 
 // Prompt returns the ids that a sample continues (D9 of tasks/04-mlp.md):

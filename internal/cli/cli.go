@@ -1,5 +1,6 @@
 // Package cli holds what the programs in cmd share: a printer that keeps its
-// first error, and writing a file (D14 of tasks/06-bpe.md).
+// first error, and writing a file (D14 of tasks/06-bpe.md), or replacing one
+// that another process may have mapped (D5 of tasks/08-tinystories.md).
 package cli
 
 import (
@@ -45,4 +46,29 @@ func WriteFile(path string, write func(io.Writer) error) error {
 		return err
 	}
 	return errors.Join(write(f), f.Close())
+}
+
+// ReplaceFile writes the file path as WriteFile does, but through path +
+// ".part", which it renames to path once written and closed. A rename gives
+// the name to new bytes and leaves the old ones to whoever still has them open
+// or mapped, where truncating the file would take its pages from under a
+// mapping, and reading them would fault (D5 of tasks/08-tinystories.md).
+//
+// Contract:
+//   - on success path holds what write wrote, and no .part file is left
+//   - if the .part file cannot be created it returns that error, and write is
+//     not called
+//   - an error of write, of closing or of renaming is returned, the .part file
+//     is removed, and path stays as it was, or missing if it was
+func ReplaceFile(path string, write func(io.Writer) error) error {
+	part := path + ".part"
+	err := WriteFile(part, write)
+	if err == nil {
+		err = os.Rename(part, path)
+	}
+	if err != nil {
+		os.Remove(part) // what is left of it, if anything; its error would say no more than err
+		return err
+	}
+	return nil
 }

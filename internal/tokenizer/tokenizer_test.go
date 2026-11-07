@@ -316,7 +316,7 @@ func TestTokenFileCosts(t *testing.T) {
 			encoding := time.Since(start)
 			whole := len(encode(t, b, strings.Join(segs, "")))
 
-			toks := dataset.Tokens{V: b.Size(), Tokenizer: Hash(b), Starts: starts, IDs: ids}
+			toks := dataset.Tokens{V: b.Size(), Tokenizer: Hash(b), Starts: starts, IDs: dataset.Uint16s(ids)}
 			var file bytes.Buffer
 			start = time.Now()
 			if err := dataset.WriteTokens(&file, toks); err != nil {
@@ -330,7 +330,7 @@ func TestTokenFileCosts(t *testing.T) {
 			}
 			reading := time.Since(start)
 
-			if back.V != toks.V || back.Tokenizer != Hash(b) || !slices.Equal(back.Starts, starts) || !slices.Equal(back.IDs, ids) {
+			if back.V != toks.V || back.Tokenizer != Hash(b) || !slices.Equal(back.Starts, starts) || !slices.Equal(back.IDs, toks.IDs) {
 				t.Error("the file does not read back as written")
 			}
 			if want := 56 + 8*len(starts) + 2*len(ids); file.Len() != want {

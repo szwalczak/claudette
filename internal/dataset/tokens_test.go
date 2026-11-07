@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"unsafe"
 
 	"llm/internal/dataset"
 	"llm/internal/testutil"
@@ -24,7 +30,7 @@ const (
 )
 
 // smallTokens is the content of smallFile.
-var smallTokens = dataset.Tokens{V: 300, Tokenizer: smallHash(), Starts: []int{0, 2, 2}, IDs: []int{5, 299, 256}}
+var smallTokens = dataset.Tokens{V: 300, Tokenizer: smallHash(), Starts: []int{0, 2, 2}, IDs: []uint16{5, 299, 256}}
 
 // smallHash is a hash whose every byte differs, so that a field read from the
 // wrong place shows.
@@ -86,21 +92,26 @@ func TestReadTokensFile(t *testing.T) {
 	}
 }
 
+// roundTrips are token files of every shape: no ids, empty segments, the
+// extremes of V and of an id, and segments that end in a special token (259 of
+// V = 260, as <|endoftext|> ends a story).
+var roundTrips = []struct {
+	name string
+	tok  dataset.Tokens
+}{
+	{"small", smallTokens},
+	{"no segments", dataset.Tokens{V: 1}},
+	{"one segment", dataset.Tokens{V: 3, Starts: []int{0}, IDs: []uint16{2, 1, 0}}},
+	{"empty segments first, in the middle and last", dataset.Tokens{V: 2, Starts: []int{0, 0, 1, 1, 3, 3}, IDs: []uint16{1, 0, 1}}},
+	{"only empty segments", dataset.Tokens{V: 2, Starts: []int{0, 0}}},
+	{"the largest V and the largest id", dataset.Tokens{V: 65536, Starts: []int{0}, IDs: []uint16{65535, 0, 32768}}},
+	{"segments that end in a special token", dataset.Tokens{V: 260, Starts: []int{0, 3, 4}, IDs: []uint16{104, 105, 259, 259, 33, 259}}},
+}
+
 // TestTokensRoundTrip: a token file read back is what was written, and it has
 // the size of D13.
 func TestTokensRoundTrip(t *testing.T) {
-	tests := []struct {
-		name string
-		tok  dataset.Tokens
-	}{
-		{"small", smallTokens},
-		{"no segments", dataset.Tokens{V: 1}},
-		{"one segment", dataset.Tokens{V: 3, Starts: []int{0}, IDs: []int{2, 1, 0}}},
-		{"empty segments first, in the middle and last", dataset.Tokens{V: 2, Starts: []int{0, 0, 1, 1, 3, 3}, IDs: []int{1, 0, 1}}},
-		{"only empty segments", dataset.Tokens{V: 2, Starts: []int{0, 0}}},
-		{"the largest V and the largest id", dataset.Tokens{V: 65536, Starts: []int{0}, IDs: []int{65535, 0, 32768}}},
-	}
-	for _, tt := range tests {
+	for _, tt := range roundTrips {
 		t.Run(tt.name, func(t *testing.T) {
 			file := write(t, tt.tok)
 			if want := 56 + 8*len(tt.tok.Starts) + 2*len(tt.tok.IDs); len(file) != want {
@@ -131,12 +142,12 @@ func TestWriteTokensErrors(t *testing.T) {
 		{"V above what a uint16 holds", dataset.Tokens{V: 65537}, "V = 65537, want 1 to 65536"},
 		{"V = 0", dataset.Tokens{}, "V = 0"},
 		{"negative V", dataset.Tokens{V: -1}, "V = -1"},
-		{"an id equal to V", dataset.Tokens{V: 3, Starts: []int{0}, IDs: []int{2, 3}}, "id 3 at index 1 is outside [0, 3)"},
-		{"a negative id", dataset.Tokens{V: 3, Starts: []int{0}, IDs: []int{-1}}, "id -1 at index 0"},
-		{"starts from 1", dataset.Tokens{V: 3, Starts: []int{1}, IDs: []int{0, 0}}, "starts[0] = 1"},
-		{"starts that decrease", dataset.Tokens{V: 3, Starts: []int{0, 2, 1}, IDs: []int{0, 0, 0}}, "starts[2] = 1"},
-		{"a start beyond the tokens", dataset.Tokens{V: 3, Starts: []int{0, 3}, IDs: []int{0, 0}}, "starts[1] = 3"},
-		{"tokens in no segment", dataset.Tokens{V: 3, IDs: []int{0}}, "no segments for a total of 1"},
+		{"an id equal to V", dataset.Tokens{V: 3, Starts: []int{0}, IDs: []uint16{2, 3}}, "id 3 at index 1 is outside [0, 3)"},
+		{"the largest id, at V = 65,535", dataset.Tokens{V: 65535, Starts: []int{0}, IDs: []uint16{65535}}, "id 65535 at index 0 is outside [0, 65535)"},
+		{"starts from 1", dataset.Tokens{V: 3, Starts: []int{1}, IDs: []uint16{0, 0}}, "starts[0] = 1"},
+		{"starts that decrease", dataset.Tokens{V: 3, Starts: []int{0, 2, 1}, IDs: []uint16{0, 0, 0}}, "starts[2] = 1"},
+		{"a start beyond the tokens", dataset.Tokens{V: 3, Starts: []int{0, 3}, IDs: []uint16{0, 0}}, "starts[1] = 3"},
+		{"tokens in no segment", dataset.Tokens{V: 3, IDs: []uint16{0}}, "no segments for a total of 1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,10 +163,25 @@ func TestWriteTokensErrors(t *testing.T) {
 	}
 }
 
-// TestWriteTokensWriterError: the writer's error comes back.
+// TestWriteTokensWriterError: the writer's error comes back, from the first
+// write to the file and from one in the middle of its ids, and the writer gets
+// no write after the one that failed.
 func TestWriteTokensWriterError(t *testing.T) {
-	if err := dataset.WriteTokens(&testutil.FailAfter{}, smallTokens); !errors.Is(err, testutil.ErrWrite) {
-		t.Errorf("error = %v, want %v", err, testutil.ErrWrite)
+	many := dataset.Tokens{V: 7, Starts: []int{0}, IDs: make([]uint16, 100_000)} // 200 kB: several writes of the buffer
+	for _, tt := range []struct {
+		name string
+		tok  dataset.Tokens
+		n    int // the writes that succeed
+	}{{"the first write", smallTokens, 0}, {"a write in the middle", many, 2}} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := testutil.FailAfter{N: tt.n}
+			if err := dataset.WriteTokens(&w, tt.tok); !errors.Is(err, testutil.ErrWrite) {
+				t.Errorf("error = %v, want %v", err, testutil.ErrWrite)
+			}
+			if w.Calls != tt.n+1 {
+				t.Errorf("%d writes, want %d: none after the one that failed", w.Calls, tt.n+1)
+			}
+		})
 	}
 }
 
@@ -233,7 +259,7 @@ func TestReadTokensOtherCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := dataset.Tokens{V: 300, Tokenizer: smallHash(), Starts: []int{0, 2}, IDs: []int{2, 0, 0, 0, 5, 299, 256}}
+	want := dataset.Tokens{V: 300, Tokenizer: smallHash(), Starts: []int{0, 2}, IDs: []uint16{2, 0, 0, 0, 5, 299, 256}}
 	if !same(got, want) {
 		t.Errorf("read %+v, want %+v", got, want)
 	}
@@ -288,4 +314,202 @@ func FuzzReadTokens(f *testing.F) {
 			t.Errorf("the split holds %d of %d tokens", n, len(tok.IDs))
 		}
 	})
+}
+
+// TestIDsOf: ids are read in place from an even address, and copied from an
+// odd one, and both read the same little-endian values.
+func TestIDsOf(t *testing.T) {
+	buf := make([]byte, 9) // the heap gives an even address, so buf[1:] starts at an odd one
+	for _, b := range [][]byte{buf[:8], buf[1:]} {
+		copy(b, []byte{1, 0, 0xff, 0xff, 0x34, 0x12, 0, 1})
+		ids := dataset.IDsOf(b)
+		if want := []uint16{1, 0xffff, 0x1234, 0x100}; !slices.Equal(ids, want) {
+			t.Errorf("ids %#x, want %#x", ids, want)
+		}
+		inPlace := unsafe.Pointer(&ids[0]) == unsafe.Pointer(&b[0])
+		if odd := uintptr(unsafe.Pointer(&b[0]))%2 == 1; inPlace == odd {
+			t.Errorf("odd address %v: read in place %v", odd, inPlace)
+		}
+	}
+	if ids := dataset.IDsOf(buf[:1]); ids != nil {
+		t.Errorf("one byte gives %v, want nil", ids)
+	}
+}
+
+// writeFile writes file into a new temporary directory and returns its path.
+func writeFile(t *testing.T, file []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "f.tok")
+	if err := os.WriteFile(path, file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// mapAsRead maps the token file at path, and checks that it gives what
+// ReadTokens gives and counts as one file mapped until Close. It returns what
+// it read.
+func mapAsRead(t *testing.T, path string) dataset.Tokens {
+	t.Helper()
+	mapped := dataset.MappedFiles()
+	f, err := dataset.MapTokens(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+		if n := dataset.MappedFiles(); n != mapped {
+			t.Errorf("%d files mapped after Close, want %d", n, mapped)
+		}
+	}()
+	if n := dataset.MappedFiles(); n != mapped+1 {
+		t.Errorf("%d files mapped, want %d", n, mapped+1)
+	}
+	file, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := dataset.ReadTokens(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !same(f.Tokens, want) {
+		t.Errorf("%s maps as %+v, reads as %+v", path, f.Tokens, want)
+	}
+	return want
+}
+
+// TestMapTokens: a mapped file gives what ReadTokens gives: the file written
+// by hand and every file of roundTrips.
+func TestMapTokens(t *testing.T) {
+	if got := mapAsRead(t, writeFile(t, smallFile())); !same(got, smallTokens) {
+		t.Errorf("the file by hand maps as %+v, want %+v", got, smallTokens)
+	}
+	for _, tt := range roundTrips {
+		if got := mapAsRead(t, writeFile(t, write(t, tt.tok))); !same(got, tt.tok) {
+			t.Errorf("%s: maps as %+v, want %+v", tt.name, got, tt.tok)
+		}
+	}
+}
+
+// TestMapTokensPhase6: the token files of phase 6 in data/tokens map as they
+// read. It skips without them.
+func TestMapTokensPhase6(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join(testutil.DataDir, "tokens", "*.tok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Skip("no token files in data/tokens: run go run ./cmd/tokenize -out data/tokens")
+	}
+	for _, path := range paths {
+		tok := mapAsRead(t, path)
+		t.Logf("%s: V = %d, %d tokens in %d segments", filepath.Base(path), tok.V, len(tok.IDs), len(tok.Starts))
+	}
+}
+
+// TestMapTokensErrors: what ReadTokens refuses MapTokens refuses too, and so a
+// file cut short anywhere, an empty one first, a missing one and one that
+// cannot be mapped. Each error names MapTokens and the path, is that error
+// alone, and leaves nothing mapped.
+func TestMapTokensErrors(t *testing.T) {
+	type bad struct {
+		name    string
+		file    []byte
+		wantErr string
+	}
+	var tests []bad
+	for _, tt := range badTokenFiles {
+		tests = append(tests, bad{tt.name, tt.change(smallFile()), tt.wantErr})
+	}
+	for n := range len(smallFile()) { // from an empty file on, which nothing maps
+		want := "bytes after the header"
+		if n < offStarts {
+			want = fmt.Sprintf("%d bytes, too short for a header of 56", n)
+		}
+		tests = append(tests, bad{fmt.Sprintf("the first %d bytes", n), smallFile()[:n], want})
+	}
+	mapped := dataset.MappedFiles()
+	check := func(t *testing.T, path string, f *dataset.TokenFile, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.HasPrefix(err.Error(), "dataset: MapTokens: ") || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want one of MapTokens, %s and %q", err, path, want)
+		}
+		if err != nil && strings.Contains(err.Error(), "\n") {
+			t.Errorf("error = %v, want one error: unmapping failed too", err)
+		}
+		if f != nil {
+			t.Errorf("TokenFile %+v together with an error", f)
+		}
+		if n := dataset.MappedFiles(); n != mapped {
+			t.Errorf("%d files mapped, want %d", n, mapped)
+		}
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeFile(t, tt.file)
+			f, err := dataset.MapTokens(path)
+			check(t, path, f, err, tt.wantErr)
+		})
+	}
+	t.Run("a missing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing.tok")
+		f, err := dataset.MapTokens(path)
+		check(t, path, f, err, "no such file")
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("error = %v, want one of a missing file", err)
+		}
+	})
+	t.Run("a directory", func(t *testing.T) {
+		path := t.TempDir()
+		f, err := dataset.MapTokens(path)
+		check(t, path, f, err, "")
+	})
+}
+
+// TestTokenFileClose: Close empties the Tokens and closes the file, and a second
+// Close is an error.
+func TestTokenFileClose(t *testing.T) {
+	mapped := dataset.MappedFiles()
+	f, err := dataset.MapTokens(writeFile(t, smallFile()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.Tokens, dataset.Tokens{}) {
+		t.Errorf("Tokens %+v after Close", f.Tokens)
+	}
+	if n := dataset.MappedFiles(); n != mapped {
+		t.Errorf("%d files mapped after Close, want %d", n, mapped)
+	}
+	if err := f.Close(); err == nil || !strings.Contains(err.Error(), "dataset: Close: the token file is closed already") {
+		t.Errorf("a second Close = %v, want an error", err)
+	}
+	if n := dataset.MappedFiles(); n != mapped {
+		t.Errorf("%d files mapped after a second Close, want %d", n, mapped)
+	}
+}
+
+// TestBuildsEverywhere: the programs build without cgo for the systems the
+// project runs on: darwin and linux, which map a token file, and windows, which
+// reads it (step 5 of tasks/08-tinystories.md). It runs the go command, which go
+// test puts first on the PATH, and skips without one.
+func TestBuildsEverywhere(t *testing.T) {
+	gocmd, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go command:", err)
+	}
+	for _, target := range []string{"windows/amd64", "linux/amd64", "darwin/arm64"} {
+		goos, goarch, _ := strings.Cut(target, "/")
+		cmd := exec.Command(gocmd, "build", "./...")
+		cmd.Dir = "../.."
+		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s: %v\n%s", target, err, out)
+		}
+	}
 }

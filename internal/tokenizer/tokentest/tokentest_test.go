@@ -44,7 +44,7 @@ func TestFiles(t *testing.T) {
 		t.Errorf("read back V = %d, tokenizer of %d, tokens %d in %d segments; want the %d of %d written",
 			got.V, tok.Size(), len(got.IDs), len(got.Starts), len(want.IDs), len(want.Starts))
 	}
-	if decoded, err := tok.Decode(got.IDs); err != nil || decoded != text {
+	if decoded, err := tok.Decode(dataset.Ints(got.IDs)); err != nil || decoded != text {
 		t.Errorf("the tokens decode to %d bytes (%v), want the text's %d", len(decoded), err, len(text))
 	}
 	if n := len(dataset.Segments(text, dataset.Chunk)); len(got.Starts) != n {
