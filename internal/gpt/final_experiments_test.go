@@ -79,7 +79,7 @@ func sampling(r recipe.Recipe) (prompts []string, n int) {
 // as go run ./cmd/train -n -prompt ends the same run.
 func measure(t *testing.T, o *tokenOutcome, x *recipe.Run, c *recipe.Corpus) {
 	start := time.Now()
-	o.atOne = x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val, 1)
+	o.atOne = x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val.List(), 1)
 	t.Logf("val at S = 1: %.4f nats = %.4f bits per byte, in %s", o.atOne, o.valAtOne(), time.Since(start).Round(time.Second))
 	var text strings.Builder
 	prompts, n := sampling(x.Recipe)
@@ -226,9 +226,9 @@ func TestMeasure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := loadRecipe(t, tc.r)
 			x := recipe.New(tc.r, c)
-			o := tokenOutcome{valBits: c.BitsPerNat(c.Split.Val), log: []trainer.Point{{}}}
+			o := tokenOutcome{valBits: c.BitsPerNat(c.Split.Val.List()), log: []trainer.Point{{}}}
 			measure(t, &o, x, c)
-			want := x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val, 1)
+			want := x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val.List(), 1)
 			if o.atOne != want || o.valAtOne() != want*o.valBits {
 				t.Errorf("val at S = 1 is %v = %v, want %v", o.atOne, o.valAtOne(), want)
 			}
@@ -256,8 +256,8 @@ func TestRunTokens(t *testing.T) {
 	for k, u := range runs {
 		c := loadRecipe(t, u.r)
 		x := recipe.New(u.r, c)
-		trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
-		if got, want := done[k].atOne, x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val, 1); got != want {
+		trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)
+		if got, want := done[k].atOne, x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val.List(), 1); got != want {
 			t.Errorf("%s: val at S = 1 is %v, want %v", u.name, got, want)
 		}
 	}

@@ -218,3 +218,25 @@ func TestSplitBadFractionPanics(t *testing.T) {
 		testutil.MustPanic(t, fmt.Sprintf("Split with valFrac = %v", f), func() { dataset.Split([]int{1, 2, 3}, f) })
 	}
 }
+
+// TestUint16s: the ids of a tokenizer become a text and back, the largest id a
+// uint16 holds included, and an id that it does not hold panics rather than wrap.
+func TestUint16s(t *testing.T) {
+	ids := []int{0, 1, 300, dataset.MaxVocab - 1}
+	text := dataset.Uint16s(ids)
+	if want := []uint16{0, 1, 300, 65535}; !slices.Equal(text, want) {
+		t.Errorf("Uint16s(%v) = %v, want %v", ids, text, want)
+	}
+	if back := dataset.Ints(text); !slices.Equal(back, ids) {
+		t.Errorf("Ints(%v) = %v, want %v", text, back, ids)
+	}
+	if got := dataset.AppendInts([]int{7}, text[:2]); !slices.Equal(got, []int{7, 0, 1}) {
+		t.Errorf("AppendInts([7], [0 1]) = %v", got)
+	}
+	if len(dataset.Uint16s(nil)) != 0 || len(dataset.Ints(nil)) != 0 {
+		t.Error("no ids give a text of some")
+	}
+	for _, id := range []int{-1, dataset.MaxVocab} {
+		testutil.MustPanic(t, fmt.Sprintf("Uint16s of the id %d", id), func() { dataset.Uint16s([]int{0, id}) })
+	}
+}

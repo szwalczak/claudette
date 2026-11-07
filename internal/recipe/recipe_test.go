@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -375,8 +376,8 @@ func TestNew(t *testing.T) {
 			t.Errorf("two runs of one recipe differ in parameter %d", i)
 		}
 	}
-	a := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
-	b := trainer.Run(y.Model, c.IDs, c.Train, c.Split.Val, y.Opt, y.TC)
+	a := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val.List(), x.Opt, x.TC)
+	b := trainer.Run(y.Model, c.IDs, c.Train, c.Split.Val.List(), y.Opt, y.TC)
 	if fmt.Sprint(a) != fmt.Sprint(b) || len(a) != 4 { // %v writes a float64 in the digits that read back as it, and NaN as NaN
 		t.Errorf("two runs of one recipe log\n%+v\n%+v", a, b)
 	}
@@ -424,18 +425,18 @@ func TestNewGPT(t *testing.T) {
 				t.Errorf("parameter %d is not what the seed draws", i)
 			}
 		}
-		if !slices.Equal(x.Train, gpt.Windows(c.Train, 8)) {
-			t.Errorf("Train holds %d ends, want the %d windows inside train", len(x.Train), len(gpt.Windows(c.Train, 8)))
+		if !reflect.DeepEqual(x.Train, gpt.Windows(c.Train, 8)) {
+			t.Errorf("Train holds %d ends, want the %d windows inside train", x.Train.Len(), gpt.Windows(c.Train, 8).Len())
 		}
-		if got := x.TC.TrainSample; !slices.Equal(got, gpt.Runs(x.Train, 4, len(c.Split.Val), 8)) {
+		if got := x.TC.TrainSample; !slices.Equal(got, gpt.Runs(x.Train, 4, c.Split.Val.Len(), 8)) {
 			t.Errorf("a train column of %d positions, want gpt.Runs at the stride T/2 from the seed of the batches", len(got))
 		}
 		if x.Recipe != r || x.TC.Batch != 4 || x.TC.Steps != 6 || x.TC.Every != 3 || x.TC.Clip != 2 || x.TC.Seed != 8 || x.TC.Report != nil {
 			t.Errorf("Recipe %+v, TC %+v", x.Recipe, x.TC)
 		}
 		y := New(r, c)
-		a := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
-		b := trainer.Run(y.Model, c.IDs, y.Train, c.Split.Val, y.Opt, y.TC)
+		a := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)
+		b := trainer.Run(y.Model, c.IDs, y.Train, c.Split.Val.List(), y.Opt, y.TC)
 		if fmt.Sprint(a) != fmt.Sprint(b) || len(a) != 3 {
 			t.Errorf("two runs of one recipe log\n%+v\n%+v", a, b)
 		}
@@ -458,15 +459,15 @@ func TestNewGPT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := New(r, c).TC.TrainSample; len(got) != len(c.Split.Val) {
-		t.Errorf("T = 1: a train column of %d positions, want %d", len(got), len(c.Split.Val))
+	if got := New(r, c).TC.TrainSample; len(got) != c.Split.Val.Len() {
+		t.Errorf("T = 1: a train column of %d positions, want %d", len(got), c.Split.Val.Len())
 	}
 
 	cm, err := Load(dir, small())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if x := New(small(), cm); !slices.Equal(x.Train, cm.Train) || x.TC.TrainSample != nil {
-		t.Errorf("an MLP trains on %d positions with a train column of %d, want the corpus's %d and a random sample", len(x.Train), len(x.TC.TrainSample), len(cm.Train))
+	if x := New(small(), cm); !reflect.DeepEqual(x.Train, cm.Train) || x.TC.TrainSample != nil {
+		t.Errorf("an MLP trains on %d positions with a train column of %d, want the corpus's %d and a random sample", x.Train.Len(), len(x.TC.TrainSample), cm.Train.Len())
 	}
 }

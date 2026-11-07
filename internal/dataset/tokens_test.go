@@ -284,7 +284,7 @@ func FuzzReadTokens(f *testing.F) {
 			t.Errorf("%x reads, and writes back as %x", file, got)
 		}
 		s := dataset.SegmentSplit(tok.Starts, len(tok.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
-		if n := len(s.Train) + len(s.Val) + len(s.Test); n != len(tok.IDs) {
+		if n := s.Train.Len() + s.Val.Len() + s.Test.Len(); n != len(tok.IDs) {
 			t.Errorf("the split holds %d of %d tokens", n, len(tok.IDs))
 		}
 	})

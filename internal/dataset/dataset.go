@@ -5,12 +5,17 @@
 // segments, phase 4's chunks, splits by segments in the same way, so that its
 // chunks keep their parts once each is encoded into tokens, and a token file
 // holds those tokens (tokens.go, tasks/06-bpe.md). Corpora names the corpora it
-// knows, for the studio's form (tasks/05b-studio.md). Batching comes in phase 8.
+// knows, for the studio's form (tasks/05b-studio.md). In phase 8 a part of a
+// split became its runs of positions (ranges.go), and the ids that a model reads
+// became uint16 (tasks/08-tinystories.md).
 //
 // Conventions:
 //   - fetch stores files verbatim; everything that changes the text happens
 //     here, in one cleaning rule per corpus, keyed by the fetch source name.
 //   - Text is UTF-8 and "characters" are Unicode code points (runes).
+//   - A text that a model reads is a []uint16 of ids (D5 of
+//     tasks/08-tinystories.md): a tokenizer's Encode returns []int, and a corpus
+//     converts once, with Uint16s.
 package dataset
 
 import (
@@ -125,6 +130,39 @@ func Split(ids []int, valFrac float64) (train, val []int) {
 	}
 	cut := floorFrac(len(ids), 1-valFrac)
 	return ids[:cut:cut], ids[cut:]
+}
+
+// MaxVocab is the largest vocabulary whose ids a text holds: a uint16 holds the
+// ids 0 … 65,535 (D5 of tasks/08-tinystories.md).
+const MaxVocab = 1 << 16
+
+// Uint16s returns ids as the text a model reads (D5 of tasks/08-tinystories.md):
+// the same ids, each a uint16.
+//
+// Panics for an id outside [0, MaxVocab), which no vocabulary of a model holds:
+// whoever converts the ids of a tokenizer checks first that its Size() is at
+// most MaxVocab.
+func Uint16s(ids []int) []uint16 {
+	text := make([]uint16, len(ids))
+	for i, id := range ids {
+		if id < 0 || id >= MaxVocab {
+			panic(fmt.Sprintf("dataset: Uint16s: id %d at index %d is outside [0, %d)", id, i, MaxVocab))
+		}
+		text[i] = uint16(id)
+	}
+	return text
+}
+
+// Ints returns the ids of a text as the []int that a tokenizer's Decode takes.
+func Ints(text []uint16) []int { return AppendInts(make([]int, 0, len(text)), text) }
+
+// AppendInts appends the ids of text to dst as ints, as the layers of a model
+// take them, and returns the extended slice, as append does.
+func AppendInts(dst []int, text []uint16) []int {
+	for _, id := range text {
+		dst = append(dst, int(id))
+	}
+	return dst
 }
 
 // floorFrac returns ⌊n·f⌋, exact for decimal fractions: in float64, 90·(1−0.3)

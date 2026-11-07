@@ -120,7 +120,7 @@ func TestVarianceMap(t *testing.T) {
 // gain g, drawn from seed, at step 0 on the positions batch; and the same by
 // varianceMap from the measured q₁ (the first layer reads the embeddings of
 // the batch, whose second moment is not exactly 1).
-func againstMap(ids, batch []int, v int, act string, g float64, seed uint64) (measured, computed []float64) {
+func againstMap(ids []uint16, batch []int, v int, act string, g float64, seed uint64) (measured, computed []float64) {
 	cfg := deepModel(v, act)
 	cfg.Gain = g
 	_, traces := New(cfg, tensor.NewRNG(seed)).Inspect(ids, batch)
@@ -349,14 +349,14 @@ type initRun struct {
 // trainLog does), for the steps, at the rates, with the clipping and the
 // points of tc, recording the update ratios of its matrices every record
 // steps.
-func runInit(ids []int, s dataset.Positions, in initialization, cfg Config, opt newOptimizer, tc trainer.Config, record int) initRun {
+func runInit(ids []uint16, s dataset.Positions, in initialization, cfg Config, opt newOptimizer, tc trainer.Config, record int) initRun {
 	r := initRun{m: in.model(cfg)}
 	batch := inspectBatch(s.Train)
 	r.firstLoss, r.at0 = r.m.Inspect(ids, batch)
 	names, ws := matrices(r.m)
 	r.u = diag.NewUpdates(opt(r.m.Params()), names, ws, record)
 	tc.Batch, tc.Seed = 64, 2
-	r.log = trainer.Run(r.m, ids, s.Train, s.Val, r.u, tc)
+	r.log = trainer.Run(r.m, ids, s.Train, s.Val.List(), r.u, tc)
 	_, r.atEnd = r.m.Inspect(ids, batch)
 	return r
 }
@@ -537,23 +537,23 @@ func TestInitializations(t *testing.T) {
 // targets ids[t] of the positions train. It is the best a model can do with
 // logits that are the same for every context, as a model that learns only
 // b_out has (derivation 4: zero).
-func unigramLoss(ids, train, val []int, v int) float64 {
+func unigramLoss(ids []uint16, train, val dataset.Ranges, v int) float64 {
 	counts := make([]float64, v)
-	for _, t := range train {
+	for _, t := range train.List() {
 		counts[ids[t]]++
 	}
 	var sum float64
-	for _, t := range val {
-		sum -= math.Log(counts[ids[t]] / float64(len(train)))
+	for _, t := range val.List() {
+		sum -= math.Log(counts[ids[t]] / float64(train.Len()))
 	}
-	return sum / float64(len(val))
+	return sum / float64(val.Len())
 }
 
 // TestUnigramLoss: a train of the targets a, a, b, b gives P(a) = P(b) = ½,
 // and a val of a, b, a has the loss ln 2.
 func TestUnigramLoss(t *testing.T) {
-	ids := []int{0, 0, 1, 1, 0, 1, 0}
-	if got := unigramLoss(ids, []int{0, 1, 2, 3}, []int{4, 5, 6}, 2); !(math.Abs(got-math.Ln2) <= 1e-15) {
+	ids := []uint16{0, 0, 1, 1, 0, 1, 0}
+	if got := unigramLoss(ids, testutil.SpanRanges(0, 4), testutil.SpanRanges(4, 7), 2); !(math.Abs(got-math.Ln2) <= 1e-15) {
 		t.Errorf("unigramLoss = %v, want ln 2", got)
 	}
 }

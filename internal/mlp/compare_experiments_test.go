@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"llm/internal/bigram"
+	"llm/internal/dataset"
 	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/tensor"
@@ -73,7 +74,7 @@ func trainedModel(c *corpus, cfg Config) (*Model, trainer.Point) {
 	r.once.Do(func() {
 		const steps = 50000
 		r.m = New(cfg, tensor.NewRNG(1))
-		r.end = last(trainer.Run(r.m, c.ids, c.split.Train, c.split.Val, optim.NewSGD(r.m.Params(), 0, 0),
+		r.end = last(trainer.Run(r.m, c.ids, c.split.Train, c.split.Val.List(), optim.NewSGD(r.m.Params(), 0, 0),
 			trainer.Config{Batch: 64, Steps: steps, Every: steps, LR: optim.Drop(0.3, steps*4/5), Seed: 2}))
 	})
 	return r.m, r.end
@@ -229,7 +230,7 @@ func TestLanguages(t *testing.T) {
 	})
 	for i, c := range corpora {
 		e, s := ends[i], c.split
-		baseline, _ := bigram.Baseline(c.ids, s.Train, s.Val, c.tok.Size())
+		baseline, _ := baseline(c.ids, s.Train, s.Val, c.tok.Size())
 		perByte := float64(len(c.ids)) / float64(c.bytes)
 		t.Logf("%s: %d characters, %.4f per byte, V = %d; train %.4f  val %.4f nats (bigram %.4f), "+
 			"val %.3f bits per character, %.3f per byte; gap %.4f",
@@ -474,13 +475,13 @@ func TestSamples(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			m, _ := trainedModel(c, mainModel(c.tok.Size(), "tanh"))
 			s, v := c.split, c.tok.Size()
-			_, alpha := bigram.Baseline(c.ids, s.Train, s.Val, v)
-			p := bigram.CountAt(c.ids, s.Train, v).Probs(alpha)
+			_, alpha := baseline(c.ids, s.Train, s.Val, v)
+			p := bigram.CountAt(dataset.Ints(c.ids), s.Train.List(), v).Probs(alpha)
 			newline, err := c.tok.Encode("\n")
 			if err != nil {
 				t.Fatal(err)
 			}
-			text, err := c.tok.Decode(c.ids)
+			text, err := c.tok.Decode(dataset.Ints(c.ids))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -572,7 +573,7 @@ func sampleText(t *testing.T, c *corpus, m *Model, n int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, err := c.tok.Decode(m.Sample(tensor.NewRNG(3), slices.Repeat(newline, m.Config.Context), n))
+	text, err := c.tok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(3), dataset.Uint16s(slices.Repeat(newline, m.Config.Context)), n)))
 	if err != nil {
 		t.Fatal(err)
 	}

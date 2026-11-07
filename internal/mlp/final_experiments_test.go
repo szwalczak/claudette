@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/dataset"
 	"llm/internal/diag"
 	"llm/internal/nn"
 	"llm/internal/optim"
@@ -565,7 +566,7 @@ func TestFinalNetworks(t *testing.T) {
 	for i, c := range corpora {
 		p4 := phase4[c.name]
 		val, train, share := map[string]float64{}, map[string]float64{}, map[string]float64{}
-		text, err := c.tok.Decode(c.ids)
+		text, err := c.tok.Decode(dataset.Ints(c.ids))
 		if err != nil {
 			t.Fatal(err)
 		}

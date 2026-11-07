@@ -182,8 +182,8 @@ func run(w io.Writer, cfg config) (err error) {
 	log := x.TrainAndReport(out, c)
 	last := log[len(log)-1]
 	if !last.Diverged() {
-		val := x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val, 1)
-		c.PrintPart(out, recipe.Part{Name: "val", Nats: val, Pos: c.Split.Val, Note: " (S = 1)"})
+		val := c.Split.Val.List()
+		c.PrintPart(out, recipe.Part{Name: "val", Nats: x.Model.(*gpt.Model).LossAt(c.IDs, val, 1), Pos: val, Note: " (S = 1)"})
 	}
 	if err := x.PrintSample(out, c, last, start, prompt, cfg.n); err != nil {
 		return err

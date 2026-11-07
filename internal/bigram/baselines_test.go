@@ -22,8 +22,8 @@ type ladderRow struct {
 // fitNgram counts the model with a context of k characters at the train
 // positions of s and scores it at the train and val positions.
 func fitNgram(ids []int, s dataset.Positions, k, v int) (*ngram, ladderRow) {
-	m := newNgram(ids, s.Train, k, v)
-	train, val := m.prepare(ids, s.Train), m.prepare(ids, s.Val)
+	m := newNgram(ids, s.Train.List(), k, v)
+	train, val := m.prepare(ids, s.Train.List()), m.prepare(ids, s.Val.List())
 	loss, alpha := bestAlpha(func(alpha float64) float64 { return m.nll(val, alpha) })
 	return m, ladderRow{m.nll(train, 0), loss, alpha, 100 * val.unseen()}
 }
@@ -33,7 +33,7 @@ func fitNgram(ids []int, s dataset.Positions, k, v int) (*ngram, ladderRow) {
 func contiguousSplit(total int) dataset.Positions {
 	a := total * 8 / 10
 	b := a + total/10
-	return dataset.Positions{Train: testutil.Span(0, a), Val: testutil.Span(a, b), Test: testutil.Span(b, total)}
+	return dataset.Positions{Train: testutil.SpanRanges(0, a), Val: testutil.SpanRanges(a, b), Test: testutil.SpanRanges(b, total)}
 }
 
 // TestBaselines is the experiment of step 1 of tasks/04-mlp.md: the counting
@@ -78,7 +78,7 @@ func TestBaselines(t *testing.T) {
 			chunked := dataset.ChunkSplit(len(text.ids), 1000, 0.1, 0.1, 1).From(16)
 			contiguous := contiguousSplit(len(text.ids)).From(16)
 			t.Logf("%s: V = %d, uniform %.4f nats; train / val positions: chunked %d / %d, contiguous %d / %d",
-				tt.name, text.v, math.Log(float64(text.v)), len(chunked.Train), len(chunked.Val), len(contiguous.Train), len(contiguous.Val))
+				tt.name, text.v, math.Log(float64(text.v)), chunked.Train.Len(), chunked.Val.Len(), contiguous.Train.Len(), contiguous.Val.Len())
 			for k, want := range tt.ladder {
 				m, got := fitNgram(text.ids, chunked, k, text.v)
 				_, cont := fitNgram(text.ids, contiguous, k, text.v)
@@ -98,11 +98,11 @@ func TestBaselines(t *testing.T) {
 				}
 
 				if k == 1 { // the same model as CountAt, scored by the other code
-					c := CountAt(text.ids, chunked.Train, text.v)
-					if want := NLLAt(c.Probs(got.alpha), text.ids, chunked.Val); !(math.Abs(got.val-want) <= 1e-5) {
+					c := CountAt(text.ids, chunked.Train.List(), text.v)
+					if want := NLLAt(c.Probs(got.alpha), text.ids, chunked.Val.List()); !(math.Abs(got.val-want) <= 1e-5) {
 						t.Errorf("k = 1 gives val loss %v, CountAt and NLLAt give %v", got.val, want)
 					}
-					if train, ent := NLLAt(c.Probs(0), text.ids, chunked.Train), entropyLoss(c); !(math.Abs(train-ent) <= 1e-6) {
+					if train, ent := NLLAt(c.Probs(0), text.ids, chunked.Train.List()), entropyLoss(c); !(math.Abs(train-ent) <= 1e-6) {
 						t.Errorf("train loss %.7f differs from the average row entropy %.7f", train, ent)
 					}
 				}
@@ -134,7 +134,7 @@ func TestBaselineSpread(t *testing.T) {
 				var vals []float64
 				for seed := uint64(1); seed <= 8; seed++ {
 					s := dataset.ChunkSplit(len(text.ids), chunk, 0.1, 0.1, seed).From(16)
-					val, _ := Baseline(text.ids, s.Train, s.Val, text.v)
+					val, _ := Baseline(text.ids, s.Train.List(), s.Val.List(), text.v)
 					vals = append(vals, val)
 				}
 				lo, hi := slices.Min(vals), slices.Max(vals)

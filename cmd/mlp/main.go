@@ -253,7 +253,8 @@ func run(w io.Writer, cfg config) error {
 	out := cli.NewPrinter(w)
 	log := x.TrainAndReport(out, c)
 	if cfg.test {
-		c.PrintPart(out, recipe.Part{Name: "test", Nats: x.Model.Loss(c.IDs, c.Split.Test), Pos: c.Split.Test})
+		test := c.Split.Test.List()
+		c.PrintPart(out, recipe.Part{Name: "test", Nats: x.Model.Loss(c.IDs, test), Pos: test})
 	}
 	if err := x.PrintSample(out, c, log[len(log)-1], start, prompt, cfg.n); err != nil {
 		return err

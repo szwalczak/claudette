@@ -23,16 +23,16 @@ import (
 // 1 as runInit's, from the seed 2 on batches of 64, with the optimizer that
 // opt builds and the steps, rates, clipping and points of tc, and returns its
 // log.
-func trainLog(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc trainer.Config) []trainer.Point {
+func trainLog(ids []uint16, s dataset.Positions, cfg Config, opt newOptimizer, tc trainer.Config) []trainer.Point {
 	return trainSeeds(ids, s, cfg, opt, tc, 1, 2)
 }
 
 // trainSeeds is trainLog with the initialization drawn from the seed init and
 // the batches from the seed batches.
-func trainSeeds(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc trainer.Config, init, batches uint64) []trainer.Point {
+func trainSeeds(ids []uint16, s dataset.Positions, cfg Config, opt newOptimizer, tc trainer.Config, init, batches uint64) []trainer.Point {
 	m := New(cfg, tensor.NewRNG(init))
 	tc.Batch, tc.Seed = 64, batches
-	return trainer.Run(m, ids, s.Train, s.Val, opt(m.Params()), tc)
+	return trainer.Run(m, ids, s.Train, s.Val.List(), opt(m.Params()), tc)
 }
 
 // TestTrainSeeds: trainLog is trainSeeds from the seeds 1 and 2, to the bit,
@@ -40,8 +40,7 @@ func trainSeeds(ids []int, s dataset.Positions, cfg Config, opt newOptimizer, tc
 func TestTrainSeeds(t *testing.T) {
 	rng := tensor.NewRNG(9)
 	ids := testutil.RandomText(rng, 200, 7)
-	pos := randomPositions(rng, 50, 3, len(ids))
-	s := dataset.Positions{Train: pos, Val: pos}
+	s := dataset.Positions{Train: testutil.SpanRanges(3, 150), Val: testutil.SpanRanges(150, len(ids))}
 	tc := trainer.Config{Steps: 20, Every: 10, LR: optim.Constant(0.1)}
 	log := trainLog(ids, s, small("tanh"), newSGD, tc)
 	if got := trainSeeds(ids, s, small("tanh"), newSGD, tc, 1, 2); !sameLog(got, log) {

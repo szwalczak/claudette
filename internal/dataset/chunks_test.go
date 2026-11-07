@@ -32,7 +32,8 @@ func numChunks(pos []int, chunk int) int {
 func partOf(t *testing.T, s dataset.Positions, total int) []int {
 	t.Helper()
 	part := make([]int, total) // 1 + the index of the part of every position; 0: in none
-	for p, pos := range [][]int{s.Train, s.Val, s.Test} {
+	for p, r := range []dataset.Ranges{s.Train, s.Val, s.Test} {
+		pos := r.List()
 		for i, x := range pos {
 			switch {
 			case x < 0 || x >= total:
@@ -65,7 +66,7 @@ func checkChunks(t *testing.T, s dataset.Positions, total, chunk, nVal, nTest in
 			t.Fatalf("chunk %d is cut at position %d", x/chunk, x)
 		}
 	}
-	if gotVal, gotTest := numChunks(s.Val, chunk), numChunks(s.Test, chunk); gotVal != nVal || gotTest != nTest {
+	if gotVal, gotTest := numChunks(s.Val.List(), chunk), numChunks(s.Test.List(), chunk); gotVal != nVal || gotTest != nTest {
 		t.Errorf("val and test hold %d and %d chunks, want %d and %d", gotVal, gotTest, nVal, nTest)
 	}
 }
@@ -101,7 +102,7 @@ func TestChunkSplitSeeds(t *testing.T) {
 	if !reflect.DeepEqual(split(1), split(1)) {
 		t.Error("the same seed gives two different splits")
 	}
-	if a, b := split(1), split(2); slices.Equal(a.Val, b.Val) || slices.Equal(a.Test, b.Test) {
+	if a, b := split(1), split(2); slices.Equal(a.Val.List(), b.Val.List()) || slices.Equal(a.Test.List(), b.Test.List()) {
 		t.Error("seeds 1 and 2 give the same val or test part")
 	}
 }
@@ -115,7 +116,7 @@ func TestChunkSplitShuffleIsUniform(t *testing.T) {
 	counts := map[[2]int]int{} // (the val chunk, the test chunk) → how often
 	for seed := range uint64(6000) {
 		s := dataset.ChunkSplit(3, 1, 1.0/3, 1.0/3, seed)
-		counts[[2]int{s.Val[0], s.Test[0]}]++
+		counts[[2]int{s.Val.At(0), s.Test.At(0)}]++
 	}
 	if len(counts) != 6 {
 		t.Errorf("%d of the 6 orders come up: %v", len(counts), counts)
@@ -165,11 +166,11 @@ func TestChunkSplitReferenceSizes(t *testing.T) {
 		{"shakespeare", 1115394, [3]int{894, 111, 111}, [3]int{893394, 111000, 111000}, [3]int{893394, 111000, 110984}},
 		{"pan-tadeusz", 445642, [3]int{358, 44, 44}, [3]int{357642, 44000, 44000}, [3]int{357626, 44000, 44000}},
 	}
-	lens := func(s dataset.Positions) [3]int { return [3]int{len(s.Train), len(s.Val), len(s.Test)} }
+	lens := func(s dataset.Positions) [3]int { return [3]int{s.Train.Len(), s.Val.Len(), s.Test.Len()} }
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := dataset.ChunkSplit(tt.total, 1000, 0.1, 0.1, 1)
-			if got := [3]int{numChunks(s.Train, 1000), numChunks(s.Val, 1000), numChunks(s.Test, 1000)}; got != tt.chunks {
+			if got := [3]int{numChunks(s.Train.List(), 1000), numChunks(s.Val.List(), 1000), numChunks(s.Test.List(), 1000)}; got != tt.chunks {
 				t.Errorf("chunks: train / val / test %v, want %v", got, tt.chunks)
 			}
 			if got := lens(s); got != tt.sizes {
@@ -192,13 +193,14 @@ func TestChunkSplitContextsAcrossParts(t *testing.T) {
 	const total, n = 1115394, 8
 	s := dataset.ChunkSplit(total, 1000, 0.1, 0.1, 1)
 	part := make([]int, total)
-	for p, pos := range [][]int{s.Train, s.Val, s.Test} {
-		for _, x := range pos {
+	for p, r := range []dataset.Ranges{s.Train, s.Val, s.Test} {
+		for _, x := range r.List() {
 			part[x] = p
 		}
 	}
 	s16 := s.From(16)
-	for p, pos := range [][]int{s16.Train, s16.Val, s16.Test} {
+	for p, r := range []dataset.Ranges{s16.Train, s16.Val, s16.Test} {
+		pos := r.List()
 		across := 0
 		for _, x := range pos {
 			if part[x-n] != p {
@@ -214,20 +216,22 @@ func TestChunkSplitContextsAcrossParts(t *testing.T) {
 }
 
 func TestPositionsFrom(t *testing.T) {
-	s := dataset.Positions{Train: []int{0, 3, 5, 9}, Val: []int{1, 2, 7}, Test: []int{4, 6, 8}}
+	positions := func(train, val, test []int) dataset.Positions {
+		return dataset.Positions{Train: dataset.RangesOf(train), Val: dataset.RangesOf(val), Test: dataset.RangesOf(test)}
+	}
+	s := positions([]int{0, 3, 5, 9}, []int{1, 2, 7}, []int{4, 6, 8})
 	tests := []struct {
 		t0   int
 		want dataset.Positions
 	}{
 		{-5, s},
 		{0, s},
-		{3, dataset.Positions{Train: []int{3, 5, 9}, Val: []int{7}, Test: []int{4, 6, 8}}},
-		{8, dataset.Positions{Train: []int{9}, Test: []int{8}}},
+		{3, positions([]int{3, 5, 9}, []int{7}, []int{4, 6, 8})},
+		{8, positions([]int{9}, nil, []int{8})},
 		{10, dataset.Positions{}},
 	}
 	for _, tt := range tests {
-		got := s.From(tt.t0)
-		if !slices.Equal(got.Train, tt.want.Train) || !slices.Equal(got.Val, tt.want.Val) || !slices.Equal(got.Test, tt.want.Test) {
+		if got := s.From(tt.t0); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("From(%d) = %v, want %v", tt.t0, got, tt.want)
 		}
 	}
@@ -246,7 +250,7 @@ func TestKeepChunks(t *testing.T) {
 	}{{0, 0}, {0.03, 2}, {0.1, 8}, {0.5, 40}, {0.7, 56}, {1, 80}}
 	for _, tt := range tests {
 		t.Run(fmt.Sprint(tt.frac), func(t *testing.T) {
-			kept := dataset.KeepChunks(pos, 1000, tt.frac, 5)
+			kept := dataset.KeepChunks(dataset.RangesOf(pos), 1000, tt.frac, 5).List()
 			if got := numChunks(kept, 1000); got != tt.wantK {
 				t.Errorf("%d chunks kept, want %d", got, tt.wantK)
 			}
@@ -270,22 +274,23 @@ func TestKeepChunks(t *testing.T) {
 		})
 	}
 
-	if a, b := dataset.KeepChunks(pos, 1000, 0.5, 5), dataset.KeepChunks(pos, 1000, 0.5, 5); !slices.Equal(a, b) {
+	odd := dataset.RangesOf(pos)
+	if a, b := dataset.KeepChunks(odd, 1000, 0.5, 5), dataset.KeepChunks(odd, 1000, 0.5, 5); !reflect.DeepEqual(a, b) {
 		t.Error("the same seed keeps different chunks")
 	}
-	if a, b := dataset.KeepChunks(pos, 1000, 0.5, 5), dataset.KeepChunks(pos, 1000, 0.5, 6); slices.Equal(a, b) {
+	if a, b := dataset.KeepChunks(odd, 1000, 0.5, 5), dataset.KeepChunks(odd, 1000, 0.5, 6); reflect.DeepEqual(a, b) {
 		t.Error("seeds 5 and 6 keep the same chunks")
 	}
 	// One seed: each share holds the one before it.
 	var smaller []int
 	for _, tt := range tests {
-		kept := dataset.KeepChunks(pos, 1000, tt.frac, 5)
+		kept := dataset.KeepChunks(odd, 1000, tt.frac, 5)
 		for _, x := range smaller {
-			if _, found := slices.BinarySearch(kept, x); !found {
+			if !kept.Contains(x) {
 				t.Fatalf("frac %v drops position %d, which a smaller frac keeps", tt.frac, x)
 			}
 		}
-		smaller = kept
+		smaller = kept.List()
 	}
 }
 
@@ -295,9 +300,6 @@ func TestKeepChunksBadArgumentsPanic(t *testing.T) {
 		chunk int
 		frac  float64
 	}{
-		{[]int{3, 2}, 10, 0.5},
-		{[]int{2, 2}, 10, 0.5},
-		{[]int{-1, 5}, 10, 0.5},
 		{[]int{1, 2}, 0, 0.5},
 		{[]int{1, 2}, -10, 0.5},
 		{nil, 0, 0.5},
@@ -306,7 +308,7 @@ func TestKeepChunksBadArgumentsPanic(t *testing.T) {
 		{[]int{1, 2}, 10, math.NaN()},
 	}
 	for _, tt := range tests {
-		testutil.MustPanic(t, fmt.Sprintf("KeepChunks%v", tt), func() { dataset.KeepChunks(tt.pos, tt.chunk, tt.frac, 1) })
+		testutil.MustPanic(t, fmt.Sprintf("KeepChunks%v", tt), func() { dataset.KeepChunks(dataset.RangesOf(tt.pos), tt.chunk, tt.frac, 1) })
 	}
 }
 
@@ -323,9 +325,10 @@ func TestKeepSegments(t *testing.T) {
 	for c := range starts {
 		starts[c] = c * 1000
 	}
+	odd := dataset.RangesOf(pos)
 	for _, frac := range []float64{0, 0.03, 0.1, 0.5, 0.7, 1} {
-		if a, b := dataset.KeepSegments(pos, starts, frac, 5), dataset.KeepChunks(pos, 1000, frac, 5); !slices.Equal(a, b) {
-			t.Errorf("frac %v: KeepSegments keeps %d positions, KeepChunks %d, or others", frac, len(a), len(b))
+		if a, b := dataset.KeepSegments(odd, starts, frac, 5), dataset.KeepChunks(odd, 1000, frac, 5); !reflect.DeepEqual(a, b) {
+			t.Errorf("frac %v: KeepSegments keeps %d positions, KeepChunks %d, or others", frac, a.Len(), b.Len())
 		}
 	}
 
@@ -336,13 +339,13 @@ func TestKeepSegments(t *testing.T) {
 		unequal = append(unequal, unequal[n-1]+n)
 	}
 	unequal = slices.Insert(unequal, 5, unequal[5])
-	touched := testutil.Span(0, unequal[len(unequal)-1])
+	touched := dataset.NewRanges(dataset.Range{Lo: 0, Hi: unequal[len(unequal)-1]})
 	segment := func(p int) int { i, _ := slices.BinarySearch(unequal, p+1); return i - 1 }
 	for _, tt := range []struct {
 		frac  float64
 		wantK int // ⌊frac·10⌋
 	}{{0, 0}, {0.1, 1}, {0.35, 3}, {0.5, 5}, {1, 10}} {
-		kept := dataset.KeepSegments(touched, unequal, tt.frac, 5)
+		kept := dataset.KeepSegments(touched, unequal, tt.frac, 5).List()
 		count := map[int]int{}
 		for _, p := range kept {
 			count[segment(p)]++
@@ -360,7 +363,7 @@ func TestKeepSegments(t *testing.T) {
 			t.Errorf("frac %v: the result is not ascending", tt.frac)
 		}
 	}
-	if a, b := dataset.KeepSegments(touched, unequal, 0.5, 5), dataset.KeepSegments(touched, unequal, 0.5, 6); slices.Equal(a, b) {
+	if a, b := dataset.KeepSegments(touched, unequal, 0.5, 5), dataset.KeepSegments(touched, unequal, 0.5, 6); reflect.DeepEqual(a, b) {
 		t.Error("seeds 5 and 6 keep the same segments")
 	}
 }
@@ -370,8 +373,6 @@ func TestKeepSegmentsBadArgumentsPanic(t *testing.T) {
 		pos, starts []int
 		frac        float64
 	}{
-		{[]int{3, 2}, []int{0}, 0.5},
-		{[]int{-1, 5}, []int{0}, 0.5},
 		{[]int{1, 2}, nil, 0.5},
 		{[]int{1, 2}, []int{1}, 0.5},
 		{[]int{1, 2}, []int{0, 5, 4}, 0.5},
@@ -379,14 +380,16 @@ func TestKeepSegmentsBadArgumentsPanic(t *testing.T) {
 		{[]int{1, 2}, []int{0}, math.NaN()},
 	}
 	for _, tt := range tests {
-		testutil.MustPanic(t, fmt.Sprintf("KeepSegments%v", tt), func() { dataset.KeepSegments(tt.pos, tt.starts, tt.frac, 1) })
+		testutil.MustPanic(t, fmt.Sprintf("KeepSegments%v", tt), func() {
+			dataset.KeepSegments(dataset.RangesOf(tt.pos), tt.starts, tt.frac, 1)
+		})
 	}
 	defer func() { // the panic names the function that was called, not the one they share
 		if p := recover(); !strings.HasPrefix(fmt.Sprint(p), "dataset: KeepSegments: frac = 2") {
 			t.Errorf("KeepSegments panicked with %v", p)
 		}
 	}()
-	dataset.KeepSegments([]int{1}, []int{0}, 2, 1)
+	dataset.KeepSegments(dataset.RangesOf([]int{1}), []int{0}, 2, 1)
 }
 
 func TestParts(t *testing.T) {
@@ -411,7 +414,7 @@ func TestParts(t *testing.T) {
 				t.Errorf("%d chunks in val and %d in test, want %d and %d", len(val), len(test), tt.nVal, tt.nTest)
 			}
 			// The chunks of [0, k) are positions too: each part ascends, and holds each chunk once.
-			partOf(t, dataset.Positions{Train: train, Val: val, Test: test}, tt.k)
+			partOf(t, dataset.Positions{Train: dataset.RangesOf(train), Val: dataset.RangesOf(val), Test: dataset.RangesOf(test)}, tt.k)
 		})
 	}
 }

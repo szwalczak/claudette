@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"llm/internal/cli"
+	"llm/internal/dataset"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -52,20 +53,20 @@ func TestReportGPT(t *testing.T) {
 			val, alpha := c.Baseline()
 			want := []string{
 				fmt.Sprintf("shakespeare: %d %ss in 16000 bytes, V = %d distinct (ln V = %.4f nats)\n", len(c.IDs), tt.unit, c.Tok.Size(), math.Log(float64(c.Tok.Size()))),
-				fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", len(c.Split.Train), len(c.Split.Val), len(c.Split.Test)),
+				fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", c.Split.Train.Len(), c.Split.Val.Len(), c.Split.Test.Len()),
 				fmt.Sprintf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, val),
 				fmt.Sprintf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams()),
 				fmt.Sprintf("training: 6 steps of 4 windows of 8, from %d (%.2f epochs), lr 0.003, warmup 2 steps, cosine to lr/10 at step 6, AdamW, β₂ 0.999, weight decay 0.01, clip at norm 2, seed 1\n",
-					len(x.Train), 6*32/float64(len(c.Train))),
+					x.Train.Len(), 6*32/float64(c.Train.Len())),
 			}
 			for _, p := range log {
 				want = append(want, fmt.Sprintf("step %d  batch %6.4f  train %.4f  val %.4f  norm %6.3f  max %6.3f  clipped %d\n", p.Step, p.Batch, p.Train, p.Val, p.Norm, p.MaxNorm, p.Clipped))
 			}
 			last := log[len(log)-1]
-			sample := x.TC.Sample(x.Train, c.Split.Val)
+			sample := x.TC.Sample(x.Train, c.Split.Val.List())
 			want = append(want,
 				fmt.Sprintf("train loss %.4f nats = %.3f bits per %s = %.3f bits per byte (a sample of %d positions)\n", last.Train, last.Train/math.Ln2, tt.unit, last.Train*c.BitsPerNat(sample), len(sample)),
-				fmt.Sprintf("val   loss %.4f nats = %.3f bits per %s = %.3f bits per byte (S = 4)\n", last.Val, last.Val/math.Ln2, tt.unit, last.Val*c.BitsPerNat(c.Split.Val)))
+				fmt.Sprintf("val   loss %.4f nats = %.3f bits per %s = %.3f bits per byte (S = 4)\n", last.Val, last.Val/math.Ln2, tt.unit, last.Val*c.BitsPerNat(c.Split.Val.List())))
 			if joined := strings.Join(want, ""); got != joined {
 				t.Errorf("the report is\n%s\nwant\n%s", got, joined)
 			}
@@ -85,7 +86,7 @@ func TestReportEpochs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := reported(t, r, c)
-	if want := fmt.Sprintf("(%.2f epochs)", float64(4*900)/float64(len(c.Train))); !strings.Contains(got, want) {
+	if want := fmt.Sprintf("(%.2f epochs)", float64(4*900)/float64(c.Train.Len())); !strings.Contains(got, want) {
 		t.Errorf("no %q in\n%s", want, got)
 	}
 }
@@ -103,9 +104,9 @@ func TestReportNotes(t *testing.T) {
 	}
 	got, _ := reported(t, r, c)
 	for _, want := range []string{
-		fmt.Sprintf("train-frac 0.1: %d of the %d train positions, in whole chunks\n", len(c.Train), len(c.Split.Train)),
+		fmt.Sprintf("train-frac 0.1: %d of the %d train positions, in whole chunks\n", c.Train.Len(), c.Split.Train.Len()),
 		"training: 2 steps of 8 positions (0.02 epochs), lr 0.3, l2 0, seed 1\n",
-		fmt.Sprintf("(all %d positions)\n", len(c.Train)),
+		fmt.Sprintf("(all %d positions)\n", c.Train.Len()),
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no %q in\n%s", want, got)
@@ -130,7 +131,7 @@ func TestReportDiverges(t *testing.T) {
 	out := cli.NewPrinter(&b)
 	log := x.TrainAndReport(out, c)
 	last := log[len(log)-1]
-	if err := x.PrintSample(out, c, last, []int{0, 0}, "", 5); err != nil {
+	if err := x.PrintSample(out, c, last, []uint16{0, 0}, "", 5); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(b.String(), fmt.Sprintf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)) ||
@@ -161,11 +162,11 @@ func TestPrintSample(t *testing.T) {
 			x := New(r, c)
 			var b strings.Builder
 			out := cli.NewPrinter(&b)
-			start := []int{0}
+			start := []uint16{0}
 			if err := x.PrintSample(out, c, trainer.Point{}, start, "\n", 40); err != nil {
 				t.Fatal(err)
 			}
-			text, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(3), start, 40))
+			text, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(3), start, 40)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +191,7 @@ func TestWriteFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	x := New(r, c)
-	log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
+	log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)
 	out := t.TempDir()
 	csv, svg := filepath.Join(out, "loss.csv"), filepath.Join(out, "loss.svg")
 	if err := x.WriteFiles("", "", c, log); err != nil {

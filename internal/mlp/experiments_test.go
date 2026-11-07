@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"llm/internal/bigram"
 	"llm/internal/dataset"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -20,9 +21,15 @@ import (
 type corpus struct {
 	name  string // the corpus, and its cut if any
 	tok   *tokenizer.Char
-	ids   []int
+	ids   []uint16
 	bytes int
 	split dataset.Positions
+}
+
+// baseline is bigram.Baseline of the counted bigram on train, scored on val: the
+// bigram of phase 3 takes a text and lists of ints (D5 of tasks/08-tinystories.md).
+func baseline(ids []uint16, train, val dataset.Ranges, v int) (loss, alpha float64) {
+	return bigram.Baseline(dataset.Ints(ids), train.List(), val.List(), v)
 }
 
 // loadCorpus returns the corpus name, cut to its first cut characters if
@@ -39,7 +46,7 @@ func loadCorpus(t *testing.T, name string, cut int) *corpus {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &corpus{name: name, tok: tok, ids: ids, bytes: len(text),
+	return &corpus{name: name, tok: tok, ids: dataset.Uint16s(ids), bytes: len(text),
 		split: dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(MaxContext)}
 }
 
@@ -58,7 +65,7 @@ func TestInitialization(t *testing.T) {
 	for _, name := range []string{"shakespeare", "pan-tadeusz"} {
 		t.Run(name, func(t *testing.T) {
 			c := loadCorpus(t, name, 0)
-			ids, v, pos := c.ids, c.tok.Size(), c.split.Val
+			ids, v, pos := c.ids, c.tok.Size(), c.split.Val.List()
 			m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
 			n, in, units := m.Config.Context, m.Config.Context*m.Config.Emb, m.Config.Hidden
 			var count, saturated int

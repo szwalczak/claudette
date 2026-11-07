@@ -34,7 +34,7 @@ func TestWindows(t *testing.T) {
 		{"T above the longest run", []int{1, 2, 3, 5, 6}, 4, nil},
 		{"no positions", nil, 3, nil},
 	} {
-		if got := Windows(tt.pos, tt.t); !slices.Equal(got, tt.want) {
+		if got := Windows(dataset.RangesOf(tt.pos), tt.t).List(); !slices.Equal(got, tt.want) {
 			t.Errorf("%s: Windows(%v, %d) = %v, want %v", tt.name, tt.pos, tt.t, got, tt.want)
 		}
 	}
@@ -63,8 +63,60 @@ func TestWindowsDefinition(t *testing.T) {
 					want = append(want, e)
 				}
 			}
-			if got := Windows(pos, w); !slices.Equal(got, want) {
+			if got := Windows(dataset.RangesOf(pos), w).List(); !slices.Equal(got, want) {
 				t.Fatalf("Windows(%v, %d) = %v, want %v", pos, w, got, want)
+			}
+		}
+	}
+}
+
+// windowsOfList is Windows before phase 8, a walk over a list of positions (D7 of
+// tasks/07-gpt.md): the reference that the walk over runs has to give, end for end.
+func windowsOfList(pos []int, t int) []int {
+	var ends []int
+	run := 0 // how many positions in a row end at the current one
+	for k, p := range pos {
+		if k > 0 && p == pos[k-1]+1 {
+			run++
+		} else {
+			run = 1
+		}
+		if run >= t && p >= t {
+			ends = append(ends, p)
+		}
+	}
+	return ends
+}
+
+// TestWindowsAsTheList: Windows over the runs of a part gives the ends that the
+// walk over its list gave (D6 of tasks/08-tinystories.md), at T = 1, 64, the longest
+// run and above it, on Tiny Shakespeare's split by chunks and on random positions
+// with gaps.
+func TestWindowsAsTheList(t *testing.T) {
+	split := dataset.ChunkSplit(1115394, dataset.Chunk, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(mlp.MaxContext)
+	rng := tensor.NewRNG(1)
+	var random []int
+	for p := range 5000 {
+		if rng.Float64() < 0.98 {
+			random = append(random, p)
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		pos  dataset.Ranges
+	}{{"Shakespeare's train", split.Train}, {"Shakespeare's val", split.Val}, {"random", dataset.RangesOf(random)}} {
+		longest := 0
+		for _, run := range tt.pos.Runs() {
+			longest = max(longest, run.Hi-run.Lo)
+		}
+		t.Logf("%s: %d positions in %d runs, the longest %d", tt.name, tt.pos.Len(), len(tt.pos.Runs()), longest)
+		for _, w := range []int{1, 64, longest, longest + 1} {
+			got, want := Windows(tt.pos, w).List(), windowsOfList(tt.pos.List(), w)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, T = %d: %d ends over the runs, %d over the list, or others", tt.name, w, len(got), len(want))
+			}
+			if w == longest+1 && len(got) != 0 {
+				t.Errorf("%s: %d ends of windows longer than every run", tt.name, len(got))
 			}
 		}
 	}
@@ -73,15 +125,14 @@ func TestWindowsDefinition(t *testing.T) {
 func TestRuns(t *testing.T) {
 	const window = 16
 	train := slices.Concat(testutil.Span(1, 100), testutil.Span(130, 300), testutil.Span(340, 600))
-	ends := Windows(train, window)
-	before := slices.Clone(ends)
+	ends := Windows(dataset.RangesOf(train), window)
 	in := make(map[int]bool)
 	for _, p := range train {
 		in[p] = true
 	}
 	for _, tt := range []struct{ s, n int }{{1, 40}, {8, 40}, {16, 40}, {16, 47}, {8, 300}, {16, 1}} {
 		reach := make(map[int]bool) // the targets the runs of ends hold
-		for _, e := range ends {
+		for _, e := range ends.List() {
 			for p := e - tt.s + 1; p <= e; p++ {
 				if !in[p] {
 					t.Fatalf("s = %d: position %d of the run of %d is not in train", tt.s, p, e)
@@ -124,9 +175,6 @@ func TestRuns(t *testing.T) {
 			t.Errorf("s = %d: seeds 1 and 2 both gave %v", tt.s, got)
 		}
 	}
-	if !slices.Equal(ends, before) {
-		t.Error("Runs changed ends")
-	}
 }
 
 // TestRunsAll: n above all the runs hold gives them all: every target of a whole
@@ -135,7 +183,7 @@ func TestRunsAll(t *testing.T) {
 	const window = 4
 	train := slices.Concat(testutil.Span(5, 12), testutil.Span(20, 23), testutil.Span(30, 34))
 	want := slices.Concat(testutil.Span(5, 12), testutil.Span(30, 34)) // 20 … 22 is too short
-	if got := Runs(Windows(train, window), window, 1000, 1); !slices.Equal(got, want) {
+	if got := Runs(Windows(dataset.RangesOf(train), window), window, 1000, 1); !slices.Equal(got, want) {
 		t.Errorf("Runs = %v, want %v", got, want)
 	}
 }
@@ -143,7 +191,7 @@ func TestRunsAll(t *testing.T) {
 // TestRunsCut: the last run stops at n, keeping its latest positions, the ones
 // next to its end.
 func TestRunsCut(t *testing.T) {
-	if got, want := Runs([]int{9}, 4, 3, 1), []int{7, 8, 9}; !slices.Equal(got, want) {
+	if got, want := Runs(dataset.RangesOf([]int{9}), 4, 3, 1), []int{7, 8, 9}; !slices.Equal(got, want) {
 		t.Errorf("Runs = %v, want %v", got, want)
 	}
 }
@@ -225,14 +273,14 @@ func TestWalkContexts(t *testing.T) {
 
 // oneRow scores position p by hand: the loss of its row in the window of t ids
 // that ends at e, alone, through the whole head.
-func oneRow(m *Model, ids []int, p, e, t int) float64 {
+func oneRow(m *Model, ids []uint16, p, e, t int) float64 {
 	z, v := m.Forward(ids[e-t:e], t), m.Config.V
 	row := p - (e - t + 1)
-	return nn.SoftmaxCrossEntropy(tensor.FromSlice(z.Data[row*v:(row+1)*v], 1, v), []int{ids[p]}, nil, nil)
+	return nn.SoftmaxCrossEntropy(tensor.FromSlice(z.Data[row*v:(row+1)*v], 1, v), []int{int(ids[p])}, nil, nil)
 }
 
 // meanByHand is the mean over positions of one row each, from the windows ws.
-func meanByHand(m *Model, ids, pos []int, ws []window) float64 {
+func meanByHand(m *Model, ids []uint16, pos []int, ws []window) float64 {
 	t := min(m.Config.T, len(ids)-1)
 	var sum float64
 	for _, w := range ws {
@@ -322,7 +370,7 @@ func TestLosses(t *testing.T) {
 			t.Errorf("n = %d: LossAt at S = 1 is %v, the mean of Losses %v", n, got, want)
 		}
 	}
-	if got := m.Losses([]int{1, 2}, nil); len(got) != 0 {
+	if got := m.Losses([]uint16{1, 2}, nil); len(got) != 0 {
 		t.Errorf("no positions gave %v", got)
 	}
 }
@@ -369,11 +417,12 @@ func TestLossDraws(t *testing.T) {
 
 // fullHead is LossAt with every row through the head, tied or not, and the scored
 // rows picked out of Z afterwards.
-func fullHead(m *Model, ids, pos []int, s int) float64 {
+func fullHead(m *Model, ids []uint16, pos []int, s int) float64 {
 	t, v := min(m.Config.T, len(ids)-1), m.Config.V
 	var sum float64
 	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
-		var x, y []int
+		var x []uint16
+		var y []int
 		for _, w := range batch {
 			x = append(x, ids[w.e-t:w.e]...)
 		}
@@ -383,7 +432,7 @@ func fullHead(m *Model, ids, pos []int, s int) float64 {
 			for _, p := range pos[w.from:w.to] {
 				r := b*t + p - (w.e - t + 1)
 				picked = append(picked, z.Data[r*v:(r+1)*v]...)
-				y = append(y, ids[p])
+				y = append(y, int(ids[p]))
 			}
 		}
 		sum += float64(len(y)) * nn.SoftmaxCrossEntropy(tensor.FromSlice(picked, len(y), v), y, nil, nil)
@@ -425,7 +474,7 @@ func TestDivergedEvaluation(t *testing.T) {
 		if l := m.Losses(ids, []int{6}); finite(l[0]) {
 			t.Errorf("%v in the head: Losses = %v", bad, l)
 		}
-		panicsWith(t, "Sample", "nn: Draw", func() { m.Sample(tensor.NewRNG(3), []int{1, 2}, 1) })
+		panicsWith(t, "Sample", "nn: Draw", func() { m.Sample(tensor.NewRNG(3), []uint16{1, 2}, 1) })
 	}
 }
 
@@ -434,13 +483,13 @@ func TestEvaluationPanics(t *testing.T) {
 	m := New(c, tensor.NewRNG(1))
 	ids := testutil.RandomText(tensor.NewRNG(2), 30, c.V)
 	outside := slices.Clone(ids)
-	outside[8] = c.V
+	outside[8] = uint16(c.V)
 	last := slices.Clone(ids)
-	last[29] = c.V // a target, and no window's input
+	last[29] = uint16(c.V) // a target, and no window's input
 	const check = "gpt: evaluation"
 	for _, tt := range []struct {
 		name   string
-		ids    []int
+		ids    []uint16
 		pos    []int
 		prefix string
 	}{
@@ -461,18 +510,16 @@ func TestEvaluationPanics(t *testing.T) {
 }
 
 func TestWindowsAndRunsPanics(t *testing.T) {
-	panicsWith(t, "t = 0", "gpt: Windows", func() { Windows([]int{1, 2}, 0) })
-	panicsWith(t, "out of order", "gpt: Windows", func() { Windows([]int{3, 2}, 1) })
-	panicsWith(t, "a repeat", "gpt: Windows", func() { Windows([]int{3, 3}, 1) })
-	panicsWith(t, "s = 0", "gpt: Runs", func() { Runs([]int{5}, 0, 1, 1) })
-	panicsWith(t, "n = 0", "gpt: Runs", func() { Runs([]int{5}, 1, 0, 1) })
-	panicsWith(t, "no ends", "gpt: Runs", func() { Runs(nil, 1, 1, 1) })
-	panicsWith(t, "a run to position 0", "gpt: Runs", func() { Runs([]int{3, 9}, 4, 1, 1) })
+	panicsWith(t, "t = 0", "gpt: Windows", func() { Windows(dataset.RangesOf([]int{1, 2}), 0) })
+	panicsWith(t, "s = 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{5}), 0, 1, 1) })
+	panicsWith(t, "n = 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{5}), 1, 0, 1) })
+	panicsWith(t, "no ends", "gpt: Runs", func() { Runs(dataset.Ranges{}, 1, 1, 1) })
+	panicsWith(t, "a run to position 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{3, 9}), 4, 1, 1) })
 }
 
 // sampleByHand is Sample through Forward and every row of the head, from the
 // definition of D14.
-func sampleByHand(m *Model, rng *tensor.RNG, prompt []int, n int) []int {
+func sampleByHand(m *Model, rng *tensor.RNG, prompt []uint16, n int) []uint16 {
 	v := m.Config.V
 	text := slices.Clone(prompt)
 	for range n {
@@ -480,7 +527,7 @@ func sampleByHand(m *Model, rng *tensor.RNG, prompt []int, n int) []int {
 		x := text[start:]
 		z := m.Forward(x, len(x))
 		last := tensor.FromSlice(z.Data[(len(x)-1)*v:], 1, v)
-		text = append(text, nn.Draw(nn.Softmax(last).Data, rng.Float64()))
+		text = append(text, uint16(nn.Draw(nn.Softmax(last).Data, rng.Float64())))
 	}
 	return text[len(prompt):]
 }
@@ -516,7 +563,7 @@ func TestSampleContract(t *testing.T) {
 	c := sharp(1)
 	m := New(c, tensor.NewRNG(1))
 	const n = 40
-	prompt := append(make([]int, 0, 100), testutil.RandomText(tensor.NewRNG(2), 9, c.V)...)
+	prompt := append(make([]uint16, 0, 100), testutil.RandomText(tensor.NewRNG(2), 9, c.V)...)
 	backing := slices.Clone(prompt[:100])
 	got := m.Sample(tensor.NewRNG(3), prompt, n)
 	if len(got) != n {
@@ -532,13 +579,13 @@ func TestSampleContract(t *testing.T) {
 		t.Errorf("seeds 3 and 4 both gave %v", got)
 	}
 	changed := slices.Clone(prompt)
-	changed[len(prompt)-c.T-1] = (changed[len(prompt)-c.T-1] + 1) % c.V
+	changed[len(prompt)-c.T-1] = (changed[len(prompt)-c.T-1] + 1) % uint16(c.V)
 	if same := m.Sample(tensor.NewRNG(3), changed, n); !slices.Equal(got, same) {
 		t.Errorf("an id before the last T changed the sample: %v, want %v", same, got)
 	}
 	// The oldest of the last T reaches only the first draw, and it does reach it.
 	changed = slices.Clone(prompt)
-	changed[len(prompt)-c.T] = (changed[len(prompt)-c.T] + 1) % c.V
+	changed[len(prompt)-c.T] = (changed[len(prompt)-c.T] + 1) % uint16(c.V)
 	reached := false
 	for seed := range uint64(20) {
 		a, b := m.Sample(tensor.NewRNG(seed), prompt, 1), m.Sample(tensor.NewRNG(seed), changed, 1)
@@ -569,8 +616,8 @@ func TestSamplePanics(t *testing.T) {
 	c := small(1)
 	m := New(c, tensor.NewRNG(1))
 	panicsWith(t, "no prompt", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), nil, 1) })
-	panicsWith(t, "n < 0", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), []int{1}, -1) })
-	panicsWith(t, "an id outside [0, V)", "nn: ", func() { m.Sample(tensor.NewRNG(1), []int{c.V}, 1) })
+	panicsWith(t, "n < 0", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), []uint16{1}, -1) })
+	panicsWith(t, "an id outside [0, V)", "nn: ", func() { m.Sample(tensor.NewRNG(1), []uint16{uint16(c.V)}, 1) })
 }
 
 // TestLoop trains a model by trainer.Run, on the ends of Windows, with its train
@@ -579,12 +626,12 @@ func TestSamplePanics(t *testing.T) {
 func TestLoop(t *testing.T) {
 	const period, n = 5, 500
 	c := Config{V: period, T: 8, D: 16, Heads: 2, L: 1}
-	ids := make([]int, n)
+	ids := make([]uint16, n)
 	for i := range ids {
-		ids[i] = i % period
+		ids[i] = uint16(i % period)
 	}
 	m := New(c, tensor.NewRNG(1))
-	train, val := testutil.Span(1, 400), testutil.Span(400, n)
+	train, val := testutil.SpanRanges(1, 400), testutil.Span(400, n)
 	ends := Windows(train, c.T)
 	log := trainer.Run(m, ids, ends, val, optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0), trainer.Config{
 		Batch: 8, Steps: 800, Every: 800, LR: optim.Constant(3e-3), Seed: 2,
@@ -596,8 +643,8 @@ func TestLoop(t *testing.T) {
 		t.Errorf("val %v after training, want below 0.001", last.Val)
 	}
 	for _, start := range []int{0, 2, 4} {
-		for k, id := range m.Sample(tensor.NewRNG(4), []int{start}, 3*c.T) {
-			if want := (start + k + 1) % period; id != want {
+		for k, id := range m.Sample(tensor.NewRNG(4), []uint16{uint16(start)}, 3*c.T) {
+			if want := (start + k + 1) % period; int(id) != want {
 				t.Errorf("from %d: id %d of the sample is %d, want %d", start, k, id, want)
 			}
 		}
@@ -614,19 +661,20 @@ func TestStrideContexts(t *testing.T) {
 	testutil.Experiment(t)
 	text := testutil.Corpus(t, "shakespeare")
 	tok := tokenizer.NewChar(text)
-	ids, err := tok.Encode(text)
+	encoded, err := tok.Encode(text)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ids := dataset.Uint16s(encoded)
 	split := dataset.ChunkSplit(len(ids), dataset.Chunk, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(mlp.MaxContext)
 	c := mainModel(tok.Size())
-	val := split.Val
+	val := split.Val.List()
 
 	ends := Windows(split.Train, c.T)
-	t.Logf("D7: %d window ends of %d train positions (%.1f%%)", len(ends), len(split.Train),
-		100*float64(len(ends))/float64(len(split.Train)))
-	if len(ends) != 881928 || len(split.Train) != 893394 {
-		t.Errorf("%d ends of %d positions, D7 says 881,928 of 893,394", len(ends), len(split.Train))
+	t.Logf("D7: %d window ends of %d train positions (%.1f%%)", ends.Len(), split.Train.Len(),
+		100*float64(ends.Len())/float64(split.Train.Len()))
+	if ends.Len() != 881928 || split.Train.Len() != 893394 {
+		t.Errorf("%d ends of %d positions, D7 says 881,928 of 893,394", ends.Len(), split.Train.Len())
 	}
 
 	n := float64(len(val))

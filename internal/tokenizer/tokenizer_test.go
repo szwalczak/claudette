@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -109,23 +110,23 @@ func TestBitsPerByte(t *testing.T) {
 	tests := []struct {
 		name string
 		tok  Tokenizer
-		ids  []int
+		ids  []uint16
 		pos  []int
 		nats float64
 		want float64
 	}{
-		{"one byte each is bits per character", char, []int{0, 1, 0}, []int{0, 1, 2}, nats, 2},
-		{"a letter of two bytes", char, []int{2}, []int{0}, nats, 1},
-		{"a letter of two among the others", char, []int{2, 0, 1}, []int{0, 1, 2}, nats, 1.5},
-		{"the other positions do not count", char, []int{0, 2, 1}, []int{0, 2}, nats, 2},
-		{"listed twice, counted twice", char, []int{2, 0}, []int{0, 0, 1}, nats, 1.2},
-		{"a token of two bytes", bpe, []int{256, 97}, []int{0}, nats, 1},
-		{"a token of two and one of one", bpe, []int{256, 97}, []int{0, 1}, nats, 4.0 / 3},
-		{"a special token", special, []int{97, 256}, []int{1}, nats, 2.0 / 13},
-		{"a loss of 0", char, []int{0}, []int{0}, 0, 0},
-		{"NaN stays", char, []int{0}, []int{0}, math.NaN(), math.NaN()},
-		{"Inf stays", char, []int{0}, []int{0}, math.Inf(1), math.Inf(1)},
-		{"no positions", char, []int{0}, nil, nats, math.NaN()},
+		{"one byte each is bits per character", char, []uint16{0, 1, 0}, []int{0, 1, 2}, nats, 2},
+		{"a letter of two bytes", char, []uint16{2}, []int{0}, nats, 1},
+		{"a letter of two among the others", char, []uint16{2, 0, 1}, []int{0, 1, 2}, nats, 1.5},
+		{"the other positions do not count", char, []uint16{0, 2, 1}, []int{0, 2}, nats, 2},
+		{"listed twice, counted twice", char, []uint16{2, 0}, []int{0, 0, 1}, nats, 1.2},
+		{"a token of two bytes", bpe, []uint16{256, 97}, []int{0}, nats, 1},
+		{"a token of two and one of one", bpe, []uint16{256, 97}, []int{0, 1}, nats, 4.0 / 3},
+		{"a special token", special, []uint16{97, 256}, []int{1}, nats, 2.0 / 13},
+		{"a loss of 0", char, []uint16{0}, []int{0}, 0, 0},
+		{"NaN stays", char, []uint16{0}, []int{0}, math.NaN(), math.NaN()},
+		{"Inf stays", char, []uint16{0}, []int{0}, math.Inf(1), math.Inf(1)},
+		{"no positions", char, []uint16{0}, nil, nats, math.NaN()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,17 +146,17 @@ func TestBitsPerByte(t *testing.T) {
 // a position outside ids is a panic.
 func TestBitsPerByteErrors(t *testing.T) {
 	char := NewChar("ab")
-	got, err := BitsPerByte(char, []int{0, 9}, []int{0, 1}, 1)
+	got, err := BitsPerByte(char, []uint16{0, 9}, []int{0, 1}, 1)
 	if err == nil || !strings.Contains(err.Error(), "id 9 at index 1") || errors.Unwrap(err) == nil {
 		t.Errorf("error = %v, want one that wraps Decode's about id 9", err)
 	}
 	if !math.IsNaN(got) {
 		t.Errorf("BitsPerByte = %v together with an error, want NaN", got)
 	}
-	if _, err := BitsPerByte(char, []int{0, 9}, []int{0}, 1); err != nil {
+	if _, err := BitsPerByte(char, []uint16{0, 9}, []int{0}, 1); err != nil {
 		t.Errorf("an id outside the positions: %v", err)
 	}
-	testutil.MustPanic(t, "a position outside ids", func() { BitsPerByte(char, []int{0}, []int{1}, 1) })
+	testutil.MustPanic(t, "a position outside ids", func() { BitsPerByte(char, []uint16{0}, []int{1}, 1) })
 }
 
 // TestEncodeSegments: each segment is encoded on its own, under both
@@ -241,15 +242,15 @@ func checkSegmentSplit(t *testing.T, tok Tokenizer, text string) (ids, starts []
 	byTokens := dataset.SegmentSplit(starts, len(ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
 	for _, part := range []struct {
 		name          string
-		chars, tokens []int
+		chars, tokens dataset.Ranges
 	}{{"train", byChars.Train, byTokens.Train}, {"val", byChars.Val, byTokens.Val}, {"test", byChars.Test, byTokens.Test}} {
-		want := make([]rune, len(part.chars))
-		for i, p := range part.chars {
-			want[i] = chars[p]
+		want := make([]rune, 0, part.chars.Len())
+		for _, p := range part.chars.List() {
+			want = append(want, chars[p])
 		}
-		got := make([]int, len(part.tokens))
-		for i, p := range part.tokens {
-			got[i] = ids[p]
+		got := make([]int, 0, part.tokens.Len())
+		for _, p := range part.tokens.List() {
+			got = append(got, ids[p])
 		}
 		if back, err := tok.Decode(got); err != nil || back != string(want) {
 			t.Errorf("%s: the tokens of SegmentSplit are not the text of ChunkSplit (%d and %d bytes, %v)", part.name, len(back), len(string(want)), err)
@@ -270,7 +271,7 @@ func TestSegmentSplitOfTokens(t *testing.T) {
 	ids, starts := checkSegmentSplit(t, c, text)
 	got := dataset.SegmentSplit(starts, len(ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
 	want := dataset.ChunkSplit(len(ids), dataset.Chunk, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
-	if !slices.Equal(got.Train, want.Train) || !slices.Equal(got.Val, want.Val) || !slices.Equal(got.Test, want.Test) {
+	if !reflect.DeepEqual(got, want) {
 		t.Error("over the characters of Char, SegmentSplit is not ChunkSplit")
 	}
 }

@@ -185,12 +185,20 @@ func Span(lo, hi int) []int {
 	return pos
 }
 
+// SpanRanges returns the positions of Span(lo, hi) as one run, the train part
+// that trainer.Run and gpt.Windows take (D6 of tasks/08-tinystories.md). Panics
+// for lo < 0.
+func SpanRanges(lo, hi int) dataset.Ranges {
+	return dataset.NewRanges(dataset.Range{Lo: lo, Hi: max(lo, hi)})
+}
+
 // RandomText returns l ids drawn uniformly from [0, v) with rng, a text for a
-// test that needs no corpus.
-func RandomText(rng *tensor.RNG, l, v int) []int {
-	ids := make([]int, l)
+// test that needs no corpus, as a model reads it (D5 of tasks/08-tinystories.md).
+// v is at most dataset.MaxVocab.
+func RandomText(rng *tensor.RNG, l, v int) []uint16 {
+	ids := make([]uint16, l)
 	for i := range ids {
-		ids[i] = int(rng.Float64() * float64(v))
+		ids[i] = uint16(rng.Float64() * float64(v))
 	}
 	return ids
 }

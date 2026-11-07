@@ -39,9 +39,9 @@ func TestRunAtWorkers(t *testing.T) {
 	t.Run("gpt", func(t *testing.T) {
 		testutil.SameAtWorkers(t, func() []float64 {
 			m := gpt.New(gpt.Config{V: 40, T: 16, D: 64, Heads: 4, L: 2, Dropout: 0.1}, tensor.NewRNG(1))
-			ends := gpt.Windows(testutil.Span(1, len(text)), m.Config.T)
+			ends := gpt.Windows(testutil.SpanRanges(1, len(text)), m.Config.T)
 			opt := optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01)
-			return numbers(Run(m, text, ends, ends[:40], opt, tc), m.Params())
+			return numbers(Run(m, text, ends, ends.List()[:40], opt, tc), m.Params())
 		})
 	})
 	mtc := tc
@@ -61,8 +61,8 @@ func TestRunAtWorkers(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			testutil.SameAtWorkers(t, func() []float64 {
 				m := mlp.New(c.mc, tensor.NewRNG(1))
-				pos := testutil.Span(c.mc.Context, len(text))
-				return numbers(Run(m, text, pos, pos[:200], c.opt(m.Params()), mtc), m.Params())
+				pos := testutil.SpanRanges(c.mc.Context, len(text))
+				return numbers(Run(m, text, pos, pos.List()[:200], c.opt(m.Params()), mtc), m.Params())
 			})
 		})
 	}

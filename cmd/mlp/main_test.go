@@ -83,7 +83,7 @@ func bitsPerByte(nats float64, ids, pos []int) float64 {
 }
 
 // sampleOf returns the positions of the train loss of a run of cfg.
-func sampleOf(cfg config, train, val []int) []int {
+func sampleOf(cfg config, train dataset.Ranges, val []int) []int {
 	return trainer.Config{Seed: cfg.seed + 1}.Sample(train, val)
 }
 
@@ -132,15 +132,15 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []trainer.Point) {
 	if cfg.sched == "cosine" {
 		lr = optim.WarmupCosine(float32(cfg.lr), float32(cfg.lr)/10, cfg.warmup, cfg.steps)
 	}
-	return m, trainer.Run(m, ids, train, s.Val, opt, trainer.Config{
+	return m, trainer.Run(m, dataset.Uint16s(ids), train, s.Val.List(), opt, trainer.Config{
 		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, LR: lr, Clip: cfg.clip, Seed: cfg.seed + 1})
 }
 
 // sampleByHand returns the sample of m after the ids prompt that run should
 // print: n characters drawn with the seed + 2 of cfg, decoded.
-func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []int) string {
+func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []uint16) string {
 	t.Helper()
-	sample, err := abTok.Decode(m.Sample(tensor.NewRNG(cfg.seed+2), prompt, cfg.n))
+	sample, err := abTok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(cfg.seed+2), prompt, cfg.n)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,14 +160,14 @@ func TestRun(t *testing.T) {
 	out := output(t, cfg)
 
 	ids, s := abSplit(t, abText, 0)
-	baseline, alpha := bigram.Baseline(ids, s.Train, s.Val, 3)
+	baseline, alpha := bigram.Baseline(ids, s.Train.List(), s.Val.List(), 3)
 	m, log := trainByHand(t, cfg)
 	want := []string{
 		"shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
-		fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", len(s.Train), len(s.Val), len(s.Test)),
+		fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", s.Train.Len(), s.Val.Len(), s.Test.Len()),
 		fmt.Sprintf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline),
 		"model: n = 2, d = 2, H = 4, tanh: 41 parameters\n",
-		fmt.Sprintf("training: 30 steps of 8 positions (%.2f epochs), lr 0.3, lr/10 from step 24, l2 0, seed 1\n", 240/float64(len(s.Train))),
+		fmt.Sprintf("training: 30 steps of 8 positions (%.2f epochs), lr 0.3, lr/10 from step 24, l2 0, seed 1\n", 240/float64(s.Train.Len())),
 	}
 	for _, p := range log {
 		want = append(want, fmt.Sprintf("step %2d  batch %6.4f  train %.4f  val %.4f\n", p.Step, p.Batch, p.Train, p.Val))
@@ -178,11 +178,11 @@ func TestRun(t *testing.T) {
 		nats float64
 		pos  []int
 		note string
-	}{{"train", end.Train, sampleOf(cfg, s.Train, s.Val), fmt.Sprintf(" (a sample of %d positions)", len(s.Val))}, {"val  ", end.Val, s.Val, ""}} {
+	}{{"train", end.Train, sampleOf(cfg, s.Train, s.Val.List()), fmt.Sprintf(" (a sample of %d positions)", s.Val.Len())}, {"val  ", end.Val, s.Val.List(), ""}} {
 		want = append(want, fmt.Sprintf("%s loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
 			part.name, part.nats, part.nats/math.Ln2, bitsPerByte(part.nats, ids, part.pos), part.note))
 	}
-	want = append(want, "\nsample of 20 characters after \"\\n\", seed 3:\n"+sampleByHand(t, cfg, m, []int{0, 0})+"\n")
+	want = append(want, "\nsample of 20 characters after \"\\n\", seed 3:\n"+sampleByHand(t, cfg, m, []uint16{0, 0})+"\n")
 	if got := strings.Join(want, ""); out != got {
 		t.Errorf("output:\n%s\nwant:\n%s", out, got)
 	}
@@ -330,15 +330,15 @@ func TestRunSample(t *testing.T) {
 	tests := []struct {
 		prompt string
 		n      int
-		quoted string // the prompt in the header
-		ids    []int  // the context: "\n" = 0, b = 1, ą = 2
+		quoted string   // the prompt in the header
+		ids    []uint16 // the context: "\n" = 0, b = 1, ą = 2
 	}{
-		{`\n`, 20, `"\n"`, []int{0, 0}},
-		{"b", 20, `"b"`, []int{0, 1}},
-		{"", 20, `""`, []int{0, 0}},
-		{"ąb", 20, `"ąb"`, []int{2, 1}},
-		{`bb\nąb\n`, 50, `"bb\nąb\n"`, []int{1, 0}},
-		{`\n`, 0, `"\n"`, []int{0, 0}},
+		{`\n`, 20, `"\n"`, []uint16{0, 0}},
+		{"b", 20, `"b"`, []uint16{0, 1}},
+		{"", 20, `""`, []uint16{0, 0}},
+		{"ąb", 20, `"ąb"`, []uint16{2, 1}},
+		{`bb\nąb\n`, 50, `"bb\nąb\n"`, []uint16{1, 0}},
+		{`\n`, 0, `"\n"`, []uint16{0, 0}},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%q, n = %d", tt.prompt, tt.n), func(t *testing.T) {
@@ -370,17 +370,17 @@ func TestRunCut(t *testing.T) {
 	_, s := abSplit(t, abText, cfg.cut)
 	want := []string{
 		"shakespeare, its first 10003 characters: 10003 characters in 13338 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
-		fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", len(s.Train), len(s.Val), len(s.Test)),
+		fmt.Sprintf("split by chunks of 1000 from position 16: train %d, val %d, test %d positions\n", s.Train.Len(), s.Val.Len(), s.Test.Len()),
 		fmt.Sprintf("step %2d  batch %6.4f  train %.4f  val %.4f\n", log[len(log)-1].Step, log[len(log)-1].Batch, log[len(log)-1].Train, log[len(log)-1].Val),
-		"\nsample of 20 characters after \"\\n\", seed 3:\n" + sampleByHand(t, cfg, m, []int{0, 0}) + "\n",
+		"\nsample of 20 characters after \"\\n\", seed 3:\n" + sampleByHand(t, cfg, m, []uint16{0, 0}) + "\n",
 	}
 	for _, line := range want {
 		if !strings.Contains(out, line) {
 			t.Errorf("output lacks %q:\n%s", line, out)
 		}
 	}
-	if len(s.Val) != 1000 {
-		t.Errorf("the cut text has %d val positions, want one chunk", len(s.Val))
+	if s.Val.Len() != 1000 {
+		t.Errorf("the cut text has %d val positions, want one chunk", s.Val.Len())
 	}
 	if svg, err := os.ReadFile(cfg.svg); err != nil || !strings.Contains(string(svg), "MLP on shakespeare, its first 10003 characters: n = 2") {
 		t.Errorf("the chart's title does not name the cut (%v):\n%s", err, svg)
@@ -419,22 +419,22 @@ func TestRunTrainFrac(t *testing.T) {
 			cfg.trainFrac = tt.frac
 			out := output(t, cfg)
 			kept := dataset.KeepChunks(s.Train, 1000, tt.frac, 1)
-			if n := len(kept); n > tt.chunks*1000 || n <= (tt.chunks-1)*1000 {
+			if n := kept.Len(); n > tt.chunks*1000 || n <= (tt.chunks-1)*1000 {
 				t.Fatalf("KeepChunks kept %d positions, want %d chunks", n, tt.chunks)
 			}
-			baseline, alpha := bigram.Baseline(ids, kept, s.Val, 3)
+			baseline, alpha := bigram.Baseline(ids, kept.List(), s.Val.List(), 3)
 			note := " (a sample of 1000 positions)"
 			if tt.all {
-				note = fmt.Sprintf(" (all %d positions)", len(kept))
+				note = fmt.Sprintf(" (all %d positions)", kept.Len())
 			}
 			_, log := trainByHand(t, cfg)
 			end := log[len(log)-1]
 			want := []string{
-				fmt.Sprintf("train-frac %v: %d of the %d train positions, in whole chunks\n", tt.frac, len(kept), len(s.Train)),
+				fmt.Sprintf("train-frac %v: %d of the %d train positions, in whole chunks\n", tt.frac, kept.Len(), s.Train.Len()),
 				fmt.Sprintf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline),
-				fmt.Sprintf("training: 30 steps of 8 positions (%.2f epochs), lr 0.3, lr/10 from step 24", 240/float64(len(kept))),
+				fmt.Sprintf("training: 30 steps of 8 positions (%.2f epochs), lr 0.3, lr/10 from step 24", 240/float64(kept.Len())),
 				fmt.Sprintf("train loss %.4f nats = %.3f bits per character = %.3f bits per byte%s\n",
-					end.Train, end.Train/math.Ln2, bitsPerByte(end.Train, ids, sampleOf(cfg, kept, s.Val)), note),
+					end.Train, end.Train/math.Ln2, bitsPerByte(end.Train, ids, sampleOf(cfg, kept, s.Val.List())), note),
 			}
 			for _, p := range log {
 				want = append(want, fmt.Sprintf("step %2d  batch %6.4f  train %.4f  val %.4f\n", p.Step, p.Batch, p.Train, p.Val))
@@ -459,7 +459,7 @@ func TestRunTest(t *testing.T) {
 	out := output(t, cfg)
 	ids, s := abSplit(t, text, 0)
 	m, log := trainByHand(t, cfg)
-	val, test := log[len(log)-1].Val, m.Loss(ids, s.Test)
+	val, test := log[len(log)-1].Val, m.Loss(dataset.Uint16s(ids), s.Test.List())
 	if fmt.Sprintf("%.4f", val) == fmt.Sprintf("%.4f", test) {
 		t.Fatalf("val and test losses %v and %v agree to 4 decimals: the report cannot tell them apart", val, test)
 	}
@@ -468,7 +468,7 @@ func TestRunTest(t *testing.T) {
 		name string
 		nats float64
 		pos  []int
-	}{{"val  ", val, s.Val}, {"test ", test, s.Test}} {
+	}{{"val  ", val, s.Val.List()}, {"test ", test, s.Test.List()}} {
 		fmt.Fprintf(&want, "%s loss %.4f nats = %.3f bits per character = %.3f bits per byte\n",
 			part.name, part.nats, part.nats/math.Ln2, bitsPerByte(part.nats, ids, part.pos))
 	}
@@ -499,12 +499,12 @@ func TestRunBytesOfEachPart(t *testing.T) {
 	out := output(t, cfg)
 	ids, s := abSplit(t, text.String(), 0)
 	m, log := trainByHand(t, cfg)
-	end := log[len(log)-1]
+	end, nats := log[len(log)-1], m.Loss(dataset.Uint16s(ids), s.Test.List())
 	for _, line := range []string{
 		fmt.Sprintf("val   loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", end.Val, end.Val/math.Ln2),
-		fmt.Sprintf("test  loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", m.Loss(ids, s.Test), m.Loss(ids, s.Test)/math.Ln2),
+		fmt.Sprintf("test  loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", nats, nats/math.Ln2),
 		fmt.Sprintf("train loss %.4f nats = %.3f bits per character = %.3f bits per byte (a sample of %d positions)\n", end.Train, end.Train/math.Ln2,
-			bitsPerByte(end.Train, ids, sampleOf(cfg, s.Train, s.Val)), len(s.Val)),
+			bitsPerByte(end.Train, ids, sampleOf(cfg, s.Train, s.Val.List())), s.Val.Len()),
 	} {
 		if !strings.Contains(out, line) {
 			t.Errorf("output lacks %q:\n%s", line, out)
@@ -932,7 +932,7 @@ func TestRecipeCSV(t *testing.T) {
 			}
 			x := recipe.New(r, c)
 			var want bytes.Buffer
-			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val.List(), x.Opt, x.TC)); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(path)

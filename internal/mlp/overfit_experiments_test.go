@@ -108,10 +108,10 @@ func TestOverfitting(t *testing.T) {
 				if i == 0 {
 					tc.Every = fine
 				}
-				log := trainer.Run(m, ids, train, s.Val, optim.NewSGD(m.Params(), 0, r.l2), tc)
-				_, entropy := perCharacter(m, ids, s.Val)
+				log := trainer.Run(m, ids, train, s.Val.List(), optim.NewSGD(m.Params(), 0, r.l2), tc)
+				_, entropy := perCharacter(m, ids, s.Val.List())
 				h, _ := meanSD(entropy)
-				results[i] = result{log, m.NumParams(), len(train), h, weightNorm(m)}
+				results[i] = result{log, m.NumParams(), train.Len(), h, weightNorm(m)}
 			})
 		}
 	})
@@ -127,8 +127,8 @@ func TestOverfitting(t *testing.T) {
 			r.name, res.params, res.train, float64(res.params)/float64(res.train), e.Train, e.Val, e.Val-e.Train,
 			low.Val, low.Step, low.Train, res.entropy, res.norm)
 	}
-	all, _ := bigram.Baseline(ids, s.Train, s.Val, v)
-	few, alpha := bigram.Baseline(ids, dataset.KeepChunks(s.Train, 1000, 0.03, 1), s.Val, v)
+	all, _ := baseline(ids, s.Train, s.Val, v)
+	few, alpha := baseline(ids, dataset.KeepChunks(s.Train, 1000, 0.03, 1), s.Val, v)
 	t.Logf("the counted bigram: val %.4f on all the train chunks, %.4f on 3%% of them (α = %v); uniform: ln V = %.4f",
 		all, few, alpha, math.Log(float64(v)))
 	t.Logf("‖w‖ at D5's start: %.1f (H = 512)", weightNorm(New(overfitModel(v), tensor.NewRNG(1))))
@@ -215,8 +215,8 @@ func TestFinalModels(t *testing.T) {
 	})
 	for i, c := range corpora {
 		s, v := c.split, c.tok.Size()
-		_, alpha := bigram.Baseline(c.ids, s.Train, s.Val, v)
-		p := bigram.CountAt(c.ids, s.Train, v).Probs(alpha)
+		_, alpha := baseline(c.ids, s.Train, s.Val, v)
+		p := bigram.CountAt(dataset.Ints(c.ids), s.Train.List(), v).Probs(alpha)
 		for _, model := range []struct {
 			name string
 			loss func(pos []int) []float64 // the loss of every position of pos
@@ -226,18 +226,18 @@ func TestFinalModels(t *testing.T) {
 			{"the counted bigram", func(pos []int) []float64 {
 				loss := make([]float64, len(pos))
 				for k, t := range pos {
-					loss[k] = -math.Log(float64(p.Data[c.ids[t-1]*v+c.ids[t]]))
+					loss[k] = -math.Log(float64(p.Data[int(c.ids[t-1])*v+int(c.ids[t])]))
 				}
 				return loss
-			}, bigram.NLLAt(p, c.ids, s.Val)},
+			}, bigram.NLLAt(p, dataset.Ints(c.ids), s.Val.List())},
 		} {
-			val, test := model.loss(s.Val), model.loss(s.Test)
+			val, test := model.loss(s.Val.List()), model.loss(s.Test.List())
 			mv, sv := meanSD(val)
 			mt, st := meanSD(test)
 			if !(math.Abs(mv-model.val) <= 1e-9) {
 				t.Errorf("%s, %s: the per-character val losses average %v, want %v", c.name, model.name, mv, model.val)
 			}
-			cv, ct := chunkSE(s.Val, val, 1000), chunkSE(s.Test, test, 1000)
+			cv, ct := chunkSE(s.Val.List(), val, 1000), chunkSE(s.Test.List(), test, 1000)
 			se := math.Hypot(cv, ct)
 			t.Logf("%s, %s: val %.4f (SE %.4f per character, %.4f by chunks), test %.4f (SE %.4f, %.4f); "+
 				"test − val %+.4f, %.1f SE of the difference",

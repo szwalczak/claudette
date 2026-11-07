@@ -85,15 +85,15 @@ func (u tokenRun) run(t *testing.T, c *recipe.Corpus, then ...closing) tokenOutc
 	r := u.r
 	x := recipe.New(r, c)
 	tc := x.TC
-	o := tokenOutcome{params: x.Model.NumParams(), trainIDs: len(c.Train),
-		trainBits: c.BitsPerNat(tc.Sample(x.Train, c.Split.Val)), valBits: c.BitsPerNat(c.Split.Val),
-		epochs: float64(r.Steps) * float64(r.Batch*r.Context) / float64(len(c.Train))}
+	o := tokenOutcome{params: x.Model.NumParams(), trainIDs: c.Train.Len(),
+		trainBits: c.BitsPerNat(tc.Sample(x.Train, c.Split.Val.List())), valBits: c.BitsPerNat(c.Split.Val.List()),
+		epochs: float64(r.Steps) * float64(r.Batch*r.Context) / float64(c.Train.Len())}
 	tc.Report = func(p trainer.Point) {
 		t.Logf("step %4d: batch %.4f, train %.4f = %.4f, val %.4f = %.4f bits per byte, norm %.3f, largest %.3f, clipped %d",
 			p.Step, p.Batch, p.Train, o.train(p), p.Val, o.val(p), p.Norm, p.MaxNorm, p.Clipped)
 	}
 	start := time.Now()
-	o.log = trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, tc)
+	o.log = trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, tc)
 	o.took = time.Since(start)
 	for _, f := range then {
 		f(t, &o, x, c)

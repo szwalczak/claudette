@@ -26,12 +26,12 @@ import (
 // SGD at η = 0.1 on batches of b, drawn from the seed 2: with LayerNorm at
 // b = 64 it is step 5's D3 run. A BatchNorm's running averages move with the
 // momentum m. It returns the model and the last point of its log.
-func trainDeep(ids []int, s dataset.Positions, v int, norm string, b, steps int, m float64) (*Model, trainer.Point) {
+func trainDeep(ids []uint16, s dataset.Positions, v int, norm string, b, steps int, m float64) (*Model, trainer.Point) {
 	model := New(withNorm(deepModel(v, "tanh"), norm), tensor.NewRNG(1))
 	for _, bn := range batchNorms(model) {
 		bn.Momentum = m
 	}
-	log := trainer.Run(model, ids, s.Train, s.Val, optim.NewSGD(model.Params(), 0, 0),
+	log := trainer.Run(model, ids, s.Train, s.Val.List(), optim.NewSGD(model.Params(), 0, 0),
 		trainer.Config{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(0.1), Seed: 2})
 	return model, last(log)
 }
@@ -40,7 +40,7 @@ func trainDeep(ids []int, s dataset.Positions, v int, norm string, b, steps int,
 // of batches move with the rest of its batch, in training (train) or in
 // evaluation: the largest |Δz| of its row against its row in batches[0], and
 // its loss in each batch.
-func coupling(m *Model, ids []int, batches [][]int, train bool) (change float64, losses []float64) {
+func coupling(m *Model, ids []uint16, batches [][]int, train bool) (change float64, losses []float64) {
 	v := m.Config.V
 	var first []float32
 	for _, batch := range batches {
@@ -61,7 +61,7 @@ func coupling(m *Model, ids []int, batches [][]int, train bool) (change float64,
 // b consecutive positions; len(pos) must be a multiple of b. With BatchNorm
 // each batch is normalized by its own statistics, and the running averages
 // move.
-func lossInTraining(m *Model, ids, pos []int, b int) float64 {
+func lossInTraining(m *Model, ids []uint16, pos []int, b int) float64 {
 	var sum float64
 	for batch := range slices.Chunk(pos, b) {
 		sum += trainingLoss(m, ids, batch) * float64(b) / float64(len(pos))
@@ -108,14 +108,14 @@ func TestBatchNormCoupling(t *testing.T) {
 	})
 
 	rng := tensor.NewRNG(3)
-	t0 := s.Train[rng.IntN(len(s.Train))]
+	t0 := s.Train.At(rng.IntN(s.Train.Len()))
 	batches := make([][]int, 9)
 	for k := range batches {
 		batches[k] = make([]int, b)
 		batches[k][0] = t0
 		draw(rng, s.Train, batches[k][1:])
 	}
-	val := s.Val[:len(s.Val)/b*b]
+	val := s.Val.List()[:s.Val.Len()/b*b]
 	for i, norm := range norms {
 		m := models[i]
 		inTraining, lossesTraining := coupling(clone(m), ids, batches, true)

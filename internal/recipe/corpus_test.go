@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"llm/internal/bigram"
 	"llm/internal/dataset"
@@ -45,12 +46,12 @@ func TestLoad(t *testing.T) {
 		ids, _ := tok.Encode(string([]rune(abText)[:tt.chars]))
 		split := dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(mlp.MaxContext)
 		train := dataset.KeepChunks(split.Train, 1000, tt.trainFrac, 1)
-		if c.Name != tt.name || c.Bytes != tt.bytes || c.Tok.Size() != 3 || !slices.Equal(c.IDs, ids) ||
-			!reflect.DeepEqual(c.Split, split) || !slices.Equal(c.Train, train) {
+		if c.Name != tt.name || c.Bytes != tt.bytes || c.Tok.Size() != 3 || !slices.Equal(c.IDs, dataset.Uint16s(ids)) ||
+			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) {
 			t.Errorf("cut %d, train-frac %v: Load = %q, %d bytes, V = %d, %d ids, %d train positions; want %q, %d bytes, V = 3, %d ids, %d",
-				tt.cut, tt.trainFrac, c.Name, c.Bytes, c.Tok.Size(), len(c.IDs), len(c.Train), tt.name, tt.bytes, len(ids), len(train))
+				tt.cut, tt.trainFrac, c.Name, c.Bytes, c.Tok.Size(), len(c.IDs), c.Train.Len(), tt.name, tt.bytes, len(ids), train.Len())
 		}
-		wantVal, wantAlpha := bigram.Baseline(ids, train, split.Val, 3)
+		wantVal, wantAlpha := bigram.Baseline(ids, train.List(), split.Val.List(), 3)
 		if val, alpha := c.Baseline(); val != wantVal || alpha != wantAlpha {
 			t.Errorf("cut %d: Baseline = %v, %v; want %v, %v", tt.cut, val, alpha, wantVal, wantAlpha)
 		}
@@ -67,6 +68,8 @@ func TestLoad(t *testing.T) {
 		{dir, func(r *Recipe) { r.Cut = 9000 }, "shakespeare, its first 9000 characters has 9000 characters, too few for a val split"},
 		{dir, func(r *Recipe) { r.TrainFrac = 0.09 }, "train-frac = 0.09 keeps none of the train chunks of shakespeare"},
 		{testutil.CorpusDir(t, "ab\n\xff\n"), func(r *Recipe) {}, "not valid UTF-8"},
+		{testutil.CorpusDir(t, distinct(dataset.MaxVocab+1)), func(r *Recipe) {},
+			"shakespeare has 65537 distinct characters, and a text holds at most 65536 ids"},
 	} {
 		r := small()
 		tt.change(&r)
@@ -76,6 +79,25 @@ func TestLoad(t *testing.T) {
 			t.Errorf("Load of %+v in %s = %v, want an error containing %q, the hint only for a missing file", r, tt.dir, err, tt.want)
 		}
 	}
+	// The largest vocabulary that a text holds is no error.
+	if c, err := Load(testutil.CorpusDir(t, distinct(dataset.MaxVocab)), small()); err != nil {
+		t.Errorf("a text of %d distinct characters: %v", dataset.MaxVocab, err)
+	} else if c.Tok.Size() != dataset.MaxVocab || c.IDs[len(c.IDs)-1] != dataset.MaxVocab-1 {
+		t.Errorf("a text of %d distinct characters: V = %d, the last id %d", dataset.MaxVocab, c.Tok.Size(), c.IDs[len(c.IDs)-1])
+	}
+}
+
+// distinct returns a text of n distinct characters, from U+0100 on, with no
+// surrogate, which UTF-8 cannot hold.
+func distinct(n int) string {
+	var b strings.Builder
+	for r := rune(0x100); n > 0; r++ {
+		if utf8.ValidRune(r) {
+			b.WriteRune(r)
+			n--
+		}
+	}
+	return b.String()
 }
 
 // TestLoadTokens: a corpus on tokens is the token file on its own segments: its
@@ -94,9 +116,9 @@ func TestLoadTokens(t *testing.T) {
 		}
 		split := dataset.SegmentSplit(toks.Starts, len(toks.IDs), 0.1, 0.1, 1).From(mlp.MaxContext)
 		train := dataset.KeepSegments(split.Train, toks.Starts, frac, 1)
-		if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != 16000 || c.Tok.Size() != tokensV || !slices.Equal(c.IDs, toks.IDs) ||
-			!reflect.DeepEqual(c.Split, split) || !slices.Equal(c.Train, train) {
-			t.Errorf("train-frac %v: Load = %q, %q, %d bytes, V = %d, %d ids, %d train positions", frac, c.Name, c.Unit, c.Bytes, c.Tok.Size(), len(c.IDs), len(c.Train))
+		if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != 16000 || c.Tok.Size() != tokensV || !slices.Equal(c.IDs, dataset.Uint16s(toks.IDs)) ||
+			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) {
+			t.Errorf("train-frac %v: Load = %q, %q, %d bytes, V = %d, %d ids, %d train positions", frac, c.Name, c.Unit, c.Bytes, c.Tok.Size(), len(c.IDs), c.Train.Len())
 		}
 		chars := small()
 		chars.TrainFrac = frac
@@ -114,11 +136,11 @@ func TestLoadTokens(t *testing.T) {
 }
 
 // textAt returns the text of c's ids at the positions pos.
-func textAt(t *testing.T, c *Corpus, pos []int) string {
+func textAt(t *testing.T, c *Corpus, pos dataset.Ranges) string {
 	t.Helper()
-	ids := make([]int, len(pos))
-	for i, p := range pos {
-		ids[i] = c.IDs[p]
+	ids := make([]int, 0, pos.Len())
+	for _, p := range pos.List() {
+		ids = append(ids, int(c.IDs[p]))
 	}
 	text, err := c.Tok.Decode(ids)
 	if err != nil {
@@ -291,7 +313,7 @@ func TestBitsPerNatTokens(t *testing.T) {
 	}
 	var sizes []int
 	for _, id := range c.IDs[:40] {
-		text, err := c.Tok.Decode([]int{id})
+		text, err := c.Tok.Decode([]int{int(id)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -321,13 +343,13 @@ func TestPrompt(t *testing.T) {
 	c := &Corpus{Tok: tokenizer.NewChar(abText)}
 	tests := []struct {
 		prompt string
-		want   []int
+		want   []uint16
 	}{
-		{"", []int{0, 0, 0}},
-		{"b", []int{0, 0, 1}},
-		{"ąb", []int{0, 2, 1}},
-		{"bąb", []int{1, 2, 1}},
-		{"b\nąb", []int{1, 0, 2, 1}},
+		{"", []uint16{0, 0, 0}},
+		{"b", []uint16{0, 0, 1}},
+		{"ąb", []uint16{0, 2, 1}},
+		{"bąb", []uint16{1, 2, 1}},
+		{"b\nąb", []uint16{1, 0, 2, 1}},
 	}
 	for _, tt := range tests {
 		if got, err := c.Prompt(tt.prompt, 3); err != nil || !slices.Equal(got, tt.want) {
@@ -341,7 +363,7 @@ func TestPrompt(t *testing.T) {
 	if _, err := noNewline.Prompt("a", 2); err == nil || !strings.Contains(err.Error(), `padding it needs "\n"`) {
 		t.Errorf(`Prompt("a", 2) without "\n" = %v, want an error about the padding`, err)
 	}
-	if got, err := noNewline.Prompt("ba", 2); err != nil || !slices.Equal(got, []int{1, 0}) {
+	if got, err := noNewline.Prompt("ba", 2); err != nil || !slices.Equal(got, []uint16{1, 0}) {
 		t.Errorf(`Prompt("ba", 2) without "\n" = %v, %v; want [1 0]`, got, err)
 	}
 }
@@ -356,8 +378,8 @@ func TestRealCorpora(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Split.Train) != 893394 || len(c.Split.Val) != 111000 || len(c.Train) != 893394 || c.Tok.Size() != 65 {
-		t.Errorf("split train %d, val %d, kept %d, V = %d", len(c.Split.Train), len(c.Split.Val), len(c.Train), c.Tok.Size())
+	if c.Split.Train.Len() != 893394 || c.Split.Val.Len() != 111000 || c.Train.Len() != 893394 || c.Tok.Size() != 65 {
+		t.Errorf("split train %d, val %d, kept %d, V = %d", c.Split.Train.Len(), c.Split.Val.Len(), c.Train.Len(), c.Tok.Size())
 	}
 	if n := New(r, c).Model.NumParams(); n != 143569 {
 		t.Errorf("phase 5's model on shakespeare has %d parameters, want 143,569", n)
@@ -389,16 +411,16 @@ func TestRealTokens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(c.IDs) != tt.ids || len(c.Train) != tt.train || len(c.Split.Val) != tt.val || c.Tok.Size() != 1024 ||
-			c.Split.Val[0] != tt.firstVal || c.Train[0] != tt.firstOfTrain {
-			t.Errorf("%s: %d ids, train %d from %d, val %d from %d, V = %d", tt.corpus, len(c.IDs), len(c.Train), c.Train[0],
-				len(c.Split.Val), c.Split.Val[0], c.Tok.Size())
+		if len(c.IDs) != tt.ids || c.Train.Len() != tt.train || c.Split.Val.Len() != tt.val || c.Tok.Size() != 1024 ||
+			c.Split.Val.At(0) != tt.firstVal || c.Train.At(0) != tt.firstOfTrain {
+			t.Errorf("%s: %d ids, train %d from %d, val %d from %d, V = %d", tt.corpus, len(c.IDs), c.Train.Len(), c.Train.At(0),
+				c.Split.Val.Len(), c.Split.Val.At(0), c.Tok.Size())
 		}
 		x := New(r, c)
-		if len(x.Train) != tt.ends || x.Model.NumParams() != 932608 {
-			t.Errorf("%s: %d ends, %d parameters", tt.corpus, len(x.Train), x.Model.NumParams())
+		if x.Train.Len() != tt.ends || x.Model.NumParams() != 932608 {
+			t.Errorf("%s: %d ends, %d parameters", tt.corpus, x.Train.Len(), x.Model.NumParams())
 		}
-		if got := c.BitsPerNat(c.Split.Val); !(math.Abs(got-tt.bitsPerNat) <= 5e-5) {
+		if got := c.BitsPerNat(c.Split.Val.List()); !(math.Abs(got-tt.bitsPerNat) <= 5e-5) {
 			t.Errorf("%s: a nat on val is %v bits per byte, want %v", tt.corpus, got, tt.bitsPerNat)
 		}
 		r.Vocab = 0
@@ -406,7 +428,7 @@ func TestRealTokens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := chars.BitsPerNat(chars.Split.Val); !(math.Abs(got-tt.bitsPerChar) <= 5e-5) {
+		if got := chars.BitsPerNat(chars.Split.Val.List()); !(math.Abs(got-tt.bitsPerChar) <= 5e-5) {
 			t.Errorf("%s: a nat on the val of characters is %v bits per byte, want %v", tt.corpus, got, tt.bitsPerChar)
 		}
 		if got, want := textAt(t, c, c.Split.Val), textAt(t, chars, chars.Split.Val); got != want {

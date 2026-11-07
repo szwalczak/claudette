@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/dataset"
 	"llm/internal/diag"
 	"llm/internal/gpt"
 	"llm/internal/nn"
@@ -84,7 +85,7 @@ func loadRecipe(t *testing.T, r recipe.Recipe) *recipe.Corpus {
 // to lr/10, clipping at 2, and a train column from gpt.Runs, whose cost is val's
 // (D9), drawn with the batches' seed as recipe.New draws it. Every point goes to
 // t.Logf, so a long run shows its progress.
-func (r row) start(t *testing.T, c *recipe.Corpus, lr float32, seed uint64) (*gpt.Model, []int, trainer.Config) {
+func (r row) start(t *testing.T, c *recipe.Corpus, lr float32, seed uint64) (*gpt.Model, dataset.Ranges, trainer.Config) {
 	shape := r.shape
 	shape.V = c.Tok.Size()
 	ends := gpt.Windows(c.Train, shape.T)
@@ -93,7 +94,7 @@ func (r row) start(t *testing.T, c *recipe.Corpus, lr float32, seed uint64) (*gp
 		LR:          optim.WarmupCosine(lr, lr/10, r.warmup, r.steps),
 		Clip:        clipNorm,
 		Seed:        seed + 1,
-		TrainSample: gpt.Runs(ends, shape.T/2, len(c.Split.Val), seed+1),
+		TrainSample: gpt.Runs(ends, shape.T/2, c.Split.Val.Len(), seed+1),
 		Report: func(p trainer.Point) {
 			t.Logf("step %4d: batch %.4f, train %.4f, val %.4f, norm %.3f, largest %.3f, clipped %d",
 				p.Step, p.Batch, p.Train, p.Val, p.Norm, p.MaxNorm, p.Clipped)
@@ -167,7 +168,7 @@ func TestRateSweep(t *testing.T) {
 			t.Run(fmt.Sprintf("lr=%v/seed=%d", st.lr, st.seed), func(t *testing.T) {
 				t.Parallel()
 				m, ends, tc := sweepRow.start(t, c, st.lr, st.seed)
-				logs[i] = trainer.Run(m, c.IDs, ends, c.Split.Val, adamW(m), tc)
+				logs[i] = trainer.Run(m, c.IDs, ends, c.Split.Val.List(), adamW(m), tc)
 			})
 		}
 	})
@@ -278,10 +279,10 @@ func TestMatrices(t *testing.T) {
 
 // spread returns n ends spaced evenly over ends: the fixed batch of an inspection,
 // the same for every model of a split (D4 of tasks/05-deep.md).
-func spread(ends []int, n int) []int {
+func spread(ends dataset.Ranges, n int) []int {
 	batch := make([]int, n)
 	for k := range batch {
-		batch[k] = ends[k*len(ends)/n]
+		batch[k] = ends.At(k * ends.Len() / n)
 	}
 	return batch
 }
@@ -289,7 +290,7 @@ func spread(ends []int, n int) []int {
 // TestLogHelpers: spread takes evenly spaced ends from the first on, series leaves
 // out step 0, and clippedSteps adds up every point.
 func TestLogHelpers(t *testing.T) {
-	if got, want := spread(testutil.Span(10, 20), 4), []int{10, 12, 15, 17}; !slices.Equal(got, want) {
+	if got, want := spread(testutil.SpanRanges(10, 20), 4), []int{10, 12, 15, 17}; !slices.Equal(got, want) {
 		t.Errorf("spread = %v, want %v", got, want)
 	}
 	x, train, val := series([]trainer.Point{{Step: 0, Train: 4, Val: 4}, {Step: 5, Train: 3, Val: 2}})
@@ -304,7 +305,7 @@ func TestLogHelpers(t *testing.T) {
 // inside logs what Inspect sees on the batch, under the heading what: the stream
 // and its gradient by block, and the gradient of each layer, which Inspect leaves
 // in Grad. It returns the traces.
-func inside(t *testing.T, what string, m *gpt.Model, ids, batch []int) []gpt.Trace {
+func inside(t *testing.T, what string, m *gpt.Model, ids []uint16, batch []int) []gpt.Trace {
 	t.Helper()
 	loss, traces := m.Inspect(ids, batch)
 	t.Logf("%s: the loss of the batch %.4f, the gradient norm %.3f", what, loss, optim.GradNorm(m.Params()))
@@ -360,7 +361,7 @@ func TestInside(t *testing.T) {
 			clipped[(k.Step-1)/100]++
 		}
 	}
-	log := trainer.Run(m, c.IDs, ends, c.Split.Val, opt, tc)
+	log := trainer.Run(m, c.IDs, ends, c.Split.Val.List(), opt, tc)
 	end := lastPoint(log)
 	t.Logf("train %.4f, val %.4f", end.Train, end.Val)
 	t.Logf("steps clipped, by hundreds of steps:%s", testutil.FormatRow(" %.0f", clipped))
@@ -398,8 +399,8 @@ func TestInside(t *testing.T) {
 
 // inputs returns the ids of the windows of t that end at ends, one after the other,
 // as Forward takes them.
-func inputs(ids, ends []int, t int) []int {
-	x := make([]int, 0, len(ends)*t)
+func inputs(ids []uint16, ends []int, t int) []uint16 {
+	x := make([]uint16, 0, len(ends)*t)
 	for _, e := range ends {
 		x = append(x, ids[e-t:e]...)
 	}
@@ -409,12 +410,12 @@ func inputs(ids, ends []int, t int) []int {
 // lossByContext returns, at index c − 1, the mean loss of the rows that read c ids,
 // over every stride-th window whose T targets are all in pos, and how many windows
 // that is (derivation 9). Every context is scored on as many positions.
-func lossByContext(m *gpt.Model, ids, pos []int, stride int) (losses []float64, windows int) {
+func lossByContext(m *gpt.Model, ids []uint16, pos dataset.Ranges, stride int) (losses []float64, windows int) {
 	t, v := m.Config.T, m.Config.V
 	all := gpt.Windows(pos, t)
 	var ends []int
-	for k := 0; k < len(all); k += stride {
-		ends = append(ends, all[k])
+	for k := 0; k < all.Len(); k += stride {
+		ends = append(ends, all.At(k))
 	}
 	losses = make([]float64, t)
 	for batch := range slices.Chunk(ends, batchSize) {
@@ -423,7 +424,7 @@ func lossByContext(m *gpt.Model, ids, pos []int, stride int) (losses []float64, 
 			for c := 1; c <= t; c++ {
 				r := b*t + c - 1
 				row := tensor.FromSlice(z.Data[r*v:(r+1)*v], 1, v)
-				losses[c-1] += nn.SoftmaxCrossEntropy(row, []int{ids[e-t+c]}, nil, nil)
+				losses[c-1] += nn.SoftmaxCrossEntropy(row, []int{int(ids[e-t+c])}, nil, nil)
 			}
 		}
 	}
@@ -440,12 +441,12 @@ func TestLossByContext(t *testing.T) {
 	cfg := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 2}
 	m := gpt.New(cfg, tensor.NewRNG(1))
 	ids := testutil.RandomText(tensor.NewRNG(2), 50, cfg.V)
-	pos := testutil.Span(3, 40)
+	pos := testutil.SpanRanges(3, 40)
 	const stride = 3
 	losses, windows := lossByContext(m, ids, pos, stride)
 
 	var ends []int
-	all := gpt.Windows(pos, cfg.T)
+	all := gpt.Windows(pos, cfg.T).List()
 	for k := 0; k < len(all); k += stride {
 		ends = append(ends, all[k])
 	}
@@ -465,7 +466,7 @@ func TestLossByContext(t *testing.T) {
 			start := e - cfg.T
 			z := m.Forward(ids[start:start+c], c)
 			row := tensor.FromSlice(z.Data[(c-1)*cfg.V:c*cfg.V], 1, cfg.V)
-			sum += nn.SoftmaxCrossEntropy(row, []int{ids[start+c]}, nil, nil)
+			sum += nn.SoftmaxCrossEntropy(row, []int{int(ids[start+c])}, nil, nil)
 		}
 		if want := sum / float64(len(ends)); !(math.Abs(losses[c-1]-want) <= 1e-5) {
 			t.Errorf("context %d: %v, want %v from windows of %d ids", c, losses[c-1], want, c)
@@ -533,7 +534,7 @@ func TestMainModel(t *testing.T) {
 		trained += now.Sub(mark)
 		mark = now
 	}
-	log := trainer.Run(m, c.IDs, ends, c.Split.Val, adamW(m), tc)
+	log := trainer.Run(m, c.IDs, ends, c.Split.Val.List(), adamW(m), tc)
 	end := lastPoint(log)
 	tokens := float64(mainRow.steps * mainRow.batch * m.Config.T)
 	t.Logf("%d parameters; train %.4f; %d steps clipped", m.NumParams(), end.Train, clippedSteps(log))
@@ -548,7 +549,7 @@ func TestMainModel(t *testing.T) {
 	at := map[int]float64{}
 	for _, s := range []int{m.Config.T, m.Config.T / 2, m.Config.T / 4, 1} {
 		start := time.Now()
-		at[s] = m.LossAt(c.IDs, c.Split.Val, s)
+		at[s] = m.LossAt(c.IDs, c.Split.Val.List(), s)
 		t.Logf("   %2d | %.4f | %v", s, at[s], time.Since(start).Round(time.Second))
 	}
 	if at[m.Config.T/2] != end.Val {
@@ -584,7 +585,7 @@ func TestMainModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sample, err := c.Tok.Decode(m.Sample(tensor.NewRNG(firstSeed), prompt, 500))
+	sample, err := c.Tok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(firstSeed), dataset.Uint16s(prompt), 500)))
 	if err != nil {
 		t.Fatal(err)
 	}

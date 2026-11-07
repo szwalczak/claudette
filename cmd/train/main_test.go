@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/recipe"
 	"llm/internal/studio"
@@ -88,13 +89,13 @@ func TestRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			x := recipe.New(cfg.recipe, c)
-			log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
-			val := x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val, 1)
+			log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)
+			val := x.Model.(*gpt.Model).LossAt(c.IDs, c.Split.Val.List(), 1)
 			start, err := c.Prompt("\n", 1)
 			if err != nil {
 				t.Fatal(err)
 			}
-			sample, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(3), start, 20))
+			sample, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(3), start, 20)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -103,7 +104,7 @@ func TestRun(t *testing.T) {
 				fmt.Sprintf("step 6  batch %6.4f  train %.4f  val %.4f", last.Batch, last.Train, last.Val),
 				fmt.Sprintf("val   loss %.4f nats", last.Val),
 				fmt.Sprintf(" bits per byte (S = 4)\nval   loss %.4f nats = %.3f bits per %s = %.3f bits per byte (S = 1)\n",
-					val, val/math.Ln2, tt.unit, val*c.BitsPerNat(c.Split.Val)),
+					val, val/math.Ln2, tt.unit, val*c.BitsPerNat(c.Split.Val.List())),
 			} {
 				if !strings.Contains(out, want) {
 					t.Errorf("no %q in\n%s", want, out)
@@ -154,7 +155,7 @@ func TestRunFiles(t *testing.T) {
 	}
 	x := recipe.New(cfg.recipe, c)
 	var want bytes.Buffer
-	if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+	if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(cfg.csv); err != nil || !bytes.Equal(got, want.Bytes()) {
@@ -307,7 +308,7 @@ func TestRecipeCSV(t *testing.T) {
 	}
 	x := recipe.New(r, c)
 	var want bytes.Buffer
-	if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+	if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want.Bytes()) {

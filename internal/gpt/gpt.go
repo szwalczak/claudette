@@ -5,10 +5,11 @@
 // derivations are in tasks/07-gpt.md. The layers are internal/nn's.
 //
 // Conventions:
-//   - A text is a []int of token ids in [0, V). A batch of B windows of t ids is
-//     one list of B·t ids, window b at ids[b·t : (b+1)·t], and every matrix has
-//     one row per (window, position): row b·t + i, for position i of window b
-//     (D1).
+//   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
+//     A batch of B windows of t ids is one list of B·t ids, window b at
+//     ids[b·t : (b+1)·t], and every matrix has one row per (window, position): row
+//     b·t + i, for position i of window b (D1). The ids that reach the layers, and
+//     the targets, are ints, copied out of the text.
 //   - A position p is a target: the id ids[p], predicted from what comes before
 //     it, so 1 ≤ p < len(ids). Evaluation takes positions (D8).
 //   - A training window has an end e: its inputs are ids[e−T : e] and its
@@ -27,6 +28,7 @@ import (
 	"math"
 	"slices"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 )
@@ -50,14 +52,17 @@ type Config struct {
 	Std               float32
 }
 
-// Check returns an error unless New can build a model of the shape c: V, T, D
-// and L ≥ 1, Heads ≥ 1 dividing D, Dropout in [0, 1), and Std finite and ≥ 0. It
-// names the first field that fails by the recipe's flag, as mlp.Config.Check does,
-// so that a program can pass its message on.
+// Check returns an error unless New can build a model of the shape c: V from 1
+// to dataset.MaxVocab, whose ids a text holds, T, D and L ≥ 1, Heads ≥ 1
+// dividing D, Dropout in [0, 1), and Std finite and ≥ 0. It names the first field
+// that fails by the recipe's flag, as mlp.Config.Check does, so that a program can
+// pass its message on.
 func (c Config) Check() error {
 	switch {
 	case c.V < 1:
 		return fmt.Errorf("V = %d, want ≥ 1", c.V)
+	case c.V > dataset.MaxVocab:
+		return fmt.Errorf("V = %d, want at most %d: a text holds its ids as uint16", c.V, dataset.MaxVocab)
 	case c.T < 1:
 		return fmt.Errorf("context = %d, want ≥ 1", c.T)
 	case c.D < 1:
@@ -128,7 +133,7 @@ type Model struct {
 	drop *tensor.RNG    // the masks of every R (D11); nil at p = 0
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
-	inputs, targets []int          // the ids and targets of a batch's windows (cut, scored)
+	inputs, targets []int          // the ids and targets of a batch's windows, as ints (cut, scored, ints)
 	pos, rows       []int          // the place of each row in its window; the rows an evaluation scores
 	e               *tensor.Tensor // E = C[x] + P[…]
 	picked          *tensor.Tensor // the rows of Y that an evaluation scores
@@ -213,15 +218,24 @@ func (m *Model) ZeroGrad() {
 // Forward returns the logits Z ((B·t)×V) of the B windows of t ids in ids, the
 // model's own tensor until its next pass: row b·t + i predicts the id after
 // position i of window b, from the positions up to i of that window alone
-// (causality, as in nn.Attention). It keeps ids, not a copy, for Backward: ids
-// must not change until then. It is the evaluation's pass, without masks: only
-// LossGrad draws them (D11).
+// (causality, as in nn.Attention). It is the evaluation's pass, without masks:
+// only LossGrad draws them (D11).
 //
 // Panics unless 1 ≤ t ≤ T, ids holds B ≥ 1 windows of t, and every id is in
 // [0, V).
-func (m *Model) Forward(ids []int, t int) *tensor.Tensor { return m.forward(ids, t, nil, nil) }
+func (m *Model) Forward(ids []uint16, t int) *tensor.Tensor {
+	return m.forward(m.ints(ids), t, nil, nil)
+}
 
-// forward is Forward, with the masks of drop, filling in trace as stream does.
+// ints returns ids as the ints that the embedding takes, in the model's buffer of
+// inputs until its next pass.
+func (m *Model) ints(ids []uint16) []int {
+	m.inputs = dataset.AppendInts(m.inputs[:0], ids)
+	return m.inputs
+}
+
+// forward is Forward on the ints of the windows, with the masks of drop, filling
+// in trace as stream does.
 func (m *Model) forward(ids []int, t int, drop *tensor.RNG, trace []Trace) *tensor.Tensor {
 	return m.head(m.stream(ids, t, drop, trace))
 }
@@ -236,9 +250,10 @@ func (m *Model) head(y *tensor.Tensor) *tensor.Tensor {
 
 // stream returns Y ((B·t)×d) of the B windows of t ids in ids, and keeps it for
 // Backward: all of forward but the head, which an evaluation and a sample run
-// only on the rows they read (logits). The masks come from drop, R's and then
-// each block's, and a nil drop means evaluation. When trace is not nil, one Trace
-// per block, it fills in their streams. Panics as Forward does.
+// only on the rows they read (logits). The embedding keeps ids, not a copy, for
+// Backward: they are the model's buffer of inputs. The masks come from drop, R's
+// and then each block's, and a nil drop means evaluation. When trace is not nil,
+// one Trace per block, it fills in their streams. Panics as Forward does.
 func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tensor.Tensor {
 	if t < 1 || t > m.Config.T || len(ids) == 0 || len(ids)%t != 0 {
 		panic(fmt.Sprintf("gpt: Forward: %d ids in windows of t = %d, want B ≥ 1 windows and 1 ≤ t ≤ %d", len(ids), t, m.Config.T))
@@ -327,11 +342,11 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 // does, and unless every target is in [0, V); all of it before anything is
 // added. A model that diverged gives a loss that is not finite, without a panic,
 // which is what stops trainer.Run.
-func (m *Model) LossGrad(ids, ends []int) float64 { return m.lossGrad(ids, ends, m.drop, nil) }
+func (m *Model) LossGrad(ids []uint16, ends []int) float64 { return m.lossGrad(ids, ends, m.drop, nil) }
 
 // lossGrad is LossGrad with the masks of drop, and when trace is not nil, one Trace
 // per block, it fills them in.
-func (m *Model) lossGrad(ids, ends []int, drop *tensor.RNG, trace []Trace) float64 {
+func (m *Model) lossGrad(ids []uint16, ends []int, drop *tensor.RNG, trace []Trace) float64 {
 	x, y := m.cut(ids, ends)
 	z := m.forward(x, m.Config.T, drop, trace)
 	m.dz = tensor.Reuse(m.dz, z.Shape...) // every entry written by the loss
@@ -359,7 +374,7 @@ type Trace struct{ Stream, Grad *tensor.Tensor }
 // at p > 0 it sees the whole network, not a thinned one.
 //
 // Panics as LossGrad does.
-func (m *Model) Inspect(ids, ends []int) (loss float64, blocks []Trace) {
+func (m *Model) Inspect(ids []uint16, ends []int) (loss float64, blocks []Trace) {
 	blocks = make([]Trace, len(m.Blocks))
 	m.ZeroGrad()
 	loss = m.lossGrad(ids, ends, nil, blocks)
@@ -371,16 +386,17 @@ func (m *Model) Inspect(ids, ends []int) (loss float64, blocks []Trace) {
 
 // cut returns the inputs and the targets of the windows that end at ends,
 // one window after the other: ids[e−T : e] and ids[e−T+1 : e+1] for each end e
-// (D7), in the model's buffers until its next pass. Panics unless T ≤ e < len(ids).
-func (m *Model) cut(ids, ends []int) (x, y []int) {
+// (D7), as ints in the model's buffers until its next pass. Panics unless
+// T ≤ e < len(ids).
+func (m *Model) cut(ids []uint16, ends []int) (x, y []int) {
 	t := m.Config.T
 	x, y = m.inputs[:0], m.targets[:0]
 	for k, e := range ends {
 		if e < t || e >= len(ids) {
 			panic(fmt.Sprintf("gpt: window end %d (index %d of the batch) in a text of %d ids, want %d ≤ e < %d", e, k, len(ids), t, len(ids)))
 		}
-		x = append(x, ids[e-t:e]...)
-		y = append(y, ids[e-t+1:e+1]...)
+		x = dataset.AppendInts(x, ids[e-t:e])
+		y = dataset.AppendInts(y, ids[e-t+1:e+1])
 	}
 	m.inputs, m.targets = x, y
 	return x, y

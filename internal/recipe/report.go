@@ -51,9 +51,9 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	out.Printf("%s: %d %ss in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
 		c.Name, len(c.IDs), c.Unit, c.Bytes, v, math.Log(float64(v)))
 	out.Printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
-		dataset.Chunk, FirstTarget, len(s.Train), len(s.Val), len(s.Test))
+		dataset.Chunk, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
 	if r.TrainFrac < 1 {
-		out.Printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, len(c.Train), len(s.Train))
+		out.Printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, c.Train.Len(), s.Train.Len())
 	}
 	baseline, alpha := c.Baseline()
 	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
@@ -61,7 +61,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	batch, ids := fmt.Sprintf("%d positions", r.Batch), r.Batch
 	valNote := ""
 	if r.Model == GPT {
-		batch, ids = fmt.Sprintf("%d windows of %d, from %d", r.Batch, r.Context, len(x.Train)), r.Batch*r.Context
+		batch, ids = fmt.Sprintf("%d windows of %d, from %d", r.Batch, r.Context, x.Train.Len()), r.Batch*r.Context
 		valNote = fmt.Sprintf(" (S = %d)", r.gptConfig(v).LogStride())
 	}
 	clip := ""
@@ -69,7 +69,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		clip = fmt.Sprintf(", clip at norm %v", r.Clip)
 	}
 	out.Printf("training: %d steps of %s (%.2f epochs), lr %v%s%s, %s%s, seed %d\n", r.Steps, batch,
-		float64(r.Steps)*float64(ids)/float64(len(c.Train)), r.LR, x.When, x.named(), x.Decay, clip, r.Seed)
+		float64(r.Steps)*float64(ids)/float64(c.Train.Len()), r.LR, x.When, x.named(), x.Decay, clip, r.Seed)
 
 	digits := len(fmt.Sprint(r.Steps))
 	tc := x.TC
@@ -80,18 +80,19 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		}
 		out.Printf("%s\n", line)
 	}
-	log := trainer.Run(x.Model, c.IDs, x.Train, s.Val, x.Opt, tc)
+	val := s.Val.List()
+	log := trainer.Run(x.Model, c.IDs, x.Train, val, x.Opt, tc)
 	last := log[len(log)-1]
 	if last.Stopped() {
 		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
 	}
-	sample := tc.Sample(x.Train, s.Val)
+	sample := tc.Sample(x.Train, val)
 	note := fmt.Sprintf(" (a sample of %d positions)", len(sample))
-	if len(sample) == len(c.Train) { // the sample is all of train (D7 of tasks/04-mlp.md)
-		note = fmt.Sprintf(" (all %d positions)", len(c.Train))
+	if len(sample) == c.Train.Len() { // the sample is all of train (D7 of tasks/04-mlp.md)
+		note = fmt.Sprintf(" (all %d positions)", c.Train.Len())
 	}
 	c.PrintPart(out, Part{"train", last.Train, sample, note})
-	c.PrintPart(out, Part{"val", last.Val, s.Val, valNote})
+	c.PrintPart(out, Part{"val", last.Val, val, valNote})
 	return log
 }
 
@@ -101,13 +102,13 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 // gives none. A token can be half a character (D5 of tasks/06-bpe.md), so what is
 // not UTF-8 shows as U+FFFD, as tokenizer's Decode leaves to whoever displays it.
 // It returns an error if the sample does not decode.
-func (x *Run) PrintSample(out *cli.Printer, c *Corpus, last trainer.Point, start []int, prompt string, n int) error {
+func (x *Run) PrintSample(out *cli.Printer, c *Corpus, last trainer.Point, start []uint16, prompt string, n int) error {
 	if last.Diverged() {
 		out.Printf("\nno sample from a model that diverged\n")
 		return nil
 	}
 	seed := x.Recipe.Seed + 2
-	sample, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(seed), start, n))
+	sample, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(seed), start, n)))
 	if err != nil {
 		return err
 	}

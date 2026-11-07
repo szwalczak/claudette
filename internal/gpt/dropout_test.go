@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/tensor"
@@ -23,10 +24,10 @@ func dropped(c Config) Config {
 func hold(m *Model) { m.drop = tensor.NewRNG(9) }
 
 // train runs a few steps of AdamW on m and returns its log.
-func train(m *Model, ids []int) []trainer.Point {
-	ends := Windows(testutil.Span(1, len(ids)), m.Config.T)
+func train(m *Model, ids []uint16) []trainer.Point {
+	ends := Windows(testutil.SpanRanges(1, len(ids)), m.Config.T)
 	tc := trainer.Config{Batch: 2, Steps: 6, Every: 2, LR: optim.Constant(1e-3), Seed: 3}
-	return trainer.Run(m, ids, ends, ends[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
+	return trainer.Run(m, ids, ends, ends.List()[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
 }
 
 // TestDropoutDraws: D11. New's last draw seeds the masks and moves no draw of the
@@ -121,11 +122,11 @@ func TestCausalMasks(t *testing.T) {
 	c := dropped(small(2))
 	m := New(c, tensor.NewRNG(1))
 	ids := testutil.RandomText(tensor.NewRNG(2), c.T, c.V)
-	pass := func(ids []int) []float32 { return m.forward(ids, c.T, tensor.NewRNG(3), nil).Data }
+	pass := func(ids []uint16) []float32 { return m.forward(m.ints(ids), c.T, tensor.NewRNG(3), nil).Data }
 	base := slices.Clone(pass(ids))
 	for p := range c.T {
 		changed := slices.Clone(ids)
-		changed[p] = (ids[p] + 1) % c.V
+		changed[p] = (ids[p] + 1) % uint16(c.V)
 		if !slices.Equal(pass(changed)[:p*c.V], base[:p*c.V]) {
 			t.Errorf("token %d changed a row before it", p)
 		}
@@ -160,7 +161,7 @@ func TestEvaluationHasNoMasks(t *testing.T) {
 		t.Errorf("an evaluation drew from the masks' RNG: the next draw is %v, want %v", got, want)
 	}
 
-	m.LossGrad(ids, Windows(pos, c.T)[:2])
+	m.LossGrad(ids, Windows(dataset.RangesOf(pos), c.T).List()[:2])
 	if got := m.Loss(ids, pos); got != loss {
 		t.Errorf("Loss = %v after a LossGrad, %v before", got, loss)
 	}
@@ -234,7 +235,7 @@ func TestDropoutThins(t *testing.T) {
 		t.Errorf("two LossGrads gave the same loss %v: the same masks", loss)
 	}
 	x, y := m.cut(ids, ends)
-	if whole := nn.SoftmaxCrossEntropy(m.Forward(x, c.T), y, nil, nil); !(whole < loss) {
+	if whole := nn.SoftmaxCrossEntropy(m.forward(x, c.T, nil, nil), y, nil, nil); !(whole < loss) {
 		t.Errorf("the whole network's loss %v, the thinned one's %v, want it below", whole, loss)
 	}
 }

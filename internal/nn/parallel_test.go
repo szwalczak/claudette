@@ -3,6 +3,7 @@ package nn
 import (
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
@@ -56,7 +57,7 @@ func TestParallelOps(t *testing.T) {
 		}},
 		{"SoftmaxCrossEntropy", func(rng *tensor.RNG) []float64 {
 			z := tensor.Randn(rng, parRows, parCols).Scale(3)
-			y, w := testutil.RandomText(rng, parRows, parCols), make([]float32, parRows)
+			y, w := dataset.Ints(testutil.RandomText(rng, parRows, parCols)), make([]float32, parRows)
 			for k := range w {
 				w[k] = float32(rng.Float64())
 			}
@@ -85,7 +86,7 @@ func TestParallelOps(t *testing.T) {
 		}},
 		{"Embedding", func(rng *tensor.RNG) []float64 {
 			e := NewEmbedding(11, parCols, rng)
-			ids := testutil.RandomText(rng, 2*parRows, 11) // contexts of 2: every id several times
+			ids := dataset.Ints(testutil.RandomText(rng, 2*parRows, 11)) // contexts of 2: every id several times
 			y := e.Forward(ids, 2)
 			dy := tensor.Randn(rng, parRows, 2*parCols)
 			e.Backward(dy)

@@ -152,7 +152,7 @@ func (c *corpus) bytesOf(part []int) int {
 // its tokens.
 func (c *corpus) bytesPerToken() (train, val float64) {
 	pos := dataset.SegmentSplit(c.starts, len(c.ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
-	return float64(c.bytesOf(c.train)) / float64(len(pos.Train)), float64(c.bytesOf(c.val)) / float64(len(pos.Val))
+	return float64(c.bytesOf(c.train)) / float64(pos.Train.Len()), float64(c.bytesOf(c.val)) / float64(pos.Val.Len())
 }
 
 // words returns what a tokenizer trains on (D4): the pieces of the train chunks

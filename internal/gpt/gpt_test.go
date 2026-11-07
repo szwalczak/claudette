@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/tensor"
@@ -27,7 +28,7 @@ func untied(c Config) Config {
 func mainModel(v int) Config { return Config{V: v, T: 64, D: 128, Heads: 4, L: 4} }
 
 // batch returns a random text for c and the ends of b windows spread over it.
-func batch(seed uint64, c Config, b int) (ids, ends []int) {
+func batch(seed uint64, c Config, b int) (ids []uint16, ends []int) {
 	ids = testutil.RandomText(tensor.NewRNG(seed), (b+1)*c.T+1, c.V)
 	for k := range b {
 		ends = append(ends, (k+1)*c.T+k)
@@ -37,7 +38,7 @@ func batch(seed uint64, c Config, b int) (ids, ends []int) {
 
 // lossOf is LossGrad's loss without its gradient, for a gradient check, which
 // must not add to the Grad it reads.
-func lossOf(m *Model, ids, ends []int) float64 {
+func lossOf(m *Model, ids []uint16, ends []int) float64 {
 	x, y := m.cut(ids, ends)
 	return nn.SoftmaxCrossEntropy(m.forward(x, m.Config.T, m.drop, nil), y, nil, nil)
 }
@@ -71,7 +72,10 @@ func TestConfigCheck(t *testing.T) {
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
 		{"a std", with(func(c *Config) { c.Std = 0.3 }), ""},
 		{"the largest std", with(func(c *Config) { c.Std = math.MaxFloat32 }), ""},
+		{"the largest vocabulary", with(func(c *Config) { c.V = dataset.MaxVocab }), ""},
 		{"no vocabulary", with(func(c *Config) { c.V = 0 }), "V = 0, want ≥ 1"},
+		{"a vocabulary past uint16", with(func(c *Config) { c.V = dataset.MaxVocab + 1 }),
+			"V = 65537, want at most 65536: a text holds its ids as uint16"},
 		{"no context", with(func(c *Config) { c.T = 0 }), "context = 0, want ≥ 1"},
 		{"a negative context", with(func(c *Config) { c.T = -1 }), "context = -1, want ≥ 1"},
 		{"no embedding", with(func(c *Config) { c.D = 0 }), "emb = 0, want ≥ 1"},
@@ -318,7 +322,7 @@ func TestCausal(t *testing.T) {
 			for p := range c.T {
 				k := w*c.T + p
 				changed := slices.Clone(ids)
-				changed[k] = (ids[k] + 1) % c.V
+				changed[k] = (ids[k] + 1) % uint16(c.V)
 				z := m.Forward(changed, c.T)
 				for r := range windows * c.T {
 					reads := r/c.T == w && r%c.T >= p
@@ -341,7 +345,7 @@ func TestCutWindow(t *testing.T) {
 	ids := testutil.RandomText(tensor.NewRNG(2), windows*c.T, c.V)
 	whole := slices.Clone(m.Forward(ids, c.T).Data)
 	for n := 1; n < c.T; n++ {
-		var cut []int
+		var cut []uint16
 		for w := range windows {
 			cut = append(cut, ids[w*c.T:w*c.T+n]...)
 		}
@@ -371,7 +375,7 @@ func TestLossGrad(t *testing.T) {
 	byHand := New(c, tensor.NewRNG(1))
 	z := byHand.Forward(x, c.T)
 	dz := tensor.New(z.Shape...)
-	want := nn.SoftmaxCrossEntropy(z, y, nil, dz)
+	want := nn.SoftmaxCrossEntropy(z, dataset.Ints(y), nil, dz)
 	byHand.Backward(dz)
 	if loss != want {
 		t.Errorf("loss %v, by hand %v", loss, want)
@@ -613,14 +617,14 @@ func TestTraceOutlivesThePass(t *testing.T) {
 func TestInspectLeavesARun(t *testing.T) {
 	for _, c := range []Config{small(2), dropped(small(2))} {
 		ids := testutil.RandomText(tensor.NewRNG(2), 60, c.V)
-		ends := Windows(testutil.Span(1, len(ids)), c.T)
+		ends := Windows(testutil.SpanRanges(1, len(ids)), c.T)
 		run := func(inspect bool) *Model {
 			m := New(c, tensor.NewRNG(1))
 			if inspect {
-				m.Inspect(ids, ends[:2])
+				m.Inspect(ids, ends.List()[:2])
 			}
 			tc := trainer.Config{Batch: 2, Steps: 3, Every: 3, LR: optim.Constant(1e-3), Seed: 3}
-			trainer.Run(m, ids, ends, ends[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
+			trainer.Run(m, ids, ends, ends.List()[:5], optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01), tc)
 			return m
 		}
 		plain, inspected := run(false), run(true)
@@ -651,19 +655,18 @@ func TestBadInputPanics(t *testing.T) {
 	newModel := func() *Model { return New(c, tensor.NewRNG(1)) }
 	for _, tt := range []struct {
 		name string
-		ids  []int
+		ids  []uint16
 		n    int
 	}{
 		{"no ids", nil, 5},
-		{"t = 0", []int{1, 2}, 0},
-		{"a negative t", []int{1, 2}, -1},
-		{"t above T", make([]int, 12), 6},
-		{"ids not a multiple of t", make([]int, 7), 5},
+		{"t = 0", []uint16{1, 2}, 0},
+		{"a negative t", []uint16{1, 2}, -1},
+		{"t above T", make([]uint16, 12), 6},
+		{"ids not a multiple of t", make([]uint16, 7), 5},
 	} {
 		panicsWith(t, tt.name, "gpt: Forward: ", func() { newModel().Forward(tt.ids, tt.n) })
 	}
-	testutil.MustPanic(t, "an id of V", func() { newModel().Forward([]int{c.V}, 1) })
-	testutil.MustPanic(t, "a negative id", func() { newModel().Forward([]int{-1}, 1) })
+	testutil.MustPanic(t, "an id of V", func() { newModel().Forward([]uint16{uint16(c.V)}, 1) })
 	panicsWith(t, "Backward before Forward", "gpt: Backward: ", func() { newModel().Backward(tensor.New(5, c.V)) })
 
 	noGradient := func(name string, m *Model) {
@@ -675,7 +678,7 @@ func TestBadInputPanics(t *testing.T) {
 	for _, shape := range [][]int{{4, c.V}, {5, c.V - 1}, {5, c.V + 1}, {5}, {5, c.V, 1}} {
 		name := fmt.Sprintf("Backward of dZ %v", shape)
 		m := newModel()
-		m.Forward(make([]int, 5), 5)
+		m.Forward(make([]uint16, 5), 5)
 		panicsWith(t, name, "gpt: Backward: ", func() { m.Backward(tensor.New(shape...)) })
 		noGradient(name, m)
 	}
@@ -695,7 +698,7 @@ func TestBadInputPanics(t *testing.T) {
 		noGradient(tt.name, m)
 	}
 	m := newModel()
-	bad := slices.Concat(ids, []int{c.V}) // only a target reads it
+	bad := slices.Concat(ids, []uint16{uint16(c.V)}) // only a target reads it
 	testutil.MustPanic(t, "a target of V", func() { m.LossGrad(bad, []int{12}) })
 	noGradient("a target of V", m)
 	panicsWith(t, "Inspect of no windows", "gpt: Forward: ", func() { newModel().Inspect(ids, nil) })

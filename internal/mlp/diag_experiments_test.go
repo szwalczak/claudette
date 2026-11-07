@@ -28,7 +28,9 @@ const inspectSize = 1024
 // inspectBatch returns D4's fixed batch: inspectSize positions of train,
 // drawn without replacement from the seed 0 (trainSample), so that every
 // model of a split is inspected on the same positions.
-func inspectBatch(train []int) []int { return trainSample(tensor.NewRNG(0), train, inspectSize) }
+func inspectBatch(train dataset.Ranges) []int {
+	return trainSample(tensor.NewRNG(0), train, inspectSize)
+}
 
 // saturation is phase 4's threshold of a saturated tanh unit, |h| > 0.99.
 const saturation = 0.99
@@ -153,12 +155,12 @@ func TestMatrices(t *testing.T) {
 // matrices every every steps. It returns the model, the log, the Updates, and
 // the traces of Inspect on D4's batch after training. A run of 100 steps is
 // the start of the run of 50,000 (D4).
-func diagnoseMain(t *testing.T, ids []int, v int, s dataset.Positions, steps, every int) (*Model, []trainer.Point, *diag.Updates, []Trace) {
+func diagnoseMain(t *testing.T, ids []uint16, v int, s dataset.Positions, steps, every int) (*Model, []trainer.Point, *diag.Updates, []Trace) {
 	t.Helper()
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
 	names, ws := matrices(m)
 	u := diag.NewUpdates(optim.NewSGD(m.Params(), 0, 0), names, ws, every)
-	log := trainer.Run(m, ids, s.Train, s.Val, u, trainer.Config{Batch: 64, Steps: steps, Every: 5000, LR: optim.Drop(0.3, 40000), Seed: 2})
+	log := trainer.Run(m, ids, s.Train, s.Val.List(), u, trainer.Config{Batch: 64, Steps: steps, Every: 5000, LR: optim.Drop(0.3, 40000), Seed: 2})
 	_, traces := m.Inspect(ids, inspectBatch(s.Train))
 	return m, log, u, traces
 }

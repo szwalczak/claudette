@@ -137,7 +137,7 @@ func gradients(m *Model) [][]float32 {
 // the loss whose gradient LossGrad adds: with BatchNorm, Loss evaluates
 // another (D6 of tasks/05-deep.md). It moves a BatchNorm's running averages,
 // as LossGrad does, which a training pass does not read.
-func trainingLoss(m *Model, ids, pos []int) float64 {
+func trainingLoss(m *Model, ids []uint16, pos []int) float64 {
 	return nn.SoftmaxCrossEntropy(m.Forward(ids, pos), targets(ids, pos), nil, nil)
 }
 
@@ -164,7 +164,7 @@ func running(m *Model) []float64 {
 
 // newSmall returns a model of the shape cfg, small or smallDeep, randomized,
 // with a text of 20 ids and a batch of B = 5 positions in it, all from seed.
-func newSmall(seed uint64, cfg Config) (m *Model, ids, pos []int) {
+func newSmall(seed uint64, cfg Config) (m *Model, ids []uint16, pos []int) {
 	rng := tensor.NewRNG(seed)
 	m = New(cfg, rng)
 	randomize(m, rng)
@@ -416,7 +416,7 @@ func TestForwardIsDerivation1(t *testing.T) {
 				for k, t0 := range pos {
 					for _, id := range ids[t0-c.Context : t0] {
 						for j := range c.Emb {
-							h[k] = append(h[k], w(m.Emb.Table, id*c.Emb+j))
+							h[k] = append(h[k], w(m.Emb.Table, int(id)*c.Emb+j))
 						}
 					}
 				}
@@ -1079,8 +1079,8 @@ func TestContextAcrossSplits(t *testing.T) {
 	split := all.From(MaxContext)
 	n := m.Config.Context
 	var crossing int
-	for _, t0 := range split.Val {
-		if _, inVal := slices.BinarySearch(all.Val, t0-n); inVal {
+	for _, t0 := range split.Val.List() {
+		if all.Val.Contains(t0 - n) {
 			continue
 		}
 		crossing++
@@ -1093,7 +1093,7 @@ func TestContextAcrossSplits(t *testing.T) {
 	if crossing == 0 {
 		t.Fatal("no val position has a context in another split")
 	}
-	t.Logf("%d of %d val positions have a context that reaches into another split", crossing, len(split.Val))
+	t.Logf("%d of %d val positions have a context that reaches into another split", crossing, split.Val.Len())
 }
 
 // TestOverfitOneBatch is the sanity check of the whole model, which phase 7
@@ -1159,6 +1159,8 @@ func TestConfigCheck(t *testing.T) {
 		{func(c *Config) {}, ""},
 		{func(c *Config) { c.V = 1 }, ""},
 		{func(c *Config) { c.V = 0 }, "V = 0, want ≥ 1"},
+		{func(c *Config) { c.V = dataset.MaxVocab }, ""},
+		{func(c *Config) { c.V = dataset.MaxVocab + 1 }, "V = 65537, want at most 65536: a text holds its ids as uint16"},
 		{func(c *Config) { c.Context = 1 }, ""},
 		{func(c *Config) { c.Context = MaxContext }, ""},
 		{func(c *Config) { c.Context = 0 }, "context = 0, want 1 to 16"},
@@ -1242,7 +1244,7 @@ func TestBadInputPanics(t *testing.T) {
 	}
 
 	m := New(good, tensor.NewRNG(1))
-	ids := []int{1, 2, 3, 4, 5}
+	ids := []uint16{1, 2, 3, 4, 5}
 	calls := []struct {
 		name string
 		call func()
@@ -1250,16 +1252,16 @@ func TestBadInputPanics(t *testing.T) {
 		{"Backward before Forward", func() { m.Backward(tensor.New(1, good.V)) }},
 		{"Forward of a position before n", func() { m.Forward(ids, []int{2}) }},
 		{"Forward of a position past the end", func() { m.Forward(ids, []int{6}) }},
-		{"Forward of an id outside [0, V)", func() { m.Forward([]int{1, 7, 2, 3}, []int{3}) }},
+		{"Forward of an id outside [0, V)", func() { m.Forward([]uint16{1, 7, 2, 3}, []int{3}) }},
 		{"LossGrad of a position with no target", func() { m.LossGrad(ids, []int{3, 5}) }},
-		{"LossGrad of a target outside [0, V)", func() { m.LossGrad([]int{1, 2, 3, 7}, []int{3}) }},
+		{"LossGrad of a target outside [0, V)", func() { m.LossGrad([]uint16{1, 2, 3, 7}, []int{3}) }},
 		{"LossGrad of no positions", func() { m.LossGrad(ids, nil) }},
 		{"Loss of no positions", func() { m.Loss(ids, nil) }},
 		{"Loss of a position with no target", func() { m.Loss(ids, []int{3, 5}) }},
 		{"Losses of a position with no target", func() { m.Losses(ids, []int{3, 5}) }},
 		{"Losses of a position before n", func() { m.Losses(ids, []int{2}) }},
 		{"Backward of the wrong shape", func() { m.Forward(ids, []int{3, 4}); m.Backward(tensor.New(3, good.V)) }},
-		{"Sample after an id outside [0, V)", func() { m.Sample(tensor.NewRNG(1), []int{1, 7, 2}, 5) }},
+		{"Sample after an id outside [0, V)", func() { m.Sample(tensor.NewRNG(1), []uint16{1, 7, 2}, 5) }},
 	}
 	for _, c := range calls {
 		testutil.MustPanic(t, c.name, c.call)
@@ -1268,7 +1270,7 @@ func TestBadInputPanics(t *testing.T) {
 		name string
 		call func()
 	}{
-		{"a prompt shorter than the context", func() { m.Sample(tensor.NewRNG(1), []int{1, 2}, 5) }},
+		{"a prompt shorter than the context", func() { m.Sample(tensor.NewRNG(1), []uint16{1, 2}, 5) }},
 		{"n < 0", func() { m.Sample(tensor.NewRNG(1), ids, -1) }},
 	} {
 		func() {
@@ -1343,13 +1345,13 @@ func TestSampleFollowsTheContext(t *testing.T) {
 		name   string
 		block  int // the q whose id the hidden layer reads
 		shift  int // f(j) = j + shift mod 3
-		prompt []int
-		want   []int
+		prompt []uint16
+		want   []uint16
 	}{
-		{"last + 1", 1, 1, []int{0, 2}, []int{0, 1, 2, 0, 1, 2, 0}},
-		{"last + 1, a longer prompt", 1, 1, []int{1, 1, 1, 0, 2}, []int{0, 1, 2, 0, 1, 2, 0}},
-		{"two back", 0, 0, []int{0, 2}, []int{0, 2, 0, 2, 0, 2, 0}},
-		{"two back, a longer prompt", 0, 0, []int{2, 2, 1, 0}, []int{1, 0, 1, 0, 1, 0, 1}},
+		{"last + 1", 1, 1, []uint16{0, 2}, []uint16{0, 1, 2, 0, 1, 2, 0}},
+		{"last + 1, a longer prompt", 1, 1, []uint16{1, 1, 1, 0, 2}, []uint16{0, 1, 2, 0, 1, 2, 0}},
+		{"two back", 0, 0, []uint16{0, 2}, []uint16{0, 2, 0, 2, 0, 2, 0}},
+		{"two back, a longer prompt", 0, 0, []uint16{2, 2, 1, 0}, []uint16{1, 0, 1, 0, 1, 0, 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1383,9 +1385,9 @@ func TestSampleDraws(t *testing.T) {
 	for _, n := range []int{0, 1, 1000} {
 		rng, us := tensor.NewRNG(3), tensor.NewRNG(3)
 		got := m.Sample(rng, prompt, n)
-		want := make([]int, n)
+		want := make([]uint16, n)
 		for k := range want {
-			want[k] = int(us.Float64() * float64(cfg.V))
+			want[k] = uint16(us.Float64() * float64(cfg.V))
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("n = %d: Sample = %v, want ⌊u·V⌋ = %v", n, got, want)
@@ -1398,4 +1400,4 @@ func TestSampleDraws(t *testing.T) {
 
 // targets returns ids[t] for every t of pos, a new slice: Model.targets
 // without a model's buffer.
-func targets(ids, pos []int) []int { return new(Model).targets(ids, pos) }
+func targets(ids []uint16, pos []int) []int { return new(Model).targets(ids, pos) }

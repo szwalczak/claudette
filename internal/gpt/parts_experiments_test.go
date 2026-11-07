@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/nn"
 	"llm/internal/plot"
@@ -193,7 +195,7 @@ func (s setup) run(t *testing.T, c *recipe.Corpus) outcome {
 	m, ends, tc := s.start(t, c, s.lr, s.seed)
 	s.adjust(m)
 	start := time.Now()
-	log := trainer.Run(m, c.IDs, ends, c.Split.Val, adamW(m), tc)
+	log := trainer.Run(m, c.IDs, ends, c.Split.Val.List(), adamW(m), tc)
 	took := time.Since(start)
 	losses, _ := lossByContext(m, c.IDs, c.Split.Val, contextStride)
 	return outcome{m, log, took, losses}
@@ -302,7 +304,7 @@ func top(a *tensor.Tensor, i, k int) []int {
 }
 
 // reaches logs reach for every block and head of m, on the windows that end at ends.
-func reaches(t *testing.T, m *gpt.Model, ids, ends []int) {
+func reaches(t *testing.T, m *gpt.Model, ids []uint16, ends []int) {
 	t.Helper()
 	windows := len(ends)
 	m.Forward(inputs(ids, ends, m.Config.T), m.Config.T)
@@ -339,7 +341,7 @@ func looks(t *testing.T, m *gpt.Model, c *recipe.Corpus, sentence string, rows [
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Forward(ids, len(ids))
+	m.Forward(dataset.Uint16s(ids), len(ids))
 	text := []rune(sentence)
 	t.Logf("what each head weighs most in %q:", sentence)
 	for _, i := range rows {
@@ -658,7 +660,7 @@ func TestStart(t *testing.T) {
 		if tc.Batch != v.batch {
 			t.Errorf("%s: batch %d, want %d", v.name, tc.Batch, v.batch)
 		}
-		if !slices.Equal(ends, gpt.Windows(c.Train, v.shape.T)) {
+		if !reflect.DeepEqual(ends, gpt.Windows(c.Train, v.shape.T)) {
 			t.Errorf("%s: the windows are not those of T = %d", v.name, v.shape.T)
 		}
 	}

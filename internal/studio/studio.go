@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"llm/internal/dataset"
 	"llm/internal/optim"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
@@ -381,8 +382,9 @@ func (s *Session) Build(r recipe.Recipe) error {
 		}
 		x := recipe.New(r, c)
 		baseline, _ := c.Baseline()
+		val := c.Split.Val.List()
 		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline,
-			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, c.Split.Val)), valBits: c.BitsPerNat(c.Split.Val)}
+			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, val)), valBits: c.BitsPerNat(val)}
 		s.update(func() { s.state, s.m, s.built = Ready, m, s.built+1 })
 		return nil, nil
 	})
@@ -442,7 +444,7 @@ func (s *Session) run(m *model) {
 			m.evaluating += d
 		})
 	}
-	log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, tc)
+	log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, tc)
 	last := log[len(log)-1]
 	s.update(func() {
 		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()
@@ -513,7 +515,7 @@ func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step i
 		if err != nil {
 			return nil, err
 		}
-		text, err = m.corpus.Tok.Decode(out) // no error: Sample's ids are of the vocabulary
+		text, err = m.corpus.Tok.Decode(dataset.Ints(out)) // no error: Sample's ids are of the vocabulary
 		text, step = strings.ToValidUTF8(text, "\uFFFD"), at
 		return nil, err
 	})
@@ -534,7 +536,7 @@ func (s *Session) current() (m *model, step int) {
 // are not finite. A model may diverge before its run ends on a point that
 // shows it, in an update or in the step whose loss is not finite, and a panic
 // in the owner would end the program.
-func drawSample(m recipe.Model, rng *tensor.RNG, prompt []int, n int) (ids []int, err error) {
+func drawSample(m recipe.Model, rng *tensor.RNG, prompt []uint16, n int) (ids []uint16, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("%w: sample: %v", ErrState, p)
@@ -577,7 +579,7 @@ func (s *Session) Score(text string) (Score, error) {
 		for i := range pos {
 			pos[i] = len(pad) + i
 		}
-		losses := m.run.Model.Losses(append(pad, ids...), pos)
+		losses := m.run.Model.Losses(append(pad, dataset.Uint16s(ids)...), pos)
 		var sum float64
 		for _, l := range losses {
 			sum += l

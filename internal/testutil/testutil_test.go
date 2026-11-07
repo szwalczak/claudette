@@ -77,19 +77,19 @@ func TestChunks(t *testing.T) {
 			for _, part := range []struct {
 				name string
 				segs []int
-				pos  []int
+				pos  dataset.Ranges
 			}{{"train", train, s.Train}, {"val", val, s.Val}} {
 				var got strings.Builder
 				for _, c := range part.segs {
 					got.WriteString(segs[c])
 				}
-				want := make([]rune, len(part.pos))
-				for i, p := range part.pos {
-					want[i] = runes[p]
+				want := make([]rune, 0, part.pos.Len())
+				for _, p := range part.pos.List() {
+					want = append(want, runes[p])
 				}
 				if got.String() != string(want) {
 					t.Errorf("%s: the %d chunks hold %d bytes, not the %d characters of ChunkSplit's positions",
-						part.name, len(part.segs), got.Len(), len(part.pos))
+						part.name, len(part.segs), got.Len(), part.pos.Len())
 				}
 			}
 		})
@@ -124,6 +124,9 @@ func TestSpan(t *testing.T) {
 		if got := Span(tt.lo, tt.hi); !slices.Equal(got, tt.want) {
 			t.Errorf("Span(%d, %d) = %v, want %v", tt.lo, tt.hi, got, tt.want)
 		}
+		if got := SpanRanges(tt.lo, tt.hi); !slices.Equal(got.List(), tt.want) || len(got.Runs()) > 1 {
+			t.Errorf("SpanRanges(%d, %d) = %v, want the one run of %v", tt.lo, tt.hi, got, tt.want)
+		}
 	}
 }
 
@@ -138,7 +141,7 @@ func TestRandomText(t *testing.T) {
 	}
 	counts := make([]int, v)
 	for _, id := range ids {
-		if id < 0 || id >= v {
+		if id >= v {
 			t.Fatalf("id %d outside [0, %d)", id, v)
 		}
 		counts[id]++

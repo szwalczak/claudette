@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/bigram"
 	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/optim"
@@ -24,7 +23,7 @@ import (
 
 // shakespeare returns Tiny Shakespeare as ids, its V and the split of D1 from
 // MaxContext on, or skips t if the corpus has not been fetched.
-func shakespeare(t *testing.T) (ids []int, v int, s dataset.Positions) {
+func shakespeare(t *testing.T) (ids []uint16, v int, s dataset.Positions) {
 	t.Helper()
 	c := loadCorpus(t, "shakespeare", 0)
 	return c.ids, c.tok.Size(), c.split
@@ -178,7 +177,7 @@ func TestLearningRateSweep(t *testing.T) {
 			t.Run(fmt.Sprint(lr), func(t *testing.T) {
 				t.Parallel()
 				m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
-				logs[i] = trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
+				logs[i] = trainer.Run(m, ids, s.Train, s.Val.List(), optim.NewSGD(m.Params(), 0, 0),
 					trainer.Config{Batch: 64, Steps: steps, Every: every, LR: optim.Constant(lr), Seed: 2})
 			})
 		}
@@ -231,7 +230,7 @@ func TestNoiseFloor(t *testing.T) {
 	testutil.LongExperiment(t)
 	const lr, steps, more = 0.3, 10000, 2500
 	ids, v, s := shakespeare(t)
-	baseline, _ := bigram.Baseline(ids, s.Train, s.Val, v)
+	baseline, _ := baseline(ids, s.Train, s.Val, v)
 
 	// run trains cfg on batches of b for steps at lr, then more steps from
 	// there at lr and, on a copy, at lr/10, with the same batches; it returns
@@ -239,12 +238,12 @@ func TestNoiseFloor(t *testing.T) {
 	run := func(cfg Config, b int) (r [3]float64) {
 		tc := trainer.Config{Batch: b, Steps: steps, Every: steps, LR: optim.Constant(lr), Seed: 2}
 		m := New(cfg, tensor.NewRNG(1))
-		r[0] = last(trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
+		r[0] = last(trainer.Run(m, ids, s.Train, s.Val.List(), optim.NewSGD(m.Params(), 0, 0), tc)).Val
 		tc.Steps, tc.Every, tc.Seed = more, more, 3
 		d := clone(m)
-		r[1] = last(trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0), tc)).Val
+		r[1] = last(trainer.Run(m, ids, s.Train, s.Val.List(), optim.NewSGD(m.Params(), 0, 0), tc)).Val
 		tc.LR = optim.Constant(lr / 10)
-		r[2] = last(trainer.Run(d, ids, s.Train, s.Val, optim.NewSGD(d.Params(), 0, 0), tc)).Val
+		r[2] = last(trainer.Run(d, ids, s.Train, s.Val.List(), optim.NewSGD(d.Params(), 0, 0), tc)).Val
 		return r
 	}
 
@@ -398,7 +397,7 @@ func TestStepTime(t *testing.T) {
 // LSE = ln Σᵢ e^zᵢ, the loss is LSE − z_{ids[t]} and the entropy LSE − Σᵢ pᵢzᵢ.
 // The loss says how wrong the model is, the entropy how unsure: if p were
 // the true distribution of the next character, their means would agree.
-func perCharacter(m *Model, ids, pos []int) (loss, entropy []float64) {
+func perCharacter(m *Model, ids []uint16, pos []int) (loss, entropy []float64) {
 	for batch := range slices.Chunk(pos, lossBatch) {
 		z := m.Forward(ids, batch)
 		v := m.Config.V
@@ -448,7 +447,7 @@ func median(xs []float64) float64 {
 // At D5's start, b₂ = 0, both are ln V.
 func TestPerCharacter(t *testing.T) {
 	m := New(Config{V: 3, Context: 1, Emb: 1, Hidden: 1, Layers: 1, Act: "tanh", Norm: "none"}, tensor.NewRNG(1))
-	ids, pos := []int{0, 2, 1, 0}, []int{1, 2, 3}
+	ids, pos := []uint16{0, 2, 1, 0}, []int{1, 2, 3}
 	check := func(name string, wantLoss []float64, wantEntropy float64) {
 		loss, entropy := perCharacter(m, ids, pos)
 		for k := range pos {
@@ -494,20 +493,20 @@ func TestTrainedModel(t *testing.T) {
 	testutil.LongExperiment(t)
 	ids, v, s := shakespeare(t)
 	m := New(mainModel(v, "tanh"), tensor.NewRNG(1))
-	log := trainer.Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, 0),
+	log := trainer.Run(m, ids, s.Train, s.Val.List(), optim.NewSGD(m.Params(), 0, 0),
 		trainer.Config{Batch: 64, Steps: 50000, Every: 2500, LR: optim.Drop(0.3, 40000), Seed: 2})
 	for _, p := range log {
 		t.Logf("step %5d  batch %6.4f  train %.4f  val %.4f", p.Step, p.Batch, p.Train, p.Val)
 	}
 
-	losses, _ := perCharacter(m, ids, s.Val)
+	losses, _ := perCharacter(m, ids, s.Val.List())
 	mean, sd := meanSD(losses)
 	t.Logf("val: %d characters, mean loss %.4f, standard deviation %.3f, standard error %.4f",
 		len(losses), mean, sd, sd/math.Sqrt(float64(len(losses))))
 
 	var saturated, units int
 	var slope float64
-	for batch := range slices.Chunk(s.Val, lossBatch) {
+	for batch := range slices.Chunk(s.Val.List(), lossBatch) {
 		h := m.acts[0].Forward(m.Hidden[0].Forward(m.Emb.Forward(m.contexts(ids, batch), m.Config.Context)))
 		for _, y := range h.Data {
 			slope += 1 - float64(y)*float64(y)

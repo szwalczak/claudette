@@ -9,7 +9,6 @@ import (
 const (
 	tokenMagic      = "LLMTOK1\n"
 	tokenHeaderSize = len(tokenMagic) + 4 + 4 + 8 + 32 // the bytes of a token file before its starts
-	maxVocab        = 1 << 16                          // a uint16 holds the ids 0 … 65,535
 )
 
 // Tokens is a corpus encoded into tokens, as a token file holds it (D13 of
@@ -28,8 +27,8 @@ type Tokens struct {
 // check returns an error unless t can be a token file: V from 1 to 65,536,
 // starts that SegmentSplit accepts, and every id in [0, V).
 func (t Tokens) check() error {
-	if t.V < 1 || t.V > maxVocab {
-		return fmt.Errorf("V = %d, want 1 to %d", t.V, maxVocab)
+	if t.V < 1 || t.V > MaxVocab {
+		return fmt.Errorf("V = %d, want 1 to %d", t.V, MaxVocab)
 	}
 	if err := checkStarts(t.Starts, len(t.IDs)); err != nil {
 		return err

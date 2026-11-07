@@ -82,12 +82,14 @@ func EncodeSegments(tok Tokenizer, segs []string) (ids, starts []int, err error)
 //   - a special token counts the bytes of its name, which is what it decodes to
 //   - NaN and ±Inf in nats stay there; NaN if pos is empty (a mean of nothing)
 //
+// ids is a text as a model reads it, uint16 (D5 of tasks/08-tinystories.md).
+//
 // Errors, with a NaN: an id at pos that tok cannot decode. Panics if a position
 // is outside ids.
-func BitsPerByte(tok Tokenizer, ids, pos []int, nats float64) (float64, error) {
+func BitsPerByte(tok Tokenizer, ids []uint16, pos []int, nats float64) (float64, error) {
 	at := make([]int, len(pos))
 	for i, t := range pos {
-		at[i] = ids[t]
+		at[i] = int(ids[t])
 	}
 	text, err := tok.Decode(at)
 	if err != nil {

@@ -191,7 +191,7 @@ func checkStatusBits(t *testing.T, r recipe.Recipe) {
 		t.Fatal(err)
 	}
 	x := recipe.New(r, c)
-	if want := c.BitsPerNat(x.TC.Sample(x.Train, c.Split.Val)); st.TrainBits != want {
+	if want := c.BitsPerNat(x.TC.Sample(x.Train, c.Split.Val.List())); st.TrainBits != want {
 		t.Errorf("TrainBits = %v, the report's %v", st.TrainBits, want)
 	}
 }
@@ -430,7 +430,7 @@ func TestSessionIsTrain(t *testing.T) {
 			if err := s.WriteCSV(&got); err != nil {
 				t.Fatal(err)
 			}
-			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)); err != nil {
+			if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(got.Bytes(), want.Bytes()) {
@@ -683,7 +683,7 @@ func checkScore(t *testing.T, r recipe.Recipe) {
 		for i := range pos {
 			pos[i] = r.Pad() + i
 		}
-		want := x.Model.Losses(append(slices.Repeat(newline, r.Pad()), ids...), pos)
+		want := x.Model.Losses(dataset.Uint16s(append(slices.Repeat(newline, r.Pad()), ids...)), pos)
 		var sum float64
 		for _, l := range want {
 			sum += l
@@ -702,7 +702,7 @@ func checkScore(t *testing.T, r recipe.Recipe) {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
-	trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val, x.Opt, x.TC)
+	trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)
 	after, worse := check(pattern, r.Steps), check(against, r.Steps)
 	t.Logf("the mean loss of %q: %.4f before training, %.4f after; of %q after: %.4f; ln 3 = %.4f",
 		pattern, before.Mean, after.Mean, against, worse.Mean, math.Log(3))
@@ -770,7 +770,7 @@ func TestScoreTokens(t *testing.T) {
 				pos[i] = 1 + i
 			}
 			x := recipe.New(r, c)
-			losses := x.Model.Losses(append(newline, ids...), pos)
+			losses := x.Model.Losses(dataset.Uint16s(append(newline, ids...)), pos)
 			var sum float64
 			for _, l := range losses {
 				sum += l
@@ -824,7 +824,7 @@ func TestSampleTokens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := c.Tok.Decode(x.Model.Sample(tensor.NewRNG(1), start, 200))
+		raw, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(1), start, 200)))
 		if err != nil {
 			t.Fatal(err)
 		}

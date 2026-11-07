@@ -17,14 +17,16 @@ import (
 	"slices"
 	"strconv"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/tensor"
 )
 
-// Model is what Run asks of a model (D9 of tasks/07-gpt.md). A text is a []int
-// of token ids and a position an index of it, whose meaning is the model's: a
-// target for an MLP, the last target of a window for a GPT (D7 there).
+// Model is what Run asks of a model (D9 of tasks/07-gpt.md). A text is a
+// []uint16 of token ids (D5 of tasks/08-tinystories.md) and a position an index
+// of it, whose meaning is the model's: a target for an MLP, the last target of a
+// window for a GPT (D7 of tasks/07-gpt.md).
 //
 //   - Params lists the parameters, which Run's norm and clipping read and
 //     change; opt is built from the same list.
@@ -37,8 +39,8 @@ import (
 type Model interface {
 	Params() []*nn.Param
 	ZeroGrad()
-	LossGrad(ids, pos []int) float64
-	Loss(ids, pos []int) float64
+	LossGrad(ids []uint16, pos []int) float64
+	Loss(ids []uint16, pos []int) float64
 }
 
 // Config is how Run trains (D11 of tasks/05-deep.md): Steps steps on
@@ -118,8 +120,9 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 
 // Run trains m on minibatches (D7 and derivation 6 of tasks/04-mlp.md) of the
 // train positions of the text ids with the optimizer opt, built from
-// m.Params() (D11 of tasks/05-deep.md), and returns the log. Step
-// s = 0, 1, …, Steps−1 is
+// m.Params() (D11 of tasks/05-deep.md), and returns the log. train is the runs
+// of those positions (D6 of tasks/08-tinystories.md), which Run never lists but
+// for the random train sample below. Step s = 0, 1, …, Steps−1 is
 //
 //	draw Batch positions of train, uniformly and with replacement (draw)
 //	ZeroGrad;  ℓₛ = LossGrad(ids, batch)
@@ -162,7 +165,7 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // positive and finite, if train, val or a TrainSample that is not nil is empty,
 // or as LossGrad does. All but LossGrad's are checked before the first step, so
 // a Run that panics on them leaves m as it was.
-func Run(m Model, ids, train, val []int, opt optim.Optimizer, c Config) []Point {
+func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optimizer, c Config) []Point {
 	if c.Batch < 1 || c.Steps < 0 || c.Every < 1 {
 		panic(fmt.Sprintf("trainer: Run: Batch = %d, Steps = %d, Every = %d; want Batch, Every ≥ 1 and Steps ≥ 0",
 			c.Batch, c.Steps, c.Every))
@@ -178,9 +181,9 @@ func Run(m Model, ids, train, val []int, opt optim.Optimizer, c Config) []Point 
 			panic(fmt.Sprintf("trainer: Run: the schedule gives step %d the rate %v, want a positive finite number", s, lr))
 		}
 	}
-	if len(train) == 0 || len(val) == 0 || c.TrainSample != nil && len(c.TrainSample) == 0 {
+	if train.Len() == 0 || len(val) == 0 || c.TrainSample != nil && len(c.TrainSample) == 0 {
 		panic(fmt.Sprintf("trainer: Run: %d train, %d val and %d sample positions, want train and val non-empty, and TrainSample too unless it is nil",
-			len(train), len(val), len(c.TrainSample)))
+			train.Len(), len(val), len(c.TrainSample)))
 	}
 	rng := tensor.NewRNG(c.Seed)
 	sample := c.sampleFrom(rng, train, val)
@@ -278,23 +281,26 @@ func (st stretch) point(step int) Point {
 func finite(x float64) bool { return !math.IsInf(x, 0) && !math.IsNaN(x) }
 
 // draw fills batch with positions of train drawn uniformly and with
-// replacement (D7 of tasks/04-mlp.md): train[rng.IntN(len(train))] each,
-// train[⌊u·len(train)⌋].
-func draw(rng *tensor.RNG, train, batch []int) {
+// replacement (D7 of tasks/04-mlp.md): train.At(rng.IntN(train.Len())) each,
+// the ⌊u·Len⌋-th position, which is what train[rng.IntN(len(train))] drew from
+// a list (D6 of tasks/08-tinystories.md).
+func draw(rng *tensor.RNG, train dataset.Ranges, batch []int) {
 	for k := range batch {
-		batch[k] = train[rng.IntN(len(train))]
+		batch[k] = train.At(rng.IntN(train.Len()))
 	}
 }
 
 // trainSample returns n positions of train drawn without replacement with
-// rng, in ascending order: the first n of a partial Fisher–Yates shuffle of a
-// copy, j = i + rng.IntN(len(train)−i) for i = 0 … n−1. If n ≥ len(train) it
-// returns train itself and draws nothing.
-func trainSample(rng *tensor.RNG, train []int, n int) []int {
-	if n >= len(train) {
-		return train
+// rng, in ascending order: the first n of a partial Fisher–Yates shuffle of
+// train's list, j = i + rng.IntN(Len−i) for i = 0 … n−1. If n ≥ Len it returns
+// all of train and draws nothing. Either way it lists train, so it is for the
+// corpora of phases 4 to 7, whose train holds some hundred thousand positions
+// (D6 of tasks/08-tinystories.md).
+func trainSample(rng *tensor.RNG, train dataset.Ranges, n int) []int {
+	s := train.List()
+	if n >= len(s) {
+		return s
 	}
-	s := slices.Clone(train)
 	for i := range n {
 		j := i + rng.IntN(len(s)-i)
 		s[i], s[j] = s[j], s[i]
@@ -307,17 +313,17 @@ func trainSample(rng *tensor.RNG, train []int, n int) []int {
 // Sample returns the train sample of a Run with c over train and val: the
 // positions on which it computes the Train of every Point (D7 of
 // tasks/04-mlp.md), for a report that has to say what they hold (D16 of
-// tasks/06-bpe.md). That is TrainSample itself if it is not nil. Otherwise
-// Sample makes the first draws of Run, from a generator of its own, so calling
-// it changes no run, and like trainSample it returns train itself if val is
-// not smaller. Either way the result is not to be changed.
-func (c Config) Sample(train, val []int) []int {
+// tasks/06-bpe.md). That is TrainSample itself, not to be changed, if it is not
+// nil. Otherwise Sample makes the first draws of Run, from a generator of its
+// own, so calling it changes no run, and like trainSample it returns all of
+// train if val is not smaller.
+func (c Config) Sample(train dataset.Ranges, val []int) []int {
 	return c.sampleFrom(tensor.NewRNG(c.Seed), train, val)
 }
 
 // sampleFrom is Sample with the generator given, which it draws from only if
 // TrainSample is nil.
-func (c Config) sampleFrom(rng *tensor.RNG, train, val []int) []int {
+func (c Config) sampleFrom(rng *tensor.RNG, train dataset.Ranges, val []int) []int {
 	if c.TrainSample != nil {
 		return c.TrainSample
 	}

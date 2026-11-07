@@ -63,9 +63,10 @@ func scoreBigram(t *testing.T, tok Tokenizer, segs []string, val []int) bigramRo
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := dataset.SegmentSplit(starts, len(ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(1)
-	at := make([]int, len(s.Val))
-	for i, p := range s.Val {
+	split := dataset.SegmentSplit(starts, len(ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(1)
+	trainPos, valPos := split.Train.List(), split.Val.List()
+	at := make([]int, len(valPos))
+	for i, p := range valPos {
 		at[i] = ids[p]
 	}
 	if text, err := tok.Decode(at); err != nil || text != strings.Join(chunksAt(segs, val), "") {
@@ -73,13 +74,14 @@ func scoreBigram(t *testing.T, tok Tokenizer, segs []string, val []int) bigramRo
 	}
 
 	v := tok.Size()
-	r := bigramRow{pairs: len(s.Train)}
-	r.nats, r.alpha = bigram.Baseline(ids, s.Train, s.Val, v)
-	if r.bpb, err = BitsPerByte(tok, ids, s.Val, r.nats); err != nil {
+	text := dataset.Uint16s(ids)
+	r := bigramRow{pairs: len(trainPos)}
+	r.nats, r.alpha = bigram.Baseline(ids, trainPos, valPos, v)
+	if r.bpb, err = BitsPerByte(tok, text, valPos, r.nats); err != nil {
 		t.Fatal(err)
 	}
-	c := bigram.CountAt(ids, s.Train, v)
-	if r.fit, err = BitsPerByte(tok, ids, s.Train, bigram.NLLAt(c.Probs(0), ids, s.Train)); err != nil {
+	c := bigram.CountAt(ids, trainPos, v)
+	if r.fit, err = BitsPerByte(tok, text, trainPos, bigram.NLLAt(c.Probs(0), ids, trainPos)); err != nil {
 		t.Fatal(err)
 	}
 	for _, count := range c.C {
@@ -88,12 +90,12 @@ func scoreBigram(t *testing.T, tok Tokenizer, segs []string, val []int) bigramRo
 		}
 	}
 	missing := 0
-	for _, p := range s.Val {
+	for _, p := range valPos {
 		if c.C[ids[p-1]*v+ids[p]] == 0 {
 			missing++
 		}
 	}
-	r.unseen = 100 * float64(missing) / float64(len(s.Val))
+	r.unseen = 100 * float64(missing) / float64(len(valPos))
 	return r
 }
 

@@ -12,9 +12,11 @@
 // position (Losses) is phase 5b's, tasks/05b-studio.md.
 //
 // Conventions:
-//   - A text is a []int of token ids in [0, V). A batch is a list of
-//     positions t of the text, and position t predicts ids[t] from its context
-//     ids[t−n : t], read from the whole text whatever split t is in (D1).
+//   - A text is a []uint16 of token ids in [0, V) (D5 of
+//     tasks/08-tinystories.md). A batch is a list of positions t of the text,
+//     and position t predicts ids[t] from its context ids[t−n : t], read from
+//     the whole text whatever split t is in (D1). The contexts that reach the
+//     embedding, and the targets, are ints, copied out of the text.
 //   - Losses are negative log-likelihoods in nats: the mean over a batch's
 //     positions, or one per position (Losses).
 //   - Gradients accumulate, as in internal/nn (D3): LossGrad adds into the
@@ -28,6 +30,7 @@ import (
 	"math"
 	"slices"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 )
@@ -59,10 +62,11 @@ type Config struct {
 	Gain                            float64
 }
 
-// Check returns an error unless New can build a model of the shape cfg: V,
-// Emb, Hidden and Layers ≥ 1, 1 ≤ Context ≤ MaxContext, Act "tanh" or
-// "gelu", Norm "none", "layer" or "batch", and Gain a number from 0 to the
-// largest float32 (D5 of tasks/05b-studio.md). It names the first field that
+// Check returns an error unless New can build a model of the shape cfg: V from 1
+// to dataset.MaxVocab, whose ids a text holds, Emb, Hidden and Layers ≥ 1,
+// 1 ≤ Context ≤ MaxContext, Act "tanh" or "gelu", Norm "none", "layer" or
+// "batch", and Gain a number from 0 to the largest float32 (D5 of
+// tasks/05b-studio.md). It names the first field that
 // fails as cmd/mlp's flags do, "context = 17, want 1 to 16", so that a
 // program can pass its message on. The depth of Residual and Gain is a
 // program's to check: with one layer they change nothing.
@@ -70,6 +74,8 @@ func (cfg Config) Check() error {
 	switch {
 	case cfg.V < 1:
 		return fmt.Errorf("V = %d, want ≥ 1", cfg.V)
+	case cfg.V > dataset.MaxVocab:
+		return fmt.Errorf("V = %d, want at most %d: a text holds its ids as uint16", cfg.V, dataset.MaxVocab)
 	case cfg.Context < 1 || cfg.Context > MaxContext:
 		return fmt.Errorf("context = %d, want 1 to %d", cfg.Context, MaxContext)
 	case cfg.Emb < 1:
@@ -265,12 +271,14 @@ func (m *Model) ZeroGrad() {
 // Panics unless n ≤ t ≤ len(ids) for every t of pos, if a context holds an id
 // outside [0, V), or with BatchNorm if pos holds a single position, whose
 // batch has no variance (D6).
-func (m *Model) Forward(ids, pos []int) *tensor.Tensor { return m.forward(ids, pos, true, nil) }
+func (m *Model) Forward(ids []uint16, pos []int) *tensor.Tensor {
+	return m.forward(ids, pos, true, nil)
+}
 
 // forward is Forward in the mode train, and when trace is not nil, one Trace
 // per hidden layer, it also puts the input of every norm and the input and
 // the output of every activation into it.
-func (m *Model) forward(ids, pos []int, train bool, trace []Trace) *tensor.Tensor {
+func (m *Model) forward(ids []uint16, pos []int, train bool, trace []Trace) *tensor.Tensor {
 	h := m.Emb.Forward(m.contexts(ids, pos), m.Config.Context)
 	var z *tensor.Tensor // Z_l
 	for l, layer := range m.Hidden {
@@ -299,9 +307,9 @@ func addInto(y, x *tensor.Tensor) {
 }
 
 // contexts returns the contexts of the positions pos one after the other, the
-// B·n ids that Embedding.Forward takes: ids[t−n : t] for every t of pos, in
-// the model's buffer until its next pass. Panics unless n ≤ t ≤ len(ids).
-func (m *Model) contexts(ids, pos []int) []int {
+// B·n ids that Embedding.Forward takes: ids[t−n : t] for every t of pos, as ints
+// in the model's buffer until its next pass. Panics unless n ≤ t ≤ len(ids).
+func (m *Model) contexts(ids []uint16, pos []int) []int {
 	n := m.Config.Context
 	ctx := m.ctx[:0]
 	for k, t := range pos {
@@ -309,7 +317,7 @@ func (m *Model) contexts(ids, pos []int) []int {
 			panic(fmt.Sprintf("mlp: position %d (index %d of the batch) in a text of %d ids, want %d ≤ t ≤ %d",
 				t, k, len(ids), n, len(ids)))
 		}
-		ctx = append(ctx, ids[t-n:t]...)
+		ctx = dataset.AppendInts(ctx, ids[t-n:t])
 	}
 	m.ctx = ctx
 	return ctx
@@ -366,11 +374,11 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 //
 // Panics as Forward does, if pos is empty, or unless every t < len(ids) and
 // ids[t] is in [0, V); the targets are checked before anything is added.
-func (m *Model) LossGrad(ids, pos []int) float64 { return m.lossGrad(ids, pos, nil) }
+func (m *Model) LossGrad(ids []uint16, pos []int) float64 { return m.lossGrad(ids, pos, nil) }
 
 // lossGrad is LossGrad, and when trace is not nil it fills it, through
 // forward and backward.
-func (m *Model) lossGrad(ids, pos []int, trace []Trace) float64 {
+func (m *Model) lossGrad(ids []uint16, pos []int, trace []Trace) float64 {
 	z := m.forward(ids, pos, true, trace)
 	m.dz = tensor.Reuse(m.dz, z.Shape...) // every entry written by the loss
 	loss := m.ce.Loss(z, m.targets(ids, pos), nil, m.dz)
@@ -403,7 +411,7 @@ type Trace struct{ Z, In, Out, Grad *tensor.Tensor }
 // inspection is a training step without the update (D6).
 //
 // Panics as LossGrad does.
-func (m *Model) Inspect(ids, pos []int) (loss float64, layers []Trace) {
+func (m *Model) Inspect(ids []uint16, pos []int) (loss float64, layers []Trace) {
 	layers = make([]Trace, len(m.Hidden))
 	m.ZeroGrad()
 	loss = m.lossGrad(ids, pos, layers)
@@ -434,7 +442,7 @@ const lossBatch = 4096
 // update (D3).
 //
 // Panics as LossGrad does.
-func (m *Model) Loss(ids, pos []int) float64 {
+func (m *Model) Loss(ids []uint16, pos []int) float64 {
 	if len(pos) == 0 {
 		panic("mlp: Loss: no positions, so the mean loss is undefined")
 	}
@@ -469,7 +477,7 @@ func (m *Model) Loss(ids, pos []int) float64 {
 //
 // Panics as Loss does, for a position outside n ≤ t < len(ids) or an id
 // outside [0, V).
-func (m *Model) Losses(ids, pos []int) []float64 {
+func (m *Model) Losses(ids []uint16, pos []int) []float64 {
 	v, losses := m.Config.V, make([]float64, 0, len(pos))
 	for batch := range slices.Chunk(pos, lossBatch) {
 		z := m.forward(ids, batch, false, nil) // Linear's, from MatMul: contiguous, so row k is z.Data[k·V : (k+1)·V]
@@ -504,30 +512,30 @@ func (m *Model) Losses(ids, pos []int) []float64 {
 // outside [0, V), or if the logits of a context are NaN or +Inf, as a model
 // that diverged (Point.Diverged) may give: their softmax has no positive
 // probability to draw.
-func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
+func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int) []uint16 {
 	ctx := m.Config.Context
 	if len(prompt) < ctx || n < 0 {
 		panic(fmt.Sprintf("mlp: Sample: a prompt of %d ids and n = %d, want at least Context = %d ids and n ≥ 0",
 			len(prompt), n, ctx))
 	}
-	text := append(make([]int, 0, ctx+n), prompt[len(prompt)-ctx:]...)
+	text := append(make([]uint16, 0, ctx+n), prompt[len(prompt)-ctx:]...)
 	for range n {
 		p := nn.Softmax(m.forward(text, []int{len(text)}, false, nil))
-		text = append(text, nn.Draw(p.Data, rng.Float64()))
+		text = append(text, uint16(nn.Draw(p.Data, rng.Float64()))) // an id below V ≤ dataset.MaxVocab
 	}
 	return text[ctx:]
 }
 
-// targets returns ids[t] for every t of pos, in the model's buffer until its
-// next pass. Panics unless t < len(ids): the position after the text has a
+// targets returns ids[t] for every t of pos, as ints in the model's buffer until
+// its next pass. Panics unless t < len(ids): the position after the text has a
 // context but no target.
-func (m *Model) targets(ids, pos []int) []int {
+func (m *Model) targets(ids []uint16, pos []int) []int {
 	y := m.tgt[:0]
 	for k, t := range pos {
 		if t >= len(ids) {
 			panic(fmt.Sprintf("mlp: position %d (index %d of the batch) has no target in a text of %d ids", t, k, len(ids)))
 		}
-		y = append(y, ids[t])
+		y = append(y, int(ids[t]))
 	}
 	m.tgt = y
 	return y

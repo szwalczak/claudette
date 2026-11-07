@@ -21,12 +21,13 @@ const (
 )
 
 // Positions is a split of a text into the positions of its targets (D1 of
-// tasks/04-mlp.md): Train, Val and Test hold, in ascending order, the positions
-// t of the ids[t] (characters, or from phase 6 tokens) that a model is
-// trained, validated and tested on, and no position is in two parts. A model
-// that predicts ids[t] from the ids before t may read ids of another part:
-// what the parts never share is a target.
-type Positions struct{ Train, Val, Test []int }
+// tasks/04-mlp.md): Train, Val and Test hold the positions t of the ids[t]
+// (characters, or from phase 6 tokens) that a model is trained, validated and
+// tested on, and no position is in two parts. A model that predicts ids[t] from
+// the ids before t may read ids of another part: what the parts never share is
+// a target. Each part is Ranges, its runs, since phase 8 (D6 of
+// tasks/08-tinystories.md).
+type Positions struct{ Train, Val, Test Ranges }
 
 // ChunkSplit splits the positions [0, total) of a text by chunks (D1 of
 // tasks/04-mlp.md): it is SegmentSplit over K = ⌈total/chunk⌉ consecutive
@@ -66,11 +67,12 @@ func ChunkSplit(total, chunk int, valFrac, testFrac float64, seed uint64) Positi
 // that ChunkSplit puts there.
 //
 // Contract:
-//   - every position of [0, total) is in exactly one part, every segment lies
-//     whole in one part, and each part is ascending
+//   - every position of [0, total) is in exactly one part, and every segment
+//     lies whole in one part
 //   - an empty segment (starts[c] = starts[c+1]) still counts among the K
 //     segments that Parts deals
 //   - the same arguments give the same split
+//   - a part is built from its segments, never from a list of its positions
 //
 // Panics unless starts begins at 0, never decreases and ends at most at
 // total, and is empty only if total = 0; and as Parts does.
@@ -79,20 +81,24 @@ func SegmentSplit(starts []int, total int, valFrac, testFrac float64, seed uint6
 		panic("dataset: SegmentSplit: " + err.Error())
 	}
 	train, val, test := Parts(len(starts), valFrac, testFrac, seed)
-	positions := func(segs []int) []int {
-		var pos []int
+	part := func(segs []int) Ranges { // segs is ascending, so the runs come in order
+		var r Ranges
 		for _, c := range segs {
-			end := total
-			if c+1 < len(starts) {
-				end = starts[c+1]
-			}
-			for t := starts[c]; t < end; t++ {
-				pos = append(pos, t)
-			}
+			r.add(segmentSpan(starts, total, c))
 		}
-		return pos
+		return r
 	}
-	return Positions{Train: positions(train), Val: positions(val), Test: positions(test)}
+	return Positions{Train: part(train), Val: part(val), Test: part(test)}
+}
+
+// segmentSpan returns the positions of segment c of starts in a text of total
+// positions: [starts[c], starts[c+1]), the last one [starts[K−1], total).
+func segmentSpan(starts []int, total, c int) Range {
+	end := total
+	if c+1 < len(starts) {
+		end = starts[c+1]
+	}
+	return Range{starts[c], end}
 }
 
 // checkStarts returns an error unless starts cuts [0, total) into consecutive
@@ -181,14 +187,9 @@ func Segments(text string, chunk int) []string {
 
 // From returns s without the positions below t0, in all three parts: the
 // targets with at least t0 ids before them. With t0 the longest context of the
-// phase, every model is scored on the same targets (D1 of tasks/04-mlp.md). The
-// parts share memory with those of s.
+// phase, every model is scored on the same targets (D1 of tasks/04-mlp.md).
 func (s Positions) From(t0 int) Positions {
-	from := func(pos []int) []int {
-		i, _ := slices.BinarySearch(pos, t0)
-		return pos[i:]
-	}
-	return Positions{from(s.Train), from(s.Val), from(s.Test)}
+	return Positions{s.Train.From(t0), s.Val.From(t0), s.Test.From(t0)}
 }
 
 // KeepChunks returns the positions of pos that lie in a random ⌊frac·K⌋ of
@@ -198,20 +199,22 @@ func (s Positions) From(t0 int) Positions {
 // tensor.NewRNG(seed), and the first ⌊frac·K⌋ are kept.
 //
 // Contract:
-//   - the result is ascending, and holds every position of pos in a kept chunk
-//     and no other
+//   - the result holds every position of pos in a kept chunk and no other
 //   - frac = 1 keeps every position, frac = 0 none
 //   - the same arguments give the same result
 //   - with one seed, a larger frac keeps every chunk that a smaller one keeps:
 //     more data adds text and replaces none
+//   - it walks the runs of pos and their chunks, never a list of positions
+//     (D6 of tasks/08-tinystories.md), and keeps what the list's walk kept
 //
-// Panics unless pos is strictly ascending and non-negative (as every part of a
-// Positions is), chunk > 0 and 0 ≤ frac ≤ 1 (NaN included).
-func KeepChunks(pos []int, chunk int, frac float64, seed uint64) []int {
+// Panics unless chunk > 0 and 0 ≤ frac ≤ 1 (NaN included).
+func KeepChunks(pos Ranges, chunk int, frac float64, seed uint64) Ranges {
 	if chunk <= 0 {
 		panic(fmt.Sprintf("dataset: KeepChunks: chunk = %d, want chunk > 0", chunk))
 	}
-	return keep("KeepChunks", pos, frac, seed, func(t int) int { return t / chunk })
+	return keep("KeepChunks", pos, frac, seed,
+		func(t int) int { return t / chunk },
+		func(c int) Range { return Range{c * chunk, (c + 1) * chunk} })
 }
 
 // KeepSegments is KeepChunks over the segments of starts, as SegmentSplit cuts
@@ -223,48 +226,63 @@ func KeepChunks(pos []int, chunk int, frac float64, seed uint64) []int {
 // it is not among the K.
 //
 // Its contract is KeepChunks's, with a segment for a chunk, and no positions
-// keep none, whatever starts holds. Panics unless pos is strictly ascending and
-// non-negative, and 0 ≤ frac ≤ 1 (NaN included), and if pos holds a position,
-// unless starts begins at 0, never decreases and is not empty.
-func KeepSegments(pos, starts []int, frac float64, seed uint64) []int {
-	if len(pos) > 0 {
+// keep none, whatever starts holds. Panics unless 0 ≤ frac ≤ 1 (NaN included),
+// and if pos holds a position, unless starts begins at 0, never decreases and is
+// not empty.
+func KeepSegments(pos Ranges, starts []int, frac float64, seed uint64) Ranges {
+	if pos.Len() > 0 {
 		if err := checkStarts(starts, math.MaxInt); err != nil {
 			panic("dataset: KeepSegments: " + err.Error())
 		}
 	}
-	return keep("KeepSegments", pos, frac, seed, func(t int) int {
-		c, _ := slices.BinarySearch(starts, t+1) // the first start past t, so empty segments are skipped
-		return c - 1
-	})
+	return keep("KeepSegments", pos, frac, seed,
+		func(t int) int {
+			c, _ := slices.BinarySearch(starts, t+1) // the first start past t, so empty segments are skipped
+			return c - 1
+		},
+		func(c int) Range { return segmentSpan(starts, math.MaxInt, c) })
 }
 
-// keep is the draw of KeepChunks and KeepSegments under the name of the caller,
-// segment giving the number of the segment of a position, which never decreases
-// along pos.
-func keep(name string, pos []int, frac float64, seed uint64, segment func(t int) int) []int {
+// keep is the draw of KeepChunks and KeepSegments under the name of the caller:
+// segment gives the number of the segment of a position, and span the positions
+// of a segment, empty for a segment that holds none. Segments are consecutive,
+// so a run of pos touches every segment from that of its first position to that
+// of its last, but those that are empty.
+func keep(name string, pos Ranges, frac float64, seed uint64, segment func(t int) int, span func(c int) Range) Ranges {
 	if !(0 <= frac && frac <= 1) {
 		panic(fmt.Sprintf("dataset: %s: frac = %v, want 0 ≤ frac ≤ 1", name, frac))
 	}
-	var segs []int // the segments of pos, ascending
-	for i, t := range pos {
-		if t < 0 || (i > 0 && t <= pos[i-1]) {
-			panic(fmt.Sprintf("dataset: %s: position %d at index %d, want non-negative and strictly ascending positions", name, t, i))
+	// touched calls f with each segment c that a run of pos touches, in order, and
+	// the positions of the run inside it. A run may end in the segment where the
+	// next one starts, so c can come twice in a row, and never goes down.
+	touched := func(f func(c int, part Range)) {
+		for _, run := range pos.runs {
+			for c, last := segment(run.Lo), segment(run.Hi-1); c <= last; c++ {
+				if s := span(c); s.Lo < s.Hi {
+					f(c, Range{max(run.Lo, s.Lo), min(run.Hi, s.Hi)})
+				}
+			}
 		}
-		if c := segment(t); len(segs) == 0 || segs[len(segs)-1] != c {
+	}
+	var segs []int // the segments of pos, ascending
+	touched(func(c int, _ Range) {
+		if len(segs) == 0 || segs[len(segs)-1] != c {
 			segs = append(segs, c)
 		}
-	}
+	})
 	shuffle(segs, tensor.NewRNG(seed))
-	kept := map[int]bool{}
-	for _, c := range segs[:floorFrac(len(segs), frac)] {
-		kept[c] = true
-	}
-	var out []int
-	for _, t := range pos {
-		if kept[segment(t)] {
-			out = append(out, t)
+	kept := segs[:floorFrac(len(segs), frac)]
+	slices.Sort(kept)
+	var out Ranges
+	k := 0 // the first kept segment not below the current one
+	touched(func(c int, part Range) {
+		for k < len(kept) && kept[k] < c {
+			k++
 		}
-	}
+		if k < len(kept) && kept[k] == c {
+			out.add(part)
+		}
+	})
 	return out
 }
 

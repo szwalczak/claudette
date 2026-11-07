@@ -847,7 +847,7 @@ func TestWatching(t *testing.T) {
 	for i := range 5 {
 		x := recipe.New(r, c)
 		start := time.Now()
-		log := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val, x.Opt, x.TC)
+		log := trainer.Run(x.Model, c.IDs, c.Train, c.Split.Val.List(), x.Opt, x.TC)
 		direct = append(direct, float64(r.Steps)/time.Since(start).Seconds())
 		var want bytes.Buffer
 		if err := trainer.WriteCSV(&want, log); err != nil {

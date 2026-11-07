@@ -18,6 +18,7 @@ import (
 	"math"
 	"strconv"
 
+	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/mlp"
 	"llm/internal/nn"
@@ -418,8 +419,8 @@ func (r Recipe) schedule() (sched optim.Schedule, when string) {
 type Model interface {
 	trainer.Model
 	NumParams() int
-	Losses(ids, pos []int) []float64
-	Sample(rng *tensor.RNG, prompt []int, n int) []int
+	Losses(ids []uint16, pos []int) []float64
+	Sample(rng *tensor.RNG, prompt []uint16, n int) []uint16
 }
 
 // Run is a recipe built: a fresh model, its optimizer, and the settings of
@@ -428,7 +429,7 @@ type Run struct {
 	Recipe Recipe
 	Model  Model
 	Opt    optim.Optimizer
-	Train  []int          // what trainer.Run draws batches from: the corpus's Train for an MLP, the ends of the windows inside it for a GPT
+	Train  dataset.Ranges // what trainer.Run draws batches from: the corpus's Train for an MLP, the ends of the windows inside it for a GPT
 	TC     trainer.Config // the recipe's Batch, Steps, Every, schedule, Clip, and Seed + 1; for a GPT a train column in runs (D9 of tasks/07-gpt.md); the hooks are the caller's
 	Name   string         // the optimizer, "" for SGD without momentum (optimizer)
 	Decay  string         // its regularization, "l2 0" or "weight decay 0.01"
@@ -458,7 +459,7 @@ func New(r Recipe, c *Corpus) *Run {
 	if r.Model == GPT {
 		shape := r.gptConfig(c.Tok.Size())
 		m, train = gpt.New(shape, rng), gpt.Windows(c.Train, r.Context)
-		tc.TrainSample = gpt.Runs(train, shape.LogStride(), len(c.Split.Val), tc.Seed)
+		tc.TrainSample = gpt.Runs(train, shape.LogStride(), c.Split.Val.Len(), tc.Seed)
 	} else {
 		m = mlp.New(r.config(c.Tok.Size()), rng)
 	}

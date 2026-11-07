@@ -51,7 +51,7 @@ func adamW(m Model) optim.Optimizer {
 // their norms, the largest norm and the number clipped; and a stop, ticked
 // and logged, at the first loss that is not finite. It returns the log and
 // the ticks.
-func runByHand(m Model, ids, train, val []int, opt optim.Optimizer, tc Config) ([]Point, []Tick) {
+func runByHand(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optimizer, tc Config) ([]Point, []Tick) {
 	rng := tensor.NewRNG(tc.Seed)
 	sample := trainSample(rng, train, len(val))
 	point := func(step int, ticks []Tick) Point {
@@ -168,9 +168,9 @@ func TestRunIsTheLoop(t *testing.T) {
 			rng := tensor.NewRNG(8)
 			m := mlp.New(small("tanh"), rng)
 			ids := testutil.RandomText(rng, 200, m.Config.V)
-			train, val := testutil.Span(3, 150), testutil.Span(150, 200)
+			train, val := testutil.SpanRanges(3, 150), testutil.Span(150, 200)
 			if tt.short {
-				train, val = testutil.Span(3, 20), testutil.Span(20, 200)
+				train, val = testutil.SpanRanges(3, 20), testutil.Span(20, 200)
 			}
 			byHand := mlp.New(m.Config, tensor.NewRNG(8))
 			want, wantTicks := runByHand(byHand, ids, train, val, optim.NewSGD(byHand.Params(), 0, tt.l2), tc)
@@ -237,13 +237,13 @@ func newFake() *fake { return &fake{w: nn.NewParam(tensor.New(1))} }
 func (f *fake) Params() []*nn.Param { return []*nn.Param{f.w} }
 func (f *fake) ZeroGrad()           { f.calls = append(f.calls, "zero") }
 
-func (f *fake) LossGrad(_, pos []int) float64 {
+func (f *fake) LossGrad(_ []uint16, pos []int) float64 {
 	f.calls, f.batches = append(f.calls, "grad"), append(f.batches, slices.Clone(pos))
 	f.w.Grad.Data[0] = 1
 	return mean(pos)
 }
 
-func (f *fake) Loss(_, pos []int) float64 {
+func (f *fake) Loss(_ []uint16, pos []int) float64 {
 	f.calls, f.scored = append(f.calls, "loss"), append(f.scored, pos)
 	return mean(pos)
 }
@@ -266,7 +266,7 @@ func mean(pos []int) float64 {
 // LossGrad on Batch positions of train, and Step.
 func TestRunAsksTheModel(t *testing.T) {
 	f := newFake()
-	train, val := testutil.Span(100, 110), testutil.Span(200, 204)
+	train, val := testutil.SpanRanges(100, 110), testutil.Span(200, 204)
 	log := Run(f, nil, train, val, f, Config{Batch: 3, Steps: 3, Every: 2, LR: optim.Constant(0.1), Seed: 9})
 
 	point := []string{"loss", "loss"}
@@ -276,7 +276,7 @@ func TestRunAsksTheModel(t *testing.T) {
 		t.Errorf("calls %v, want %v", f.calls, want)
 	}
 	for k, pos := range f.batches {
-		if len(pos) != 3 || slices.ContainsFunc(pos, func(p int) bool { return !slices.Contains(train, p) }) {
+		if len(pos) != 3 || slices.ContainsFunc(pos, func(p int) bool { return !train.Contains(p) }) {
 			t.Errorf("batch %d is %v, want 3 positions of train", k, pos)
 		}
 	}
@@ -297,12 +297,13 @@ func TestRunAsksTheModel(t *testing.T) {
 // than val, and draws nothing, so the batches are the first draws of Seed. Sample
 // returns what Run scored, the list itself if there is one.
 func TestRunTrainSample(t *testing.T) {
-	train, val := testutil.Span(100, 150), testutil.Span(200, 210)
-	short, list := testutil.Span(100, 110), []int{7, 3, 120}
+	train, val := testutil.SpanRanges(100, 150), testutil.Span(200, 210)
+	short, list := testutil.SpanRanges(100, 110), []int{7, 3, 120}
 	tests := []struct {
-		name       string
-		list       []int
-		train, val []int
+		name  string
+		list  []int
+		train dataset.Ranges
+		val   []int
 	}{
 		{"nil", nil, train, val},
 		{"nil, val as large as train", nil, short, val},
@@ -375,7 +376,7 @@ func TestRunClips(t *testing.T) {
 	rng := tensor.NewRNG(8)
 	m := mlp.New(small("tanh"), rng)
 	ids := testutil.RandomText(rng, 200, m.Config.V)
-	train, val := testutil.Span(3, 150), testutil.Span(150, 200)
+	train, val := testutil.SpanRanges(3, 150), testutil.Span(150, 200)
 	tc := Config{Batch: 4, Steps: 12, Every: 5, LR: optim.Constant(0.3), Seed: 9}
 	free := &gradNorms{params: m.Params()}
 	unclipped := Run(m, ids, train, val, free, tc)
@@ -437,7 +438,7 @@ func TestRunRates(t *testing.T) {
 			t.Errorf("tick %d %+v after the updates %v, want step %d after its update at the rate it gives", ticks, k, opt.rates, ticks)
 		}
 	}
-	Run(m, ids, testutil.Span(3, 150), testutil.Span(150, 200), &opt, Config{Batch: 4, Steps: 7, Every: 3, LR: lr, Seed: 9, Tick: tick})
+	Run(m, ids, testutil.SpanRanges(3, 150), testutil.Span(150, 200), &opt, Config{Batch: 4, Steps: 7, Every: 3, LR: lr, Seed: 9, Tick: tick})
 	var want []float32
 	for s := range 7 {
 		want = append(want, lr(s))
@@ -464,7 +465,7 @@ func TestRunStopsAtInf(t *testing.T) {
 	var final Tick          // the last tick
 	ticks, updates := 0, -1 // the ticks, and the updates done at the last
 	tick := func(k Tick) { ticks, final, updates = ticks+1, k, len(opt.rates) }
-	log := Run(m, ids, testutil.Span(3, 150), testutil.Span(150, 200), &opt, Config{Batch: 4, Steps: 50, Every: 10, LR: optim.Constant(0.3), Seed: 9, Tick: tick})
+	log := Run(m, ids, testutil.SpanRanges(3, 150), testutil.Span(150, 200), &opt, Config{Batch: 4, Steps: 50, Every: 10, LR: optim.Constant(0.3), Seed: 9, Tick: tick})
 	if last := log[len(log)-1]; !last.Stopped() || !math.IsInf(last.Batch, 1) || !(last.Step < 50) {
 		t.Errorf("the last point %+v, want a stop before step 50 with Batch +Inf", last)
 	} else if len(opt.rates) != last.Step-1 {
@@ -490,7 +491,7 @@ func TestRunStopsAtInf(t *testing.T) {
 func TestRunDone(t *testing.T) {
 	cfg := small("tanh")
 	ids := testutil.RandomText(tensor.NewRNG(7), 200, cfg.V)
-	train, val := testutil.Span(3, 150), testutil.Span(150, 200)
+	train, val := testutil.SpanRanges(3, 150), testutil.Span(150, 200)
 	full := Config{Batch: 4, Steps: 12, Every: 3, LR: optim.WarmupCosine(0.3, 0.03, 3, 12), Clip: 0.9, Seed: 9}
 	run := func(tc Config) (*mlp.Model, []Point) {
 		m := mlp.New(cfg, tensor.NewRNG(8))
@@ -539,7 +540,7 @@ func TestRunDone(t *testing.T) {
 // on one (steps 30 and 40), before its evaluation.
 func TestRunSampling(t *testing.T) {
 	ids := testutil.RandomText(tensor.NewRNG(7), 300, 7)
-	train, val := testutil.Span(3, 250), testutil.Span(250, 300)
+	train, val := testutil.SpanRanges(3, 250), testutil.Span(250, 300)
 	for _, norm := range []string{"none", "layer", "batch"} {
 		t.Run(norm, func(t *testing.T) {
 			cfg := smallDeep("gelu", 3)
@@ -600,7 +601,7 @@ func TestRunLog(t *testing.T) {
 		rng := tensor.NewRNG(1)
 		m := mlp.New(small("gelu"), rng)
 		ids := testutil.RandomText(rng, 300, m.Config.V)
-		return Run(m, ids, testutil.Span(3, 250), testutil.Span(250, 300), optim.NewSGD(m.Params(), 0, 0),
+		return Run(m, ids, testutil.SpanRanges(3, 250), testutil.Span(250, 300), optim.NewSGD(m.Params(), 0, 0),
 			Config{Batch: 8, Steps: 25, Every: 10, LR: optim.Constant(0.3), Seed: seed})
 	}
 	log := run(1)
@@ -629,10 +630,10 @@ func TestRunLog(t *testing.T) {
 // is not more; each position is in it with probability n/N, checked over
 // 10,000 draws of 3 of 10 positions to within 5 standard errors.
 func TestTrainSample(t *testing.T) {
-	train := testutil.Span(100, 110)
+	train := testutil.SpanRanges(100, 110)
 	for _, n := range []int{10, 50} {
 		rng := tensor.NewRNG(1)
-		if got := trainSample(rng, train, n); !slices.Equal(got, train) {
+		if got := trainSample(rng, train, n); !slices.Equal(got, train.List()) {
 			t.Errorf("a sample of %d of 10 positions is %v, want train", n, got)
 		}
 		if rng.Float64() != tensor.NewRNG(1).Float64() {
@@ -649,15 +650,15 @@ func TestTrainSample(t *testing.T) {
 			t.Fatalf("sample %v, want %d distinct positions, ascending", s, n)
 		}
 		for _, x := range s {
-			if !slices.Contains(train, x) {
+			if !train.Contains(x) {
 				t.Fatalf("sample %v holds %d, which is not in train", s, x)
 			}
 			counts[x]++
 		}
 	}
-	p := float64(n) / float64(len(train))
+	p := float64(n) / float64(train.Len())
 	se := math.Sqrt(draws * p * (1 - p))
-	for _, x := range train {
+	for _, x := range train.List() {
 		if z := (float64(counts[x]) - draws*p) / se; !(math.Abs(z) <= 5) {
 			t.Errorf("position %d is in %d of %d samples, want about %.0f (%.1f standard errors off)", x, counts[x], draws, draws*p, z)
 		}
@@ -673,14 +674,15 @@ func TestTrainSample(t *testing.T) {
 func TestConfigSample(t *testing.T) {
 	ids := testutil.RandomText(tensor.NewRNG(7), 300, 7)
 	tests := []struct {
-		name       string
-		train, val []int
-		seed       uint64
-		whole      bool // whether the sample is all of train
+		name  string
+		train dataset.Ranges
+		val   []int
+		seed  uint64
+		whole bool // whether the sample is all of train
 	}{
-		{"a sample", testutil.Span(3, 250), testutil.Span(250, 300), 1, false},
-		{"another seed", testutil.Span(3, 250), testutil.Span(250, 300), 2, false},
-		{"val as large as train", testutil.Span(3, 50), testutil.Span(50, 97), 1, true},
+		{"a sample", testutil.SpanRanges(3, 250), testutil.Span(250, 300), 1, false},
+		{"another seed", testutil.SpanRanges(3, 250), testutil.Span(250, 300), 2, false},
+		{"val as large as train", testutil.SpanRanges(3, 50), testutil.Span(50, 97), 1, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -693,8 +695,8 @@ func TestConfigSample(t *testing.T) {
 			if want := m.Loss(ids, sample); got != want {
 				t.Errorf("Run's train loss is %v, the loss on Sample %v", got, want)
 			}
-			if slices.Equal(sample, tt.train) != tt.whole || !tt.whole && len(sample) != len(tt.val) {
-				t.Errorf("a sample of %d of %d positions, want all of them: %v", len(sample), len(tt.train), tt.whole)
+			if slices.Equal(sample, tt.train.List()) != tt.whole || !tt.whole && len(sample) != len(tt.val) {
+				t.Errorf("a sample of %d of %d positions, want all of them: %v", len(sample), tt.train.Len(), tt.whole)
 			}
 			next := Config{Seed: tt.seed + 1}.Sample(tt.train, tt.val)
 			if !tt.whole && m.Loss(ids, next) == got {
@@ -732,7 +734,7 @@ func TestBatchGradientIsUnbiased(t *testing.T) {
 
 	// worst returns the largest |mean − full|/SE over the entries, for batches
 	// drawn from from.
-	worst := func(from []int) float64 {
+	worst := func(from dataset.Ranges) float64 {
 		rng := tensor.NewRNG(4)
 		sum, sumSq := make([][]float64, len(full)), make([][]float64, len(full))
 		for i := range full {
@@ -760,12 +762,12 @@ func TestBatchGradientIsUnbiased(t *testing.T) {
 		}
 		return worst
 	}
-	if z := worst(train); !(z <= 5) {
+	if z := worst(dataset.RangesOf(train)); !(z <= 5) {
 		t.Errorf("the mean batch gradient is %.1f standard errors from the full gradient, want ≤ 5", z)
 	} else {
 		t.Logf("the mean of %d batch gradients is within %.2f standard errors of the full gradient", batches, z)
 	}
-	if z := worst(train[:len(train)-1]); !(z > 5) {
+	if z := worst(dataset.RangesOf(train[:len(train)-1])); !(z > 5) {
 		t.Errorf("batches without the last position are %.1f standard errors off, want > 5", z)
 	} else {
 		t.Logf("without the last position: %.1f standard errors", z)
@@ -808,10 +810,10 @@ func TestRunPanics(t *testing.T) {
 	rng := tensor.NewRNG(1)
 	m := mlp.New(small("tanh"), rng)
 	ids := testutil.RandomText(rng, 50, m.Config.V)
-	train, val := testutil.Span(3, 40), testutil.Span(40, 50)
+	train, val := testutil.SpanRanges(3, 40), testutil.Span(40, 50)
 	start := mlp.New(m.Config, tensor.NewRNG(1))
 	opt := optim.NewSGD(m.Params(), 0, 0)
-	mustPanic := func(what string, opt optim.Optimizer, tc Config, train, val []int) {
+	mustPanic := func(what string, opt optim.Optimizer, tc Config, train dataset.Ranges, val []int) {
 		t.Helper()
 		defer func() {
 			if r := recover(); !strings.HasPrefix(fmt.Sprint(r), "trainer: Run: ") {
@@ -826,7 +828,7 @@ func TestRunPanics(t *testing.T) {
 		mustPanic("with "+tt.name, opt, tc, train, val)
 	}
 	mustPanic("without an optimizer", nil, good, train, val)
-	mustPanic("without train positions", opt, good, nil, val)
+	mustPanic("without train positions", opt, good, dataset.Ranges{}, val)
 	mustPanic("without val positions", opt, good, train, nil)
 	if !sameParams(m, start) {
 		t.Error("a Run that panicked changed the model")
@@ -904,7 +906,7 @@ func TestPhase4Logs(t *testing.T) {
 		t.Run(r.file, func(t *testing.T) {
 			t.Parallel()
 			m := mlp.New(mlp.Config{V: tok.Size(), Context: 8, Emb: 16, Hidden: 256, Layers: 1, Act: "tanh", Norm: "none"}, tensor.NewRNG(1))
-			got := Run(m, ids, s.Train, s.Val, optim.NewSGD(m.Params(), 0, r.l2),
+			got := Run(m, dataset.Uint16s(ids), s.Train, s.Val.List(), optim.NewSGD(m.Params(), 0, r.l2),
 				Config{Batch: 64, Steps: 500, Every: 250, LR: r.lr, Seed: 2})
 			path := filepath.Join("testdata", r.file)
 			if *update {
@@ -959,7 +961,7 @@ func points(cols [][]float64) []Point {
 func BenchmarkRunHooks(b *testing.B) {
 	const steps = 50
 	ids := testutil.RandomText(tensor.NewRNG(1), 10000, 65)
-	train, val := testutil.Span(mlp.MaxContext, len(ids)), testutil.Span(mlp.MaxContext, mlp.MaxContext+1)
+	train, val := testutil.SpanRanges(mlp.MaxContext, len(ids)), testutil.Span(mlp.MaxContext, mlp.MaxContext+1)
 	m := mlp.New(mlp.Config{V: 65, Context: 8, Emb: 16, Hidden: 128, Layers: 8, Act: "gelu", Norm: "layer", Residual: true}, tensor.NewRNG(1))
 	opt := adamW(m)
 	for _, bb := range []struct {

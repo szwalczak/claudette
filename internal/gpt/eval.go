@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 )
@@ -13,35 +14,28 @@ import (
 // tasks/07-gpt.md): as many as a training batch.
 const lossBatch = 32
 
-// Windows returns the ends of the windows whose t targets are all in pos,
-// ascending (D7 of tasks/07-gpt.md): every e ≥ t with e−t+1 … e in pos. They are
-// the positions of LossGrad, so trainer.Run's uniform draw over them trains on
-// pos alone. e ≥ t is the start of the text: the window's inputs begin at
-// ids[e−t], and no earlier end has t ids before it. A pos with no such run gives
-// none.
+// Windows returns the ends of the windows whose t targets are all in pos (D7 of
+// tasks/07-gpt.md): every e ≥ t with e−t+1 … e in pos. They are the positions of
+// LossGrad, so trainer.Run's uniform draw over them trains on pos alone. e ≥ t is
+// the start of the text: the window's inputs begin at ids[e−t], and no earlier
+// end has t ids before it. A pos with no such run gives none.
 //
-// Panics unless t ≥ 1 and pos is strictly ascending, as every part of a
-// dataset.Positions is.
-func Windows(pos []int, t int) []int {
+// The runs of pos are as long as they can be, so a run [a, b) gives the ends
+// [max(a + t − 1, t), b), one run of ends, and none if that is empty (D6 of
+// tasks/08-tinystories.md): no list of positions is made.
+//
+// Panics unless t ≥ 1.
+func Windows(pos dataset.Ranges, t int) dataset.Ranges {
 	if t < 1 {
 		panic(fmt.Sprintf("gpt: Windows: t = %d, want ≥ 1", t))
 	}
-	var ends []int
-	run := 0 // how many positions in a row end at the current one
-	for k, p := range pos {
-		switch {
-		case k > 0 && p <= pos[k-1]:
-			panic(fmt.Sprintf("gpt: Windows: position %d at index %d follows %d, want strictly ascending positions", p, k, pos[k-1]))
-		case k > 0 && p == pos[k-1]+1:
-			run++
-		default:
-			run = 1
-		}
-		if run >= t && p >= t {
-			ends = append(ends, p)
+	var ends []dataset.Range
+	for _, run := range pos.Runs() {
+		if lo := max(run.Lo+t-1, t); lo < run.Hi {
+			ends = append(ends, dataset.Range{Lo: lo, Hi: run.Hi})
 		}
 	}
-	return ends
+	return dataset.NewRanges(ends...)
 }
 
 // Runs returns the train column's positions of a log (D9 of tasks/07-gpt.md): it
@@ -55,18 +49,19 @@ func Windows(pos []int, t int) []int {
 // Contract:
 //   - the result is ascending, without repeats
 //   - the same arguments give the same result
-//   - the draws are the first of a Fisher–Yates shuffle of a copy of ends, from
-//     tensor.NewRNG(seed), so ends is left as it is
+//   - the draws are the first of a Fisher–Yates shuffle of the list of ends, from
+//     tensor.NewRNG(seed)
 //
-// ends is ascending, as Windows returns it. Panics unless s, n ≥ 1 and ends holds
-// an end, the first at s or later: an end below s would run to position 0, which
-// has no context.
-func Runs(ends []int, s, n int, seed uint64) []int {
-	if s < 1 || n < 1 || len(ends) == 0 || ends[0] < s {
-		panic(fmt.Sprintf("gpt: Runs: s = %d, n = %d and %d ends, want s, n ≥ 1 and ends from s on", s, n, len(ends)))
+// It lists ends, so it is for the corpora of phases 4 to 7, whose ends number
+// some hundred thousand (D6 of tasks/08-tinystories.md). Panics unless s, n ≥ 1
+// and ends holds an end, the first at s or later: an end below s would run to
+// position 0, which has no context.
+func Runs(ends dataset.Ranges, s, n int, seed uint64) []int {
+	if s < 1 || n < 1 || ends.Len() == 0 || ends.At(0) < s {
+		panic(fmt.Sprintf("gpt: Runs: s = %d, n = %d and %d ends, want s, n ≥ 1 and ends from s on", s, n, ends.Len()))
 	}
 	rng := tensor.NewRNG(seed)
-	drawn := slices.Clone(ends)
+	drawn := ends.List()
 	seen := make(map[int]bool)
 	for i := 0; i < len(drawn) && len(seen) < n; i++ {
 		j := i + rng.IntN(len(drawn)-i)
@@ -113,7 +108,7 @@ func walk(pos []int, n, t, s int) []window {
 // through the head (D8). z and the targets are the model's buffers, valid until
 // the next batch. It panics as LossAt does, but on an empty pos it calls
 // nothing.
-func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
+func (m *Model) scored(ids []uint16, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
 	if s < 1 || s > m.Config.T {
 		panic(fmt.Sprintf("gpt: evaluation: stride %d, want 1 ≤ S ≤ T = %d", s, m.Config.T))
 	}
@@ -128,10 +123,10 @@ func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []i
 	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
 		x, rows, y := m.inputs[:0], m.rows[:0], m.targets[:0]
 		for b, w := range batch {
-			x = append(x, ids[w.e-t:w.e]...)
+			x = dataset.AppendInts(x, ids[w.e-t:w.e])
 			for _, p := range pos[w.from:w.to] {
 				rows = append(rows, b*t+p-(w.e-t+1))
-				y = append(y, ids[p])
+				y = append(y, int(ids[p]))
 			}
 		}
 		m.inputs, m.rows, m.targets = x, rows, y
@@ -154,7 +149,7 @@ func (m *Model) scored(ids, pos []int, s int, score func(z *tensor.Tensor, y []i
 // Panics unless pos is not empty, ascending and within [1, len(ids)), and
 // 1 ≤ s ≤ T, or as Forward does for an id outside [0, V), or
 // nn.SoftmaxCrossEntropy for such a target.
-func (m *Model) LossAt(ids, pos []int, s int) float64 {
+func (m *Model) LossAt(ids []uint16, pos []int, s int) float64 {
 	if len(pos) == 0 {
 		panic("gpt: LossAt: no positions, so the mean loss is undefined")
 	}
@@ -172,7 +167,7 @@ func (c Config) LogStride() int { return max(c.T/2, 1) }
 // Loss returns the loss of the log, LossAt at Config.LogStride: 2·|pos| tokens
 // through the network, at contexts of T/2 + 1 … T (D8 of tasks/07-gpt.md). Panics
 // as LossAt does.
-func (m *Model) Loss(ids, pos []int) float64 {
+func (m *Model) Loss(ids []uint16, pos []int) float64 {
 	return m.LossAt(ids, pos, m.Config.LogStride())
 }
 
@@ -195,7 +190,7 @@ func (m *Model) Loss(ids, pos []int) float64 {
 //   - like LossAt, it leaves every Grad as it is, and the last batch is kept
 //
 // Panics as LossAt does, but for an empty pos.
-func (m *Model) Losses(ids, pos []int) []float64 {
+func (m *Model) Losses(ids []uint16, pos []int) []float64 {
 	v, losses := m.Config.V, make([]float64, 0, len(pos))
 	m.scored(ids, pos, 1, func(z *tensor.Tensor, y []int) {
 		for k, target := range y { // z is MatMul's, contiguous
@@ -224,15 +219,15 @@ func (m *Model) Losses(ids, pos []int) []float64 {
 // outside [0, V), or if the logits of a window are NaN or +Inf, as a model that
 // diverged (trainer.Point.Diverged) may give: their softmax has no positive probability
 // to draw.
-func (m *Model) Sample(rng *tensor.RNG, prompt []int, n int) []int {
+func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int) []uint16 {
 	if len(prompt) == 0 || n < 0 {
 		panic(fmt.Sprintf("gpt: Sample: a prompt of %d ids and n = %d, want at least 1 id and n ≥ 0", len(prompt), n))
 	}
 	text := slices.Clone(prompt)
 	for range n {
 		x := text[max(len(text)-m.Config.T, 0):]
-		p := nn.Softmax(m.logits(m.stream(x, len(x), nil, nil), []int{len(x) - 1}))
-		text = append(text, nn.Draw(p.Data, rng.Float64()))
+		p := nn.Softmax(m.logits(m.stream(m.ints(x), len(x), nil, nil), []int{len(x) - 1}))
+		text = append(text, uint16(nn.Draw(p.Data, rng.Float64()))) // an id below V ≤ dataset.MaxVocab
 	}
 	return text[len(prompt):]
 }

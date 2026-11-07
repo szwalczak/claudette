@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/optim"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -19,22 +20,22 @@ import (
 func finite(x float64) bool { return !math.IsInf(x, 0) && !math.IsNaN(x) }
 
 // draw fills batch with positions of train drawn as trainer.Run draws them:
-// train[rng.IntN(len(train))] each, uniformly and with replacement.
-func draw(rng *tensor.RNG, train, batch []int) {
+// train.At(rng.IntN(train.Len())) each, uniformly and with replacement.
+func draw(rng *tensor.RNG, train dataset.Ranges, batch []int) {
 	for k := range batch {
-		batch[k] = train[rng.IntN(len(train))]
+		batch[k] = train.At(rng.IntN(train.Len()))
 	}
 }
 
 // trainSample returns n positions of train drawn without replacement with rng,
 // in ascending order, as trainer.Run draws its train sample: the first n of a
-// partial Fisher–Yates shuffle of a copy, or train itself, and no draw, if n
-// ≥ len(train).
-func trainSample(rng *tensor.RNG, train []int, n int) []int {
-	if n >= len(train) {
-		return train
+// partial Fisher–Yates shuffle of train's list, or all of it, and no draw, if
+// n ≥ train.Len().
+func trainSample(rng *tensor.RNG, train dataset.Ranges, n int) []int {
+	s := train.List()
+	if n >= len(s) {
+		return s
 	}
-	s := slices.Clone(train)
 	for i := range n {
 		j := i + rng.IntN(len(s)-i)
 		s[i], s[j] = s[j], s[i]
