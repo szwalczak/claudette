@@ -17,9 +17,10 @@ import (
 
 // Corpus is a recipe's text, cleaned, cut and split: its ids, characters or
 // tokens, as the uint16 that a model reads (D5 of tasks/08-tinystories.md), with
-// the split of D1 of tasks/04-mlp.md and the train positions that the recipe's
-// TrainFrac keeps, as runs (D6 there). The ids are read only: on tokens they are
-// a mapped file's (mapTokens).
+// the split of D1 of tasks/04-mlp.md, or of a corpus of stories that of D4 of
+// tasks/08-tinystories.md, and the train positions that the recipe's TrainFrac
+// keeps, as runs (D6 there). The ids are read only: on tokens they are a mapped
+// file's (mapTokens).
 type Corpus struct {
 	Name  string // the corpus, and its cut if any: "shakespeare, its first 10003 characters"
 	Unit  string // what an id is: "character" or "token"
@@ -31,23 +32,31 @@ type Corpus struct {
 }
 
 // Load reads r's corpus from dir, the text of readText or at r.Vocab > 0 the
-// tokens of readTokens, on the same chunks either way. Train is the whole train
-// chunks that r.TrainFrac keeps, drawn with the split's seed. It reads only
-// r.Corpus, r.Cut, r.Vocab, r.TrainFrac, and for a GPT r.Context, which must pass
-// Check. A missing file gets a hint to run cmd/fetch or cmd/tokenize; a text too
-// short for a val split, a train fraction that keeps no train chunk, a GPT with no
+// tokens of readTokens, on the same chunks either way. A corpus of stories,
+// tinystories or polishstories, is read as tokens only, one segment a story.
+// Train is the whole train chunks or stories that r.TrainFrac keeps, drawn with
+// the split's seed. It reads only r.Corpus, r.Cut, r.Vocab, r.TrainFrac, and for
+// a GPT r.Context, which must pass Check. A missing file gets a hint to run
+// cmd/fetch or cmd/tokenize; a corpus of stories at r.Vocab = 0, a text too short
+// for a val split, a train fraction that keeps no train chunk, a GPT with no
 // window inside the train chunks and a vocabulary of more ids than a uint16 holds
 // are errors, and so is what the readers refuse.
 func Load(dir string, r Recipe) (*Corpus, error) {
 	read := readText
 	if r.Vocab > 0 {
 		read = readTokens
+	} else if dataset.IsStoryCorpus(r.Corpus) {
+		return nil, fmt.Errorf("%s is a corpus of stories, which a model reads as tokens: want vocab > 0 (D4 of tasks/08-tinystories.md)", r.Corpus)
 	}
 	c, err := read(dir, r)
 	if err != nil {
 		return nil, err
 	}
 	if c.Split.Val.Len() == 0 {
+		if dataset.IsStoryCorpus(r.Corpus) {
+			return nil, fmt.Errorf("%s has %d %ss, too few for a val split: D4 of tasks/08-tinystories.md puts 5%% of its stories there",
+				c.Name, len(c.IDs), c.Unit)
+		}
 		return nil, fmt.Errorf("%s has %d %ss, too few for a val split: D1 puts a tenth of its chunks of %d characters there",
 			c.Name, len(c.IDs), c.Unit, dataset.Chunk)
 	}
@@ -93,16 +102,21 @@ func readText(dir string, r Recipe) (*Corpus, error) {
 
 // readTokens returns r's corpus as tokens (D10 of tasks/07-gpt.md), from the
 // files of cmd/tokenize in dir/tokens: the tokenizer <corpus>-<V>.bpe and the
-// tokens <corpus>-<V>.<corpus>.tok, split by their segments. Segment c is the
-// tokens of chunk c, so each part holds the bytes of the same chunks as on
-// characters, and so does Train. The ids are the token file's, mapped once for
-// the process (mapTokens). An unknown corpus is an error, as dataset.Load's
+// tokens <corpus>-<V>.<corpus>.tok, split by their segments. Segment c of a text
+// is the tokens of chunk c, so each part holds the bytes of the same chunks as on
+// characters, and so does Train. Segment c of a corpus of stories is story c and
+// its <|endoftext|>, and the split is dataset.StorySplit's (D4 of
+// tasks/08-tinystories.md). The ids are the token file's, mapped once for the
+// process (mapTokens), and Bytes is counted from them, token by token, without
+// decoding them (tokenBytes). An unknown corpus is an error, as dataset.Load's
 // is, since r.Corpus goes into a path and the command of a hint; a missing file, a
-// token file of another tokenizer and files of another V than r.Vocab are errors
-// that name the command which writes them.
+// token file of another tokenizer, files of another V than r.Vocab and a token
+// file of tinystories with fewer segments than its valid file has stories are
+// errors that name the command which writes them.
 func readTokens(dir string, r Recipe) (*Corpus, error) {
-	if !slices.Contains(dataset.Corpora(), r.Corpus) {
-		return nil, fmt.Errorf("unknown corpus %q: want one of %v", r.Corpus, dataset.Corpora())
+	corpora := append(dataset.Corpora(), dataset.StoryCorpora()...)
+	if !slices.Contains(corpora, r.Corpus) {
+		return nil, fmt.Errorf("unknown corpus %q: want one of %v", r.Corpus, corpora)
 	}
 	base := fmt.Sprintf("%s-%d", r.Corpus, r.Vocab)
 	path := filepath.Join(dir, "tokens", base)
@@ -123,13 +137,39 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 	if toks.V != r.Vocab || tok.Size() != r.Vocab {
 		return nil, fmt.Errorf("the files of %s have V = %d and %d, want vocab = %d (run %s)", base, tok.Size(), toks.V, r.Vocab, command)
 	}
-	text, err := tok.Decode(dataset.Ints(toks.IDs))
-	if err != nil {
-		return nil, err
+	var split dataset.Positions
+	if dataset.IsStoryCorpus(r.Corpus) {
+		if split, err = dataset.StorySplit(r.Corpus, toks.Starts, len(toks.IDs)); err != nil {
+			return nil, fmt.Errorf("the tokens of %s: %w (run %s)", base, err, command)
+		}
+	} else {
+		split = dataset.SegmentSplit(toks.Starts, len(toks.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
 	}
-	split := dataset.SegmentSplit(toks.Starts, len(toks.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(FirstTarget)
+	split = split.From(FirstTarget)
 	train := dataset.KeepSegments(split.Train, toks.Starts, r.TrainFrac, dataset.SplitSeed)
-	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: len(text), Split: split, Train: train}, nil
+	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: tokenBytes(tok, toks.IDs), Split: split, Train: train}, nil
+}
+
+// tokenBytes returns the bytes that ids decode to under tok, the sum of each
+// id's bytes, from a table of V lengths: on TinyStories that is 550 million
+// lookups, where Decode would build 4.4 GB of ints and a string of 2.2 GB (step
+// 7 of tasks/08-tinystories.md). A special token counts the bytes of its name,
+// as Decode writes it. The ids are of tok's vocabulary, as readTokens has
+// checked.
+func tokenBytes(tok tokenizer.Tokenizer, ids []uint16) int {
+	lengths := make([]int, tok.Size())
+	for id := range lengths {
+		s, err := tok.Decode([]int{id})
+		if err != nil {
+			panic("recipe: tokenBytes: " + err.Error()) // it cannot be: a tokenizer decodes every id below its Size
+		}
+		lengths[id] = len(s)
+	}
+	n := 0
+	for _, id := range ids {
+		n += lengths[id]
+	}
+	return n
 }
 
 // readBPE reads the tokenizer's file at path. A missing file gets a hint to run
@@ -223,12 +263,13 @@ func (c *Corpus) Prompt(text string, n int) ([]uint16, error) {
 }
 
 // Baseline returns the val loss of the counted bigram on c's train positions
-// at the α that suits val best, and that α (bigram.Baseline): the line that
-// the model has to beat. The bigram of phase 3 takes lists of ints, so this
-// copies the text and lists its train and val, which suits the corpora of phases
-// 4 to 7 (D5 of tasks/08-tinystories.md).
+// at the α that suits val best, and that α (bigram.BaselineRanges, which gives
+// bigram.Baseline's numbers): the line that the model has to beat. It reads the
+// ids and the runs of train and val as they are, so it copies nothing, and on
+// TinyStories its cost is the table of V² counts (step 7 of
+// tasks/08-tinystories.md).
 func (c *Corpus) Baseline() (val, alpha float64) {
-	return bigram.Baseline(dataset.Ints(c.IDs), c.Train.List(), c.Split.Val.List(), c.Tok.Size())
+	return bigram.BaselineRanges(c.IDs, c.Train, c.Split.Val, c.Tok.Size())
 }
 
 // BitsPerNat returns what a mean loss of 1 nat at the positions pos of c's ids

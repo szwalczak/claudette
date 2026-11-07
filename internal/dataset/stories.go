@@ -30,6 +30,13 @@ var storyReaders = map[string]func(dir string) ([]string, error){
 // StoryCorpora returns the names that Stories knows, sorted.
 func StoryCorpora() []string { return slices.Sorted(maps.Keys(storyReaders)) }
 
+// IsStoryCorpus reports whether name is one of StoryCorpora: a corpus that is
+// read as its stories, one segment a story, and split by them.
+func IsStoryCorpus(name string) bool {
+	_, ok := storyReaders[name]
+	return ok
+}
+
 // Stories returns the stories of the corpus of stories name, read from dir
 // and cleaned, in file order (D3 and D4 of tasks/08-tinystories.md):
 //   - tinystories: the stories of the train file of TinyStories V2, then the
@@ -51,7 +58,8 @@ func StoryCorpora() []string { return slices.Sorted(maps.Keys(storyReaders)) }
 //   - errors: name is not a corpus of stories; a file cannot be read
 //     (errors.Is(err, fs.ErrNotExist) if cmd/fetch has not run, and the error
 //     then says to run it); a file that is not Parquet; a story that is not
-//     valid UTF-8, checked here for both corpora
+//     valid UTF-8, checked here for both corpora; a valid file of TinyStories
+//     that does not hold TinyStoriesValid stories
 //   - no network access and no checksum check: that is fetch.Ensure's job
 func Stories(dir, name string) ([]string, error) {
 	read, ok := storyReaders[name]
@@ -71,7 +79,8 @@ func Stories(dir, name string) ([]string, error) {
 }
 
 // readTinyStories is the reader of tinystories: the stories of the train
-// file, then those of the valid file.
+// file, then those of the valid file, which must be TinyStoriesValid, since the
+// split counts them from the end (StoryParts).
 func readTinyStories(dir string) ([]string, error) {
 	var stories []string
 	for _, name := range []string{"tinystories", "tinystories-valid"} {
@@ -79,7 +88,11 @@ func readTinyStories(dir string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		stories = append(stories, cutStories(text)...)
+		part := cutStories(text)
+		if name == "tinystories-valid" && len(part) != TinyStoriesValid {
+			return nil, fmt.Errorf("the valid file holds %d stories, want the %d of the pinned file, which the split counts from the end", len(part), TinyStoriesValid)
+		}
+		stories = append(stories, part...)
 	}
 	return stories, nil
 }
@@ -182,14 +195,58 @@ const (
 	StoryValFrac, StoryTestFrac = 0.05, 0.05
 )
 
+// StoryParts deals the n stories of the corpus of stories name, numbered in
+// the order of Stories, into a train, a val and a test part (D4 of
+// tasks/08-tinystories.md), each ascending:
+//   - tinystories: train is every story of the train file, the first
+//     n − TinyStoriesValid; the last TinyStoriesValid, the valid file's, are
+//     dealt by Parts into val and test halves, with SplitSeed;
+//   - polishstories: Parts with StoryValFrac, StoryTestFrac and SplitSeed.
+//
+// cmd/tokenize trains a tokenizer on the train stories and measures it on val
+// before any token exists; StorySplit is the same parts as positions.
+//
+// Contract:
+//   - every story of [0, n) is in exactly one part
+//   - the same arguments give the same parts
+//
+// Errors, with nil parts: tinystories with fewer than TinyStoriesValid
+// stories, which cannot end in the stories of its valid file. It is an error
+// and not a panic since n comes from a file: cmd/tokenize reads the corpus, and
+// recipe a token file.
+//
+// Panics if name is not a corpus of stories, or n < 0.
+func StoryParts(name string, n int) (train, val, test []int, err error) {
+	if !IsStoryCorpus(name) || n < 0 {
+		panic(fmt.Sprintf("dataset: StoryParts: %q, n = %d: want a corpus of stories and n ≥ 0", name, n))
+	}
+	if name == "polishstories" {
+		train, val, test = Parts(n, StoryValFrac, StoryTestFrac, SplitSeed)
+		return train, val, test, nil
+	}
+	k := n - TinyStoriesValid // the stories of tinystories' train file
+	if k < 0 {
+		return nil, nil, nil, fmt.Errorf("dataset: %d stories of tinystories, want at least the %d of its valid file", n, TinyStoriesValid)
+	}
+	train = make([]int, k)
+	for c := range train {
+		train[c] = c
+	}
+	_, val, test = Parts(TinyStoriesValid, 0.5, 0.5, SplitSeed)
+	for _, part := range [][]int{val, test} {
+		for i := range part {
+			part[i] += k
+		}
+	}
+	return train, val, test, nil
+}
+
 // StorySplit splits the positions [0, total) of a token file of the corpus of
 // stories name, whose segments are its stories in the order of Stories,
-// segment c holding [starts[c], starts[c+1]) (D4 of tasks/08-tinystories.md):
-//   - tinystories: train is every story of the train file, the segments
-//     before the last TinyStoriesValid; those, the valid file's stories, are
-//     dealt by Parts into val and test halves, with SplitSeed;
-//   - polishstories: SegmentSplit with StoryValFrac, StoryTestFrac and
-//     SplitSeed.
+// segment c holding [starts[c], starts[c+1]): each part holds the positions of
+// the stories that StoryParts deals to it (D4 of tasks/08-tinystories.md).
+// TinyStories' train is then one run, and PolishStories' split is
+// SegmentSplit's with StoryValFrac, StoryTestFrac and SplitSeed.
 //
 // Contract:
 //   - every position of [0, total) is in exactly one part, and every story
@@ -197,32 +254,21 @@ const (
 //   - the same arguments give the same split
 //   - a part is built from its stories, never from a list of its positions
 //
-// Panics if name is not a corpus of stories, if tinystories has fewer than
-// TinyStoriesValid segments, and unless starts begins at 0, never decreases
-// and ends at most at total, and is empty only if total = 0.
-func StorySplit(name string, starts []int, total int) Positions {
+// Errors are StoryParts's, for a token file of tinystories with too few
+// segments. Panics if name is not a corpus of stories (StoryParts), and unless
+// starts begins at 0, never decreases and ends at most at total, and is empty
+// only if total = 0.
+func StorySplit(name string, starts []int, total int) (Positions, error) {
 	if err := checkStarts(starts, total); err != nil {
 		panic("dataset: StorySplit: " + err.Error())
 	}
-	switch name {
-	case "polishstories":
-		return SegmentSplit(starts, total, StoryValFrac, StoryTestFrac, SplitSeed)
-	case "tinystories":
-		k := len(starts) - TinyStoriesValid // the stories of the train file
-		if k < 0 {
-			panic(fmt.Sprintf("dataset: StorySplit: %d stories of tinystories, want at least the %d of its valid file", len(starts), TinyStoriesValid))
-		}
-		_, val, test := Parts(TinyStoriesValid, 0.5, 0.5, SplitSeed)
-		for _, part := range [][]int{val, test} {
-			for i := range part {
-				part[i] += k
-			}
-		}
-		return Positions{
-			Train: NewRanges(Range{0, starts[k]}),
-			Val:   segmentRanges(starts, total, val),
-			Test:  segmentRanges(starts, total, test),
-		}
+	train, val, test, err := StoryParts(name, len(starts))
+	if err != nil {
+		return Positions{}, err
 	}
-	panic(fmt.Sprintf("dataset: StorySplit: %q is not a corpus of stories", name))
+	return Positions{
+		Train: segmentRanges(starts, total, train),
+		Val:   segmentRanges(starts, total, val),
+		Test:  segmentRanges(starts, total, test),
+	}, nil
 }

@@ -1,7 +1,8 @@
 // Package tokenizer turns text into integer ids and back. Char, the
 // character-level tokenizer of phase 3 (tasks/03-bigram.md), is the first one;
 // BPE, the byte-level Byte Pair Encoding of GPT-2 (tasks/06-bpe.md), is the
-// second. Both are a Tokenizer.
+// second. Both are a Tokenizer. EncodeStories, which encodes a corpus of
+// stories on every core, is tasks/08-tinystories.md's.
 //
 // Conventions:
 //   - Ids are dense: a tokenizer with Size() = V decodes exactly the ids
@@ -16,6 +17,9 @@ package tokenizer
 import (
 	"fmt"
 	"math"
+
+	"llm/internal/dataset"
+	"llm/internal/tensor"
 )
 
 // Tokenizer is what code that takes either tokenizer uses (D10 of
@@ -43,7 +47,7 @@ type Tokenizer interface {
 // cut by a boundary is encoded in two parts.
 //
 // It lives here and not in dataset because the tests of this package import
-// testutil, which imports dataset.
+// testutil, which imports dataset, so dataset cannot import tokenizer.
 //
 // Contract:
 //   - len(starts) = len(segs), starts[0] = 0, and starts never decreases
@@ -62,6 +66,70 @@ func EncodeSegments(tok Tokenizer, segs []string) (ids, starts []int, err error)
 		}
 		starts[k] = len(ids)
 		ids = append(ids, seg...)
+	}
+	return ids, starts, nil
+}
+
+// storyBlock is the number of stories that one unit of EncodeStories encodes:
+// about 190 KB of TinyStories, which take about 7 ms on one core, so that its
+// 2.7 million stories are some 10,600 units.
+const storyBlock = 256
+
+// EncodeStories encodes each story on its own and puts the id of EndOfText
+// after each (D4 and D16 of tasks/08-tinystories.md): the tokens of a corpus of
+// stories as its token file holds them, with starts[k] the index of the first
+// token of story k. So a model learns where a story ends, and a window that
+// crosses into the next story sees the boundary, as in GPT-2. Encode never gives
+// that id (D9 of tasks/06-bpe.md), so it comes from t.Special. The ids are the
+// uint16 that a model reads (D5 there).
+//
+// It runs on every core: the stories are cut into blocks of storyBlock, each
+// encoded by one call of tensor.ParallelFor into a slice of its own, and the
+// slices are joined in order. A story's tokens depend on the story alone, so
+// the result does not depend on the number of cores.
+//
+// Contract:
+//   - len(starts) = len(stories), starts[0] = 0, and segment k, from starts[k]
+//     up to starts[k+1] or to the end, is t.Encode(stories[k]) followed by the
+//     id of EndOfText. So the segment decodes to the story followed by
+//     "<|endoftext|>", and without its last id to the story, byte for byte.
+//   - an empty story is the one id; no stories give no ids and no starts
+//   - the same at any GOMAXPROCS
+//
+// Errors, with nil ids and starts: t has no special token EndOfText, or more
+// ids than a uint16 holds (dataset.MaxVocab).
+func EncodeStories(t *BPE, stories []string) (ids []uint16, starts []int, err error) {
+	end, ok := t.Special(EndOfText)
+	if !ok {
+		return nil, nil, fmt.Errorf("tokenizer: EncodeStories: the tokenizer has no special token %s", EndOfText)
+	}
+	if t.Size() > dataset.MaxVocab {
+		return nil, nil, fmt.Errorf("tokenizer: EncodeStories: V = %d, and a uint16 holds at most %d ids", t.Size(), dataset.MaxVocab)
+	}
+	blocks := make([][]uint16, (len(stories)+storyBlock-1)/storyBlock)
+	lengths := make([]int, len(stories)) // the ids of each story's segment
+	tensor.ParallelFor(len(blocks), func(b int) {
+		var out []uint16
+		for k := b * storyBlock; k < min((b+1)*storyBlock, len(stories)); k++ {
+			story, _ := t.Encode(stories[k]) // BPE encodes every string
+			for _, id := range story {
+				out = append(out, uint16(id))
+			}
+			out = append(out, uint16(end))
+			lengths[k] = len(story) + 1
+		}
+		blocks[b] = out
+	})
+	starts = make([]int, len(stories))
+	n := 0
+	for k, l := range lengths {
+		starts[k] = n
+		n += l
+	}
+	ids = make([]uint16, 0, n)
+	for b := range blocks {
+		ids = append(ids, blocks[b]...)
+		blocks[b] = nil // the block is copied, and the collector may take it back
 	}
 	return ids, starts, nil
 }

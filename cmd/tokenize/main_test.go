@@ -434,7 +434,8 @@ func TestRunBadFlags(t *testing.T) {
 		wantErr string
 	}{
 		{"a vocabulary below the bytes", func(c *config) { c.vocab = 255 }, "vocab = 255"},
-		{"-out with more ids than a uint16 holds", func(c *config) { c.vocab, c.out = 65537, "out" }, "vocab = 65537, but a token file holds at most 65536 ids"},
+		{"more ids than a uint16 holds", func(c *config) { c.vocab = 65537 }, "vocab = 65537, but an id is a uint16, which holds at most 65536"},
+		{"more ids than a uint16 holds, with -out", func(c *config) { c.vocab, c.out = 65537, "out" }, "vocab = 65537, but an id is a uint16"},
 		{"an unknown split", func(c *config) { c.split = "bert" }, `unknown split "bert"`},
 		{"negative -show", func(c *config) { c.show = -1 }, "show = -1"},
 		{"a corpus twice", func(c *config) { c.corpus = "shakespeare,pan-tadeusz,shakespeare" }, "names a corpus twice"},
@@ -488,7 +489,6 @@ func TestRunDataErrors(t *testing.T) {
 		{"invalid UTF-8", testutil.CorpusDir(t, "\xff"), func(*config) {}, "not valid UTF-8"},
 		{"more merges than pairs", testutil.CorpusDir(t, lineText), func(c *config) { c.vocab = 265 }, "no pair left after 8 of 9 merges"},
 		{"the largest V of a token file", testutil.CorpusDir(t, lineText), func(c *config) { c.vocab, c.out = 65536, "out" }, "no pair left after 8 of 65280 merges"},
-		{"a V above it, and no token file", testutil.CorpusDir(t, lineText), func(c *config) { c.vocab = 65537 }, "no pair left after 8 of 65281 merges"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

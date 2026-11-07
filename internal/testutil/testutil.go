@@ -15,7 +15,8 @@
 // recipe, and in tasks/06-bpe.md for Chunks and FailAfter, which moved here from
 // the tests of the programs, and for DrawChart, from the tests of mlp, in
 // tasks/07-gpt.md for FormatRow, from the tests of mlp too, and in
-// tasks/08-tinystories.md for ReadProfile and SameAtWorkers.
+// tasks/08-tinystories.md for ReadProfile, SameAtWorkers, and Stories, from the
+// tests of dataset.
 package testutil
 
 import (
@@ -76,6 +77,21 @@ func Corpus(t testing.TB, name string) string {
 		t.Fatal(err)
 	}
 	return text
+}
+
+// Stories returns the stories of the real corpus of stories name
+// (dataset.Stories from DataDir), or skips t if it has not been fetched. Any
+// other error fails t.
+func Stories(t testing.TB, name string) []string {
+	t.Helper()
+	stories, err := dataset.Stories(DataDir, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stories
 }
 
 // Chunks returns the real corpus name cut into its chunks of dataset.Chunk

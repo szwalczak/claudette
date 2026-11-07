@@ -6,10 +6,14 @@
 // CountAt and NLLAt, which count and score the targets of a chunked split, and
 // Baseline, the counted bigram that the MLP of phase 4 is compared with; and it
 // moved the softmax, the cross-entropy and the draw of a sample, first written
-// here, to internal/nn.
+// here, to internal/nn. tasks/08-tinystories.md added CountRanges, NLLRanges and
+// BaselineRanges, which read a text as a model reads it, at positions held as
+// runs, so that a corpus of 550 million tokens is counted without a copy or a
+// list.
 //
 // Conventions:
-//   - A text is a []int of token ids in [0, V) (internal/tokenizer).
+//   - A text is a []int of token ids in [0, V) (internal/tokenizer), or the
+//     []uint16 that a model reads (D5 of tasks/08-tinystories.md).
 //   - A model is anything that produces a V × V row-stochastic float32 tensor P,
 //     P[i][j] = P(next = j | previous = i); NLL and Sample take that matrix (D4).
 //   - Losses are mean negative log-likelihoods in nats (natural log); bits are
@@ -23,6 +27,7 @@ import (
 	"fmt"
 	"math"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 )
@@ -187,6 +192,61 @@ func Baseline(ids, train, val []int, v int) (loss, alpha float64) {
 	return bestAlpha(func(alpha float64) float64 { return NLLAt(c.Probs(alpha), ids, val) })
 }
 
+// CountRanges is CountAt of a text as a model reads it, uint16 (D5 of
+// tasks/08-tinystories.md), at positions held as runs (D6 there): it counts the
+// pairs (text[t−1], text[t]) for the positions t of pos, with no list of them and
+// no copy of the text. So the 550 million train positions of TinyStories cost the
+// table alone.
+//
+// Contract: CountRanges(text, pos, v) = CountAt(dataset.Ints(text), pos.List(), v).
+//
+// Panics if a position is outside [1, len(text)) or an id of its pair is
+// outside [0, v).
+func CountRanges(text []uint16, pos dataset.Ranges, v int) *Counts {
+	c := &Counts{V: v, C: make([]int, v*v)}
+	for _, run := range pos.Runs() {
+		for t := run.Lo; t < run.Hi; t++ {
+			i, j := pairAt("CountRanges", text, t, v)
+			c.C[i*v+j]++
+		}
+	}
+	return c
+}
+
+// NLLRanges is NLLAt of a text as a model reads it at positions held as runs,
+// as CountRanges is CountAt's.
+//
+// Contract:
+//   - NLLRanges(p, text, pos) = NLLAt(p, dataset.Ints(text), pos.List()), bit for
+//     bit: the same terms in the same order, ascending
+//   - +Inf if some pair has P = 0; NaN if pos is empty
+//
+// Panics as NLLAt does.
+func NLLRanges(p *tensor.Tensor, text []uint16, pos dataset.Ranges) float64 {
+	v := vocabSize("NLLRanges", p)
+	p = p.Contiguous()
+	var sum float64
+	for _, run := range pos.Runs() {
+		for t := run.Lo; t < run.Hi; t++ {
+			i, j := pairAt("NLLRanges", text, t, v)
+			sum -= math.Log(float64(p.Data[i*v+j]))
+		}
+	}
+	return sum / float64(pos.Len())
+}
+
+// BaselineRanges is Baseline of a text as a model reads it, its train and val
+// held as runs: the bigram counted at the train positions (CountRanges), scored
+// at the val positions (NLLRanges) at the α of the grid that suits val best. It
+// gives Baseline's loss and α, bit for bit, and is the line that the models of
+// tasks/08-tinystories.md have to beat on the tokens of the stories.
+//
+// Panics as CountRanges and NLLRanges do.
+func BaselineRanges(text []uint16, train, val dataset.Ranges, v int) (loss, alpha float64) {
+	c := CountRanges(text, train, v)
+	return bestAlpha(func(alpha float64) float64 { return NLLRanges(c.Probs(alpha), text, val) })
+}
+
 // bestAlpha returns the lowest val(α) over alphas, and its α: the first of a
 // tie, and the first α if every loss is +Inf or NaN. A NaN never wins against
 // a number.
@@ -200,14 +260,14 @@ func bestAlpha(val func(alpha float64) float64) (loss, alpha float64) {
 	return loss, alpha
 }
 
-// pairAt returns the pair (ids[t−1], ids[t]) that ends at position t. who names
-// the caller in the panic for a position outside [1, len(ids)) or an id
-// outside [0, v).
-func pairAt(who string, ids []int, t, v int) (i, j int) {
+// pairAt returns the pair (ids[t−1], ids[t]) that ends at position t, of a
+// text of ints or of uint16. who names the caller in the panic for a position
+// outside [1, len(ids)) or an id outside [0, v).
+func pairAt[ID int | uint16](who string, ids []ID, t, v int) (i, j int) {
 	if t < 1 || t >= len(ids) {
 		panic(fmt.Sprintf("bigram: %s: position %d is outside [1, %d)", who, t, len(ids)))
 	}
-	i, j = ids[t-1], ids[t]
+	i, j = int(ids[t-1]), int(ids[t])
 	if i < 0 || i >= v || j < 0 || j >= v {
 		panic(fmt.Sprintf("bigram: %s: pair (%d, %d) at position %d is outside [0, %d)", who, i, j, t, v))
 	}

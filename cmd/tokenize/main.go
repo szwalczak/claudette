@@ -1,46 +1,65 @@
-// Command tokenize trains a byte-level BPE tokenizer on the train chunks of one
+// Command tokenize trains a byte-level BPE tokenizer on the train part of one
 // or two corpora, reports what it learned, and can write the tokenizer's file
-// and the tokens of each corpus (D14 of tasks/06-bpe.md).
+// and the tokens of each corpus (D14 of tasks/06-bpe.md, D16 of
+// tasks/08-tinystories.md).
 //
 // Usage:
 //
 //	go run ./cmd/tokenize [flags]
 //
-// The corpora (-corpus, a comma-separated list of shakespeare and pan-tadeusz)
-// are read from -data, which cmd/fetch fills, cleaned and cut into phase 4's
-// chunks of 1,000 characters (D12). A tokenizer of -vocab tokens, the 256 bytes
-// and -vocab − 256 merges, is trained on the pieces of their train chunks (D4),
-// which -split cuts: gpt2 is GPT-2's pre-tokenization, and none takes each chunk
-// as one piece, so that merges cross spaces. With two corpora, -balance weighs
-// each by the train bytes of the other, so that the two weigh the same (D15,
-// derivation 7); the counts printed are then the weighted ones.
+// The corpora (-corpus, a comma-separated list) are read from -data, which
+// cmd/fetch fills. They are of two kinds, and a run takes corpora of one kind:
+//   - texts, shakespeare and pan-tadeusz: each is cleaned and cut into phase 4's
+//     chunks of 1,000 characters (D12), and the chunks split as phase 4 split them;
+//   - stories, tinystories and polishstories: each is its stories, cleaned
+//     (dataset.Stories), and the stories split as D4 of tasks/08-tinystories.md
+//     splits them (dataset.StoryParts).
 //
-// The program trains afresh each time, since that takes tens of milliseconds.
-// It prints the sizes of the corpora, the tokenizer and its training time, the
-// count of the last merge, and the bytes per token on the train and val chunks
-// of each corpus, each chunk encoded on its own. -show n prints the first n
+// A tokenizer of -vocab tokens is trained on the pieces of the train chunks or
+// stories (D4), which -split cuts: gpt2 is GPT-2's pre-tokenization, and none
+// takes each chunk as one piece, so that merges cross spaces. A story is never
+// one piece, which would hold all of TinyStories as ints, so stories take gpt2
+// only. On texts the tokens are the 256 bytes and -vocab − 256 merges. On
+// stories the last token is <|endoftext|>, after -vocab − 257 merges, and each
+// story is encoded on its own, on every core, with that token after it
+// (tokenizer.EncodeStories), so that a model learns where a story ends. With two
+// corpora, -balance weighs each by the train bytes of the other, so that the two
+// weigh the same (D15, derivation 7); the counts printed are then the weighted
+// ones. A count of the trainer is at most the sum of the weighted train bytes,
+// which must fit in an int64: two corpora of 2.1 GB would not (weights).
+//
+// The program trains afresh each time. That takes tens of milliseconds on the
+// texts, and on TinyStories about 20 s to count the pieces of its 2.7 million
+// stories. It prints the sizes of the corpora, the tokenizer and its training
+// time, the count of the last merge, and the bytes per token on the train and
+// val part of each corpus, each chunk or story encoded on its own, with
+// <|endoftext|> in neither the bytes nor the tokens. -show n prints the first n
 // merges, each as its id, its bytes and its count; -text prints the tokens of a
 // text, each as its id and its bytes. Bytes are Go-quoted, since a token can be
 // half a character: half of ł is "\xc5".
 //
 // Without -out it writes nothing. With -out it writes, into that directory,
 // which it creates if it has to, the tokenizer's file <name>.bpe (D11) and one
-// token file <name>.<corpus>.tok per corpus (D13), which holds all its chunks.
-// The name says what fixes the tokenizer: the corpora joined by +, then the
-// size, then -balanced or -none when given. Each file is written beside its
-// name and renamed to it (cli.ReplaceFile), so that a process which maps the old
-// token file reads on (D5 of tasks/08-tinystories.md). A token file holds ids as
-// uint16, so -out takes a -vocab of at most 65,536. For example:
+// token file <name>.<corpus>.tok per corpus (D13), which holds all its chunks or
+// stories, one segment each. The name says what fixes the tokenizer: the corpora
+// joined by +, then the size, then -balanced or -none when given. Each file is
+// written beside its name and renamed to it (cli.ReplaceFile), so that a process
+// which maps the old token file reads on (D5 of tasks/08-tinystories.md). An id
+// is a uint16, as a token file holds it and a model reads it (D5 there), so
+// -vocab is at most 65,536. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096
 //	go run ./cmd/tokenize -corpus pan-tadeusz -vocab 1024 -text 'Zażółć gęślą jaźń'
+//	go run ./cmd/tokenize -corpus tinystories -vocab 4096 -out data/tokens
 package main
 
 import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -67,9 +86,9 @@ type config struct {
 func main() {
 	var cfg config
 	flag.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
-	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "comma-separated corpora: shakespeare, pan-tadeusz")
+	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "comma-separated corpora: shakespeare, pan-tadeusz; or tinystories, polishstories")
 	flag.BoolVar(&cfg.balance, "balance", false, "with two corpora, weigh each by the train bytes of the other")
-	flag.IntVar(&cfg.vocab, "vocab", 1024, "size V of the tokenizer: the 256 bytes and V − 256 merges")
+	flag.IntVar(&cfg.vocab, "vocab", 1024, "size V of the tokenizer: the 256 bytes and V − 256 merges; on stories V − 257 and <|endoftext|>")
 	flag.StringVar(&cfg.split, "split", tokenizer.SplitGPT2, "pre-tokenization: gpt2 or none")
 	flag.StringVar(&cfg.out, "out", "", "directory for the tokenizer's file and the token files; empty: write nothing")
 	flag.IntVar(&cfg.show, "show", 0, "number of merges to print, from the first")
@@ -84,17 +103,43 @@ func main() {
 // names returns the corpora that cfg names, in its order.
 func names(cfg config) []string { return strings.Split(cfg.corpus, ",") }
 
+// onStories reports whether cfg names corpora of stories. validate makes the
+// corpora of cfg of one kind, so the first says which.
+func onStories(cfg config) bool { return dataset.IsStoryCorpus(names(cfg)[0]) }
+
+// special returns the special tokens of cfg's tokenizer: <|endoftext|> on
+// stories (D4 of tasks/08-tinystories.md), none on texts.
+func special(cfg config) []string {
+	if onStories(cfg) {
+		return []string{tokenizer.EndOfText}
+	}
+	return nil
+}
+
+// and returns the names of special tokens as the report and the errors write
+// them after the bytes or the merges: " and <|endoftext|>", or "" for none.
+func and(specials []string) string {
+	if len(specials) == 0 {
+		return ""
+	}
+	return " and " + strings.Join(specials, ", ")
+}
+
 // validate returns an error for flag values that cannot be run. A flag that
 // could only be ignored is an error too, as in cmd/mlp.
 func validate(cfg config) error {
-	list := names(cfg)
+	list, stories, specials := names(cfg), onStories(cfg), special(cfg)
 	switch {
-	case cfg.vocab < 256:
-		return fmt.Errorf("vocab = %d, want at least the 256 bytes", cfg.vocab)
-	case cfg.out != "" && cfg.vocab > dataset.MaxVocab:
-		return fmt.Errorf("vocab = %d, but a token file holds at most %d ids", cfg.vocab, dataset.MaxVocab)
+	case slices.ContainsFunc(list, func(name string) bool { return dataset.IsStoryCorpus(name) != stories }):
+		return fmt.Errorf("corpus %q mixes texts and stories: a tokenizer of stories has %s, and one of texts has not", cfg.corpus, tokenizer.EndOfText)
+	case cfg.vocab < 256+len(specials):
+		return fmt.Errorf("vocab = %d, want at least the 256 bytes%s", cfg.vocab, and(specials))
+	case cfg.vocab > dataset.MaxVocab:
+		return fmt.Errorf("vocab = %d, but an id is a uint16, which holds at most %d", cfg.vocab, dataset.MaxVocab)
 	case cfg.split != tokenizer.SplitGPT2 && cfg.split != tokenizer.SplitNone:
 		return fmt.Errorf("unknown split %q: want %s or %s", cfg.split, tokenizer.SplitGPT2, tokenizer.SplitNone)
+	case stories && cfg.split == tokenizer.SplitNone:
+		return fmt.Errorf("split %s on stories: each story would be one piece, and training would hold every byte of them as an int", cfg.split)
 	case cfg.show < 0:
 		return fmt.Errorf("show = %d, want ≥ 0", cfg.show)
 	case len(slices.Compact(slices.Sorted(slices.Values(list)))) != len(list):
@@ -117,20 +162,30 @@ func fileName(cfg config) string {
 	return name
 }
 
-// corpus is a cleaned text cut into phase 4's chunks, with its parts, and, once
-// encoded, its tokens.
+// corpus is a corpus cut into segments, phase 4's chunks of a text or the
+// stories of a corpus of stories, with its parts and, once encoded, its tokens.
 type corpus struct {
 	name       string
-	segs       []string // the chunks
-	train, val []int    // the indices of the train and val chunks
-	bytes      int      // the bytes of the whole text
-	ids        []int    // the tokens of all the chunks, each encoded on its own (D12)
-	starts     []int    // the first token of each chunk
+	stories    bool     // the segments are stories, each encoded with <|endoftext|> after it
+	segs       []string // the chunks or the stories
+	train, val []int    // the indices of the train and val segments
+	bytes      int      // the bytes of the whole text, or of all the stories
+	ids        []uint16 // the tokens of all the segments
+	starts     []int    // the first token of each segment
 }
 
-// load reads, cleans and cuts the corpus name in dir. A text too short for a val
-// chunk is an error, since bytes per token on val would be 0/0.
+// load reads the corpus name from dir, as a text cut into chunks or as its
+// stories.
 func load(dir, name string) (*corpus, error) {
+	if dataset.IsStoryCorpus(name) {
+		return loadStories(dir, name)
+	}
+	return loadText(dir, name)
+}
+
+// loadText reads, cleans and cuts the text name in dir. A text too short for a
+// val chunk is an error, since bytes per token on val would be 0/0.
+func loadText(dir, name string) (*corpus, error) {
 	text, err := dataset.Load(dir, name)
 	if err != nil {
 		return nil, err
@@ -144,7 +199,39 @@ func load(dir, name string) (*corpus, error) {
 	return &corpus{name: name, segs: segs, train: train, val: val, bytes: len(text)}, nil
 }
 
-// bytesOf returns the bytes of the chunks of part.
+// loadStories reads the stories of the corpus name in dir and splits them by
+// dataset.StoryParts. Too few stories for a val story or a train story are an
+// error: bytes per token would be 0/0, and a balanced corpus would weigh 0.
+func loadStories(dir, name string) (*corpus, error) {
+	stories, err := dataset.Stories(dir, name)
+	if err != nil {
+		return nil, err
+	}
+	train, val, _, err := dataset.StoryParts(name, len(stories))
+	if err != nil {
+		return nil, err
+	}
+	if len(train) == 0 || len(val) == 0 {
+		return nil, fmt.Errorf("%s has %d stories, too few for a train and a val split (D4 of tasks/08-tinystories.md)", name, len(stories))
+	}
+	c := &corpus{name: name, stories: true, segs: stories, train: train, val: val}
+	for _, s := range stories {
+		c.bytes += len(s)
+	}
+	return c, nil
+}
+
+// describe returns the line of the report that says what c is.
+func (c *corpus) describe() string {
+	if c.stories {
+		return fmt.Sprintf("%s: %d bytes in %d stories: train %d bytes in %d stories, val %d bytes in %d stories",
+			c.name, c.bytes, len(c.segs), c.bytesOf(c.train), len(c.train), c.bytesOf(c.val), len(c.val))
+	}
+	return fmt.Sprintf("%s: %d bytes in %d chunks of %d characters: train %d bytes, val %d bytes",
+		c.name, c.bytes, len(c.segs), dataset.Chunk, c.bytesOf(c.train), c.bytesOf(c.val))
+}
+
+// bytesOf returns the bytes of the segments of part.
 func (c *corpus) bytesOf(part []int) int {
 	n := 0
 	for _, k := range part {
@@ -153,26 +240,82 @@ func (c *corpus) bytesOf(part []int) int {
 	return n
 }
 
-// bytesPerToken returns the bytes per token on c's train and val chunks, from
-// its tokens.
-func (c *corpus) bytesPerToken() (train, val float64) {
-	pos := dataset.SegmentSplit(c.starts, len(c.ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
-	return float64(c.bytesOf(c.train)) / float64(pos.Train.Len()), float64(c.bytesOf(c.val)) / float64(pos.Val.Len())
+// encode encodes c's segments with t: each chunk on its own (D12 of
+// tasks/06-bpe.md), or each story with <|endoftext|> after it, on every core
+// (tokenizer.EncodeStories). validate has made V fit a uint16.
+func (c *corpus) encode(t *tokenizer.BPE) (err error) {
+	if c.stories {
+		c.ids, c.starts, err = tokenizer.EncodeStories(t, c.segs)
+		return err
+	}
+	ids, starts, err := tokenizer.EncodeSegments(t, c.segs)
+	if err != nil {
+		return err
+	}
+	c.ids, c.starts = dataset.Uint16s(ids), starts
+	return nil
 }
 
-// words returns what a tokenizer trains on (D4): the pieces of the train chunks
-// of each corpus. With balance, each of the two corpora counts as many times as
-// the other has train bytes, so that both weigh the product of the two
-// (derivation 7).
-func words(cs []*corpus, split string, balance bool) *tokenizer.Words {
+// tokensOf returns the tokens of the segments of part, from its encoding, with
+// the <|endoftext|> of each story left out.
+func (c *corpus) tokensOf(part []int) int {
+	n := 0
+	for _, k := range part {
+		end := len(c.ids)
+		if k+1 < len(c.starts) {
+			end = c.starts[k+1]
+		}
+		n += end - c.starts[k]
+		if c.stories {
+			n--
+		}
+	}
+	return n
+}
+
+// bytesPerToken returns the bytes per token on c's train and val segments,
+// from its encoding.
+func (c *corpus) bytesPerToken() (train, val float64) {
+	return float64(c.bytesOf(c.train)) / float64(c.tokensOf(c.train)), float64(c.bytesOf(c.val)) / float64(c.tokensOf(c.val))
+}
+
+// weights returns the weight of each corpus in what the tokenizer trains on,
+// from the train bytes of each: 1, or with balance the train bytes of the other
+// of the two, so that each weighs the product of the two (D15 of
+// tasks/06-bpe.md, derivation 7).
+//
+// Every count of the trainer, of a piece or of a pair, is at most Σ wᵢ·Bᵢ, Bᵢ
+// the train bytes of corpus i: an occurrence of a piece holds at least one
+// byte, and a piece of n tokens holds n − 1 pairs. So it returns an error if
+// that sum does not fit in an int64, where a count could wrap around without a
+// word. Balanced, the sum is 2·B₀·B₁, which passes int64's 9.2·10¹⁸ at two
+// corpora of 2.1 GB (the ROADMAP's note from phase 6). It checks each term
+// before it adds it, so the sum it holds never passes the limit.
+func weights(train []int, balance bool) ([]int64, error) {
+	w := make([]int64, len(train))
+	var sum uint64 // at most math.MaxInt64
+	for i, b := range train {
+		w[i] = 1
+		if balance {
+			w[i] = int64(train[1-i])
+		}
+		hi, term := bits.Mul64(uint64(w[i]), uint64(b))
+		if hi != 0 || term > math.MaxInt64-sum {
+			return nil, fmt.Errorf("the train bytes %v, weighted by %v, sum past int64's %d, and a count of the trainer could wrap around",
+				train, w[:i+1], int64(math.MaxInt64))
+		}
+		sum += term
+	}
+	return w, nil
+}
+
+// words returns what a tokenizer trains on (D4): the pieces of the train
+// segments of each corpus of cs, each counted weight[i] times for corpus i.
+func words(cs []*corpus, split string, weight []int64) *tokenizer.Words {
 	w := tokenizer.NewWords(split)
 	for i, c := range cs {
-		weight := int64(1)
-		if balance {
-			weight = int64(cs[1-i].bytesOf(cs[1-i].train))
-		}
 		for _, k := range c.train {
-			w.Add(c.segs[k], weight)
+			w.Add(c.segs[k], weight[i])
 		}
 	}
 	return w
@@ -194,9 +337,18 @@ func run(w io.Writer, cfg config) error {
 		}
 		cs = append(cs, c)
 	}
-	pieces := words(cs, cfg.split, cfg.balance)
+	train := make([]int, len(cs))
+	for i, c := range cs {
+		train[i] = c.bytesOf(c.train)
+	}
+	weight, err := weights(train, cfg.balance)
+	if err != nil {
+		return err
+	}
+	pieces := words(cs, cfg.split, weight)
+	specials := special(cfg)
 	start := time.Now()
-	t, counts, err := tokenizer.TrainBPE(pieces, cfg.vocab-256)
+	t, counts, err := tokenizer.TrainBPE(pieces, cfg.vocab-256-len(specials), specials...)
 	if err != nil {
 		return err
 	}
@@ -204,20 +356,19 @@ func run(w io.Writer, cfg config) error {
 
 	out := cli.NewPrinter(w)
 	for _, c := range cs {
-		out.Printf("%s: %d bytes in %d chunks of %d characters: train %d bytes, val %d bytes\n",
-			c.name, c.bytes, len(c.segs), dataset.Chunk, c.bytesOf(c.train), c.bytesOf(c.val))
+		out.Printf("%s\n", c.describe())
 	}
 	balanced := ""
 	if cfg.balance {
 		balanced = ", balanced"
 	}
-	out.Printf("tokenizer: V = %d, %d merges, split %s%s, %d distinct pieces, trained in %v\n",
-		t.Size(), len(counts), t.Split(), balanced, len(pieces.Count), took.Round(100*time.Microsecond))
+	out.Printf("tokenizer: V = %d, %d merges%s, split %s%s, %d distinct pieces, trained in %v\n",
+		t.Size(), len(counts), and(specials), t.Split(), balanced, len(pieces.Count), took.Round(100*time.Microsecond))
 	if len(counts) > 0 {
 		out.Printf("count of the last merge: %d\n", counts[len(counts)-1])
 	}
 	for _, c := range cs {
-		if c.ids, c.starts, err = tokenizer.EncodeSegments(t, c.segs); err != nil {
+		if err := c.encode(t); err != nil {
 			return err
 		}
 		train, val := c.bytesPerToken()
@@ -280,7 +431,7 @@ func writeFiles(out *cli.Printer, dir, name string, t *tokenizer.BPE, cs []*corp
 	out.Printf("\n%s: sha256 %x\n", path, hash)
 	for _, c := range cs {
 		path := filepath.Join(dir, name+"."+c.name+".tok")
-		toks := dataset.Tokens{V: t.Size(), Tokenizer: hash, Starts: c.starts, IDs: dataset.Uint16s(c.ids)}
+		toks := dataset.Tokens{V: t.Size(), Tokenizer: hash, Starts: c.starts, IDs: c.ids}
 		err := cli.ReplaceFile(path, func(w io.Writer) error { return dataset.WriteTokens(w, toks) })
 		if err != nil {
 			return err

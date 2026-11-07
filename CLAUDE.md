@@ -95,6 +95,7 @@ LLM_CHARTS=tasks/05-deep go test ./internal/mlp # experiments also draw their ch
 go run ./cmd/tokenize -vocab 1024 -out data/tokens  # train a BPE tokenizer on Tiny Shakespeare, write it and the tokens (phase 6)
 go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096 -show 20  # both corpora, weighing the same; the first merges
 go run ./cmd/tokenize -corpus pan-tadeusz -text 'Zażółć gęślą jaźń'  # the tokens of a text
+go run ./cmd/tokenize -corpus tinystories -vocab 4096 -out data/tokens  # the stories, <|endoftext|> after each, on all cores (about 40 s, 7.6 GB; polishstories about 2 s)
 go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 10m ./internal/tokenizer  # fuzz one target; also FuzzPieces and FuzzReadBPE here, FuzzReadTokens in ./internal/dataset, FuzzReadStrings and FuzzSnappy in ./internal/parquet; under a few minutes add -fuzzminimizetime 10x, or minimizing takes the run
 go run ./cmd/train                             # phase 7's GPT on Shakespeare's tokens at V = 1024, from cmd/tokenize's files: val in bits per byte, a sample (about 27 min)
 go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
@@ -117,19 +118,19 @@ internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8)
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, and the buffers a layer keeps (phase 8)
   micrograd/      # scalar autograd (phase 2)
-  bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4
+  bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8)
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
-  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7)
+  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories (phase 8)
   studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7); the page's two tabs, its help, its look and logo (phase 7b)
-  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7)
+  tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7); stories encoded on all cores (phase 8)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6, into ranges of positions from phase 8), the token file (phase 6), mapped (phase 8), a text as uint16 (phase 8), the stories of TinyStories and PolishStories and their split (phase 8), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6), replacing one by a rename (phase 8)
   parquet/        # one column of strings from a Parquet file: the Thrift compact protocol, Snappy, the hybrid of run-length and bit-packed runs, dictionary pages (phase 8)
-  testutil/       # helpers shared by tests: real corpora, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8)
+  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

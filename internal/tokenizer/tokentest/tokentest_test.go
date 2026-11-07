@@ -51,3 +51,46 @@ func TestFiles(t *testing.T) {
 		t.Errorf("%d segments, want the text's %d chunks", len(got.Starts), n)
 	}
 }
+
+// TestStories: what Stories writes reads back as the files of the corpus of
+// stories name: a tokenizer of V ids whose last is <|endoftext|>, and one segment
+// per story that decodes to the story followed by that token.
+func TestStories(t *testing.T) {
+	const v = 270
+	stories := []string{"Ala ma kota.", "Kot ma Alę. 🌸", "Ala ma kota i psa."}
+	dir := t.TempDir()
+	want := tokentest.Stories(t, dir, "polishstories", stories, v)
+
+	f, err := os.Open(filepath.Join(dir, "tokens", "polishstories-270.bpe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tok, err := tokenizer.ReadBPE(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := os.Open(filepath.Join(dir, "tokens", "polishstories-270.polishstories.tok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	got, err := dataset.ReadTokens(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end, ok := tok.Special(tokenizer.EndOfText); !ok || end != v-1 || tok.Size() != v || got.V != v || got.Tokenizer != tokenizer.Hash(tok) ||
+		!slices.Equal(got.IDs, want.IDs) || !slices.Equal(got.Starts, want.Starts) || len(got.Starts) != len(stories) {
+		t.Fatalf("read back V = %d, a tokenizer of %d with %s at %d, %d tokens in %d segments; want the %d of %d written",
+			got.V, tok.Size(), tokenizer.EndOfText, end, len(got.IDs), len(got.Starts), len(want.IDs), len(want.Starts))
+	}
+	for k, s := range stories {
+		end := len(got.IDs)
+		if k+1 < len(got.Starts) {
+			end = got.Starts[k+1]
+		}
+		if text, err := tok.Decode(dataset.Ints(got.IDs[got.Starts[k]:end])); err != nil || text != s+tokenizer.EndOfText {
+			t.Errorf("segment %d decodes to %q (%v), want %q and %s", k, text, err, s, tokenizer.EndOfText)
+		}
+	}
+}

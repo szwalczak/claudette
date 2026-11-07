@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"llm/internal/dataset"
@@ -454,6 +455,95 @@ func TestBaseline(t *testing.T) {
 		if got, alpha := Baseline(a.ids, train, tt.val, v); got != want || alpha != tt.alpha {
 			t.Errorf("val %v: Baseline = %v at α %v, want %v at α %v", tt.val, got, alpha, want, tt.alpha)
 		}
+	}
+}
+
+// TestRanges: CountRanges, NLLRanges and BaselineRanges give what CountAt,
+// NLLAt and Baseline give on the same text as ints at the list of the same
+// positions, bit for bit: over runs with gaps, over runs of one position, from
+// position 1, with no train position, where every row is uniform, and with a val
+// pair that train never had, which is +Inf at α = 0.
+func TestRanges(t *testing.T) {
+	const v = 5
+	text := testutil.RandomText(tensor.NewRNG(1), 300, v)
+	text[251], text[252] = 4, 4 // no other pair (4, 4) of the text but this one
+	for i := 1; i < len(text); i++ {
+		if i != 252 && text[i-1] == 4 && text[i] == 4 {
+			text[i] = 3
+		}
+	}
+	ids := dataset.Ints(text)
+	for _, tt := range []struct {
+		name       string
+		train, val dataset.Ranges
+	}{
+		{"runs with gaps", ranges(1, 40, 50, 51, 60, 200), ranges(200, 230, 240, 300)},
+		{"one position each", ranges(1, 2, 7, 8), ranges(299, 300)},
+		{"no train", dataset.Ranges{}, ranges(10, 300)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, want := CountRanges(text, tt.train, v), CountAt(ids, tt.train.List(), v)
+			if c.V != v || !slices.Equal(c.C, want.C) {
+				t.Errorf("CountRanges = %v, CountAt = %v", c.C, want.C)
+			}
+			for _, alpha := range []float64{0, 0.01, 1} {
+				p := c.Probs(alpha)
+				got, want := NLLRanges(p, text, tt.val), NLLAt(p, ids, tt.val.List())
+				if math.Float64bits(got) != math.Float64bits(want) {
+					t.Errorf("α %v: NLLRanges = %v, NLLAt = %v", alpha, got, want)
+				}
+			}
+			loss, alpha := BaselineRanges(text, tt.train, tt.val, v)
+			wantLoss, wantAlpha := Baseline(ids, tt.train.List(), tt.val.List(), v)
+			if math.Float64bits(loss) != math.Float64bits(wantLoss) || alpha != wantAlpha {
+				t.Errorf("BaselineRanges = %v at α %v, Baseline = %v at α %v", loss, alpha, wantLoss, wantAlpha)
+			}
+		})
+	}
+	if got := NLLRanges(CountRanges(text, ranges(1, 250), v).Probs(0), text, ranges(252, 253)); !math.IsInf(got, 1) {
+		t.Errorf("a val pair that train never had: NLLRanges = %v at α = 0, want +Inf", got)
+	}
+	if got := NLLRanges(Count(ids, v).Probs(1), text, dataset.Ranges{}); !math.IsNaN(got) {
+		t.Errorf("no val position: NLLRanges = %v, want NaN", got)
+	}
+}
+
+// ranges returns the runs [bounds[0], bounds[1]), [bounds[2], bounds[3]), ….
+func ranges(bounds ...int) dataset.Ranges {
+	var runs []dataset.Range
+	for i := 0; i+1 < len(bounds); i += 2 {
+		runs = append(runs, dataset.Range{Lo: bounds[i], Hi: bounds[i+1]})
+	}
+	return dataset.NewRanges(runs...)
+}
+
+// TestRangesBadInputPanics: a position outside [1, len(text)), an id outside
+// [0, v) and a matrix that is not square panic with the message of the
+// function that was called.
+func TestRangesBadInputPanics(t *testing.T) {
+	text := []uint16{0, 1, 2, 0}
+	p := Count(dataset.Ints(text), 3).Probs(0)
+	for _, tt := range []struct {
+		name string
+		f    func()
+		want string
+	}{
+		{"CountRanges at position 0", func() { CountRanges(text, ranges(0, 2), 3) }, "bigram: CountRanges: position 0 is outside [1, 4)"},
+		{"CountRanges past the text", func() { CountRanges(text, ranges(2, 5), 3) }, "bigram: CountRanges: position 4 is outside [1, 4)"},
+		{"CountRanges of an id outside V", func() { CountRanges([]uint16{0, 3}, ranges(1, 2), 3) }, "bigram: CountRanges: pair (0, 3) at position 1 is outside [0, 3)"},
+		{"NLLRanges at position 0", func() { NLLRanges(p, text, ranges(0, 1)) }, "bigram: NLLRanges: position 0 is outside [1, 4)"},
+		{"NLLRanges past the text", func() { NLLRanges(p, text, ranges(3, 5)) }, "bigram: NLLRanges: position 4 is outside [1, 4)"},
+		{"NLLRanges of an id outside V", func() { NLLRanges(p, []uint16{3, 0}, ranges(1, 2)) }, "bigram: NLLRanges: pair (3, 0) at position 1 is outside [0, 3)"},
+		{"NLLRanges of a matrix that is not square", func() { NLLRanges(tensor.New(3, 4), text, ranges(1, 2)) }, "bigram: NLLRanges: P has shape [3 4]"},
+	} {
+		func() {
+			defer func() {
+				if r := fmt.Sprint(recover()); !strings.HasPrefix(r, tt.want) {
+					t.Errorf("%s: panic %q, want %q", tt.name, r, tt.want)
+				}
+			}()
+			tt.f()
+		}()
 	}
 }
 

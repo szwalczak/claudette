@@ -34,18 +34,24 @@ func storyDir(t *testing.T, files map[string]string) string {
 	return dir
 }
 
+// moreValid returns the end of a valid file of TinyStories whose first
+// stories are n: as many stories "x" as make up dataset.TinyStoriesValid.
+func moreValid(n int) string {
+	return strings.Repeat("\n<|endoftext|>\nx", dataset.TinyStoriesValid-n)
+}
+
 // TestStoriesTiny: the files of TinyStories are cut at their separators, the
 // pieces trimmed and the empty ones dropped, the train file's stories before
-// the valid file's.
+// the valid file's, which are dataset.TinyStoriesValid.
 func TestStoriesTiny(t *testing.T) {
 	dir := storyDir(t, map[string]string{
 		"tinystories":       "\nOnce upon a time.  \n<|endoftext|>\nBen ran.\n\nHe fell.\n<|endoftext|>\n\n<|endoftext|>\nShe said, \"Yo",
-		"tinystories-valid": "u don't have to\n<|endoftext|>\n\u200bLily \u0093smiled\u0094.\u00a0",
+		"tinystories-valid": "u don't have to\n<|endoftext|>\n\u200bLily \u0093smiled\u0094.\u00a0" + moreValid(2),
 	})
 	got, err := dataset.Stories(dir, "tinystories")
 	want := []string{"Once upon a time.", "Ben ran.\n\nHe fell.", "She said, \"Yo", "u don't have to", "\u200bLily \u0093smiled\u0094."}
-	if err != nil || !slices.Equal(got, want) {
-		t.Errorf("%q, err %v; want %q", got, err, want)
+	if err != nil || len(got) != 3+dataset.TinyStoriesValid || !slices.Equal(got[:5], want) || slices.ContainsFunc(got[5:], func(s string) bool { return s != "x" }) {
+		t.Errorf("%d stories, err %v; want %q and %d stories x", len(got), err, want, dataset.TinyStoriesValid-2)
 	}
 }
 
@@ -74,7 +80,11 @@ func TestStoriesErrors(t *testing.T) {
 		{name: "no train file", corpus: "tinystories", want: "run go run ./cmd/fetch tinystories)", notExist: true},
 		{name: "no valid file", corpus: "tinystories", files: map[string]string{"tinystories": "a"}, want: "run go run ./cmd/fetch tinystories-valid)", notExist: true},
 		{name: "no Parquet file", corpus: "polishstories", want: "run go run ./cmd/fetch polishstories)", notExist: true},
-		{name: "invalid UTF-8", corpus: "tinystories", files: map[string]string{"tinystories": "a<|endoftext|>b\xffc", "tinystories-valid": "d"}, want: `dataset: tinystories: story 1 is not valid UTF-8: "b\xffc"`},
+		{name: "invalid UTF-8", corpus: "tinystories", files: map[string]string{"tinystories": "a<|endoftext|>b\xffc", "tinystories-valid": "d" + moreValid(1)}, want: `dataset: tinystories: story 1 is not valid UTF-8: "b\xffc"`},
+		{name: "a story too few in the valid file", corpus: "tinystories", files: map[string]string{"tinystories": "a", "tinystories-valid": "d" + moreValid(2)},
+			want: "dataset: tinystories: the valid file holds 27629 stories, want the 27630 of the pinned file"},
+		{name: "a story too many in the valid file", corpus: "tinystories", files: map[string]string{"tinystories": "a", "tinystories-valid": "d<|endoftext|>e" + moreValid(1)},
+			want: "dataset: tinystories: the valid file holds 27631 stories"},
 		{name: "not Parquet", corpus: "polishstories", files: map[string]string{"polishstories": "Dawno, dawno temu…"}, want: "dataset: polishstories: parquet: not a Parquet file"},
 	}
 	for _, tt := range tests {
@@ -94,6 +104,11 @@ func TestStoriesErrors(t *testing.T) {
 	}
 	if got := dataset.StoryCorpora(); !slices.Equal(got, []string{"polishstories", "tinystories"}) {
 		t.Errorf("StoryCorpora() = %q", got)
+	}
+	for name, want := range map[string]bool{"polishstories": true, "tinystories": true, "shakespeare": false, "tinystories-valid": false, "": false} {
+		if got := dataset.IsStoryCorpus(name); got != want {
+			t.Errorf("IsStoryCorpus(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
 
@@ -131,14 +146,26 @@ func storyParts(t *testing.T, s dataset.Positions, starts []int, total int) []in
 	return parts
 }
 
+// storySplit returns StorySplit of its arguments, and fails t on an error.
+func storySplit(t *testing.T, name string, starts []int, total int) dataset.Positions {
+	t.Helper()
+	s, err := dataset.StorySplit(name, starts, total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 // TestStorySplit: each corpus's split by stories (D4 of
-// tasks/08-tinystories.md), with its counts, and the same split twice.
+// tasks/08-tinystories.md), with its counts, the same split twice, and the parts
+// of StoryParts, story by story.
 func TestStorySplit(t *testing.T) {
 	t.Run("tinystories", func(t *testing.T) {
 		const train = 1000
 		starts, total := storyStarts(train+dataset.TinyStoriesValid, 1)
-		s := dataset.StorySplit("tinystories", starts, total)
+		s := storySplit(t, "tinystories", starts, total)
 		parts := storyParts(t, s, starts, total)
+		checkStoryParts(t, "tinystories", parts)
 		if slices.ContainsFunc(parts[:train], func(p int) bool { return p != 0 }) || slices.Contains(parts[train:], 0) {
 			t.Errorf("train holds other stories than the first %d", train)
 		}
@@ -153,14 +180,14 @@ func TestStorySplit(t *testing.T) {
 				}
 			}
 		}
-		if again := dataset.StorySplit("tinystories", starts, total); !reflect.DeepEqual(again, s) {
+		if again := storySplit(t, "tinystories", starts, total); !reflect.DeepEqual(again, s) {
 			t.Errorf("a second split differs")
 		}
 		valid := slices.Clone(starts[train:]) // the valid file alone
 		for c := range valid {
 			valid[c] -= starts[train]
 		}
-		only := dataset.StorySplit("tinystories", valid, total-starts[train])
+		only := storySplit(t, "tinystories", valid, total-starts[train])
 		if only.Train.Len() != 0 || only.Val.Len()+only.Test.Len() != total-starts[train] {
 			t.Errorf("the valid stories alone: %d positions in train", only.Train.Len())
 		}
@@ -168,9 +195,11 @@ func TestStorySplit(t *testing.T) {
 	t.Run("polishstories", func(t *testing.T) {
 		const k = 38_713
 		starts, total := storyStarts(k, 2)
-		s := dataset.StorySplit("polishstories", starts, total)
+		s := storySplit(t, "polishstories", starts, total)
+		parts := storyParts(t, s, starts, total)
+		checkStoryParts(t, "polishstories", parts)
 		counts := make([]int, 3)
-		for _, p := range storyParts(t, s, starts, total) {
+		for _, p := range parts {
 			counts[p]++
 		}
 		if want := []int{34_843, 1_935, 1_935}; !slices.Equal(counts, want) {
@@ -179,32 +208,78 @@ func TestStorySplit(t *testing.T) {
 		if want := dataset.SegmentSplit(starts, total, 0.05, 0.05, 1); !reflect.DeepEqual(s, want) {
 			t.Errorf("the split is not SegmentSplit at 5%% and 5%%, seed 1")
 		}
-		if again := dataset.StorySplit("polishstories", starts, total); !reflect.DeepEqual(again, s) {
+		if again := storySplit(t, "polishstories", starts, total); !reflect.DeepEqual(again, s) {
 			t.Errorf("a second split differs")
 		}
 	})
 }
 
+// checkStoryParts fails t unless StoryParts deals the stories of the corpus
+// name as parts has them, each story's part (0 train, 1 val, 2 test).
+func checkStoryParts(t *testing.T, name string, parts []int) {
+	t.Helper()
+	train, val, test, err := dataset.StoryParts(name, len(parts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]int, len(parts))
+	for i := range got {
+		got[i] = -1
+	}
+	for p, part := range [][]int{train, val, test} {
+		if !slices.IsSorted(part) {
+			t.Errorf("part %d of StoryParts is not ascending", p)
+		}
+		for _, c := range part {
+			got[c] = p
+		}
+	}
+	if len(train)+len(val)+len(test) != len(parts) || !slices.Equal(got, parts) {
+		t.Errorf("StoryParts deals %d, %d and %d stories, not as StorySplit does", len(train), len(val), len(test))
+	}
+}
+
+// TestStoryPartsTooFew: tinystories needs at least the stories of its valid
+// file, which StoryParts and StorySplit say by an error; with exactly those,
+// train is empty.
+func TestStoryPartsTooFew(t *testing.T) {
+	const want = "dataset: 27629 stories of tinystories, want at least the 27630 of its valid file"
+	if train, val, test, err := dataset.StoryParts("tinystories", dataset.TinyStoriesValid-1); err == nil || err.Error() != want || train != nil || val != nil || test != nil {
+		t.Errorf("StoryParts of 27,629 stories: %d, %d, %d stories, err %v; want %q", len(train), len(val), len(test), err, want)
+	}
+	starts, total := storyStarts(dataset.TinyStoriesValid-1, 3)
+	if s, err := dataset.StorySplit("tinystories", starts, total); err == nil || err.Error() != want || s.Val.Len() != 0 {
+		t.Errorf("StorySplit of 27,629 stories: err %v, want %q", err, want)
+	}
+	if train, val, test, err := dataset.StoryParts("tinystories", dataset.TinyStoriesValid); err != nil || len(train) != 0 || len(val)+len(test) != dataset.TinyStoriesValid {
+		t.Errorf("StoryParts of the valid stories alone: %d, %d, %d stories, err %v", len(train), len(val), len(test), err)
+	}
+	if train, val, test, err := dataset.StoryParts("polishstories", 0); err != nil || len(train)+len(val)+len(test) != 0 {
+		t.Errorf("StoryParts of no Polish story: %d, %d, %d stories, err %v", len(train), len(val), len(test), err)
+	}
+}
+
 func TestStorySplitBadArgumentsPanic(t *testing.T) {
 	starts, total := storyStarts(dataset.TinyStoriesValid, 3)
 	tests := []struct {
-		name, corpus string
-		starts       []int
-		total        int
-		want         string
+		name string
+		f    func()
+		want string
 	}{
-		{"unknown corpus", "shakespeare", starts, total, `"shakespeare" is not a corpus of stories`},
-		{"fewer than the valid stories, from 0", "tinystories", starts[:len(starts)-1], total, "27629 stories of tinystories"},
-		{"starts past the total", "polishstories", []int{0, 5}, 4, "starts[1] = 5"},
+		{"StorySplit of an unknown corpus", func() { dataset.StorySplit("shakespeare", starts, total) }, `dataset: StoryParts: "shakespeare", n = 27630: want a corpus of stories`},
+		{"StorySplit with starts past the total", func() { dataset.StorySplit("polishstories", []int{0, 5}, 4) }, "dataset: StorySplit: starts[1] = 5"},
+		{"StoryParts of an unknown corpus", func() { dataset.StoryParts("shakespeare", 1) }, `dataset: StoryParts: "shakespeare", n = 1: want a corpus of stories and n ≥ 0`},
+		{"StoryParts of −1 stories", func() { dataset.StoryParts("tinystories", -1) }, `dataset: StoryParts: "tinystories", n = -1`},
+		{"StoryParts of −1 Polish stories", func() { dataset.StoryParts("polishstories", -1) }, `dataset: StoryParts: "polishstories", n = -1`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			defer func() {
-				if r, _ := recover().(string); !strings.HasPrefix(r, "dataset: StorySplit: ") || !strings.Contains(r, tt.want) {
-					t.Errorf("panic %q, want one with %q", r, tt.want)
+				if r, _ := recover().(string); !strings.HasPrefix(r, tt.want) {
+					t.Errorf("panic %q, want one that starts %q", r, tt.want)
 				}
 			}()
-			dataset.StorySplit(tt.corpus, tt.starts, tt.total)
+			tt.f()
 		})
 	}
 }
@@ -213,7 +288,7 @@ func TestStorySplitBadArgumentsPanic(t *testing.T) {
 // measurements of step 6 of tasks/08-tinystories.md: its stories, bytes,
 // characters and lengths, after the cleaning that its duplicates ask for.
 func TestRealPolishStories(t *testing.T) {
-	stories := realStories(t, "polishstories")
+	stories := testutil.Stories(t, "polishstories")
 	if len(stories) != 38_713 {
 		t.Errorf("%d stories, want 38,713: 38,721 rows less 8 later copies", len(stories))
 	}
@@ -236,7 +311,7 @@ func TestRealPolishStories(t *testing.T) {
 // it is an experiment.
 func TestRealTinyStories(t *testing.T) {
 	testutil.Experiment(t)
-	stories := realStories(t, "tinystories")
+	stories := testutil.Stories(t, "tinystories")
 	if len(stories) != 2_745_125 {
 		t.Fatalf("%d stories, want 2,745,125", len(stories))
 	}
@@ -263,20 +338,6 @@ func TestRealTinyStories(t *testing.T) {
 	checkStories(t, stories)
 	logLengths(t, "tinystories train", stories[:n])
 	logLengths(t, "tinystories valid", stories[n:])
-}
-
-// realStories returns dataset.Stories of the real corpus name, or skips t if
-// it has not been fetched.
-func realStories(t *testing.T, name string) []string {
-	t.Helper()
-	stories, err := dataset.Stories(testutil.DataDir, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return stories
 }
 
 // checkStories checks the contract of Stories on each story: valid UTF-8,
