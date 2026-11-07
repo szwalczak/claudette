@@ -11,12 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
 
 func TestEnsure(t *testing.T) {
-	good := []byte("hello, corpus\n")
+	good := bytes.Repeat([]byte("hello, corpus\n"), 5000) // 70 KB: more than one write of io.Copy's 32 KB
 	sum := sha256.Sum256(good)
 	goodSum := hex.EncodeToString(sum[:])
 
@@ -25,15 +27,18 @@ func TestEnsure(t *testing.T) {
 		existing     []byte // nil: no file before the call
 		status       int
 		body         []byte
+		chunked      bool // the server announces no length
 		wantErr      bool
 		wantDownload bool
 		wantRequests int32
 		wantContent  []byte // nil: file must not exist after the call
+		wantProgress bool   // progress is told of the whole body
 	}{
-		{name: "fresh download", status: 200, body: good, wantDownload: true, wantRequests: 1, wantContent: good},
+		{name: "fresh download", status: 200, body: good, wantDownload: true, wantRequests: 1, wantContent: good, wantProgress: true},
+		{name: "no length announced", status: 200, body: good, chunked: true, wantDownload: true, wantRequests: 1, wantContent: good, wantProgress: true},
 		{name: "up to date skips network", existing: good, status: 200, body: good, wantContent: good},
-		{name: "corrupt file is replaced", existing: []byte("garbage"), status: 200, body: good, wantDownload: true, wantRequests: 1, wantContent: good},
-		{name: "checksum mismatch leaves nothing", status: 200, body: []byte("tampered"), wantErr: true, wantRequests: 1},
+		{name: "corrupt file is replaced", existing: []byte("garbage"), status: 200, body: good, wantDownload: true, wantRequests: 1, wantContent: good, wantProgress: true},
+		{name: "checksum mismatch leaves nothing", status: 200, body: []byte("tampered"), wantErr: true, wantRequests: 1, wantProgress: true},
 		{name: "http error", status: 404, wantErr: true, wantRequests: 1},
 		{name: "failed download keeps old file", existing: []byte("garbage"), status: 500, wantErr: true, wantRequests: 1, wantContent: []byte("garbage")},
 	}
@@ -43,7 +48,13 @@ func TestEnsure(t *testing.T) {
 			var requests atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
+				if !tt.chunked {
+					w.Header().Set("Content-Length", strconv.Itoa(len(tt.body)))
+				}
 				w.WriteHeader(tt.status)
+				if tt.chunked {
+					w.(http.Flusher).Flush() // the header goes out before the body's length is known
+				}
 				w.Write(tt.body)
 			}))
 			defer srv.Close()
@@ -57,7 +68,11 @@ func TestEnsure(t *testing.T) {
 				}
 			}
 
-			downloaded, err := Ensure(context.Background(), srv.Client(), dir, src)
+			type call struct{ done, total int64 }
+			var calls []call
+			downloaded, err := Ensure(context.Background(), srv.Client(), dir, src, func(done, total int64) {
+				calls = append(calls, call{done, total})
+			})
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
@@ -78,6 +93,25 @@ func TestEnsure(t *testing.T) {
 			if _, err := os.Stat(dest + ".part"); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf(".part file left behind")
 			}
+
+			if !tt.wantProgress {
+				if len(calls) > 0 {
+					t.Errorf("progress called %d times, want never", len(calls))
+				}
+				return
+			}
+			total := int64(len(tt.body))
+			if tt.chunked {
+				total = -1
+			}
+			for i, c := range calls {
+				if c.total != total || c.done <= 0 || i > 0 && c.done < calls[i-1].done {
+					t.Errorf("progress call %d of %v: want the bytes so far, never decreasing, of a total of %d", i, calls, total)
+				}
+			}
+			if len(calls) == 0 || calls[len(calls)-1].done != int64(len(tt.body)) {
+				t.Errorf("progress calls %v, want the last at %d bytes", calls, len(tt.body))
+			}
 		})
 	}
 }
@@ -97,6 +131,22 @@ func TestSources(t *testing.T) {
 		}
 		if got, ok := Lookup(s.Name); !ok || got != s {
 			t.Errorf("Lookup(%q) = %v, %v", s.Name, got, ok)
+		}
+	}
+}
+
+// TestStorySources: the four files of D3 of tasks/08-tinystories.md, under
+// the names and files that dataset and the plan's later steps read.
+func TestStorySources(t *testing.T) {
+	for name, file := range map[string]string{
+		"tinystories":         "tinystories-v2-train.txt",
+		"tinystories-valid":   "tinystories-v2-valid.txt",
+		"tinystories-prompts": "tinystories-prompts.yaml",
+		"polishstories":       "polishstories.parquet",
+	} {
+		s, ok := Lookup(name)
+		if !ok || s.File != file || !strings.HasPrefix(s.URL, huggingFace) || strings.Contains(s.URL, " ") {
+			t.Errorf("Lookup(%q) = %+v, %v; want the file %s, from Hugging Face, with no space in its URL", name, s, ok, file)
 		}
 	}
 }

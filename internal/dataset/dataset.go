@@ -6,8 +6,9 @@
 // chunks keep their parts once each is encoded into tokens, and a token file
 // holds those tokens (tokens.go, tasks/06-bpe.md). Corpora names the corpora it
 // knows, for the studio's form (tasks/05b-studio.md). In phase 8 a part of a
-// split became its runs of positions (ranges.go), and the ids that a model reads
-// became uint16 (tasks/08-tinystories.md).
+// split became its runs of positions (ranges.go), the ids that a model reads
+// became uint16, and the corpora of stories came, read and split by their
+// stories (stories.go, tasks/08-tinystories.md).
 //
 // Conventions:
 //   - fetch stores files verbatim; everything that changes the text happens

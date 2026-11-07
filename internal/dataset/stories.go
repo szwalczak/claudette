@@ -1,0 +1,228 @@
+package dataset
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"llm/internal/fetch"
+	"llm/internal/parquet"
+)
+
+// The corpora of stories (D3 and D4 of tasks/08-tinystories.md). A story is
+// a segment of a token file, as a chunk was in phase 6, so a corpus is read as
+// its stories, and split by them.
+
+// storyReaders holds the reader of each corpus of stories, by its name in
+// fetch. Each returns the stories cleaned, in file order.
+var storyReaders = map[string]func(dir string) ([]string, error){
+	"tinystories":   readTinyStories,
+	"polishstories": readPolishStories,
+}
+
+// StoryCorpora returns the names that Stories knows, sorted.
+func StoryCorpora() []string { return slices.Sorted(maps.Keys(storyReaders)) }
+
+// Stories returns the stories of the corpus of stories name, read from dir
+// and cleaned, in file order (D3 and D4 of tasks/08-tinystories.md):
+//   - tinystories: the stories of the train file of TinyStories V2, then the
+//     TinyStoriesValid stories of its valid file, each file cut at its
+//     separators, "<|endoftext|>", and each story trimmed of white space;
+//   - polishstories: the Story column of the Parquet file of PolishStories,
+//     each story trimmed of white space, and every copy of a story after its
+//     first dropped, so that a split by stories puts no story in two parts.
+//
+// Neither is normalized beyond that, as in phase 6: zero-width spaces, C1 and
+// bidirectional controls, and line separators stay as the files have them.
+// An empty story is dropped.
+//
+// Contract:
+//   - every story is valid UTF-8, non-empty, and has no white space at either
+//     end
+//   - the stories of tinystories are slices of the files' text, which is not
+//     copied
+//   - errors: name is not a corpus of stories; a file cannot be read
+//     (errors.Is(err, fs.ErrNotExist) if cmd/fetch has not run, and the error
+//     then says to run it); a file that is not Parquet; a story that is not
+//     valid UTF-8, checked here for both corpora
+//   - no network access and no checksum check: that is fetch.Ensure's job
+func Stories(dir, name string) ([]string, error) {
+	read, ok := storyReaders[name]
+	if !ok {
+		return nil, fmt.Errorf("dataset: %q is not a corpus of stories: want one of %v", name, StoryCorpora())
+	}
+	stories, err := read(dir)
+	if err != nil {
+		return nil, fmt.Errorf("dataset: %s: %w", name, err)
+	}
+	for i, s := range stories {
+		if !utf8.ValidString(s) {
+			return nil, fmt.Errorf("dataset: %s: story %d is not valid UTF-8: %.40q", name, i, s)
+		}
+	}
+	return stories, nil
+}
+
+// readTinyStories is the reader of tinystories: the stories of the train
+// file, then those of the valid file.
+func readTinyStories(dir string) ([]string, error) {
+	var stories []string
+	for _, name := range []string{"tinystories", "tinystories-valid"} {
+		text, err := readText(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		stories = append(stories, cutStories(text)...)
+	}
+	return stories, nil
+}
+
+// storySeparator separates two stories in the files of TinyStories, on a line
+// of its own.
+const storySeparator = "<|endoftext|>"
+
+// cutStories cuts text at every storySeparator and returns the pieces trimmed
+// of white space, those left empty dropped: slices of text, in order. Bytes
+// that are not UTF-8 are neither white space nor part of the separator, so
+// they stay in a story, where Stories finds them.
+func cutStories(text string) []string {
+	var stories []string
+	for s := range strings.SplitSeq(text, storySeparator) {
+		if s = strings.TrimSpace(s); s != "" {
+			stories = append(stories, s)
+		}
+	}
+	return stories
+}
+
+// readText returns the file of the fetch source name in dir as one string. It
+// reads into a strings.Builder of the file's size, so the 2.2 GB of
+// TinyStories' train file are in memory once, not twice as
+// string(os.ReadFile(…)) would have them.
+func readText(dir, name string) (string, error) {
+	f, size, err := open(dir, name)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var b strings.Builder
+	b.Grow(int(size))
+	if _, err := io.Copy(&b, f); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// open opens the file of the fetch source name in dir and returns it with its
+// size; if it does not exist, the error says to fetch it.
+func open(dir, name string) (*os.File, int64, error) {
+	src, _ := fetch.Lookup(name) // TestStorySources in fetch pins the names
+	f, err := os.Open(filepath.Join(dir, src.File))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, fmt.Errorf("%w (run go run ./cmd/fetch %s)", err, name)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	return f, st.Size(), nil
+}
+
+// readPolishStories is the reader of polishstories: its Story column, cleaned
+// by cleanPolishStories.
+func readPolishStories(dir string) ([]string, error) {
+	f, size, err := open(dir, "polishstories")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := parquet.ReadStrings(f, size, "Story")
+	if err != nil {
+		return nil, err
+	}
+	return cleanPolishStories(raw), nil
+}
+
+// cleanPolishStories trims every story of white space, and drops those left
+// empty and every copy of a story after its first. The file holds 8 such
+// copies: the same prompt answered twice with the same story, in rows close
+// together (Results, step 6).
+func cleanPolishStories(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	var stories []string
+	for _, s := range raw {
+		if s = strings.TrimSpace(s); s != "" && !seen[s] {
+			seen[s] = true
+			stories = append(stories, s)
+		}
+	}
+	return stories
+}
+
+// The splits of the corpora of stories (D4 of tasks/08-tinystories.md).
+const (
+	// TinyStoriesValid is the number of stories in the valid file of
+	// TinyStories V2: a constant of the pinned file, so a split of its token
+	// file needs nothing but the starts of its segments.
+	TinyStoriesValid = 27_630
+
+	// StoryValFrac and StoryTestFrac are the shares of PolishStories'
+	// stories in val and in test.
+	StoryValFrac, StoryTestFrac = 0.05, 0.05
+)
+
+// StorySplit splits the positions [0, total) of a token file of the corpus of
+// stories name, whose segments are its stories in the order of Stories,
+// segment c holding [starts[c], starts[c+1]) (D4 of tasks/08-tinystories.md):
+//   - tinystories: train is every story of the train file, the segments
+//     before the last TinyStoriesValid; those, the valid file's stories, are
+//     dealt by Parts into val and test halves, with SplitSeed;
+//   - polishstories: SegmentSplit with StoryValFrac, StoryTestFrac and
+//     SplitSeed.
+//
+// Contract:
+//   - every position of [0, total) is in exactly one part, and every story
+//     lies whole in one part
+//   - the same arguments give the same split
+//   - a part is built from its stories, never from a list of its positions
+//
+// Panics if name is not a corpus of stories, if tinystories has fewer than
+// TinyStoriesValid segments, and unless starts begins at 0, never decreases
+// and ends at most at total, and is empty only if total = 0.
+func StorySplit(name string, starts []int, total int) Positions {
+	if err := checkStarts(starts, total); err != nil {
+		panic("dataset: StorySplit: " + err.Error())
+	}
+	switch name {
+	case "polishstories":
+		return SegmentSplit(starts, total, StoryValFrac, StoryTestFrac, SplitSeed)
+	case "tinystories":
+		k := len(starts) - TinyStoriesValid // the stories of the train file
+		if k < 0 {
+			panic(fmt.Sprintf("dataset: StorySplit: %d stories of tinystories, want at least the %d of its valid file", len(starts), TinyStoriesValid))
+		}
+		_, val, test := Parts(TinyStoriesValid, 0.5, 0.5, SplitSeed)
+		for _, part := range [][]int{val, test} {
+			for i := range part {
+				part[i] += k
+			}
+		}
+		return Positions{
+			Train: NewRanges(Range{0, starts[k]}),
+			Val:   segmentRanges(starts, total, val),
+			Test:  segmentRanges(starts, total, test),
+		}
+	}
+	panic(fmt.Sprintf("dataset: StorySplit: %q is not a corpus of stories", name))
+}

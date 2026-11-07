@@ -6,3 +6,7 @@ func MappedFiles() int64 { return mappedFiles.Load() }
 
 // IDsOf is idsOf, for a test of the copy that an odd address gets.
 var IDsOf = idsOf
+
+// CleanPolishStories is cleanPolishStories, for a test of its rule without a
+// Parquet file.
+var CleanPolishStories = cleanPolishStories

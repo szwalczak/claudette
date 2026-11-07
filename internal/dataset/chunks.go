@@ -81,14 +81,22 @@ func SegmentSplit(starts []int, total int, valFrac, testFrac float64, seed uint6
 		panic("dataset: SegmentSplit: " + err.Error())
 	}
 	train, val, test := Parts(len(starts), valFrac, testFrac, seed)
-	part := func(segs []int) Ranges { // segs is ascending, so the runs come in order
-		var r Ranges
-		for _, c := range segs {
-			r.add(segmentSpan(starts, total, c))
-		}
-		return r
+	return Positions{
+		Train: segmentRanges(starts, total, train),
+		Val:   segmentRanges(starts, total, val),
+		Test:  segmentRanges(starts, total, test),
 	}
-	return Positions{Train: part(train), Val: part(val), Test: part(test)}
+}
+
+// segmentRanges returns the positions of the segments segs of starts, in a
+// text of total positions, as SegmentSplit cuts them. segs is ascending, so
+// the runs come in order.
+func segmentRanges(starts []int, total int, segs []int) Ranges {
+	var r Ranges
+	for _, c := range segs {
+		r.add(segmentSpan(starts, total, c))
+	}
+	return r
 }
 
 // segmentSpan returns the positions of segment c of starts in a text of total
