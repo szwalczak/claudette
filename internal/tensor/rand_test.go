@@ -3,6 +3,7 @@ package tensor
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -174,4 +175,87 @@ func TestRandn(t *testing.T) {
 	testPanics(t, []panicCase{
 		{"negative dimension", func() { Randn(NewRNG(1), 2, -1) }},
 	})
+}
+
+// TestRNGMarshal (D12 of tasks/08-tinystories.md): an RNG made from the state of
+// another draws what that one would have drawn next, normals, uniforms and
+// indices interleaved, whether it held the spare normal of a Box–Muller pair or
+// not, and so does the zero value given the same state. The state is 29 bytes and
+// says whether a spare is held. Writing it changes nothing, so the original goes
+// on as if it had not been written.
+func TestRNGMarshal(t *testing.T) {
+	next := func(r *RNG) []float64 {
+		var xs []float64
+		for range 5 {
+			xs = append(xs, r.Normal(), r.Float64(), float64(r.IntN(1000)))
+		}
+		return xs
+	}
+	for _, tt := range []struct {
+		name    string
+		normals int // drawn before the state is written: an odd number holds a spare
+	}{
+		{"fresh", 0},
+		{"a spare held", 3},
+		{"no spare held", 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, straight := NewRNG(5), NewRNG(5)
+			for range tt.normals {
+				r.Normal()
+				straight.Normal()
+			}
+			b, err := r.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(b) != 29 || b[20] != byte(tt.normals%2) {
+				t.Errorf("the state is %d bytes with the flag %d, want 29 and %d", len(b), b[20], tt.normals%2)
+			}
+			restored, zero := NewRNG(99), new(RNG)
+			for _, u := range []*RNG{restored, zero} {
+				if err := u.UnmarshalBinary(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := next(straight)
+			for name, u := range map[string]*RNG{"the original": r, "an RNG of another seed": restored, "the zero value": zero} {
+				if got := next(u); !slices.Equal(got, want) {
+					t.Errorf("%s, given the state, draws %v, want %v", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRNGUnmarshalErrors: a state of another length, one that rand.PCG refuses
+// and a flag of the spare that is neither 0 nor 1 are errors, and the RNG draws
+// on as it would have.
+func TestRNGUnmarshalErrors(t *testing.T) {
+	good, err := NewRNG(1).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := func(f func(b []byte) []byte) []byte { return f(slices.Clone(good)) }
+	for _, tt := range []struct {
+		name string
+		b    []byte
+		want string
+	}{
+		{"empty", nil, "0 bytes of state, want 29"},
+		{"a byte short", good[:28], "28 bytes of state"},
+		{"a byte more", append(slices.Clone(good), 0), "30 bytes of state"},
+		{"not PCG's", change(func(b []byte) []byte { b[0] = 'x'; return b }), "tensor: RNG: "},
+		{"the flag 2", change(func(b []byte) []byte { b[20] = 2; return b }), "neither 0 nor 1"},
+	} {
+		r, want := NewRNG(7), NewRNG(7)
+		r.Normal()
+		want.Normal()
+		if err := r.UnmarshalBinary(tt.b); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: UnmarshalBinary = %v, want an error containing %q", tt.name, err, tt.want)
+		}
+		if got, w := r.Normal(), want.Normal(); got != w {
+			t.Errorf("%s: after the error the RNG draws %v, want %v, as before it", tt.name, got, w)
+		}
+	}
 }

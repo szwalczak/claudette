@@ -45,19 +45,23 @@ func (x *Run) named() string {
 // run as it goes, and returns the log; a report's lines come during the training,
 // so the two are one call. It says what the text is and how it is split,
 // the counted bigram's baseline, the model, the training, what the log's columns
-// score at Eval > 0, a line for each point of the log, whether training stopped,
-// and the train and val loss of the last point. A GPT's batches are windows, of
-// which it counts those that lie in train, and an epoch reads as many ids as the
-// train positions hold. At Eval > 0 the last val is a sample's, and the report
-// ends with all of val, once (D13 of tasks/08-tinystories.md), unless the model
-// diverged. It trains with a copy of x.TC whose Report it sets, and with
-// x.Clock its Tick, in place of any the caller set there.
+// score at Eval > 0, the step that a resumed run goes on from, a line for each
+// point of the log that the run logs, whether training stopped, and the train
+// and val loss of the last point. A GPT's batches are windows, of which it counts
+// those that lie in train, and an epoch reads as many ids as the train positions
+// hold. At Eval > 0 the last val is a sample's, and the report ends with all of
+// val, once (D13 of tasks/08-tinystories.md), for a model trained to its last
+// step that did not diverge: not after a Save that failed or a Done. It trains
+// with a copy of x.TC whose Report it sets, and with x.Clock its Tick, in place
+// of any the caller set there; x.TC.From resumes the run, and x.TC.Save is
+// called, as trainer.Run says (D12 there).
 //
 // With x.Clock each line of the log also says the time since training began and
 // the ids per second of the steps so far, which leaves out the time of the
 // points, from the end of a step to its point: the speed of training itself
 // (D16 of tasks/08-tinystories.md). A run's lines then differ from run to run,
-// so a program that must write the same report twice leaves Clock nil.
+// so a program that must write the same report twice leaves Clock nil. A
+// resumed run's time and steps count from where it resumed.
 func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	r, s, v := x.Recipe, c.Split, c.Tok.Size()
 	out.Printf("%s: %d %ss in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
@@ -95,10 +99,15 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		out.Printf("log: samples of whole %s, at least %d positions each: val %d of %d, seed %d; train %d, seed %d\n",
 			whole, r.Eval, len(x.Val), s.Val.Len(), r.Seed+3, len(sample), r.Seed+4)
 	}
+	first := 0 // the step training starts from
+	if x.TC.From != nil {
+		first = x.TC.From.Step
+		out.Printf("resumed at step %d\n", first)
+	}
 
 	digits := len(fmt.Sprint(r.Steps))
 	tc := x.TC
-	timed := x.timer(&tc, ids, c.Unit)
+	timed := x.timer(&tc, first, ids, c.Unit)
 	tc.Report = func(p trainer.Point) {
 		line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
 		if r.Clip > 0 {
@@ -121,7 +130,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		return log
 	}
 	c.PrintPart(out, Part{"val", last.Val, x.Val, aside(fmt.Sprintf("a sample of %d positions", len(x.Val)), stride)})
-	if !last.Diverged() {
+	if !last.Diverged() && last.Step == r.Steps {
 		all := s.Val.List()
 		c.PrintPart(out, Part{"val", x.Model.Loss(c.IDs, all), all, aside(fmt.Sprintf("all %d positions", len(all)), stride)})
 	}
@@ -142,10 +151,13 @@ func aside(notes ...string) string {
 // with: "" without x.Clock. With it, it sets tc.Tick to count the time of the
 // steps, from the end of a point or of the step before to the end of each, and
 // the line ends with the time since the first call of x.Clock, here, rounded to
-// the second, and past step 0 with ids·step over the time of the steps, in units
-// per second: "  1m40s  5210 tokens/s". The time of a point ends where its line
-// is made, which is where the time of the next step starts.
-func (x *Run) timer(tc *trainer.Config, ids int, unit string) func(step int) string {
+// the second, and past the step first, where training starts, with the ids of
+// the steps since, ids·(step − first), over their time, in units per second:
+// "  1m40s  5210 tokens/s". The time of a point ends where its line is made,
+// which is where the time of the next step starts, so a checkpoint that Save
+// writes after the line counts in the next step's time: tens of milliseconds in
+// a stretch of minutes (step 9 of tasks/08-tinystories.md).
+func (x *Run) timer(tc *trainer.Config, first, ids int, unit string) func(step int) string {
 	if x.Clock == nil {
 		return func(int) string { return "" }
 	}
@@ -158,8 +170,8 @@ func (x *Run) timer(tc *trainer.Config, ids int, unit string) func(step int) str
 	return func(step int) string {
 		mark = x.Clock()
 		line := "  " + mark.Sub(start).Round(time.Second).String()
-		if step > 0 {
-			line += fmt.Sprintf("  %.0f %ss/s", float64(ids)*float64(step)/training.Seconds(), unit)
+		if step > first {
+			line += fmt.Sprintf("  %.0f %ss/s", float64(ids)*float64(step-first)/training.Seconds(), unit)
 		}
 		return line
 	}

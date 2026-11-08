@@ -1,16 +1,19 @@
 package tensor
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
 )
 
 // RNG draws normal and uniform samples for weight initialization and data.
-// Make one with NewRNG; the zero value is not usable. It is not safe for
-// concurrent use.
+// Make one with NewRNG, or with UnmarshalBinary of the state of another; the
+// zero value is not usable until then. It is not safe for concurrent use.
 type RNG struct {
-	src      *rand.Rand // uniform samples from a PCG generator
+	pcg      *rand.PCG  // the generator, whose state MarshalBinary saves
+	src      *rand.Rand // uniform samples from pcg, which holds no state of its own
 	spare    float64    // Z₁ of the last Box–Muller pair, valid if hasSpare
 	hasSpare bool
 }
@@ -21,7 +24,49 @@ func NewRNG(seed uint64) *RNG {
 	// PCG's 128-bit state is (hi, lo). The step state·mul + inc mod 2¹²⁸
 	// carries only upward, so lo never depends on hi: a seed in hi would leave
 	// the lo sequence the same for every seed. A seed in lo changes both.
-	return &RNG{src: rand.New(rand.NewPCG(0, seed))}
+	return newRNG(rand.NewPCG(0, seed))
+}
+
+// newRNG returns an RNG that draws from pcg, with no spare normal.
+func newRNG(pcg *rand.PCG) *RNG { return &RNG{pcg: pcg, src: rand.New(pcg)} }
+
+// rngSize is the length of what MarshalBinary writes: PCG's own 20 bytes, the
+// flag of the spare normal and its 8.
+const rngSize = 20 + 1 + 8
+
+// MarshalBinary returns the state of r (D12 of tasks/08-tinystories.md): what
+// rand.PCG's MarshalBinary writes of the generator, "pcg:" and its 128 bits;
+// then 1 if r holds the spare normal of a Box–Muller pair and 0 if not; then that
+// normal's float64 bits, little-endian, as they are even when it is not held.
+// An RNG that UnmarshalBinary gives these bytes draws what r would draw next, of
+// every kind, in any order. It never returns an error.
+func (r *RNG) MarshalBinary() ([]byte, error) {
+	b, _ := r.pcg.MarshalBinary() // which never fails
+	var spare byte
+	if r.hasSpare {
+		spare = 1
+	}
+	return binary.LittleEndian.AppendUint64(append(b, spare), math.Float64bits(r.spare)), nil
+}
+
+// UnmarshalBinary sets r to the state b that MarshalBinary wrote, in an RNG
+// made by NewRNG or in the zero value. It returns an error, and leaves r as it
+// was, unless b is 29 bytes whose first 20 rand.PCG reads and whose flag is 0
+// or 1.
+func (r *RNG) UnmarshalBinary(b []byte) error {
+	if len(b) != rngSize {
+		return fmt.Errorf("tensor: RNG: %d bytes of state, want %d", len(b), rngSize)
+	}
+	pcg := new(rand.PCG)
+	if err := pcg.UnmarshalBinary(b[:20]); err != nil {
+		return fmt.Errorf("tensor: RNG: %w", err)
+	}
+	if b[20] > 1 {
+		return errors.New("tensor: RNG: the flag of the spare normal is neither 0 nor 1")
+	}
+	*r = *newRNG(pcg)
+	r.hasSpare, r.spare = b[20] == 1, math.Float64frombits(binary.LittleEndian.Uint64(b[21:]))
+	return nil
 }
 
 // Normal returns a sample from N(0, 1) (derivation 3). Box–Muller turns two

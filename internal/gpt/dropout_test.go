@@ -32,7 +32,8 @@ func train(m *Model, ids []uint16) []trainer.Point {
 
 // TestDropoutDraws: D11. New's last draw seeds the masks and moves no draw of the
 // weights, so the weights of one seed are the same at any p, to the bit. At p = 0
-// New draws nothing more and the model has no RNG.
+// New draws nothing more and the model has no RNG. Masks is that RNG, the model's
+// own, which a checkpoint restores in place (D12 of tasks/08-tinystories.md).
 func TestDropoutDraws(t *testing.T) {
 	for _, c := range []Config{small(2), untied(small(2))} {
 		a, b := tensor.NewRNG(1), tensor.NewRNG(1)
@@ -44,6 +45,9 @@ func TestDropoutDraws(t *testing.T) {
 		}
 		if plain.drop != nil || thinned.drop == nil {
 			t.Fatalf("p = 0 has the RNG %v, p > 0 %v", plain.drop, thinned.drop)
+		}
+		if plain.Masks() != nil || thinned.Masks() != thinned.drop {
+			t.Errorf("Masks is %p at p = 0 and %p at p > 0, want nil and the model's own %p", plain.Masks(), thinned.Masks(), thinned.drop)
 		}
 		seed := tensor.NewRNG(uint64(a.IntN(1 << 53)))
 		if got, want := thinned.drop.Float64(), seed.Float64(); got != want {

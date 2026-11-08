@@ -1,6 +1,7 @@
 package optim
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -106,6 +107,42 @@ func (o *Adam) Step(lr float32) {
 			}
 		})
 	}
+}
+
+// adamPrefix starts the state of an Adam.
+const adamPrefix = "adam:"
+
+// MarshalBinary returns the state of o (D12 of tasks/08-tinystories.md):
+// "adam:", the steps taken t as a uint64, then m of every parameter in order,
+// then v of every parameter in order, as float32, all little-endian. Its
+// settings, β₁, β₂, λ and whether the decay is decoupled, are not state but
+// what o was built with, as are the parameters themselves. It never returns an
+// error.
+func (o *Adam) MarshalBinary() ([]byte, error) {
+	b := binary.LittleEndian.AppendUint64([]byte(adamPrefix), uint64(o.t))
+	for _, moment := range [][][]float32{o.m, o.v} {
+		b = appendFloats(b, moment)
+	}
+	return b, nil
+}
+
+// UnmarshalBinary sets the state of o to b, which MarshalBinary wrote of an
+// Adam over parameters of the same sizes, so that o steps from there as that
+// one would have, to the bit, given o's parameters as they were. It returns an
+// error, and leaves o as it was, unless b starts with "adam:", holds a t that
+// an int holds, and is as long as two moments of o's parameters.
+func (o *Adam) UnmarshalBinary(b []byte) error {
+	data, err := stateData("Adam", adamPrefix, b, 8+8*count(o.params))
+	if err != nil {
+		return err
+	}
+	t := binary.LittleEndian.Uint64(data)
+	if t > math.MaxInt {
+		return fmt.Errorf("optim: Adam: %d steps taken, more than an int holds", t)
+	}
+	o.t = int(t)
+	readFloats(readFloats(data[8:], o.m), o.v)
+	return nil
 }
 
 // zeros returns a float32 slice of zeros of the size of every parameter: the

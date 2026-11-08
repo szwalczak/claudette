@@ -178,6 +178,12 @@ func New(c Config, rng *tensor.RNG) *Model {
 	return m
 }
 
+// Masks returns the generator of the masks of every R (D11 of tasks/07-gpt.md),
+// the model's own, which LossGrad draws from: the model's state that is not a
+// parameter, which a checkpoint saves and restores in place (D12 of
+// tasks/08-tinystories.md). It is nil at p = 0, where no mask is drawn.
+func (m *Model) Masks() *tensor.RNG { return m.drop }
+
 // Params returns the parameters in the order of derivation 1: C, P, each block's
 // (Block.Params), LN_f's gain and bias, and an untied head last. A tied table
 // is listed once. They are the model's own, not copies: an update through them

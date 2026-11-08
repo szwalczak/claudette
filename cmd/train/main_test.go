@@ -169,9 +169,9 @@ func TestRunFiles(t *testing.T) {
 
 // TestRecipeFlags: the flags of cmd/train that fix a run are the JSON keys of a recipe
 // that a GPT reads: all but the model, which is the program, and an MLP's five, and
-// the others are -data and those of the sample and the files. With no flag the recipe
-// is phase 7's, which Check accepts, with a sample of 500 ids after a line break, read
-// from data/.
+// the others, own, are -data and those of the sample, the files, the profiles and the
+// checkpoints. With no flag the recipe is phase 7's, which Check accepts, with a
+// sample of 500 ids after a line break, read from data/, and no checkpoint.
 func TestRecipeFlags(t *testing.T) {
 	b, err := json.Marshal(recipe.Recipe{})
 	if err != nil {
@@ -181,7 +181,6 @@ func TestRecipeFlags(t *testing.T) {
 	if err := json.Unmarshal(b, &keys); err != nil {
 		t.Fatal(err)
 	}
-	own := map[string]bool{"data": true, "n": true, "prompt": true, "csv": true, "svg": true, "cpuprofile": true, "memprofile": true}
 	unread := map[string]bool{"model": true, "hidden": true, "norm": true, "residual": true, "gain": true, "act": true}
 	var flags, fields []string
 	newFlags(&config{}).VisitAll(func(f *flag.Flag) {
@@ -202,7 +201,8 @@ func TestRecipeFlags(t *testing.T) {
 	if err != nil || cfg.recipe != recipe.Phase7() || cfg.recipe.Check() != nil {
 		t.Errorf("no flags: %v, recipe %+v; want phase 7's", err, cfg.recipe)
 	}
-	if cfg.data != "data" || cfg.n != 500 || cfg.prompt != "\n" || cfg.csv != "" || cfg.svg != "" || cfg.cpuprofile != "" || cfg.memprofile != "" {
+	if cfg.data != "data" || cfg.n != 500 || cfg.prompt != "\n" || cfg.csv != "" || cfg.svg != "" || cfg.cpuprofile != "" || cfg.memprofile != "" ||
+		cfg.save != "" || cfg.resume != "" {
 		t.Errorf("no flags: %+v", cfg)
 	}
 }

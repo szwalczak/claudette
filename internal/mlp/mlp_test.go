@@ -152,15 +152,9 @@ func batchNorms(m *Model) []*nn.BatchNorm {
 	return bns
 }
 
-// running returns the running averages of every BatchNorm of m, layer by
-// layer, the means and then the variances; none without one.
-func running(m *Model) []float64 {
-	var r []float64
-	for _, bn := range batchNorms(m) {
-		r = slices.Concat(r, bn.Mean, bn.Var)
-	}
-	return r
-}
+// running returns a copy of the running averages of every BatchNorm of m,
+// layer by layer, each one's mean and then its variance; none without one.
+func running(m *Model) []float64 { return slices.Concat(m.Running()...) }
 
 // newSmall returns a model of the shape cfg, small or smallDeep, randomized,
 // with a text of 20 ids and a batch of B = 5 positions in it, all from seed.
@@ -1300,6 +1294,34 @@ func TestBadInputPanics(t *testing.T) {
 	testutil.MustPanic(t, "Forward of one position with BatchNorm", func() { bn.Forward(ids, []int{3}) })
 	if !slices.Equal(running(bn), start) || slices.ContainsFunc(bn.Params(), func(p *nn.Param) bool { return !testutil.IsZero(p.Grad.Data) }) {
 		t.Error("training on one position with BatchNorm moved the running averages or a gradient before it panicked")
+	}
+}
+
+// TestRunning (D12 of tasks/08-tinystories.md): with BatchNorm at L = 3 the
+// running averages are 6 slices of H, each layer's mean and then its variance,
+// and the model's own: Loss reads what is written into them. Without BatchNorm
+// there are none.
+func TestRunning(t *testing.T) {
+	for _, norm := range []string{"none", "layer"} {
+		if r := New(withNorm(smallDeep("tanh", 3), norm), tensor.NewRNG(1)).Running(); r != nil {
+			t.Errorf("norm %s: Running = %v, want nil", norm, r)
+		}
+	}
+	m, ids, pos := newSmall(6, withNorm(smallDeep("tanh", 3), "batch"))
+	m.LossGrad(ids, pos)
+	r := m.Running()
+	if len(r) != 6 {
+		t.Fatalf("%d running averages, want 6", len(r))
+	}
+	for l, bn := range batchNorms(m) {
+		if &r[2*l][0] != &bn.Mean[0] || &r[2*l+1][0] != &bn.Var[0] || len(r[2*l]) != 6 || len(r[2*l+1]) != 6 {
+			t.Errorf("layer %d: Running gives %v and %v, want its BatchNorm's own mean %v and variance %v", l+1, r[2*l], r[2*l+1], bn.Mean, bn.Var)
+		}
+	}
+	before := m.Loss(ids, pos)
+	r[5][0] *= 4
+	if m.Loss(ids, pos) == before {
+		t.Error("Loss does not read a variance written into Running")
 	}
 }
 

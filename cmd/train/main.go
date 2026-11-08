@@ -62,7 +62,20 @@
 // their stacks. On macOS a profile on more than one core books a third to a half of
 // its samples to the runtime's waits, most of them work done elsewhere (step 1 of
 // tasks/08-tinystories.md), so where the time goes is read at GOMAXPROCS=1, and what
-// the cores give from the wall times. For example:
+// the cores give from the wall times.
+//
+// -save writes the run's checkpoint into a file at every line of the log, step 0
+// and the last included, but at a stop (D12 of tasks/08-tinystories.md): the
+// recipe, the log so far, the weights, the optimizer's moments and the generators
+// of the batches and the masks. It writes the file's .part and renames it once
+// written, so a run killed while writing keeps the checkpoint before; a checkpoint
+// that cannot be written ends the run with that error, without val at the end or
+// a sample. -resume continues the run of a checkpoint, on its recipe, as if it
+// had never stopped: its -csv is the run's straight through, to the byte, and
+// its report has the lines after the checkpoint's. It takes -data and the flags of
+// the sample, the files and the profiles, and none that fixes a run, which would
+// make it another run: a new -steps would move the cosine. Without -save it
+// writes no checkpoint of its own. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
@@ -71,6 +84,7 @@
 //	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
 //	go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -batch 32 -accum 4 -eval 262144 -prompt 'Once upon a time'
 //	go run ./cmd/train -accum 2 -eval 20000
+//	go run ./cmd/train -save run.ckpt && go run ./cmd/train -resume run.ckpt -save run.ckpt -csv loss.csv
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -88,6 +102,7 @@ import (
 	"llm/internal/cli"
 	"llm/internal/gpt"
 	"llm/internal/recipe"
+	"llm/internal/trainer"
 )
 
 // config holds the flag values, and the clock of the progress lines.
@@ -98,8 +113,14 @@ type config struct {
 	prompt                 string           // the text the sample continues, with \n for a newline
 	csv, svg               string           // files for the log and its chart; "" for none
 	cpuprofile, memprofile string           // files for the profiles of the run; "" for none
+	save, resume           string           // the checkpoint to write at every point, and the one to resume; "" for none
 	clock                  func() time.Time // times the progress lines; nil: no time, so that a test's output repeats
 }
+
+// own are the flags that do not fix a run, cmd/train's own: every other flag is a
+// field of the recipe, which -resume takes from its checkpoint.
+var own = map[string]bool{"data": true, "n": true, "prompt": true, "csv": true, "svg": true,
+	"cpuprofile": true, "memprofile": true, "save": true, "resume": true}
 
 func main() {
 	cfg, err := parse(os.Args[1:])
@@ -117,11 +138,27 @@ func main() {
 }
 
 // parse returns the config of the command-line flags args. An error is the flag
-// package's, which it has printed to stderr with the usage; -h gives flag.ErrHelp.
+// package's, which it has printed to stderr with the usage, or with -resume a
+// flag that fixes a run, which it has printed alone; -h gives flag.ErrHelp.
 // Arguments after the flags are ignored.
 func parse(args []string) (config, error) {
 	var cfg config
-	err := newFlags(&cfg).Parse(args)
+	fs := newFlags(&cfg)
+	if err := fs.Parse(args); err != nil || cfg.resume == "" {
+		return cfg, err
+	}
+	var fixed []string // the flags set that fix a run, in the order of their names
+	fs.Visit(func(f *flag.Flag) {
+		if !own[f.Name] {
+			fixed = append(fixed, f.Name)
+		}
+	})
+	if len(fixed) == 0 {
+		return cfg, nil
+	}
+	err := fmt.Errorf("-%s with -resume: the checkpoint's recipe fixes the run, and another -%s would make it another run (D12 of tasks/08-tinystories.md)",
+		fixed[0], fixed[0])
+	fmt.Fprintln(fs.Output(), err)
 	return cfg, err
 }
 
@@ -165,29 +202,41 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
 	fs.StringVar(&cfg.cpuprofile, "cpuprofile", "", "write a CPU profile of the run to this file, for go tool pprof")
 	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
+	fs.StringVar(&cfg.save, "save", "", "write the run's checkpoint to this file at every line of the log")
+	fs.StringVar(&cfg.resume, "resume", "", "continue the run of this checkpoint, on its recipe; with no flag that fixes a run")
 	return fs
 }
 
-// run trains the GPT of cfg's recipe on its corpus and writes the report to w,
-// the progress lines as training goes, timed by cfg.clock if it is not nil, val
-// at a stride of 1 at -eval 0 and a sample at the end; with -csv and -svg it
-// also writes the log and its chart to those files,
-// and with -cpuprofile and -memprofile the profiles. It returns an error for a
-// recipe that fails Check, a negative -n, a corpus that cannot be loaded
-// (recipe.Load), a prompt that the vocabulary cannot encode, a CPU profile that
-// cannot start, or the first failed write. All but the last come before
+// run trains the GPT of cfg's recipe on its corpus, or with -resume continues the
+// run of a checkpoint, and writes the report to w, the progress lines as training
+// goes, timed by cfg.clock if it is not nil, val at a stride of 1 at -eval 0 and a
+// sample at the end; with -save it writes the run's checkpoint at every point, with
+// -csv and -svg the log and its chart, and with -cpuprofile and -memprofile the
+// profiles. It returns an error for a recipe that fails Check, a negative -n, a
+// checkpoint that recipe.Resume refuses or that is not of a GPT, a corpus that
+// cannot be loaded (recipe.Load), a prompt that the vocabulary cannot encode, a
+// CPU profile that cannot start, a checkpoint that cannot be written, which ends
+// the run there, or the first failed write. All but the last two come before
 // anything is printed.
 func run(w io.Writer, cfg config) (err error) {
-	r := cfg.recipe
-	if err := r.Check(); err != nil {
-		return err
-	}
 	if cfg.n < 0 {
 		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
 	}
-	c, err := recipe.Load(cfg.data, r)
-	if err != nil {
-		return err
+	r, x, c := cfg.recipe, (*recipe.Run)(nil), (*recipe.Corpus)(nil)
+	if cfg.resume != "" {
+		if x, c, err = recipe.Resume(cfg.resume, cfg.data); err != nil {
+			return err
+		}
+		if r = x.Recipe; r.Model != recipe.GPT {
+			return fmt.Errorf("%s: the checkpoint is of an %s, and cmd/train trains a GPT", cfg.resume, r.Model)
+		}
+	} else {
+		if err := r.Check(); err != nil {
+			return err
+		}
+		if c, err = recipe.Load(cfg.data, r); err != nil {
+			return err
+		}
 	}
 	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
 	start, err := c.Prompt(prompt, r.Pad())
@@ -199,10 +248,22 @@ func run(w io.Writer, cfg config) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, stop()) }()
-	x := recipe.New(r, c)
+	if x == nil {
+		x = recipe.New(r, c)
+	}
 	x.Clock = cfg.clock
+	var saved error // of the last checkpoint written, which stops the run if it is not nil
+	if cfg.save != "" {
+		x.TC.Save = func(st trainer.State) error {
+			saved = x.WriteCheckpoint(cfg.save, st)
+			return saved
+		}
+	}
 	out := cli.NewPrinter(w)
 	log := x.TrainAndReport(out, c)
+	if saved != nil {
+		return errors.Join(fmt.Errorf("checkpoint: %w", saved), out.Err())
+	}
 	last := log[len(log)-1]
 	if !last.Diverged() && r.Eval == 0 {
 		val := c.Split.Val.List()

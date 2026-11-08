@@ -237,6 +237,23 @@ func (m *Model) Params() []*nn.Param {
 	return append(ps, m.Out.Params()...)
 }
 
+// Running returns the running averages of every BatchNorm (D6 of
+// tasks/05-deep.md): the mean μ̄ and then the variance σ̄² of each layer that
+// has one, in order, H numbers each; nil without BatchNorm. They are the
+// model's state that is not a parameter: LossGrad moves them and Loss reads
+// them, so a checkpoint saves them with the weights (D12 of
+// tasks/08-tinystories.md). They are the model's own slices, so writing into
+// them changes the model.
+func (m *Model) Running() [][]float64 {
+	var r [][]float64
+	for _, n := range m.norms {
+		if bn, ok := n.(*nn.BatchNorm); ok {
+			r = append(r, bn.Mean, bn.Var)
+		}
+	}
+	return r
+}
+
 // NumParams returns the number of trained numbers (derivation 1):
 //
 //	N = V·d + (n·d·H + H) + (L − 1)·(H² + H) + (H·V + V) + 2H·L

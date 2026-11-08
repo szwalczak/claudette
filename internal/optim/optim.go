@@ -13,6 +13,9 @@
 //     keeps them (the model's own, not copies) and owns their state (D8).
 //   - Step reads every Grad and leaves it as it is: zeroing the gradients
 //     before the next LossGrad is the caller's (D3 of tasks/04-mlp.md).
+//   - Its state, what its steps have accumulated, is bytes that MarshalBinary
+//     writes and UnmarshalBinary reads, for a checkpoint (D12 of
+//     tasks/08-tinystories.md); its settings are not state.
 //   - A bad argument is a programmer error and panics.
 package optim
 

@@ -46,6 +46,35 @@ func NewSGD(params []*nn.Param, momentum, l2 float32) *SGD {
 	return o
 }
 
+// sgdPrefix starts the state of an SGD.
+const sgdPrefix = "sgd:"
+
+// MarshalBinary returns the state of o (D12 of tasks/08-tinystories.md): "sgd:"
+// and the velocity of every parameter in order, as float32 little-endian;
+// without momentum there is none, and the state is "sgd:" alone. The momentum
+// and λ are what o was built with, not state. It never returns an error.
+func (o *SGD) MarshalBinary() ([]byte, error) {
+	return appendFloats([]byte(sgdPrefix), o.velocity), nil
+}
+
+// UnmarshalBinary sets the state of o to b, which MarshalBinary wrote of an SGD
+// over parameters of the same sizes and with momentum as o has it, or without
+// as o has none, so that o steps from there as that one would have. It returns
+// an error, and leaves o as it was, unless b starts with "sgd:" and is as long
+// as o's velocity.
+func (o *SGD) UnmarshalBinary(b []byte) error {
+	n := 0
+	if o.velocity != nil {
+		n = 4 * count(o.params)
+	}
+	data, err := stateData("SGD", sgdPrefix, b, n)
+	if err != nil {
+		return err
+	}
+	readFloats(data, o.velocity)
+	return nil
+}
+
 // Step updates every parameter from its Grad at the rate lr, and leaves Grad
 // as it is. Without momentum each update is written as phase 4's Model.Step
 // wrote it, w -= lr * (g + l2*w): Go may fuse x·y + z into one rounding, and

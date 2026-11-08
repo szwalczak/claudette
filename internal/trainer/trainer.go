@@ -7,16 +7,20 @@
 // phase 6 Config.Sample, which tells a report what a train loss scored
 // (tasks/06-bpe.md). It moved here so that phase 7's GPT trains by the same
 // loop, which added Config.TrainSample (D9 of tasks/07-gpt.md). Phase 8 added
-// gradient accumulation, Config.Accum (D11 of tasks/08-tinystories.md).
+// gradient accumulation, Config.Accum, and the State of a run at a point of its
+// log, which Config.Save writes and Config.From resumes (D11 and D12 of
+// tasks/08-tinystories.md).
 package trainer
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"llm/internal/dataset"
 	"llm/internal/nn"
@@ -72,6 +76,13 @@ type Model interface {
 // consecutive parts of Batch/k, so that a batch larger than memory holds is
 // one step. 0 and 1 are the batch whole, so a Config without it is the loop of
 // phases 4 to 7.
+//
+// From and Save are a checkpoint's (D12 of tasks/08-tinystories.md). Save, if
+// not nil, is called with the State of the run at every point that Run logs, but
+// one at a stop. From, if not nil, is such a State of an earlier Run with the
+// same model, data, optimizer and Config but its hooks, whose model and optimizer
+// m and opt now hold as they were at that point: Run then continues that run. A
+// nil From is a run from step 0, and a nil Save is never called.
 type Config struct {
 	Batch, Steps, Every int
 	Accum               int
@@ -82,6 +93,37 @@ type Config struct {
 	Tick                func(Tick)
 	Done                <-chan struct{}
 	TrainSample         []int
+	From                *State
+	Save                func(State) error
+}
+
+// State is what the loop of a run holds at a point of its log beyond the model
+// and the optimizer (D12 and derivation 7 of tasks/08-tinystories.md): Step, the
+// steps done; RNG, the batches' generator as tensor.RNG's MarshalBinary writes
+// it; and Log, the log through the point at Step. The stretch of steps since the
+// last point is empty at a point, and the train sample is drawn again from the
+// seed, so a State, the model and the optimizer at a point are the whole run.
+type State struct {
+	Step int
+	RNG  []byte
+	Log  []Point
+}
+
+// Check returns an error unless s can resume a run of steps steps: 0 ≤ Step ≤
+// steps, a Log whose last point is at Step and did not stop (Save is never
+// called there), and an RNG that tensor.RNG's UnmarshalBinary reads.
+func (s State) Check(steps int) error {
+	if s.Step < 0 || s.Step > steps {
+		return fmt.Errorf("the state is at step %d, want 0 to %d", s.Step, steps)
+	}
+	if len(s.Log) == 0 {
+		return errors.New("the state has no log")
+	}
+	if last := s.Log[len(s.Log)-1]; last.Step != s.Step || last.Stopped() {
+		return fmt.Errorf("the log of the state ends at step %d (stopped: %v), want a point at step %d where training goes on",
+			last.Step, last.Stopped(), s.Step)
+	}
+	return new(tensor.RNG).UnmarshalBinary(s.RNG)
 }
 
 // Tick is what one step of Run measured (D6 of tasks/05b-studio.md): Step,
@@ -170,6 +212,20 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // depends on the planned length is not the same schedule: stopping is not
 // shortening (design note 3 there).
 //
+// Save is called after the Report of each point but a stop's, whose model
+// diverged: a run resumed from the point before repeats the stop. Its State's
+// Log is Run's own, to which Run only appends, and its RNG a copy. An error of
+// Save stops the run after that point, as a closed Done would, and Run returns
+// the log through it, leaving the error to Save's caller (D12 of
+// tasks/08-tinystories.md).
+//
+// With From, Run draws its train sample as a run from step 0 does, from a
+// generator seeded with Seed, then sets that generator to From.RNG, and logs no
+// point at From.Step, which From.Log holds. It takes steps From.Step + 1 …
+// Steps, and returns From.Log followed by the points it logs. So a run stopped
+// at a point and resumed from it makes the calls of the run straight through,
+// and returns its log to the bit (derivation 7 there).
+//
 // Contract:
 //   - the draws come from tensor.NewRNG(Seed), the train sample first, unless
 //     it is c.TrainSample, and then the batches, and every sum runs in a fixed
@@ -184,9 +240,9 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, Accum is 0 or a k ≥ 1 that
 // divides Batch, Clip is finite and ≥ 0, opt and LR are not nil and the rate
 // LR(s) of every step s < Steps is positive and finite, if train, val or a
-// TrainSample that is not nil is empty, or as LossGrad does. All but LossGrad's
-// are checked before the first step, so a Run that panics on them leaves m as it
-// was.
+// TrainSample that is not nil is empty, if From is not nil and fails its Check,
+// or as LossGrad does. All but LossGrad's are checked before the first step, so a
+// Run that panics on them leaves m as it was.
 func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optimizer, c Config) []Point {
 	if c.Batch < 1 || c.Steps < 0 || c.Every < 1 {
 		panic(fmt.Sprintf("trainer: Run: Batch = %d, Steps = %d, Every = %d; want Batch, Every ≥ 1 and Steps ≥ 0",
@@ -210,11 +266,18 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 		panic(fmt.Sprintf("trainer: Run: %d train, %d val and %d sample positions, want train and val non-empty, and TrainSample too unless it is nil",
 			train.Len(), len(val), len(c.TrainSample)))
 	}
+	if c.From != nil {
+		if err := c.From.Check(c.Steps); err != nil {
+			panic("trainer: Run: From: " + err.Error())
+		}
+	}
 	rng := tensor.NewRNG(c.Seed)
 	sample := c.sampleFrom(rng, train, val)
 	var log []Point
 	var since stretch // the steps since the last point
-	logPoint := func(step int) {
+	// logPoint logs the point after step steps, reports it and saves the state
+	// there, but at a stop; it returns Save's error.
+	logPoint := func(step int) error {
 		p := since.point(step)
 		p.Train, p.Val = m.Loss(ids, sample), m.Loss(ids, val)
 		log = append(log, p)
@@ -222,12 +285,22 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 			c.Report(p)
 		}
 		since = stretch{}
+		if c.Save == nil || p.Stopped() {
+			return nil
+		}
+		state, _ := rng.MarshalBinary() // which never fails
+		return c.Save(State{Step: step, RNG: state, Log: log})
 	}
 
-	logPoint(0)
+	step := 0 // the steps done, and so the index s of the next
+	if c.From != nil {
+		rng.UnmarshalBinary(c.From.RNG) // which Check has read
+		step, log = c.From.Step, slices.Clone(c.From.Log)
+	} else if logPoint(0) != nil {
+		return log
+	}
 	params := m.Params()
 	batch := make([]int, c.Batch)
-	step := 0 // the steps done, and so the index s of the next
 	for step < c.Steps && !closed(c.Done) {
 		draw(rng, train, batch)
 		m.ZeroGrad()
@@ -251,12 +324,12 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 		if stop {
 			break
 		}
-		if step%c.Every == 0 {
-			logPoint(step)
+		if step%c.Every == 0 && logPoint(step) != nil {
+			return log
 		}
 	}
 	if since.steps > 0 { // the last step, a stop or Done, unless a point has just counted it
-		logPoint(step)
+		logPoint(step) // the run ends here whatever Save returns
 	}
 	return log
 }
@@ -378,16 +451,55 @@ func (c Config) sampleFrom(rng *tensor.RNG, train dataset.Ranges, val []int) []i
 	return trainSample(rng, train, len(val))
 }
 
+// csvHeader is the first row of a log's CSV.
+var csvHeader = []string{"step", "batch", "train", "val", "norm", "max_norm", "clipped"}
+
 // WriteCSV writes a training log as CSV: the header
 // step,batch,train,val,norm,max_norm,clipped (D10 of tasks/05-deep.md), then
 // one row per point, the losses and norms in the shortest form that reads
 // back as the same float64 (NaN as NaN). It returns the first error of w.
 func WriteCSV(w io.Writer, log []Point) error {
 	format := func(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
-	records := [][]string{{"step", "batch", "train", "val", "norm", "max_norm", "clipped"}}
+	records := [][]string{csvHeader}
 	for _, p := range log {
 		records = append(records, []string{strconv.Itoa(p.Step), format(p.Batch), format(p.Train), format(p.Val),
 			format(p.Norm), format(p.MaxNorm), strconv.Itoa(p.Clipped)})
 	}
 	return csv.NewWriter(w).WriteAll(records)
+}
+
+// ReadCSV reads a log that WriteCSV wrote: its header, then one point per row.
+// Every number reads back to the bit, NaN and ±Inf included, so WriteCSV of
+// what it returns writes the same bytes, which is how a checkpoint keeps its log
+// (D12 of tasks/08-tinystories.md). It returns an error for another header, a
+// row of another length (encoding/csv's), and a field that does not parse,
+// naming its line and column.
+func ReadCSV(r io.Reader) ([]Point, error) {
+	records, err := csv.NewReader(r).ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 || !slices.Equal(records[0], csvHeader) {
+		return nil, fmt.Errorf("trainer: the log's CSV does not start with %s", strings.Join(csvHeader, ","))
+	}
+	log := make([]Point, len(records)-1)
+	for i, rec := range records[1:] { // of 7 fields each, as the header has
+		p := &log[i]
+		losses := []*float64{&p.Batch, &p.Train, &p.Val, &p.Norm, &p.MaxNorm}
+		for j, field := range rec {
+			var err error
+			switch j {
+			case 0:
+				p.Step, err = strconv.Atoi(field)
+			case 6:
+				p.Clipped, err = strconv.Atoi(field)
+			default:
+				*losses[j-1], err = strconv.ParseFloat(field, 64)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("trainer: the log's CSV, line %d, column %s: %w", i+2, csvHeader[j], err)
+			}
+		}
+	}
+	return log, nil
 }
