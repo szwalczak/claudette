@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
+	"time"
 
 	"llm/internal/cli"
 	"llm/internal/dataset"
@@ -42,27 +44,45 @@ func (x *Run) named() string {
 // TrainAndReport trains x on c, writes to out what cmd/mlp and cmd/train say of a
 // run as it goes, and returns the log; a report's lines come during the training,
 // so the two are one call. It says what the text is and how it is split,
-// the counted bigram's baseline, the model, the training, a line for each point
-// of the log, whether training stopped, and the train and val loss of the last
-// point. A GPT's batches are windows, of which it counts those that lie in train,
-// and an epoch reads as many ids as the train positions hold.
+// the counted bigram's baseline, the model, the training, what the log's columns
+// score at Eval > 0, a line for each point of the log, whether training stopped,
+// and the train and val loss of the last point. A GPT's batches are windows, of
+// which it counts those that lie in train, and an epoch reads as many ids as the
+// train positions hold. At Eval > 0 the last val is a sample's, and the report
+// ends with all of val, once (D13 of tasks/08-tinystories.md), unless the model
+// diverged. It trains with a copy of x.TC whose Report it sets, and with
+// x.Clock its Tick, in place of any the caller set there.
+//
+// With x.Clock each line of the log also says the time since training began and
+// the ids per second of the steps so far, which leaves out the time of the
+// points, from the end of a step to its point: the speed of training itself
+// (D16 of tasks/08-tinystories.md). A run's lines then differ from run to run,
+// so a program that must write the same report twice leaves Clock nil.
 func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	r, s, v := x.Recipe, c.Split, c.Tok.Size()
 	out.Printf("%s: %d %ss in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
 		c.Name, len(c.IDs), c.Unit, c.Bytes, v, math.Log(float64(v)))
-	out.Printf("split by chunks of %d from position %d: train %d, val %d, test %d positions\n",
-		dataset.Chunk, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
+	segments, whole := fmt.Sprintf("chunks of %d", dataset.Chunk), "chunks" // what the split deals
+	if c.Stories {
+		segments, whole = "stories", "stories"
+	}
+	out.Printf("split by %s from position %d: train %d, val %d, test %d positions\n",
+		segments, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
 	if r.TrainFrac < 1 {
-		out.Printf("train-frac %v: %d of the %d train positions, in whole chunks\n", r.TrainFrac, c.Train.Len(), s.Train.Len())
+		out.Printf("train-frac %v: %d of the %d train positions, in whole %s\n", r.TrainFrac, c.Train.Len(), s.Train.Len(), whole)
 	}
 	baseline, alpha := c.Baseline()
 	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
 	out.Printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
-	batch, ids := fmt.Sprintf("%d positions", r.Batch), r.Batch
-	valNote := ""
+	micro := ""
+	if r.Accum > 1 {
+		micro = fmt.Sprintf(" in %d micro-batches", r.Accum)
+	}
+	batch, ids := fmt.Sprintf("%d positions%s", r.Batch, micro), r.Batch
+	stride := "" // of a GPT's evaluation
 	if r.Model == GPT {
-		batch, ids = fmt.Sprintf("%d windows of %d, from %d", r.Batch, r.Context, x.Train.Len()), r.Batch*r.Context
-		valNote = fmt.Sprintf(" (S = %d)", r.gptConfig(v).LogStride())
+		batch, ids = fmt.Sprintf("%d windows of %d%s, from %d", r.Batch, r.Context, micro, x.Train.Len()), r.Batch*r.Context
+		stride = fmt.Sprintf("S = %d", r.gptConfig(v).LogStride())
 	}
 	clip := ""
 	if r.Clip > 0 {
@@ -70,30 +90,79 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	}
 	out.Printf("training: %d steps of %s (%.2f epochs), lr %v%s%s, %s%s, seed %d\n", r.Steps, batch,
 		float64(r.Steps)*float64(ids)/float64(c.Train.Len()), r.LR, x.When, x.named(), x.Decay, clip, r.Seed)
+	sample := x.TC.Sample(x.Train, x.Val)
+	if r.Eval > 0 {
+		out.Printf("log: samples of whole %s, at least %d positions each: val %d of %d, seed %d; train %d, seed %d\n",
+			whole, r.Eval, len(x.Val), s.Val.Len(), r.Seed+3, len(sample), r.Seed+4)
+	}
 
 	digits := len(fmt.Sprint(r.Steps))
 	tc := x.TC
+	timed := x.timer(&tc, ids, c.Unit)
 	tc.Report = func(p trainer.Point) {
 		line := fmt.Sprintf("step %*d  batch %6.4f  train %.4f  val %.4f", digits, p.Step, p.Batch, p.Train, p.Val)
 		if r.Clip > 0 {
 			line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
 		}
-		out.Printf("%s\n", line)
+		out.Printf("%s%s\n", line, timed(p.Step))
 	}
-	val := s.Val.List()
-	log := trainer.Run(x.Model, c.IDs, x.Train, val, x.Opt, tc)
+	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	if last.Stopped() {
 		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
 	}
-	sample := tc.Sample(x.Train, val)
 	note := fmt.Sprintf(" (a sample of %d positions)", len(sample))
 	if len(sample) == c.Train.Len() { // the sample is all of train (D7 of tasks/04-mlp.md)
 		note = fmt.Sprintf(" (all %d positions)", c.Train.Len())
 	}
 	c.PrintPart(out, Part{"train", last.Train, sample, note})
-	c.PrintPart(out, Part{"val", last.Val, val, valNote})
+	if r.Eval == 0 {
+		c.PrintPart(out, Part{"val", last.Val, x.Val, aside(stride)})
+		return log
+	}
+	c.PrintPart(out, Part{"val", last.Val, x.Val, aside(fmt.Sprintf("a sample of %d positions", len(x.Val)), stride)})
+	if !last.Diverged() {
+		all := s.Val.List()
+		c.PrintPart(out, Part{"val", x.Model.Loss(c.IDs, all), all, aside(fmt.Sprintf("all %d positions", len(all)), stride)})
+	}
 	return log
+}
+
+// aside returns the notes that are not "", joined by ", " in parentheses after
+// a space, " (all 5 positions, S = 4)", or "" if there are none.
+func aside(notes ...string) string {
+	notes = slices.DeleteFunc(notes, func(n string) bool { return n == "" })
+	if len(notes) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(notes, ", ") + ")"
+}
+
+// timer returns what TrainAndReport's line of the point after step steps ends
+// with: "" without x.Clock. With it, it sets tc.Tick to count the time of the
+// steps, from the end of a point or of the step before to the end of each, and
+// the line ends with the time since the first call of x.Clock, here, rounded to
+// the second, and past step 0 with ids·step over the time of the steps, in units
+// per second: "  1m40s  5210 tokens/s". The time of a point ends where its line
+// is made, which is where the time of the next step starts.
+func (x *Run) timer(tc *trainer.Config, ids int, unit string) func(step int) string {
+	if x.Clock == nil {
+		return func(int) string { return "" }
+	}
+	start := x.Clock()
+	mark, training := start, time.Duration(0) // the end of the last step or point, and the time of the steps so far
+	tc.Tick = func(trainer.Tick) {
+		now := x.Clock()
+		training, mark = training+now.Sub(mark), now
+	}
+	return func(step int) string {
+		mark = x.Clock()
+		line := "  " + mark.Sub(start).Round(time.Second).String()
+		if step > 0 {
+			line += fmt.Sprintf("  %.0f %ss/s", float64(ids)*float64(step)/training.Seconds(), unit)
+		}
+		return line
+	}
 }
 
 // PrintSample writes to out n ids sampled from the model of a run whose last

@@ -2,6 +2,7 @@ package dataset_test
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -390,6 +391,113 @@ func TestKeepSegmentsBadArgumentsPanic(t *testing.T) {
 		}
 	}()
 	dataset.KeepSegments(dataset.RangesOf([]int{1}), []int{0}, 2, 1)
+}
+
+// TestSampleSegments (D13 of tasks/08-tinystories.md): over ten segments of 1 …
+// 10 positions, an empty one after the fifth and one that pos does not touch,
+// with pos missing the first two positions, so the first segment is not touched
+// and the second only in part, and a position inside segment 8, whose positions
+// in pos are then two runs. For every n, the sample holds whole segments
+// of pos: each segment's positions in pos all or none, and nothing outside pos.
+// It holds at least n positions, all of pos past its size and none at n ≤ 0, and
+// fewer than n plus its largest segment. Its segments are the first of the order
+// of KeepSegments: those that KeepSegments keeps at the smallest share m/10 that
+// reaches n. A larger n takes every segment that a smaller one takes, the same
+// seed takes the same, and another seed others.
+func TestSampleSegments(t *testing.T) {
+	starts := []int{0}
+	for n := 1; n <= 10; n++ {
+		starts = append(starts, starts[n-1]+n)
+	}
+	starts = slices.Insert(starts, 5, starts[5]) // an empty segment
+	last := starts[len(starts)-1]                // the start of a segment that pos does not touch
+	hole := starts[8] + 2                        // a position of segment 8, not in pos
+	pos := dataset.NewRanges(dataset.Range{Lo: 2, Hi: hole}, dataset.Range{Lo: hole + 1, Hi: last})
+	segment := func(p int) int { i, _ := slices.BinarySearch(starts, p+1); return i - 1 }
+	inPos := map[int]int{} // the positions of each segment in pos
+	for _, p := range pos.List() {
+		inPos[segment(p)]++
+	}
+	largest := slices.Max(slices.Collect(maps.Values(inPos)))
+
+	var before map[int]bool // the segments of the sample of the n before
+	for _, n := range []int{-1, 0, 1, 5, 6, 20, 30, 45, pos.Len() - 1, pos.Len(), pos.Len() + 10} {
+		got := dataset.SampleSegments(pos, starts, n, 5)
+		count := map[int]int{}
+		for _, p := range got.List() {
+			if !pos.Contains(p) {
+				t.Errorf("n %d: position %d is not in pos", n, p)
+			}
+			count[segment(p)]++
+		}
+		for c, k := range count {
+			if k != inPos[c] {
+				t.Errorf("n %d: %d of the %d positions of segment %d in pos, want them all", n, k, inPos[c], c)
+			}
+		}
+		switch want := min(max(n, 0), pos.Len()); {
+		case got.Len() < want:
+			t.Errorf("n %d: %d positions, want at least %d", n, got.Len(), want)
+		case n > 0 && got.Len() >= n+largest:
+			t.Errorf("n %d: %d positions, want fewer than n and a segment of %d", n, got.Len(), largest)
+		}
+		m := 0 // the first share m/10 of KeepSegments that reaches n
+		for m < 10 && dataset.KeepSegments(pos, starts, float64(m)/10, 5).Len() < n {
+			m++
+		}
+		if want := dataset.KeepSegments(pos, starts, float64(m)/10, 5); !reflect.DeepEqual(got, want) {
+			t.Errorf("n %d: %v, want the first %d segments of KeepSegments's order, %v", n, got.List(), m, want.List())
+		}
+		for c := range before {
+			if count[c] == 0 {
+				t.Errorf("n %d: segment %d of a smaller n is not taken", n, c)
+			}
+		}
+		before = map[int]bool{}
+		for c := range count {
+			before[c] = true
+		}
+		if again := dataset.SampleSegments(pos, starts, n, 5); !reflect.DeepEqual(again, got) {
+			t.Errorf("n %d: the same seed takes other segments", n)
+		}
+	}
+	if a, b := dataset.SampleSegments(pos, starts, 20, 5), dataset.SampleSegments(pos, starts, 20, 6); reflect.DeepEqual(a, b) {
+		t.Error("seeds 5 and 6 take the same segments")
+	}
+	if got := dataset.SampleSegments(dataset.Ranges{}, nil, 5, 1); got.Len() != 0 {
+		t.Errorf("no positions sample %v", got.List())
+	}
+}
+
+// TestSampleSegmentsPanics: starts that KeepSegments refuses, under
+// SampleSegments's own name.
+func TestSampleSegmentsPanics(t *testing.T) {
+	for _, starts := range [][]int{nil, {1}, {0, 5, 4}} {
+		func() {
+			defer func() {
+				if p := recover(); !strings.HasPrefix(fmt.Sprint(p), "dataset: SampleSegments: ") {
+					t.Errorf("SampleSegments with starts %v panicked with %v", starts, p)
+				}
+			}()
+			dataset.SampleSegments(dataset.RangesOf([]int{1, 2}), starts, 1, 1)
+		}()
+	}
+}
+
+// TestChunkStarts: c·chunk for each of ⌈total/chunk⌉ chunks, the starts that
+// make SegmentSplit ChunkSplit; bad arguments panic.
+func TestChunkStarts(t *testing.T) {
+	for _, tt := range []struct {
+		total, chunk int
+		want         []int
+	}{{0, 5, []int{}}, {4, 5, []int{0}}, {10, 5, []int{0, 5}}, {11, 5, []int{0, 5, 10}}} {
+		if got := dataset.ChunkStarts(tt.total, tt.chunk); !slices.Equal(got, tt.want) {
+			t.Errorf("ChunkStarts(%d, %d) = %v, want %v", tt.total, tt.chunk, got, tt.want)
+		}
+	}
+	for _, args := range [][2]int{{-1, 5}, {10, 0}, {10, -5}} {
+		testutil.MustPanic(t, fmt.Sprintf("ChunkStarts%v", args), func() { dataset.ChunkStarts(args[0], args[1]) })
+	}
 }
 
 func TestParts(t *testing.T) {

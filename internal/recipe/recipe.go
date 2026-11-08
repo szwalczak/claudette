@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 
 	"llm/internal/dataset"
 	"llm/internal/gpt"
@@ -77,18 +78,20 @@ type Recipe struct {
 	Warmup    int     `json:"warmup"`     // cosine's steps of warmup, 0 to Steps
 	Clip      float64 `json:"clip"`       // the global norm of the gradient's clipping; 0: never
 	Batch     int     `json:"batch"`      // B
+	Accum     int     `json:"accum"`      // k, the micro-batches of a step's B, a divisor of B; 1: the batch whole (D11 of tasks/08-tinystories.md)
 	Steps     int     `json:"steps"`      // the steps of training
 	Every     int     `json:"every"`      // the steps between two points of the log
-	Seed      uint64  `json:"seed"`       // draws the initialization and a GPT's masks, Seed + 1 the batches and a report's sample Seed + 2
+	Eval      int     `json:"eval"`       // the positions of each column of the log, in whole chunks or stories drawn at random; 0: all of val (D13 of tasks/08-tinystories.md)
+	Seed      uint64  `json:"seed"`       // draws the initialization and a GPT's masks, Seed + 1 the batches, a report's sample Seed + 2, and at eval > 0 the val column Seed + 3 and the train column Seed + 4
 }
 
 // Phase4 returns phase 4's main model (D6 of tasks/04-mlp.md), which is
 // cmd/mlp's defaults: n = 8, d = 16, H = 256, one tanh layer, SGD at 0.3 for
-// 50,000 steps of 64 positions, dropping to 0.03 after 80% of them, a point
-// every 2,500 steps.
+// 50,000 steps of 64 positions, whole, dropping to 0.03 after 80% of them, a
+// point every 2,500 steps on all of val.
 func Phase4() Recipe {
 	return Recipe{Corpus: "shakespeare", TrainFrac: 1, Model: MLP, Context: 8, Emb: 16, Layers: 1, Hidden: 256, Norm: "none", Act: "tanh",
-		Opt: "sgd", LR: 0.3, Sched: "drop", Drop: 0.8, Batch: 64, Steps: 50000, Every: 2500, Seed: 1}
+		Opt: "sgd", LR: 0.3, Sched: "drop", Drop: 0.8, Batch: 64, Accum: 1, Steps: 50000, Every: 2500, Seed: 1}
 }
 
 // Phase5 returns phase 5's recipe (step 10 of tasks/05-deep.md), the command
@@ -107,11 +110,11 @@ func Phase5() Recipe {
 // defaults: a GPT of T = 64, d = 128, h = 4 and L = 4 on Shakespeare's tokens at
 // V = 1024 with dropout 0.1, AdamW at 3·10⁻³ with a decay of 0.01, a warmup of 400
 // steps and a cosine to η/10, the gradient clipped at norm 2, 4000 steps of 32
-// windows and a point every 500.
+// windows, whole, and a point every 500 on all of val.
 func Phase7() Recipe {
 	return Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4, Dropout: 0.1,
 		Opt: "adamw", LR: 3e-3, Beta2: optim.AdamBeta2, WD: 0.01, Sched: "cosine", Warmup: 400, Clip: 2,
-		Batch: 32, Steps: 4000, Every: 500, Seed: 1}
+		Batch: 32, Accum: 1, Steps: 4000, Every: 500, Seed: 1}
 }
 
 // Phase7Sweep returns the first row of D12 of tasks/07-gpt.md, the model of the
@@ -191,9 +194,11 @@ func (r Recipe) checkModel() error {
 
 // Check returns an error unless r is a recipe that New can build and
 // trainer.Run can run, naming the first field that fails as the flags do: what
-// checkModel refuses; an unknown optimizer or schedule; a batch or every below
-// 1, a BatchNorm on batches of one, a gain or skips with one layer, negative
-// steps or cut, a train fraction outside (0, 1], a rate
+// checkModel refuses; an unknown optimizer or schedule; a batch, accum or every
+// below 1, an accum that does not divide the batch, a BatchNorm on batches or
+// micro-batches of one, a gain or skips with one layer, negative steps, cut or
+// eval, an eval of 0 on a corpus of stories (D6 and D13 of
+// tasks/08-tinystories.md), a train fraction outside (0, 1], a rate
 // whose tenth (where both schedules end) is not a positive float32, a clip
 // that is not a finite norm ≥ 0; a setting of the optimizer or the schedule
 // out of its range if it is read, and not 0 if it is not; and a schedule that
@@ -210,10 +215,17 @@ func (r Recipe) Check() error {
 		return fmt.Errorf("unknown schedule %q: want drop or cosine", r.Sched)
 	case r.Batch < 1:
 		return fmt.Errorf("batch = %d, want ≥ 1", r.Batch)
+	case r.Accum < 1:
+		return fmt.Errorf("accum = %d, want ≥ 1 (1: the batch whole)", r.Accum)
+	case r.Batch%r.Accum != 0:
+		return fmt.Errorf("accum = %d does not divide batch = %d: a step cuts its batch into accum micro-batches of one size", r.Accum, r.Batch)
 	case r.Every < 1:
 		return fmt.Errorf("every = %d, want ≥ 1", r.Every)
 	case r.Norm == "batch" && r.Batch < 2:
 		return fmt.Errorf("batch = %d with BatchNorm, want ≥ 2: a batch of one has no variance", r.Batch)
+	case r.Norm == "batch" && r.Batch/r.Accum < 2:
+		return fmt.Errorf("accum = %d with BatchNorm leaves %d position in a micro-batch, want ≥ 2: BatchNorm normalizes each, and one has no variance",
+			r.Accum, r.Batch/r.Accum)
 	case r.Gain > 0 && r.Layers == 1:
 		return fmt.Errorf("gain = %v with layers = 1: the gain is that of layers 2 … L, and there are none", r.Gain)
 	case r.Residual && r.Layers == 1:
@@ -222,6 +234,11 @@ func (r Recipe) Check() error {
 		return fmt.Errorf("negative number of steps %d", r.Steps)
 	case r.Cut < 0:
 		return fmt.Errorf("cut = %d, want ≥ 0", r.Cut)
+	case r.Eval < 0:
+		return fmt.Errorf("eval = %d, want ≥ 0 (0: all of val)", r.Eval)
+	case r.Eval == 0 && dataset.IsStoryCorpus(r.Corpus):
+		return fmt.Errorf("eval = 0 on %s, a corpus of stories: every point would score all of val, and the train column would list all of train; want a sample, such as eval = 262144 (D13 of tasks/08-tinystories.md)",
+			r.Corpus)
 	case !(r.TrainFrac > 0 && r.TrainFrac <= 1):
 		return fmt.Errorf("train-frac = %v, want a share of the train chunks in (0, 1]", r.TrainFrac)
 	case !(float32(r.LR)/10 > 0 && r.LR <= math.MaxFloat32): // both schedules end at lr/10 in float32
@@ -315,8 +332,10 @@ func (r Recipe) Args() []string {
 		{"warmup", itoa(r.Warmup), itoa(d.Warmup)},
 		{"clip", g(r.Clip), g(d.Clip)},
 		{"batch", itoa(r.Batch), itoa(d.Batch)},
+		{"accum", itoa(r.Accum), itoa(d.Accum)},
 		{"steps", itoa(r.Steps), itoa(d.Steps)},
 		{"every", itoa(r.Every), itoa(d.Every)},
+		{"eval", itoa(r.Eval), itoa(d.Eval)},
 		{"seed", strconv.FormatUint(r.Seed, 10), strconv.FormatUint(d.Seed, 10)},
 	} {
 		switch {
@@ -429,40 +448,63 @@ type Run struct {
 	Recipe Recipe
 	Model  Model
 	Opt    optim.Optimizer
-	Train  dataset.Ranges // what trainer.Run draws batches from: the corpus's Train for an MLP, the ends of the windows inside it for a GPT
-	TC     trainer.Config // the recipe's Batch, Steps, Every, schedule, Clip, and Seed + 1; for a GPT a train column in runs (D9 of tasks/07-gpt.md); the hooks are the caller's
-	Name   string         // the optimizer, "" for SGD without momentum (optimizer)
-	Decay  string         // its regularization, "l2 0" or "weight decay 0.01"
-	When   string         // the schedule after the rate, ", lr/10 from step 40000" (schedule)
+	Train  dataset.Ranges   // what trainer.Run draws batches from: the corpus's Train for an MLP, the ends of the windows inside it for a GPT
+	Val    []int            // the val column of the log, which trainer.Run takes: all of the corpus's val, or at Eval > 0 a sample of it (New)
+	TC     trainer.Config   // the recipe's Batch, Accum, Steps, Every, schedule, Clip, and Seed + 1; the train column (New); the hooks are the caller's
+	Clock  func() time.Time // if not nil, times TrainAndReport's progress lines, as time.Now does; like the hooks, the caller's
+	Name   string           // the optimizer, "" for SGD without momentum (optimizer)
+	Decay  string           // its regularization, "l2 0" or "weight decay 0.01"
+	When   string           // the schedule after the rate, ", lr/10 from step 40000" (schedule)
 }
 
 // New builds r on c, which is Load's corpus of r: the model of r's shape over
 // c's vocabulary, initialized from r.Seed (D5 of tasks/04-mlp.md, D3 of
 // tasks/05-deep.md, D6 of tasks/07-gpt.md), its optimizer, and the training
-// settings. The same r and c give the same model and, trained on c with TC, the
-// same log. Panics unless r passes Check.
+// settings, with the two columns of the log. The same r and c give the same
+// model and, trained on c with TC and Val, the same log. Panics unless r passes
+// Check.
 //
-// A GPT's train column is drawn with TC.Seed, the batches' seed, from a generator
-// of its own, and IntN reads ⌊u·n⌋ of the same u, so its first runs end beside the
-// windows of the first batches: at Phase7Sweep 1041 of the 2048 positions of the
-// first batch are in it, against 102 to 391 for ten unrelated seeds. Those
-// positions get one more step, at the warmup's smallest rates. The rule stays so
-// that phase 7's logs repeat (the second review of tasks/07-gpt.md).
+// The columns are those of D13 of tasks/08-tinystories.md:
+//   - at Eval = 0, Val is all of c's val. The train column is trainer.Run's
+//     random sample of as many positions for an MLP, and for a GPT runs of
+//     T/2 targets (gpt.Runs, D9 of tasks/07-gpt.md);
+//   - at Eval > 0 they are samples of whole segments, stories or chunks
+//     (dataset.SampleSegments): Val of c's val, drawn with Seed + 3, and the
+//     train column of c's Train, with Seed + 4, each of at least Eval positions.
+//     Neither lists a part, so a train of 550 million positions costs the list
+//     of its stories, not of its positions.
+//
+// A GPT's train column at Eval = 0 is drawn with TC.Seed, the batches' seed,
+// from a generator of its own, and IntN reads ⌊u·n⌋ of the same u, so its first
+// runs end beside the windows of the first batches: at Phase7Sweep 1041 of the
+// 2048 positions of the first batch are in it, against 102 to 391 for ten
+// unrelated seeds. Those positions get one more step, at the warmup's smallest
+// rates. The rule stays so that phase 7's logs repeat (the second review of
+// tasks/07-gpt.md); Seed + 4 is the seed of its own that the review asked for
+// once the numbers start over.
 func New(r Recipe, c *Corpus) *Run {
 	if err := r.Check(); err != nil {
 		panic("recipe: New: " + err.Error())
 	}
 	sched, when := r.schedule()
-	tc := trainer.Config{Batch: r.Batch, Steps: r.Steps, Every: r.Every, LR: sched, Clip: r.Clip, Seed: r.Seed + 1}
+	tc := trainer.Config{Batch: r.Batch, Accum: r.Accum, Steps: r.Steps, Every: r.Every, LR: sched, Clip: r.Clip, Seed: r.Seed + 1}
 	rng, train := tensor.NewRNG(r.Seed), c.Train
 	var m Model
 	if r.Model == GPT {
-		shape := r.gptConfig(c.Tok.Size())
-		m, train = gpt.New(shape, rng), gpt.Windows(c.Train, r.Context)
-		tc.TrainSample = gpt.Runs(train, shape.LogStride(), c.Split.Val.Len(), tc.Seed)
+		m, train = gpt.New(r.gptConfig(c.Tok.Size()), rng), gpt.Windows(c.Train, r.Context)
 	} else {
 		m = mlp.New(r.config(c.Tok.Size()), rng)
 	}
+	var val []int
+	if r.Eval > 0 {
+		val = dataset.SampleSegments(c.Split.Val, c.Starts, r.Eval, r.Seed+3).List()
+		tc.TrainSample = dataset.SampleSegments(c.Train, c.Starts, r.Eval, r.Seed+4).List()
+	} else {
+		val = c.Split.Val.List()
+		if g, ok := m.(*gpt.Model); ok {
+			tc.TrainSample = gpt.Runs(train, g.Config.LogStride(), len(val), tc.Seed)
+		}
+	}
 	opt, name, decay := r.optimizer(m.Params())
-	return &Run{Recipe: r, Model: m, Opt: opt, Train: train, TC: tc, Name: name, Decay: decay, When: when}
+	return &Run{Recipe: r, Model: m, Opt: opt, Train: train, Val: val, TC: tc, Name: name, Decay: decay, When: when}
 }

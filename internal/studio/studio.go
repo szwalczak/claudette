@@ -382,9 +382,8 @@ func (s *Session) Build(r recipe.Recipe) error {
 		}
 		x := recipe.New(r, c)
 		baseline, _ := c.Baseline()
-		val := c.Split.Val.List()
 		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline,
-			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, val)), valBits: c.BitsPerNat(val)}
+			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)), valBits: c.BitsPerNat(x.Val)}
 		s.update(func() { s.state, s.m, s.built = Ready, m, s.built+1 })
 		return nil, nil
 	})
@@ -444,7 +443,7 @@ func (s *Session) run(m *model) {
 			m.evaluating += d
 		})
 	}
-	log := trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, tc)
+	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	s.update(func() {
 		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()

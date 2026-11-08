@@ -446,6 +446,49 @@ func TestSessionIsTrain(t *testing.T) {
 	}
 }
 
+// TestSessionEval (D11 and D13 of tasks/08-tinystories.md): a GPT in two
+// micro-batches whose log scores samples is built with the bits per byte of its
+// val column, and its run has the log of recipe.New and Train on that column,
+// to the byte as CSV. The text is 30 chunks of 1,000 characters, each with as
+// many two-byte characters as its number modulo 9, so that its 3 val chunks
+// differ in bytes, and eval = 500 takes one of them.
+func TestSessionEval(t *testing.T) {
+	var text strings.Builder
+	for c := range 30 {
+		text.WriteString(strings.Repeat(strings.Repeat("ą", c%9)+strings.Repeat("b", 9-c%9)+"\n", 100))
+	}
+	dir := testutil.CorpusDir(t, text.String())
+	r := smallGPT()
+	r.Accum, r.Eval, r.Steps, r.Every = 2, 500, 20, 10
+	s := newSession(t, dir)
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := recipe.New(r, c)
+	all := c.BitsPerNat(c.Split.Val.List())
+	if st := s.Status(); st.ValBits != c.BitsPerNat(x.Val) || st.ValBits == all {
+		t.Errorf("ValBits = %v, want the val column's %v, not all of val's %v", st.ValBits, c.BitsPerNat(x.Val), all)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s, Done)
+	var got, want bytes.Buffer
+	if err := s.WriteCSV(&got); err != nil {
+		t.Fatal(err)
+	}
+	if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Errorf("the session logged\n%s\nwant recipe.New and Train's on the val column\n%s", got.Bytes(), want.Bytes())
+	}
+}
+
 // TestStop: a run stopped between two steps, of an MLP and in the middle of a
 // GPT's, is Stopping, which Stop notifies, and ends Done after the steps it has
 // done, with its last point there and the note of design note 3, which gives the

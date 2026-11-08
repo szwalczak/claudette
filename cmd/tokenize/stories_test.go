@@ -131,7 +131,7 @@ func TestStoriesEndToEnd(t *testing.T) {
 
 	r := recipe.Phase7()
 	r.Corpus, r.Vocab, r.Dropout, r.Context, r.Emb, r.Heads, r.Layers = "tinystories", storiesV, 0, 16, 8, 2, 1
-	r.Batch, r.Steps, r.Warmup, r.Every = 4, 4, 1, 2
+	r.Batch, r.Steps, r.Warmup, r.Every, r.Eval = 4, 4, 1, 2, 2000
 	c, err := recipe.Load(dir, r)
 	if err != nil {
 		t.Fatal(err)

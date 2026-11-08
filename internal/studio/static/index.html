@@ -71,8 +71,10 @@
       <label>drop <input name="drop" inputmode="decimal"></label>
       <label>warmup <input name="warmup" inputmode="numeric"></label>
       <label>batch B <input name="batch" inputmode="numeric"></label>
+      <label>accum k <input name="accum" inputmode="numeric"></label>
       <label>steps <input name="steps" inputmode="numeric"></label>
       <label>every <input name="every" inputmode="numeric"></label>
+      <label>eval <input name="eval" inputmode="numeric"></label>
       <label>seed <input name="seed" inputmode="numeric"></label>
     </fieldset>
     <p class="actions">
@@ -480,6 +482,13 @@
         windows. A larger batch gives a gradient with less noise, for more time per step. Phases 4 and 5 take 64
         positions, phase 7 32 windows of 64, which is 2,048 predictions. BatchNorm needs at least 2. Derivation 6
         of <code>tasks/04-mlp.md</code>.</dd>
+      <dt>accum k</dt>
+      <dd data-explains="recipe.accum">Cuts each minibatch into k micro-batches of B/k, one after another, and
+        adds up their gradients: the gradient of the whole batch, for the memory of one micro-batch, so a
+        batch larger than memory holds is one step. k divides B; 1 takes the batch whole, as every preset
+        does. The step is the same but for rounding, about 10⁻⁷ of each gradient, except under BatchNorm,
+        which normalizes each micro-batch by its own statistics, so B/k must be at least 2. D11 of
+        <code>tasks/08-tinystories.md</code>.</dd>
       <dt>steps</dt>
       <dd data-explains="recipe.steps">The steps of training. Each draws its minibatch afresh, so the text is
         not read in order: 50,000 steps of 64 positions, phases 4 and 5, read Shakespeare's train text about 3.6
@@ -489,10 +498,18 @@
         of val, and a sample of train as large, without learning from them: those are the run panel's losses and
         the points of the loss chart. Phases 4 and 5 take 2,500, phase 7's GPT 500. A point takes time, and the
         run panel's evaluating is the share it takes. D17 of <code>tasks/05b-studio.md</code>.</dd>
+      <dt>eval</dt>
+      <dd data-explains="recipe.eval">How many positions each point scores, in whole chunks of 1,000 characters
+        drawn at random: a <a href="https://en.wikipedia.org/wiki/Sampling_(statistics)" target="_blank">sample</a>
+        of val, and one of train as large. 0 scores all of val, as every preset does. A sample makes a point
+        cheaper and its losses noisier, by the
+        <a href="https://en.wikipedia.org/wiki/Standard_error" target="_blank">standard error</a> of a mean over
+        the chunks it holds. The corpora of stories of phase 8 need it. D13 of
+        <code>tasks/08-tinystories.md</code>.</dd>
       <dt>seed</dt>
       <dd data-explains="recipe.seed">Draws the first weights, and a GPT's dropout, from a
         <a href="https://en.wikipedia.org/wiki/Random_seed" target="_blank">random seed</a>; seed + 1 draws the
-        minibatches. The same recipe with the same seed gives the same run, number for number. Another seed shows
+        minibatches, and seed + 3 and seed + 4 the samples of eval. The same recipe with the same seed gives the same run, number for number. Another seed shows
         how much of a difference between two runs is chance: in phase 5, about 0.01 nats. Every preset takes
         1.</dd>
     </dl>

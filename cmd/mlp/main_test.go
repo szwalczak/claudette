@@ -39,7 +39,7 @@ const corpusFile = "tinyshakespeare.txt"
 // default prompt.
 func smallConfig(dir string) config {
 	return config{data: dir, corpus: "shakespeare", trainFrac: 1, context: 2, emb: 2, hidden: 4, layers: 1, act: "tanh", norm: "none",
-		batch: 8, steps: 30, every: 10, lr: 0.3, drop: 0.8, sched: "drop", opt: "sgd", beta2: optim.AdamBeta2, seed: 1, n: 20, prompt: `\n`}
+		batch: 8, accum: 1, steps: 30, every: 10, lr: 0.3, drop: 0.8, sched: "drop", opt: "sgd", beta2: optim.AdamBeta2, seed: 1, n: 20, prompt: `\n`}
 }
 
 func output(t *testing.T, cfg config) string {
@@ -811,7 +811,7 @@ func TestRunRealCorpora(t *testing.T) {
 		t.Run(fmt.Sprintf("%s, cut %d, train-frac %v", tt.corpus, tt.cut, tt.trainFrac), func(t *testing.T) {
 			testutil.Corpus(t, tt.corpus) // skips if the file is missing
 			cfg := config{data: testutil.DataDir, corpus: tt.corpus, cut: tt.cut, trainFrac: tt.trainFrac, test: true,
-				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", norm: "none", batch: 64, steps: 0, every: 1, lr: 0.3, drop: 0.8,
+				context: 8, emb: 16, hidden: 256, layers: 1, act: "tanh", norm: "none", batch: 64, accum: 1, steps: 0, every: 1, lr: 0.3, drop: 0.8,
 				sched: "drop", opt: "sgd", beta2: optim.AdamBeta2, seed: 1}
 			out := output(t, cfg)
 			for _, want := range tt.want {
@@ -867,7 +867,8 @@ func TestRecipeFlags(t *testing.T) {
 // train fraction, a seed beyond 2⁵³; adam at SGD's default rate, which needs
 // -lr all the same (without it parse leaves lrGiven unset, and check refuses
 // it), and with β₂ = 0, which needs -beta2, whose default is 0.999; a cosine
-// without warmup, no drop, and every other setting away from its default.
+// without warmup, no drop, and every other setting away from its default,
+// micro-batches and a sample of the log included.
 // Phase 4's flags are none, and phase 5's command in CLAUDE.md gives
 // Phase5().
 func TestRecipeArgs(t *testing.T) {
@@ -875,7 +876,7 @@ func TestRecipeArgs(t *testing.T) {
 	sgd.Corpus, sgd.Cut, sgd.TrainFrac, sgd.Context, sgd.Emb = "pan-tadeusz", 10003, 0.03, mlp.MaxContext, 24
 	sgd.Layers, sgd.Hidden, sgd.Norm, sgd.Gain, sgd.Act = 3, 64, "batch", 1.5, "gelu"
 	sgd.LR, sgd.Momentum, sgd.L2, sgd.Drop = math.Nextafter(0.3, 1), 0.9, 1e-4, 1
-	sgd.Clip, sgd.Batch, sgd.Steps, sgd.Every, sgd.Seed = 0.5, 32, 7, 1, 1<<63+1
+	sgd.Clip, sgd.Batch, sgd.Accum, sgd.Steps, sgd.Every, sgd.Eval, sgd.Seed = 0.5, 32, 4, 7, 1, 5000, 1<<63+1
 	adam := recipe.Phase4()
 	adam.Opt, adam.LR, adam.Beta2, adam.L2, adam.Sched, adam.Drop = "adam", 0.3, 0, 0.01, "cosine", 0
 	adamw := recipe.Phase5()

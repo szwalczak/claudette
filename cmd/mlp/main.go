@@ -24,8 +24,10 @@
 // from N(0, g²/H) with the gain g = -gain, or the activation's own for
 // -gain 0; with one layer there are no such weights, and -gain is an error.
 // It trains by -steps steps on minibatches (D7): -batch train positions drawn
-// per step with the seed -seed + 1, at the rates of the schedule -sched (D9 of
-// tasks/05-deep.md): drop, -lr for the first -drop of the steps and -lr/10
+// per step with the seed -seed + 1, in -accum micro-batches of -batch/-accum,
+// whose gradients add up to the batch's (D11 of tasks/08-tinystories.md) but
+// under -norm batch, which normalizes each micro-batch by its own statistics,
+// at the rates of the schedule -sched (D9 of tasks/05-deep.md): drop, -lr for the first -drop of the steps and -lr/10
 // after them, or cosine, a linear warmup to -lr over -warmup steps and a
 // cosine decay to -lr/10 at the last step (derivation 11 there); with the
 // gradient of every step clipped at the global norm -clip, if -clip > 0 (D10,
@@ -42,7 +44,10 @@
 // (the counted bigram at the α that suits val best), the model and its number
 // of parameters, and every -every steps a line with the mean minibatch loss
 // since the last line, the loss on a sample of train as large as val (all of
-// train if it is not larger), and the val loss; with -clip, also the mean and
+// train if it is not larger), and the val loss; with -eval k > 0, both on samples
+// of whole chunks of at least k positions, drawn with the seeds -seed + 3 for val
+// and -seed + 4 for train, and the report then ends with all of val (D13 of
+// tasks/08-tinystories.md); with -clip, also the mean and
 // the largest gradient norm of the steps since the last line, before
 // clipping, and how many of them were clipped. At the end it prints the train
 // (sample) and val loss in nats, bits per character and bits per byte of
@@ -97,6 +102,8 @@ type config struct {
 	gain                 float64 // the g of W₂ … W_L; 0: the activation's own
 	act, norm            string
 	batch, steps, every  int
+	accum                int // the micro-batches of a step
+	eval                 int // the positions of each column of the log; 0: all of val
 	lr, drop             float64
 	lrGiven              bool    // whether -lr was given: Adam has no default rate
 	sched                string  // the schedule: drop or cosine
@@ -158,6 +165,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.act, "act", def.Act, "activation of the hidden layers: tanh or gelu")
 	fs.StringVar(&cfg.norm, "norm", def.Norm, "normalization of the input of every activation: none, layer (LayerNorm) or batch (BatchNorm)")
 	fs.IntVar(&cfg.batch, "batch", def.Batch, "positions per minibatch B")
+	fs.IntVar(&cfg.accum, "accum", def.Accum, "micro-batches of B/accum positions per step, whose gradients add up to the batch's; a divisor of B")
 	fs.Float64Var(&cfg.lr, "lr", def.LR, "learning rate η; required with -opt adam or adamw")
 	fs.StringVar(&cfg.sched, "sched", def.Sched, "learning-rate schedule: drop (to η/10 after -drop of the steps) or cosine (after -warmup steps, to η/10 at the end)")
 	fs.Float64Var(&cfg.drop, "drop", def.Drop, "the share of the steps before the rate drops to η/10, in (0, 1]; 1: no drop (-sched drop)")
@@ -170,6 +178,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.Float64Var(&cfg.wd, "wd", def.WD, "decoupled weight decay λ of adamw, on the weights and embeddings")
 	fs.IntVar(&cfg.steps, "steps", def.Steps, "number of training steps")
 	fs.IntVar(&cfg.every, "every", def.Every, "steps between two lines of the log")
+	fs.IntVar(&cfg.eval, "eval", def.Eval, "score each line's train and val on samples of whole chunks of at least this many positions; 0: all of val")
 	fs.Uint64Var(&cfg.seed, "seed", def.Seed, "random seed of the initialization; seed + 1 draws the batches, seed + 2 the sample")
 	fs.IntVar(&cfg.n, "n", 500, "number of characters to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
@@ -197,7 +206,7 @@ func (cfg config) recipe() recipe.Recipe {
 		Residual: cfg.residual, Gain: cfg.gain, Act: cfg.act,
 		Opt: cfg.opt, LR: cfg.lr, Momentum: cfg.momentum, Beta2: cfg.beta2, L2: cfg.l2, WD: cfg.wd,
 		Sched: cfg.sched, Drop: cfg.drop, Warmup: cfg.warmup, Clip: cfg.clip,
-		Batch: cfg.batch, Steps: cfg.steps, Every: cfg.every, Seed: cfg.seed}
+		Batch: cfg.batch, Accum: cfg.accum, Steps: cfg.steps, Every: cfg.every, Eval: cfg.eval, Seed: cfg.seed}
 	if r.Opt == "sgd" {
 		r.Beta2 = 0
 	}

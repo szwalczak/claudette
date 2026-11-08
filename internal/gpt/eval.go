@@ -177,22 +177,30 @@ func (m *Model) Loss(ids []uint16, pos []int) float64 {
 //
 //	ℓ_p = −ln p(ids[p] | ids[p−T : p]) = LSE(Z_p) − Z_p,ids[p]   (nats)
 //
-// Each ℓ_p is nn.SoftmaxCrossEntropy of its row alone.
-//
-// Contract:
+// It is LossesAt at S = 1, whose contract it has, and at S = 1 more:
 //   - a position's loss does not depend on the others of pos, to the bit: its
 //     window is its own at S = 1, or the first, and nothing else of a batch
 //     reaches a row
-//   - the mean of the losses is LossAt at S = 1, up to the order of the sums
+func (m *Model) Losses(ids []uint16, pos []int) []float64 { return m.LossesAt(ids, pos, 1) }
+
+// LossesAt returns the loss of every position of pos, in order, as LossAt scores
+// them at the stride s: ℓ_p = LSE(Z_p) − Z_p,ids[p] of the row of p in its window
+// of walk, whose context is T − s + 1 … T ids (D8 of tasks/07-gpt.md). A log's
+// losses by position say how the error of a point is made up, story by story
+// (derivation 6 of tasks/08-tinystories.md). Each ℓ_p is nn.SoftmaxCrossEntropy of
+// its row alone.
+//
+// Contract:
+//   - the mean of the losses is LossAt at s, up to the order of the sums
 //   - finite logits give a finite ℓ_p ≥ 0; logits that are not finite give NaN or
 //     +Inf, without a panic
 //   - no positions give none
 //   - like LossAt, it leaves every Grad as it is, and the last batch is kept
 //
 // Panics as LossAt does, but for an empty pos.
-func (m *Model) Losses(ids []uint16, pos []int) []float64 {
+func (m *Model) LossesAt(ids []uint16, pos []int, s int) []float64 {
 	v, losses := m.Config.V, make([]float64, 0, len(pos))
-	m.scored(ids, pos, 1, func(z *tensor.Tensor, y []int) {
+	m.scored(ids, pos, s, func(z *tensor.Tensor, y []int) {
 		for k, target := range y { // z is MatMul's, contiguous
 			row := tensor.FromSlice(z.Data[k*v:(k+1)*v], 1, v)
 			losses = append(losses, nn.SoftmaxCrossEntropy(row, []int{target}, nil, nil))

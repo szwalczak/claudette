@@ -51,7 +51,8 @@ func TestLoad(t *testing.T) {
 		split := dataset.ChunkSplit(len(ids), 1000, 0.1, 0.1, 1).From(mlp.MaxContext)
 		train := dataset.KeepChunks(split.Train, 1000, tt.trainFrac, 1)
 		if c.Name != tt.name || c.Bytes != tt.bytes || c.Tok.Size() != 3 || !slices.Equal(c.IDs, dataset.Uint16s(ids)) ||
-			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) {
+			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) ||
+			!slices.Equal(c.Starts, dataset.ChunkStarts(len(ids), 1000)) || c.Stories {
 			t.Errorf("cut %d, train-frac %v: Load = %q, %d bytes, V = %d, %d ids, %d train positions; want %q, %d bytes, V = 3, %d ids, %d",
 				tt.cut, tt.trainFrac, c.Name, c.Bytes, c.Tok.Size(), len(c.IDs), c.Train.Len(), tt.name, tt.bytes, len(ids), train.Len())
 		}
@@ -121,7 +122,7 @@ func TestLoadTokens(t *testing.T) {
 		split := dataset.SegmentSplit(toks.Starts, len(toks.IDs), 0.1, 0.1, 1).From(mlp.MaxContext)
 		train := dataset.KeepSegments(split.Train, toks.Starts, frac, 1)
 		if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != 16000 || c.Tok.Size() != tokensV || !slices.Equal(c.IDs, toks.IDs) ||
-			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) {
+			!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) || !slices.Equal(c.Starts, toks.Starts) || c.Stories {
 			t.Errorf("train-frac %v: Load = %q, %q, %d bytes, V = %d, %d ids, %d train positions", frac, c.Name, c.Unit, c.Bytes, c.Tok.Size(), len(c.IDs), c.Train.Len())
 		}
 		chars := small()

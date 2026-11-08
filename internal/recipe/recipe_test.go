@@ -82,7 +82,7 @@ func TestPresets(t *testing.T) {
 func TestPhase7(t *testing.T) {
 	want := Recipe{Corpus: "shakespeare", TrainFrac: 1, Vocab: 1024, Model: GPT, Context: 64, Emb: 128, Layers: 4, Heads: 4, Dropout: 0.1,
 		Opt: "adamw", LR: 0.003, Beta2: 0.999, WD: 0.01, Sched: "cosine", Warmup: 400, Clip: 2,
-		Batch: 32, Steps: 4000, Every: 500, Seed: 1}
+		Batch: 32, Accum: 1, Steps: 4000, Every: 500, Seed: 1}
 	if got := Phase7(); got != want {
 		t.Errorf("Phase7() = %+v, want %+v", got, want)
 	}
@@ -98,7 +98,7 @@ func TestJSON(t *testing.T) {
 	const want = `{"corpus":"shakespeare","cut":0,"train-frac":1,"vocab":0,"model":"mlp","context":8,"emb":16,"layers":8,` +
 		`"heads":0,"untied":false,"dropout":0,"hidden":128,"norm":"layer",` +
 		`"residual":true,"gain":0,"act":"gelu","opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
-		`"sched":"cosine","drop":0,"warmup":500,"clip":2,"batch":64,"steps":50000,"every":2500,"seed":1}`
+		`"sched":"cosine","drop":0,"warmup":500,"clip":2,"batch":64,"accum":1,"steps":50000,"every":2500,"eval":0,"seed":1}`
 	if string(b) != want {
 		t.Errorf("JSON of Phase5:\n%s\nwant\n%s", b, want)
 	}
@@ -181,6 +181,19 @@ func TestCheck(t *testing.T) {
 		{func(r *Recipe) { r.LR, r.Sched, r.Drop, r.Warmup = 1e-44, "cosine", 0, 20 }, "lr = 1e-44 gives step 0 the rate 0 in float32"},
 		{func(r *Recipe) { r.Opt, r.Beta2, r.L2 = "adam", 0, -0.1 }, "l2 = -0.1, want"}, // cmd/mlp's tests: sgd's only
 		{func(r *Recipe) { r.Emb, r.Batch = 0, 0 }, "emb = 0"},                          // the shape is checked first
+		{func(r *Recipe) { r.Accum = 0 }, "accum = 0, want ≥ 1"},
+		{func(r *Recipe) { r.Batch, r.Accum = 0, 0 }, "batch = 0, want ≥ 1"},
+		{func(r *Recipe) { r.Accum = 3 }, "accum = 3 does not divide batch = 8"},
+		{func(r *Recipe) { r.Accum = 16 }, "accum = 16 does not divide batch = 8"},
+		{func(r *Recipe) { r.Accum = 8 }, ""},
+		{func(r *Recipe) { r.Accum, r.Norm = 4, "batch" }, ""},
+		{func(r *Recipe) { r.Accum, r.Norm = 8, "batch" }, "accum = 8 with BatchNorm leaves 1 position in a micro-batch"},
+		{func(r *Recipe) { r.Batch, r.Accum, r.Norm = 1, 1, "batch" }, "batch = 1 with BatchNorm"},
+		{func(r *Recipe) { r.Eval = -1 }, "eval = -1, want ≥ 0"},
+		{func(r *Recipe) { r.Eval = 1 }, ""},
+		{func(r *Recipe) { r.Corpus = "tinystories" }, "eval = 0 on tinystories, a corpus of stories"},
+		{func(r *Recipe) { r.Corpus = "polishstories" }, "eval = 0 on polishstories, a corpus of stories"},
+		{func(r *Recipe) { r.Corpus, r.Eval = "tinystories", 1 }, ""},
 	}
 	for _, tt := range tests {
 		r := small()
@@ -269,6 +282,9 @@ func TestArgs(t *testing.T) {
 		{func(r *Recipe) { r.Corpus, r.Cut, r.TrainFrac = "pan-tadeusz", 10003, 0.5 }, "-corpus pan-tadeusz -cut 10003 -train-frac 0.5"},
 		{func(r *Recipe) { r.Layers, r.Gain, r.Residual = 2, 1e-7, true }, "-layers 2 -residual -gain 1e-07"},
 		{func(r *Recipe) { r.Corpus = "true" }, "-corpus true"}, // only a bool flag goes without a value
+		{func(r *Recipe) { r.Accum, r.Eval = 4, 4096 }, "-accum 4 -eval 4096"},
+		{func(r *Recipe) { r.Batch, r.Accum, r.Steps, r.Every, r.Eval, r.Seed = 8, 2, 10, 5, 100, 3 },
+			"-batch 8 -accum 2 -steps 10 -every 5 -eval 100 -seed 3"},
 	}
 	for _, tt := range tests {
 		r := Phase4()
@@ -339,14 +355,15 @@ func TestPad(t *testing.T) {
 
 // TestNew: a run of a recipe is its model over the corpus's vocabulary,
 // drawn from its seed, its optimizer, and its training settings, with the
-// batches drawn from the seed + 1 and no hooks; the same recipe gives the
+// batches drawn from the seed + 1, its micro-batches, no hooks and no clock,
+// and at Eval = 0 all of val as its val column; the same recipe gives the
 // same model, and trainer.Run the same log; a recipe that fails Check panics
 // with its error.
 func TestNew(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	r := small()
 	r.Opt, r.LR, r.Beta2, r.WD, r.Clip, r.Seed = "adamw", 0.01, 0.95, 0.1, 0.5, 7
-	r.Sched, r.Drop, r.Warmup = "cosine", 0, 5
+	r.Sched, r.Drop, r.Warmup, r.Accum = "cosine", 0, 5, 2
 	c, err := Load(dir, r)
 	if err != nil {
 		t.Fatal(err)
@@ -359,9 +376,13 @@ func TestNew(t *testing.T) {
 		t.Errorf("optimizer %T, %q, %q; want AdamW, β₂ 0.95 and weight decay 0.1", x.Opt, x.Name, x.Decay)
 	}
 	tc := x.TC
-	if tc.Batch != 8 || tc.Steps != 30 || tc.Every != 10 || tc.Clip != 0.5 || tc.Seed != 8 || tc.Report != nil ||
-		x.When != ", warmup 5 steps, cosine to lr/10 at step 30" {
+	if tc.Batch != 8 || tc.Accum != 2 || tc.Steps != 30 || tc.Every != 10 || tc.Clip != 0.5 || tc.Seed != 8 || tc.Report != nil ||
+		tc.Tick != nil || x.Clock != nil || x.When != ", warmup 5 steps, cosine to lr/10 at step 30" {
 		t.Errorf("TC %+v, when %q", tc, x.When)
+	}
+	if !slices.Equal(x.Val, c.Split.Val.List()) || tc.TrainSample != nil {
+		t.Errorf("a val column of %d positions and a train column of %d, want all %d of val and a random sample",
+			len(x.Val), len(tc.TrainSample), c.Split.Val.Len())
 	}
 	lr := float32(0.01)
 	want := optim.WarmupCosine(lr, lr/10, 5, 30)
@@ -428,8 +449,8 @@ func TestNewGPT(t *testing.T) {
 		if !reflect.DeepEqual(x.Train, gpt.Windows(c.Train, 8)) {
 			t.Errorf("Train holds %d ends, want the %d windows inside train", x.Train.Len(), gpt.Windows(c.Train, 8).Len())
 		}
-		if got := x.TC.TrainSample; !slices.Equal(got, gpt.Runs(x.Train, 4, c.Split.Val.Len(), 8)) {
-			t.Errorf("a train column of %d positions, want gpt.Runs at the stride T/2 from the seed of the batches", len(got))
+		if got := x.TC.TrainSample; !slices.Equal(got, gpt.Runs(x.Train, 4, c.Split.Val.Len(), 8)) || !slices.Equal(x.Val, c.Split.Val.List()) {
+			t.Errorf("a train column of %d positions, want gpt.Runs at the stride T/2 from the seed of the batches, and all of val", len(got))
 		}
 		if x.Recipe != r || x.TC.Batch != 4 || x.TC.Steps != 6 || x.TC.Every != 3 || x.TC.Clip != 2 || x.TC.Seed != 8 || x.TC.Report != nil {
 			t.Errorf("Recipe %+v, TC %+v", x.Recipe, x.TC)

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"llm/internal/cli"
@@ -137,6 +138,114 @@ func TestReportDiverges(t *testing.T) {
 	if !strings.Contains(b.String(), fmt.Sprintf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)) ||
 		!strings.HasSuffix(b.String(), "\nno sample from a model that diverged\n") {
 		t.Errorf("the report of a run that diverged:\n%s", b.String())
+	}
+}
+
+// TestReportEval (D11 and D13 of tasks/08-tinystories.md): on a corpus of
+// stories the split and the train fraction say stories, the training line
+// counts the micro-batches, a line says what the two samples hold and their
+// seeds, and the report ends with the last point's val on its sample and then
+// with all of val, of the model as trained, at the log's stride for a GPT. An
+// MLP on characters says chunks, and has no stride. A run that diverges gets no
+// line of all of val.
+func TestReportEval(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	stories := smallStories("polishstories")
+	stories.TrainFrac, stories.Eval, stories.Accum = 0.5, 100, 2
+	mlp := small()
+	mlp.TrainFrac, mlp.Eval, mlp.Accum, mlp.Steps, mlp.Every = 0.5, 1500, 4, 4, 2
+	for _, tt := range []struct {
+		name, dir   string
+		r           Recipe
+		whole, note string // what a sample is made of, and the val lines' note after the positions
+		batch       string // the batch, as the training line has it
+	}{
+		{"stories", dir, stories, "stories", ", S = 4", "4 windows of 8 in 2 micro-batches, from "},
+		{"chunks", testutil.CorpusDir(t, abText), mlp, "chunks", "", "8 positions in 4 micro-batches ("},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Load(tt.dir, tt.r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, log := reported(t, tt.r, c)
+			x := New(tt.r, c)
+			trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+			last, s, all := log[len(log)-1], c.Split, c.Split.Val.List()
+			loss := x.Model.Loss(c.IDs, all)
+			for _, want := range []string{
+				fmt.Sprintf("\nsplit by %s from position 16: train %d, val %d, test %d positions\n",
+					map[string]string{"stories": "stories", "chunks": "chunks of 1000"}[tt.whole], s.Train.Len(), s.Val.Len(), s.Test.Len()),
+				fmt.Sprintf("train-frac 0.5: %d of the %d train positions, in whole %s\n", c.Train.Len(), s.Train.Len(), tt.whole),
+				tt.batch,
+				fmt.Sprintf("\nlog: samples of whole %s, at least %d positions each: val %d of %d, seed 4; train %d, seed 5\nstep ",
+					tt.whole, tt.r.Eval, len(x.Val), s.Val.Len(), len(x.TC.TrainSample)),
+				fmt.Sprintf("\nval   loss %.4f nats = %.3f bits per %s = %.3f bits per byte (a sample of %d positions%s)\n",
+					last.Val, last.Val/math.Ln2, c.Unit, last.Val*c.BitsPerNat(x.Val), len(x.Val), tt.note),
+				fmt.Sprintf("\nval   loss %.4f nats = %.3f bits per %s = %.3f bits per byte (all %d positions%s)\n",
+					loss, loss/math.Ln2, c.Unit, loss*c.BitsPerNat(all), len(all), tt.note),
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("no %q in\n%s", want, got)
+				}
+			}
+			if !strings.HasSuffix(got, fmt.Sprintf("(all %d positions%s)\n", len(all), tt.note)) {
+				t.Errorf("the report ends\n%s\nwant all of val last", got)
+			}
+		})
+	}
+	mlp.LR = 1e30
+	c, err := Load(testutil.CorpusDir(t, abText), mlp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reported(t, mlp, c); !strings.Contains(got, "training stopped") || strings.Contains(got, "(all ") {
+		t.Errorf("a run that diverged reports\n%s\nwant no line of all of val", got)
+	}
+}
+
+// TestReportClock (D16 of tasks/08-tinystories.md): with a clock each line of the
+// log ends with the time since training began and the ids per second of the steps
+// alone, without the time of the points; the first line has no speed. The clock
+// here reads n² seconds at its n-th call, so every interval differs: the start
+// reads 0, the point of step 0 1, the steps 4, 9 and 16, the point of step 3 25,
+// and the steps 36, 49 and 64, the point of step 6 81. The steps of the first
+// three take 3 + 5 + 7 = 15 s and of the next three 11 + 13 + 15 = 39 s, so at 32
+// characters a step the speeds are 96/15 and 192/54. Every call after the start
+// reads 0.4 s more, which leaves the intervals of the steps as they are and the
+// times since the start 1.4, 25.4 and 81.4 s, which the lines round to the
+// second. Without a clock the lines are as they were.
+func TestReportClock(t *testing.T) {
+	c, err := Load(testutil.CorpusDir(t, abText), smallGPT())
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := New(smallGPT(), c)
+	calls := 0
+	x.Clock = func() time.Time {
+		defer func() { calls++ }()
+		return time.Unix(0, 0).Add(time.Duration(calls*calls)*time.Second + time.Duration(min(calls, 1))*400*time.Millisecond)
+	}
+	var b strings.Builder
+	log := x.TrainAndReport(cli.NewPrinter(&b), c)
+	var lines []string
+	for _, line := range strings.Split(b.String(), "\n") {
+		if strings.HasPrefix(line, "step ") {
+			lines = append(lines, line)
+		}
+	}
+	plain, _ := reported(t, smallGPT(), c)
+	for k, suffix := range []string{"  1s", "  25s  6 characters/s", "  1m21s  4 characters/s"} {
+		p := log[k]
+		want := fmt.Sprintf("step %d  batch %6.4f  train %.4f  val %.4f  norm %6.3f  max %6.3f  clipped %d",
+			p.Step, p.Batch, p.Train, p.Val, p.Norm, p.MaxNorm, p.Clipped)
+		if k >= len(lines) || lines[k] != want+suffix || !strings.Contains(plain, "\n"+want+"\n") {
+			t.Errorf("line %d with a clock %q, want %q, and without one the same line bare", k, lines[min(k, len(lines)-1)], want+suffix)
+		}
+	}
+	if calls != 10 {
+		t.Errorf("the clock was read %d times, want 10: the start, 3 points and 6 steps", calls)
 	}
 }
 

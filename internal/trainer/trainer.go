@@ -6,7 +6,8 @@
 // program watches a run and stops it (Tick and Done, tasks/05b-studio.md), and
 // phase 6 Config.Sample, which tells a report what a train loss scored
 // (tasks/06-bpe.md). It moved here so that phase 7's GPT trains by the same
-// loop, which added Config.TrainSample (D9 of tasks/07-gpt.md).
+// loop, which added Config.TrainSample (D9 of tasks/07-gpt.md). Phase 8 added
+// gradient accumulation, Config.Accum (D11 of tasks/08-tinystories.md).
 package trainer
 
 import (
@@ -61,11 +62,19 @@ type Model interface {
 //
 // TrainSample, if not nil, is the positions of the train column of the log,
 // for a model that scores scattered positions slowly, as a GPT does, by whole
-// windows (D9 of tasks/07-gpt.md). nil is a random sample (D7 of
-// tasks/04-mlp.md). The list is scored as it is: Run neither draws it nor
-// checks it against train.
+// windows (D9 of tasks/07-gpt.md), or for a train too large to list (D13 of
+// tasks/08-tinystories.md). nil is a random sample (D7 of tasks/04-mlp.md).
+// The list is scored as it is: Run neither draws it nor checks it against
+// train.
+//
+// Accum is k, the micro-batches of gradient accumulation (D11 and derivation 4
+// of tasks/08-tinystories.md): a step's Batch positions go to LossGrad in k
+// consecutive parts of Batch/k, so that a batch larger than memory holds is
+// one step. 0 and 1 are the batch whole, so a Config without it is the loop of
+// phases 4 to 7.
 type Config struct {
 	Batch, Steps, Every int
+	Accum               int
 	LR                  optim.Schedule
 	Clip                float64
 	Seed                uint64
@@ -125,11 +134,23 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // for the random train sample below. Step s = 0, 1, …, Steps−1 is
 //
 //	draw Batch positions of train, uniformly and with replacement (draw)
-//	ZeroGrad;  ℓₛ = LossGrad(ids, batch)
+//	ZeroGrad;  ℓₛ = LossGrad(ids, batch)            at Accum = k ≤ 1, or
+//	ZeroGrad;  ℓⱼ = LossGrad(ids, batch[j·B/k : (j+1)·B/k]) for j = 0 … k−1,
+//	    ℓₛ = (1/k) Σⱼ ℓⱼ and g ← g/k (accumulate)    at k > 1
 //	nₛ = ‖g‖, the global norm of the gradient (optim.GradNorm), and if
 //	    Clip > 0 and nₛ > Clip, g ← g·Clip/nₛ (optim.ClipGradNorm; D10 there)
 //	opt.Step(LR(s))
 //	Tick{s + 1, ℓₛ, nₛ, LR(s), Clip > 0 and nₛ > Clip}, if Tick is not nil
+//
+// Each ℓⱼ is the mean loss of its B/k positions, and LossGrad adds its
+// gradient ∇ℓⱼ, so ℓₛ and g are the loss and the gradient of the whole batch
+// (derivation 4 of tasks/08-tinystories.md): the same step but for the
+// rounding of float32 sums taken in parts. At dropout p > 0 the k parts draw
+// their masks in turn, other masks of the same distribution. A BatchNorm
+// normalizes each part by its own statistics and moves its running averages k
+// times a step, so its step is that of k batches of B/k: its loss is not a mean
+// over independent positions. The norm and the clipping come after the 1/k, so
+// they see the whole batch's gradient.
 //
 // A point is logged at step 0, after every Every steps, and when training
 // ends with steps that no point has counted yet: after the last step, at a
@@ -160,15 +181,19 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 //   - evaluation runs after the update, never between LossGrad and Step (D3 of
 //     tasks/04-mlp.md)
 //
-// Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, Clip is finite and ≥ 0,
-// opt and LR are not nil and the rate LR(s) of every step s < Steps is
-// positive and finite, if train, val or a TrainSample that is not nil is empty,
-// or as LossGrad does. All but LossGrad's are checked before the first step, so
-// a Run that panics on them leaves m as it was.
+// Panics unless Batch ≥ 1, Steps ≥ 0, Every ≥ 1, Accum is 0 or a k ≥ 1 that
+// divides Batch, Clip is finite and ≥ 0, opt and LR are not nil and the rate
+// LR(s) of every step s < Steps is positive and finite, if train, val or a
+// TrainSample that is not nil is empty, or as LossGrad does. All but LossGrad's
+// are checked before the first step, so a Run that panics on them leaves m as it
+// was.
 func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optimizer, c Config) []Point {
 	if c.Batch < 1 || c.Steps < 0 || c.Every < 1 {
 		panic(fmt.Sprintf("trainer: Run: Batch = %d, Steps = %d, Every = %d; want Batch, Every ≥ 1 and Steps ≥ 0",
 			c.Batch, c.Steps, c.Every))
+	}
+	if c.Accum < 0 || c.Accum > 0 && c.Batch%c.Accum != 0 {
+		panic(fmt.Sprintf("trainer: Run: Accum = %d with Batch = %d, want 0, or a k ≥ 1 that divides Batch", c.Accum, c.Batch))
 	}
 	if !(c.Clip >= 0 && c.Clip <= math.MaxFloat64) {
 		panic(fmt.Sprintf("trainer: Run: Clip = %v, want a finite norm ≥ 0 (0: never)", c.Clip))
@@ -206,7 +231,7 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 	for step < c.Steps && !closed(c.Done) {
 		draw(rng, train, batch)
 		m.ZeroGrad()
-		loss := m.LossGrad(ids, batch)
+		loss := accumulate(m, ids, batch, c.Accum, params)
 		var norm float64
 		if c.Clip > 0 {
 			norm = optim.ClipGradNorm(params, c.Clip)
@@ -234,6 +259,29 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 		logPoint(step)
 	}
 	return log
+}
+
+// accumulate leaves in the gradients of params, those of m, which the caller has
+// zeroed, the gradient of the mean loss of batch, and returns that loss, as one
+// LossGrad of batch would (D11 and derivation 4 of tasks/08-tinystories.md). At
+// k ≤ 1 it is that LossGrad. At k > 1, a divisor of len(batch), it calls
+// LossGrad on the k consecutive parts of len(batch)/k in order, divides the
+// summed gradient by k entry by entry in float32, a correctly rounded quotient,
+// and returns the mean of the k losses: L = (1/k) Σⱼ Lⱼ and ∇L = (1/k) Σⱼ ∇Lⱼ.
+func accumulate(m Model, ids []uint16, batch []int, k int, params []*nn.Param) float64 {
+	if k <= 1 {
+		return m.LossGrad(ids, batch)
+	}
+	var loss float64
+	for part := range slices.Chunk(batch, len(batch)/k) {
+		loss += m.LossGrad(ids, part)
+	}
+	for _, p := range params {
+		for i := range p.Grad.Data {
+			p.Grad.Data[i] /= float32(k)
+		}
+	}
+	return loss / float64(k)
 }
 
 // closed reports whether done is closed, without waiting; a nil channel

@@ -18,7 +18,7 @@ export const fields = {
   norm: "choice", residual: "bool", gain: "float", act: "choice",
   opt: "choice", lr: "float", momentum: "float", beta2: "float", l2: "float", wd: "float",
   sched: "choice", drop: "float", warmup: "int",
-  clip: "float", batch: "int", steps: "int", every: "int", seed: "int",
+  clip: "float", batch: "int", accum: "int", steps: "int", every: "int", eval: "int", seed: "int",
 };
 
 // readBy maps each setting that only some models, optimizers or schedules

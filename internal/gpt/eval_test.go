@@ -375,6 +375,40 @@ func TestLosses(t *testing.T) {
 	}
 }
 
+// TestLossesAt: at every stride the losses of the positions are those of their
+// rows in LossAt's windows, so their mean is LossAt; at S = 1 they are Losses, to
+// the bit. A position's loss at S = T/2 depends on where its window starts, so
+// alone it may differ from among the others, and does for some.
+func TestLossesAt(t *testing.T) {
+	c := small(2)
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(3), 100, c.V)
+	pos := slices.DeleteFunc(testutil.Span(1, 100), func(p int) bool { return p%9 == 4 })
+	if a, b := m.LossesAt(ids, pos, 1), m.Losses(ids, pos); !slices.Equal(a, b) {
+		t.Error("LossesAt at S = 1 is not Losses")
+	}
+	for s := 1; s <= c.T; s++ {
+		losses := m.LossesAt(ids, pos, s)
+		var sum float64
+		for _, l := range losses {
+			sum += l
+		}
+		if got, want := sum/float64(len(losses)), m.LossAt(ids, pos, s); len(losses) != len(pos) || !(math.Abs(got-want) <= 1e-12) {
+			t.Errorf("S = %d: %d losses of mean %v for %d positions, LossAt %v", s, len(losses), got, len(pos), want)
+		}
+	}
+	alone := 0 // the positions whose loss alone differs at S = T/2
+	half := m.LossesAt(ids, pos, c.T/2)
+	for k, p := range pos {
+		if m.LossesAt(ids, []int{p}, c.T/2)[0] != half[k] {
+			alone++
+		}
+	}
+	if alone == 0 {
+		t.Errorf("at S = %d every position has its loss alone, as at S = 1", c.T/2)
+	}
+}
+
 // TestLossStride: Loss is LossAt at T/2, and at 1 when T/2 is 0.
 func TestLossStride(t *testing.T) {
 	for _, tt := range []struct{ t, s int }{{1, 1}, {2, 1}, {5, 2}, {8, 4}} {

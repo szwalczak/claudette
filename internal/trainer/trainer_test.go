@@ -44,13 +44,15 @@ func adamW(m Model) optim.Optimizer {
 
 // runByHand is Run's contract written out step by step, for
 // TestRunIsTheLoop, without its hooks: from one RNG the train sample and
-// then the batches; ZeroGrad, LossGrad, the norm of the gradient, which is
-// then clipped if it is above Clip > 0, and opt.Step at the rate LR(s); the
-// tick of every step; a point at step 0, every Every steps and after the
-// last, of the ticks since the last point: the means of their losses and of
-// their norms, the largest norm and the number clipped; and a stop, ticked
-// and logged, at the first loss that is not finite. It returns the log and
-// the ticks.
+// then the batches; ZeroGrad, LossGrad on each of the k = max(Accum, 1)
+// consecutive parts of the batch, the mean of their losses and the gradient
+// divided by k (at k = 1 a division by 1, which changes no number), the norm
+// of the gradient, which is then clipped if it is above Clip > 0, and
+// opt.Step at the rate LR(s); the tick of every step; a point at step 0,
+// every Every steps and after the last, of the ticks since the last point:
+// the means of their losses and of their norms, the largest norm and the
+// number clipped; and a stop, ticked and logged, at the first loss that is
+// not finite. It returns the log and the ticks.
 func runByHand(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optimizer, tc Config) ([]Point, []Tick) {
 	rng := tensor.NewRNG(tc.Seed)
 	sample := trainSample(rng, train, len(val))
@@ -75,7 +77,16 @@ func runByHand(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim
 		pos := make([]int, tc.Batch)
 		draw(rng, train, pos)
 		m.ZeroGrad()
-		loss := m.LossGrad(ids, pos)
+		parts, loss := max(tc.Accum, 1), 0.0
+		for j := range parts {
+			loss += m.LossGrad(ids, pos[j*tc.Batch/parts:(j+1)*tc.Batch/parts])
+		}
+		loss /= float64(parts)
+		for _, p := range m.Params() {
+			for i := range p.Grad.Data {
+				p.Grad.Data[i] /= float32(parts)
+			}
+		}
 		norm := optim.GradNorm(m.Params())
 		if tc.Clip > 0 {
 			optim.ClipGradNorm(m.Params(), tc.Clip)
@@ -142,7 +153,10 @@ func sameParams(a, b Model) bool {
 // sees runByHand's ticks, one per step done, the stop's included, so every
 // point is the mean of the ticks of its steps, to the bit (D6 of
 // tasks/05b-studio.md); and each point comes after the ticks of its steps and
-// before the next one.
+// before the next one. Accumulation (D11 of tasks/08-tinystories.md) at k = 1
+// is the plain run to the bit, and at k = 2 and 4 it is the loop by hand, in
+// parts of 2 and 1, clipped and diverging too; at k = 3 of B = 6 too, where the
+// gradient's division by 3 is not a product by a rounded 1/3.
 func TestRunIsTheLoop(t *testing.T) {
 	plain := Config{Batch: 4, Steps: 12, Every: 3, LR: optim.Constant(0.3), Seed: 9}
 	tests := []struct {
@@ -160,6 +174,13 @@ func TestRunIsTheLoop(t *testing.T) {
 		{"val larger than train", func(tc *Config) {}, 0, true, false},
 		{"diverging", func(tc *Config) { tc.LR, tc.Steps = optim.Constant(1e30), 50 }, 0, false, true},
 		{"clip, cosine", func(tc *Config) { tc.Clip, tc.LR = 0.9, optim.WarmupCosine(0.3, 0.03, 3, 12) }, 0, false, false},
+		{"accum 1", func(tc *Config) { tc.Accum = 1 }, 0, false, false},
+		{"accum 2", func(tc *Config) { tc.Accum = 2 }, 0.1, false, false},
+		{"accum 3 of 6, a quotient that a product by 1/3 misses", func(tc *Config) { tc.Batch, tc.Accum = 6, 3 }, 0, false, false},
+		{"accum 4, clip, cosine", func(tc *Config) {
+			tc.Accum, tc.Clip, tc.LR = 4, 0.9, optim.WarmupCosine(0.3, 0.03, 3, 12)
+		}, 0, false, false},
+		{"accum 2, diverging", func(tc *Config) { tc.Accum, tc.LR, tc.Steps = 2, optim.Constant(1e30), 50 }, 0, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -221,10 +242,11 @@ func TestRunIsTheLoop(t *testing.T) {
 }
 
 // fake is a Model and its Optimizer in one, for what needs no MLP (D9 of
-// tasks/07-gpt.md). Its one parameter has the gradient 1 from each LossGrad, its
-// Step updates nothing, and it records every call in order, with the positions
-// of each Loss and LossGrad. The loss of a list is the mean of its positions, so
-// that a column of the log says which list it scored.
+// tasks/07-gpt.md). ZeroGrad clears its one parameter's gradient and each
+// LossGrad adds 1 to it, as a model adds its gradient; its Step updates
+// nothing, and it records every call in order, with the positions of each Loss
+// and LossGrad. The loss of a list is the mean of its positions, so that a
+// column of the log says which list it scored.
 type fake struct {
 	w       *nn.Param
 	calls   []string
@@ -235,11 +257,11 @@ type fake struct {
 func newFake() *fake { return &fake{w: nn.NewParam(tensor.New(1))} }
 
 func (f *fake) Params() []*nn.Param { return []*nn.Param{f.w} }
-func (f *fake) ZeroGrad()           { f.calls = append(f.calls, "zero") }
+func (f *fake) ZeroGrad()           { f.calls, f.w.Grad.Data[0] = append(f.calls, "zero"), 0 }
 
 func (f *fake) LossGrad(_ []uint16, pos []int) float64 {
 	f.calls, f.batches = append(f.calls, "grad"), append(f.batches, slices.Clone(pos))
-	f.w.Grad.Data[0] = 1
+	f.w.Grad.Data[0]++
 	return mean(pos)
 }
 
@@ -287,6 +309,49 @@ func TestRunAsksTheModel(t *testing.T) {
 	}
 	if p := log[len(log)-1]; p.Step != 3 || p.Norm != 1 || p.MaxNorm != 1 {
 		t.Errorf("the last point %+v, want step 3 and the norms of a gradient of 1", p)
+	}
+}
+
+// TestRunAccumulates (D11 of tasks/08-tinystories.md): at Accum = k a step is
+// ZeroGrad, k LossGrads and Step, and its k batches are the consecutive parts of
+// the Batch positions that Accum 0 draws, in order. The k gradients of 1 add up
+// to k, which the division brings back to 1, and a step's loss is the mean of the
+// parts' losses, the mean of all its positions.
+func TestRunAccumulates(t *testing.T) {
+	train, val := testutil.SpanRanges(100, 1000), testutil.Span(2000, 2004)
+	c := Config{Batch: 12, Steps: 3, Every: 3, LR: optim.Constant(0.1), Seed: 9}
+	whole := newFake()
+	Run(whole, nil, train, val, whole, c)
+	for _, k := range []int{2, 3, 12} {
+		t.Run(fmt.Sprint(k), func(t *testing.T) {
+			f := newFake()
+			c := c
+			c.Accum = k
+			var ticks []Tick
+			c.Tick = func(tk Tick) { ticks = append(ticks, tk) }
+			log := Run(f, nil, train, val, f, c)
+
+			point := []string{"loss", "loss"}
+			step := slices.Concat([]string{"zero"}, slices.Repeat([]string{"grad"}, k), []string{"step"})
+			if want := slices.Concat(point, step, step, step, point); !slices.Equal(f.calls, want) {
+				t.Errorf("calls %v, want %v", f.calls, want)
+			}
+			var parts [][]int
+			for _, b := range whole.batches {
+				parts = append(parts, slices.Collect(slices.Chunk(b, 12/k))...)
+			}
+			if !slices.EqualFunc(f.batches, parts, slices.Equal[[]int]) {
+				t.Errorf("batches %v, want the parts of %v", f.batches, whole.batches)
+			}
+			for s, tk := range ticks {
+				if want := mean(whole.batches[s]); !(math.Abs(tk.Loss-want) <= 1e-12*want) || tk.Norm != 1 {
+					t.Errorf("step %d: loss %v and norm %v, want the batch's mean %v and 1", s+1, tk.Loss, tk.Norm, want)
+				}
+			}
+			if p := log[len(log)-1]; p.Norm != 1 || p.MaxNorm != 1 {
+				t.Errorf("the last point %+v, want the norms of a gradient of 1", p)
+			}
+		})
 	}
 }
 
@@ -787,6 +852,9 @@ func TestRunPanics(t *testing.T) {
 		change func(tc *Config)
 	}{
 		{"Batch 0", func(tc *Config) { tc.Batch = 0 }},
+		{"Accum −1", func(tc *Config) { tc.Accum = -1 }},
+		{"Accum 3, which does not divide Batch", func(tc *Config) { tc.Accum = 3 }},
+		{"Accum 8, above Batch", func(tc *Config) { tc.Accum = 8 }},
 		{"an empty TrainSample", func(tc *Config) { tc.TrainSample = []int{} }},
 		{"Steps −1", func(tc *Config) { tc.Steps = -1 }},
 		{"Every 0", func(tc *Config) { tc.Every = 0 }},

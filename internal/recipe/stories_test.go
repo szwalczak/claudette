@@ -3,8 +3,11 @@ package recipe
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"llm/internal/bigram"
+	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/testutil"
@@ -77,7 +81,7 @@ func TestLoadStories(t *testing.T) {
 				}
 				train := dataset.KeepSegments(split.Train, toks.Starts, frac, dataset.SplitSeed)
 				if c.Name != tt.name || c.Unit != "token" || c.Bytes != bytes || c.Tok.Size() != storiesV || !slices.Equal(c.IDs, toks.IDs) ||
-					!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) {
+					!reflect.DeepEqual(c.Split, split) || !reflect.DeepEqual(c.Train, train) || !slices.Equal(c.Starts, toks.Starts) || !c.Stories {
 					t.Errorf("train-frac %v: Load = %q, %q, %d bytes, V = %d, %d ids, %d train positions; want %d bytes, the file's ids and StorySplit",
 						frac, c.Name, c.Unit, c.Bytes, c.Tok.Size(), len(c.IDs), c.Train.Len(), bytes)
 				}
@@ -94,10 +98,122 @@ func TestLoadStories(t *testing.T) {
 	}
 }
 
+// TestStoryPrompt: on a corpus of stories a prompt starts with <|endoftext|>,
+// which every story of training follows (D15 of tasks/08-tinystories.md), and
+// so needs no padding; the text's ids follow it.
+func TestStoryPrompt(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	c, err := Load(dir, smallStories("polishstories"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, _ := c.Tok.(*tokenizer.BPE).Special(tokenizer.EndOfText)
+	for _, text := range []string{"", "Ala ma kota"} {
+		ids, err := c.Tok.Encode(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := dataset.Uint16s(append([]int{end}, ids...))
+		if got, err := c.Prompt(text, 1); err != nil || !slices.Equal(got, want) {
+			t.Errorf("Prompt(%q) = %v, %v; want %v", text, got, err, want)
+		}
+	}
+}
+
+// TestNewEval (D13 of tasks/08-tinystories.md): at Eval > 0 the val column is
+// whole val stories and the train column whole stories of the train kept,
+// dataset.SampleSegments's of Seed + 3 and Seed + 4, each of at least Eval
+// positions, and the same for the same seed; another seed draws others. An Eval
+// past a part's size takes all of it. On characters the samples are whole chunks,
+// for an MLP as for a GPT. Each column is listed in ascending order, as Run and
+// LossAt take it.
+func TestNewEval(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	stories := smallStories("polishstories")
+	stories.TrainFrac = 0.5
+	chars := testutil.CorpusDir(t, abText)
+	for _, tt := range []struct {
+		name string
+		dir  string
+		r    Recipe
+		eval int
+	}{
+		{"stories", dir, stories, 100},
+		{"stories, one position: one story", dir, stories, 1},
+		{"stories, all of val", dir, stories, 1 << 20},
+		{"chunks, a GPT", chars, smallGPT(), 1500},
+		{"chunks, an MLP", chars, small(), 1500},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.r
+			r.Eval, r.Seed = tt.eval, 5
+			c, err := Load(tt.dir, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := New(r, c)
+			for _, col := range []struct {
+				name string
+				got  []int
+				part dataset.Ranges
+				seed uint64
+			}{{"val", x.Val, c.Split.Val, 8}, {"train", x.TC.TrainSample, c.Train, 9}} {
+				want := dataset.SampleSegments(col.part, c.Starts, tt.eval, col.seed).List()
+				if !slices.Equal(col.got, want) || len(col.got) < min(tt.eval, col.part.Len()) {
+					t.Errorf("the %s column holds %d positions, want SampleSegments's %d of seed %d", col.name, len(col.got), len(want), col.seed)
+				}
+				wholeSegments(t, col.name, col.got, col.part, c.Starts, len(c.IDs))
+			}
+			if tt.eval > c.Split.Val.Len() && !slices.Equal(x.Val, c.Split.Val.List()) {
+				t.Errorf("eval %d of %d val positions: a val column of %d, want all of val", tt.eval, c.Split.Val.Len(), len(x.Val))
+			}
+			y := New(r, c)
+			r.Seed = 6
+			z := New(r, c)
+			if !slices.Equal(x.Val, y.Val) || !slices.Equal(x.TC.TrainSample, y.TC.TrainSample) {
+				t.Error("the same seed draws other columns")
+			}
+			if len(x.TC.TrainSample) < c.Train.Len() && slices.Equal(x.TC.TrainSample, z.TC.TrainSample) ||
+				len(x.Val) < c.Split.Val.Len() && slices.Equal(x.Val, z.Val) {
+				t.Error("another seed draws the same sample")
+			}
+		})
+	}
+}
+
+// wholeSegments checks that pos, a column of the log, is ascending and holds
+// positions of part only, and of each segment of starts, in a text of total ids,
+// that it touches every position that part holds.
+func wholeSegments(t *testing.T, name string, pos []int, part dataset.Ranges, starts []int, total int) {
+	t.Helper()
+	in := map[int]bool{}
+	for _, p := range pos {
+		in[p] = true
+	}
+	for k, p := range pos {
+		if !part.Contains(p) || k > 0 && p <= pos[k-1] {
+			t.Fatalf("the %s column: position %d at %d is not in its part, or out of order", name, p, k)
+		}
+		c, _ := slices.BinarySearch(starts, p+1)
+		lo, hi := starts[c-1], total
+		if c < len(starts) {
+			hi = starts[c]
+		}
+		for q := lo; q < hi; q++ {
+			if part.Contains(q) && !in[q] {
+				t.Fatalf("the %s column holds position %d of segment %d, but not %d", name, p, c-1, q)
+			}
+		}
+	}
+}
+
 // TestLoadStoriesErrors: a corpus of stories on characters, a token file of
 // tinystories with fewer stories than its valid file, PolishStories too short
-// for a val story (19, where 5% is none), and missing files are errors, which name the command that
-// writes the files where it would help.
+// for a val story (19, where 5% is none), a tokenizer without <|endoftext|>, and
+// missing files are errors, which name the command that writes the files where
+// it would help.
 func TestLoadStoriesErrors(t *testing.T) {
 	const command = "(run go run ./cmd/tokenize -corpus %s -vocab 300 -out data/tokens)"
 	for _, tt := range []struct {
@@ -113,11 +229,16 @@ func TestLoadStoriesErrors(t *testing.T) {
 			"the tokens of tinystories-300: dataset: 100 stories of tinystories, want at least the 27630 of its valid file " + fmt.Sprintf(command, "tinystories"), false},
 		{"no val story", "polishstories", 19, 270, "too few for a val split: D4 of tasks/08-tinystories.md puts 5% of its stories there", false},
 		{"no files", "polishstories", 0, storiesV, fmt.Sprintf(command, "polishstories"), true},
+		{"no end of text", "polishstories", -400, storiesV,
+			"polishstories-300.bpe has no <|endoftext|>, which ends every story " + fmt.Sprintf(command, "polishstories"), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			if tt.stories > 0 {
 				tokentest.Stories(t, dir, tt.corpus, storyTexts(tt.stories), tt.vocab)
+			}
+			if tt.stories < 0 { // the files of stories, with a tokenizer of V ids and no special token
+				withoutEnd(t, dir, tt.corpus, storyTexts(-tt.stories), tt.vocab)
 			}
 			r := smallStories(tt.corpus)
 			r.Vocab = tt.vocab
@@ -126,6 +247,36 @@ func TestLoadStoriesErrors(t *testing.T) {
 				t.Errorf("Load = %v, want an error containing %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// withoutEnd writes the files of a corpus of stories as tokentest.Stories does,
+// but with a tokenizer of v ids and no <|endoftext|>: its tokens are each story's,
+// in a row, one segment a story.
+func withoutEnd(t *testing.T, dir, name string, stories []string, v int) {
+	t.Helper()
+	words := tokenizer.NewWords(tokenizer.SplitGPT2)
+	for _, s := range stories {
+		words.Add(s, 1)
+	}
+	tok, _, err := tokenizer.TrainBPE(words, v-256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, starts, err := tokenizer.EncodeSegments(tok, stories)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "tokens"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(dir, "tokens", fmt.Sprintf("%s-%d", name, v))
+	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: dataset.Uint16s(ids)}
+	if err := cli.WriteFile(base+".bpe", func(w io.Writer) error { _, err := tok.WriteTo(w); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.WriteFile(base+"."+name+".tok", func(w io.Writer) error { return dataset.WriteTokens(w, toks) }); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -22,21 +22,35 @@
 // result: D12 has 0.1 on Shakespeare's tokens and 0.2 on Pan Tadeusz's, and on
 // characters 0 and 0.1. The model is initialized with -seed by D6, which also seeds
 // the masks, and trains for -steps steps on -batch windows inside the train chunks,
-// drawn with the seed -seed + 1 (D7).
+// drawn with the seed -seed + 1 (D7), in -accum micro-batches of -batch/-accum
+// windows, whose gradients add up to the batch's: a batch larger than memory
+// holds (D11 of tasks/08-tinystories.md).
 // The optimizer -opt and the schedule -sched are cmd/mlp's: a flag that the choice
 // does not read must be 0, so -opt sgd takes -wd 0 -beta2 0, and -sched drop takes
 // -warmup 0 with its -drop. With no flag this is the last row of D12. The flags that
 // fix a run are a recipe of internal/recipe, as cmd/mlp's are.
 //
+// The corpora of stories, -corpus tinystories and polishstories, are read as tokens
+// only, from the files of cmd/tokenize -corpus tinystories, and split by stories (D4
+// of tasks/08-tinystories.md). Their val is too long to score at every line, so they
+// take -eval k > 0: each line then scores samples of whole stories, or on the other
+// corpora of whole chunks, of at least k positions, val's drawn with the seed
+// -seed + 3 and train's with -seed + 4 (D13 there). A sample is a story's start:
+// <|endoftext|>, which every story follows in training, and then -prompt (D15).
+//
 // The program prints the size of the vocabulary, the split, the baseline, the model
 // and its parameters, and every -every steps a line with the mean minibatch loss since
 // the last line, which is the thinned network's, so above train where -dropout is not
 // 0, the loss on a stretch of train as long as val, and the val loss, at a stride of
-// T/2 (D8), and the norms and the clipping with -clip. At the end it
-// prints the train and val loss of the last point, val again at a stride of 1, which
-// reads every position from T ids and costs T passes over val, and -n ids sampled with
-// the seed -seed + 2 after -prompt, in which \n stands for a newline (D14); a model
-// that diverged gets neither of the last two. -csv
+// T/2 (D8), the norms and the clipping with -clip, the time since training began, and
+// the tokens (or characters) per second of the steps so far, without the time of the
+// lines' evaluations (D16 of tasks/08-tinystories.md); the time stays out of -csv. At
+// the end it prints the train and val loss of the last point, and at -eval 0 val again
+// at a stride of 1, which reads every position from T ids and costs T passes over val,
+// or at -eval > 0 all of val at T/2, which on TinyStories takes minutes where a stride
+// of 1 would take days; then -n ids sampled with the seed -seed + 2 after -prompt, in
+// which \n stands for a newline (D14); a model that diverged gets neither val nor a
+// sample. -csv
 // writes the log, as cmd/mlp's, and -svg draws its losses. The test split stays closed
 // until phase 9. -cpuprofile writes a CPU profile of the run, from the model's
 // initialization to the end, and -memprofile, at the end, a profile of the
@@ -55,6 +69,8 @@
 //	go run ./cmd/train -corpus pan-tadeusz -dropout 0.2
 //	go run ./cmd/train -vocab 0 -dropout 0.1 -corpus pan-tadeusz
 //	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
+//	go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -batch 32 -accum 4 -eval 262144 -prompt 'Once upon a time'
+//	go run ./cmd/train -accum 2 -eval 20000
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -67,20 +83,22 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strings"
+	"time"
 
 	"llm/internal/cli"
 	"llm/internal/gpt"
 	"llm/internal/recipe"
 )
 
-// config holds the flag values.
+// config holds the flag values, and the clock of the progress lines.
 type config struct {
 	data                   string
 	recipe                 recipe.Recipe
-	n                      int    // the length of the sample
-	prompt                 string // the text the sample continues, with \n for a newline
-	csv, svg               string // files for the log and its chart; "" for none
-	cpuprofile, memprofile string // files for the profiles of the run; "" for none
+	n                      int              // the length of the sample
+	prompt                 string           // the text the sample continues, with \n for a newline
+	csv, svg               string           // files for the log and its chart; "" for none
+	cpuprofile, memprofile string           // files for the profiles of the run; "" for none
+	clock                  func() time.Time // times the progress lines; nil: no time, so that a test's output repeats
 }
 
 func main() {
@@ -91,6 +109,7 @@ func main() {
 	if err != nil {
 		os.Exit(2) // parse has printed the error and the usage
 	}
+	cfg.clock = time.Now
 	if err := run(os.Stdout, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "train:", err)
 		os.Exit(2)
@@ -114,7 +133,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	r := &cfg.recipe
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
 	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora, and the tokens of cmd/tokenize in its tokens/")
-	fs.StringVar(&r.Corpus, "corpus", r.Corpus, "corpus: shakespeare or pan-tadeusz")
+	fs.StringVar(&r.Corpus, "corpus", r.Corpus, "corpus: shakespeare or pan-tadeusz, or the stories of tinystories or polishstories")
 	fs.IntVar(&r.Cut, "cut", r.Cut, "keep only the first cut characters of the corpus, with -vocab 0; 0: all")
 	fs.Float64Var(&r.TrainFrac, "train-frac", r.TrainFrac, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
 	fs.IntVar(&r.Vocab, "vocab", r.Vocab, "V of the BPE tokenizer that cmd/tokenize wrote; 0: characters")
@@ -135,9 +154,11 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.IntVar(&r.Warmup, "warmup", r.Warmup, "steps of linear warmup to η before the cosine decay (-sched cosine)")
 	fs.Float64Var(&r.Clip, "clip", r.Clip, "clip the gradient of every step at this global norm; 0: never")
 	fs.IntVar(&r.Batch, "batch", r.Batch, "windows per minibatch B")
+	fs.IntVar(&r.Accum, "accum", r.Accum, "micro-batches of B/accum windows per step, whose gradients add up to the batch's; a divisor of B")
 	fs.IntVar(&r.Steps, "steps", r.Steps, "number of training steps")
 	fs.IntVar(&r.Every, "every", r.Every, "steps between two lines of the log")
-	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, seed + 2 the sample")
+	fs.IntVar(&r.Eval, "eval", r.Eval, "score each line's train and val on samples of whole stories or chunks of at least this many positions; 0: all of val")
+	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, seed + 2 the sample, seed + 3 and seed + 4 the samples of -eval")
 	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
 	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
@@ -148,8 +169,9 @@ func newFlags(cfg *config) *flag.FlagSet {
 }
 
 // run trains the GPT of cfg's recipe on its corpus and writes the report to w,
-// the progress lines as training goes, val at a stride of 1 and a sample at the
-// end; with -csv and -svg it also writes the log and its chart to those files,
+// the progress lines as training goes, timed by cfg.clock if it is not nil, val
+// at a stride of 1 at -eval 0 and a sample at the end; with -csv and -svg it
+// also writes the log and its chart to those files,
 // and with -cpuprofile and -memprofile the profiles. It returns an error for a
 // recipe that fails Check, a negative -n, a corpus that cannot be loaded
 // (recipe.Load), a prompt that the vocabulary cannot encode, a CPU profile that
@@ -178,10 +200,11 @@ func run(w io.Writer, cfg config) (err error) {
 	}
 	defer func() { err = errors.Join(err, stop()) }()
 	x := recipe.New(r, c)
+	x.Clock = cfg.clock
 	out := cli.NewPrinter(w)
 	log := x.TrainAndReport(out, c)
 	last := log[len(log)-1]
-	if !last.Diverged() {
+	if !last.Diverged() && r.Eval == 0 {
 		val := c.Split.Val.List()
 		c.PrintPart(out, recipe.Part{Name: "val", Nats: x.Model.(*gpt.Model).LossAt(c.IDs, val, 1), Pos: val, Note: " (S = 1)"})
 	}

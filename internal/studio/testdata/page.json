@@ -109,11 +109,19 @@
       "int"
     ],
     [
+      "accum",
+      "int"
+    ],
+    [
       "steps",
       "int"
     ],
     [
       "every",
+      "int"
+    ],
+    [
+      "eval",
       "int"
     ],
     [
@@ -154,8 +162,10 @@
       "warmup": 0,
       "clip": 0,
       "batch": 64,
+      "accum": 1,
       "steps": 50000,
       "every": 2500,
+      "eval": 0,
       "seed": 1
     },
     "phase5": {
@@ -186,8 +196,10 @@
       "warmup": 500,
       "clip": 2,
       "batch": 64,
+      "accum": 1,
       "steps": 50000,
       "every": 2500,
+      "eval": 0,
       "seed": 1
     },
     "phase7": {
@@ -218,8 +230,10 @@
       "warmup": 300,
       "clip": 2,
       "batch": 32,
+      "accum": 1,
       "steps": 3000,
       "every": 500,
+      "eval": 0,
       "seed": 1
     }
   },
@@ -297,8 +311,10 @@
         "warmup": 0,
         "clip": 0,
         "batch": 64,
+        "accum": 1,
         "steps": 50000,
         "every": 2500,
+        "eval": 0,
         "seed": 1
       },
       "command": "go run ./cmd/mlp -lr 30",
@@ -340,8 +356,10 @@
             "warmup": 0,
             "clip": 0,
             "batch": 64,
+            "accum": 1,
             "steps": 50000,
             "every": 2500,
+            "eval": 0,
             "seed": 1
           },
           "shape": "n = 8, d = 16, H = 256, tanh",
@@ -418,8 +436,10 @@
         "warmup": 300,
         "clip": 2,
         "batch": 32,
+        "accum": 1,
         "steps": 3000,
         "every": 500,
+        "eval": 0,
         "seed": 1
       },
       "command": "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000",
@@ -477,8 +497,10 @@
         "warmup": 0,
         "clip": 0,
         "batch": 64,
+        "accum": 1,
         "steps": 50000,
         "every": 2500,
+        "eval": 0,
         "seed": 1
       },
       "command": "go run ./cmd/mlp",
@@ -528,8 +550,10 @@
         "warmup": 500,
         "clip": 2,
         "batch": 64,
+        "accum": 1,
         "steps": 50000,
         "every": 2500,
+        "eval": 0,
         "seed": 1
       },
       "command": "go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2",
@@ -571,8 +595,10 @@
             "warmup": 0,
             "clip": 0,
             "batch": 64,
+            "accum": 1,
             "steps": 50000,
             "every": 2500,
+            "eval": 0,
             "seed": 1
           },
           "shape": "n = 8, d = 16, H = 256, tanh",
@@ -612,8 +638,10 @@
             "warmup": 500,
             "clip": 2,
             "batch": 64,
+            "accum": 1,
             "steps": 50000,
             "every": 2500,
+            "eval": 0,
             "seed": 1
           },
           "shape": "n = 8, d = 16, H = 128, L = 8, residual, LayerNorm, gelu",
@@ -670,8 +698,10 @@
         "warmup": 500,
         "clip": 2,
         "batch": 64,
+        "accum": 1,
         "steps": 50000,
         "every": 2500,
+        "eval": 0,
         "seed": 1
       },
       "command": "go run ./cmd/mlp -layers 8 -hidden 128 -norm layer -residual -act gelu -opt adamw -lr 0.003 -wd 0.01 -sched cosine -warmup 500 -clip 2",
@@ -713,8 +743,10 @@
             "warmup": 0,
             "clip": 0,
             "batch": 64,
+            "accum": 1,
             "steps": 50000,
             "every": 2500,
+            "eval": 0,
             "seed": 1
           },
           "shape": "n = 8, d = 16, H = 256, tanh",

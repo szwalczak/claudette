@@ -22,13 +22,16 @@ import (
 // keeps, as runs (D6 there). The ids are read only: on tokens they are a mapped
 // file's (mapTokens).
 type Corpus struct {
-	Name  string // the corpus, and its cut if any: "shakespeare, its first 10003 characters"
-	Unit  string // what an id is: "character" or "token"
-	Tok   tokenizer.Tokenizer
-	IDs   []uint16
-	Bytes int               // the length of the text in UTF-8 bytes
-	Split dataset.Positions // train, val and test, from FirstTarget
-	Train dataset.Ranges    // the positions of Split.Train in the chunks that TrainFrac keeps (step 10 of tasks/04-mlp.md)
+	Name    string // the corpus, and its cut if any: "shakespeare, its first 10003 characters"
+	Unit    string // what an id is: "character" or "token"
+	Tok     tokenizer.Tokenizer
+	IDs     []uint16
+	Bytes   int               // the length of the text in UTF-8 bytes
+	Split   dataset.Positions // train, val and test, from FirstTarget
+	Train   dataset.Ranges    // the positions of Split.Train in the chunks that TrainFrac keeps (step 10 of tasks/04-mlp.md)
+	Starts  []int             // the first id of each segment that the split deals: a chunk's characters or tokens, or a story's tokens
+	Stories bool              // a corpus of stories: each segment is a story and its <|endoftext|> (D4 of tasks/08-tinystories.md)
+	end     int               // on a corpus of stories, the id of <|endoftext|>
 }
 
 // Load reads r's corpus from dir, the text of readText or at r.Vocab > 0 the
@@ -97,7 +100,8 @@ func readText(dir string, r Recipe) (*Corpus, error) {
 	}
 	split := dataset.ChunkSplit(len(ids), dataset.Chunk, dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(FirstTarget)
 	train := dataset.KeepChunks(split.Train, dataset.Chunk, r.TrainFrac, dataset.SplitSeed)
-	return &Corpus{Name: name, Unit: "character", Tok: tok, IDs: dataset.Uint16s(ids), Bytes: len(text), Split: split, Train: train}, nil
+	return &Corpus{Name: name, Unit: "character", Tok: tok, IDs: dataset.Uint16s(ids), Bytes: len(text), Split: split, Train: train,
+		Starts: dataset.ChunkStarts(len(ids), dataset.Chunk)}, nil
 }
 
 // readTokens returns r's corpus as tokens (D10 of tasks/07-gpt.md), from the
@@ -110,9 +114,10 @@ func readText(dir string, r Recipe) (*Corpus, error) {
 // process (mapTokens), and Bytes is counted from them, token by token, without
 // decoding them (tokenBytes). An unknown corpus is an error, as dataset.Load's
 // is, since r.Corpus goes into a path and the command of a hint; a missing file, a
-// token file of another tokenizer, files of another V than r.Vocab and a token
-// file of tinystories with fewer segments than its valid file has stories are
-// errors that name the command which writes them.
+// token file of another tokenizer, files of another V than r.Vocab, a token
+// file of tinystories with fewer segments than its valid file has stories and a
+// tokenizer of stories without <|endoftext|> are errors that name the command
+// which writes them.
 func readTokens(dir string, r Recipe) (*Corpus, error) {
 	corpora := append(dataset.Corpora(), dataset.StoryCorpora()...)
 	if !slices.Contains(corpora, r.Corpus) {
@@ -138,7 +143,11 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 		return nil, fmt.Errorf("the files of %s have V = %d and %d, want vocab = %d (run %s)", base, tok.Size(), toks.V, r.Vocab, command)
 	}
 	var split dataset.Positions
-	if dataset.IsStoryCorpus(r.Corpus) {
+	stories, end, ok := dataset.IsStoryCorpus(r.Corpus), 0, false
+	if stories {
+		if end, ok = tok.Special(tokenizer.EndOfText); !ok {
+			return nil, fmt.Errorf("%s.bpe has no %s, which ends every story (run %s)", base, tokenizer.EndOfText, command)
+		}
 		if split, err = dataset.StorySplit(r.Corpus, toks.Starts, len(toks.IDs)); err != nil {
 			return nil, fmt.Errorf("the tokens of %s: %w (run %s)", base, err, command)
 		}
@@ -147,7 +156,8 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 	}
 	split = split.From(FirstTarget)
 	train := dataset.KeepSegments(split.Train, toks.Starts, r.TrainFrac, dataset.SplitSeed)
-	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: tokenBytes(tok, toks.IDs), Split: split, Train: train}, nil
+	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: tokenBytes(tok, toks.IDs), Split: split, Train: train,
+		Starts: toks.Starts, Stories: stories, end: end}, nil
 }
 
 // tokenBytes returns the bytes that ids decode to under tok, the sum of each
@@ -244,13 +254,18 @@ func unchanged(was, now fs.FileInfo) bool {
 
 // Prompt returns the ids that a sample continues (D9 of tasks/04-mlp.md):
 // text as ids of c's vocabulary, padded in front with the id of "\n" to n
-// ids if it is shorter, as the uint16 of a text. It returns an error for a
-// character of text outside the vocabulary, or for a text that needs padding in
-// a vocabulary without "\n".
+// ids if it is shorter, as the uint16 of a text. On a corpus of stories the ids
+// start with <|endoftext|>, which every story follows in training, so that a
+// prompt is the start of a story (D15 of tasks/08-tinystories.md). It returns an
+// error for a character of text outside the vocabulary, or for a text that needs
+// padding in a vocabulary without "\n".
 func (c *Corpus) Prompt(text string, n int) ([]uint16, error) {
 	ids, err := c.Tok.Encode(text)
 	if err != nil {
 		return nil, fmt.Errorf("prompt %q: %w", text, err)
+	}
+	if c.Stories {
+		ids = append([]int{c.end}, ids...)
 	}
 	if len(ids) >= n {
 		return dataset.Uint16s(ids), nil

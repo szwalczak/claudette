@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"llm/internal/dataset"
 	"llm/internal/gpt"
@@ -269,11 +270,13 @@ func TestRecipeArgs(t *testing.T) {
 	adam.Opt, adam.WD, adam.L2, adam.Beta2, adam.Seed = "adam", 0, 0.01, 0.95, 1<<63+1
 	drop := recipe.Phase7()
 	drop.Sched, drop.Drop, drop.Warmup, drop.Clip, drop.Batch, drop.Steps, drop.Every = "drop", 0.5, 0, 0, 16, 800, 40
+	stories := recipe.Phase7()
+	stories.Corpus, stories.Vocab, stories.Context, stories.Accum, stories.Eval = "tinystories", 4096, 256, 4, 262144
 	for _, tt := range []struct {
 		name string
 		r    recipe.Recipe
 	}{{"phase 7", recipe.Phase7()}, {"the sweep model", recipe.Phase7Sweep()}, {"characters", chars}, {"shape", shape},
-		{"sgd", sgd}, {"adam", adam}, {"drop", drop}} {
+		{"sgd", sgd}, {"adam", adam}, {"drop", drop}, {"stories", stories}} {
 		if err := tt.r.Check(); err != nil {
 			t.Fatalf("%s: Check = %v", tt.name, err)
 		}
@@ -288,31 +291,98 @@ func TestRecipeArgs(t *testing.T) {
 }
 
 // TestRecipeCSV: a recipe's command line gives the log of recipe.New to the byte: the
-// first link of done-when 6 of tasks/07-gpt.md, on tokens.
+// first link of done-when 6 of tasks/07-gpt.md, on tokens, and with micro-batches and
+// samples of the log (D11 and D13 of tasks/08-tinystories.md), with which the log
+// scores the run's own val column.
 func TestRecipeCSV(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	tokentest.Files(t, dir, abText, tokensV)
-	r := smallConfig(dir).recipe
-	r.Vocab = tokensV
-	path := filepath.Join(t.TempDir(), "loss.csv")
-	cfg, err := parse(append(r.Args(), "-data", dir, "-csv", path, "-n", "0"))
+	plain := smallConfig(dir).recipe
+	plain.Vocab = tokensV
+	sampled := plain
+	sampled.Accum, sampled.Eval = 2, 1500
+	for _, r := range []recipe.Recipe{plain, sampled} {
+		path := filepath.Join(t.TempDir(), "loss.csv")
+		cfg, err := parse(append(r.Args(), "-data", dir, "-csv", path, "-n", "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := run(io.Discard, cfg); err != nil {
+			t.Fatal(err)
+		}
+		c, err := recipe.Load(dir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := recipe.New(r, c)
+		var want bytes.Buffer
+		if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want.Bytes()) {
+			t.Errorf("cmd/train %q wrote\n%s (%v)\nwant recipe.New's log:\n%s", r.Args(), got, err, want.Bytes())
+		}
+	}
+}
+
+// TestRunEval (D13 and D15 of tasks/08-tinystories.md): on a corpus of stories with
+// -eval and -accum the report says stories and micro-batches, has no val at a stride
+// of 1, which on TinyStories would take days, and ends with all of val at T/2 and then
+// with the sample, drawn after <|endoftext|> and the prompt.
+func TestRunEval(t *testing.T) {
+	dir := t.TempDir()
+	stories := make([]string, 400)
+	for k := range stories {
+		stories[k] = fmt.Sprintf("Story %d. Ala ma kota, a kot ma Alę.", k)
+	}
+	tokentest.Stories(t, dir, "polishstories", stories, 300)
+	cfg := smallConfig(dir)
+	r := &cfg.recipe
+	r.Corpus, r.Vocab, r.Eval, r.Accum = "polishstories", 300, 100, 2
+	cfg.prompt = "Story"
+	out := output(t, cfg)
+	c, err := recipe.Load(dir, *r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := run(io.Discard, cfg); err != nil {
-		t.Fatal(err)
-	}
-	c, err := recipe.Load(dir, r)
+	x := recipe.New(*r, c)
+	trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+	start, err := c.Prompt("Story", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	x := recipe.New(r, c)
-	var want bytes.Buffer
-	if err := trainer.WriteCSV(&want, trainer.Run(x.Model, c.IDs, x.Train, c.Split.Val.List(), x.Opt, x.TC)); err != nil {
+	sample, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(3), start, 20)))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want.Bytes()) {
-		t.Errorf("cmd/train %q wrote\n%s (%v)\nwant recipe.New's log:\n%s", r.Args(), got, err, want.Bytes())
+	all := c.Split.Val.List()
+	if want := fmt.Sprintf("(all %d positions, S = 4)\n\nsample of 20 tokens after %q, seed 3:\n%s\n", len(all), "Story",
+		strings.ToValidUTF8(sample, "\uFFFD")); !strings.HasSuffix(out, want) {
+		t.Errorf("the report ends\n%s\nwant\n%s", out, want)
+	}
+	for _, want := range []string{"split by stories", "4 windows of 8 in 2 micro-batches", "log: samples of whole stories"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "(S = 1)") {
+		t.Errorf("a val at a stride of 1 at -eval > 0:\n%s", out)
+	}
+}
+
+// TestRunClock: with a clock the lines of the log end with the time and the speed,
+// which recipe's TestReportClock checks to the digit; without one, as in the other
+// tests, they do not.
+func TestRunClock(t *testing.T) {
+	cfg := smallConfig(testutil.CorpusDir(t, abText))
+	now := time.Unix(0, 0)
+	cfg.clock = func() time.Time { now = now.Add(time.Second); return now }
+	if out := output(t, cfg); !strings.Contains(out, "s  32 characters/s\n") {
+		t.Errorf("no speed of 32 characters a second in\n%s", out)
+	}
+	cfg.clock = nil
+	if out := output(t, cfg); strings.Contains(out, "characters/s") {
+		t.Errorf("a speed without a clock in\n%s", out)
 	}
 }
 

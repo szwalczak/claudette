@@ -46,6 +46,18 @@ func ChunkSplit(total, chunk int, valFrac, testFrac float64, seed uint64) Positi
 	if total < 0 || chunk <= 0 {
 		panic(fmt.Sprintf("dataset: ChunkSplit: total = %d, chunk = %d, want total ≥ 0 and chunk > 0", total, chunk))
 	}
+	return SegmentSplit(ChunkStarts(total, chunk), total, valFrac, testFrac, seed)
+}
+
+// ChunkStarts returns the starts of the K = ⌈total/chunk⌉ chunks of a text of
+// total positions, c·chunk for chunk c: the segments of ChunkSplit, for what
+// takes a text's segments by their starts (SampleSegments).
+//
+// Panics unless total ≥ 0 and chunk > 0.
+func ChunkStarts(total, chunk int) []int {
+	if total < 0 || chunk <= 0 {
+		panic(fmt.Sprintf("dataset: ChunkStarts: total = %d, chunk = %d, want total ≥ 0 and chunk > 0", total, chunk))
+	}
 	k := total / chunk // ⌈total/chunk⌉ without the overflow of (total+chunk−1)/chunk
 	if total%chunk != 0 {
 		k++
@@ -54,7 +66,7 @@ func ChunkSplit(total, chunk int, valFrac, testFrac float64, seed uint64) Positi
 	for c := range starts {
 		starts[c] = c * chunk
 	}
-	return SegmentSplit(starts, total, valFrac, testFrac, seed)
+	return starts
 }
 
 // SegmentSplit splits the positions [0, total) of a sequence cut into
@@ -220,9 +232,10 @@ func KeepChunks(pos Ranges, chunk int, frac float64, seed uint64) Ranges {
 	if chunk <= 0 {
 		panic(fmt.Sprintf("dataset: KeepChunks: chunk = %d, want chunk > 0", chunk))
 	}
-	return keep("KeepChunks", pos, frac, seed,
+	return keep(pos, seed,
 		func(t int) int { return t / chunk },
-		func(c int) Range { return Range{c * chunk, (c + 1) * chunk} })
+		func(c int) Range { return Range{c * chunk, (c + 1) * chunk} },
+		share("KeepChunks", frac))
 }
 
 // KeepSegments is KeepChunks over the segments of starts, as SegmentSplit cuts
@@ -238,28 +251,82 @@ func KeepChunks(pos Ranges, chunk int, frac float64, seed uint64) Ranges {
 // and if pos holds a position, unless starts begins at 0, never decreases and is
 // not empty.
 func KeepSegments(pos Ranges, starts []int, frac float64, seed uint64) Ranges {
+	segment, span := segmentsOf("KeepSegments", pos, starts)
+	return keep(pos, seed, segment, span, share("KeepSegments", frac))
+}
+
+// SampleSegments returns the positions of pos in whole segments of starts,
+// drawn at random until they hold at least n positions: the columns of a log
+// on a corpus whose val is too long to score at every point and whose train is
+// too long to list (D13 of tasks/08-tinystories.md). The segments that pos
+// touches, in ascending order, are shuffled as KeepSegments shuffles them, with
+// tensor.NewRNG(seed), and taken in that order for as long as the positions of
+// pos in those taken are fewer than n.
+//
+// Contract:
+//   - the result holds every position of pos in a taken segment and no other:
+//     a segment's positions in pos are in it all or not at all
+//   - it holds at least n positions, and fewer without the last segment taken;
+//     all of pos if pos holds fewer than n, and none for n ≤ 0
+//   - the same arguments give the same result, and with one seed a larger n
+//     takes every segment that a smaller one takes
+//   - it walks the runs of pos and their segments, never a list of positions,
+//     so its cost is that of the K segments that pos touches
+//
+// Panics as KeepSegments does for starts.
+func SampleSegments(pos Ranges, starts []int, n int, seed uint64) Ranges {
+	segment, span := segmentsOf("SampleSegments", pos, starts)
+	return keep(pos, seed, segment, span, func(order []touchedSegment) int {
+		held := 0
+		for i, s := range order {
+			if held >= n {
+				return i
+			}
+			held += s.size
+		}
+		return len(order)
+	})
+}
+
+// segmentsOf returns the segment and the span of keep over the segments of
+// starts, as SegmentSplit cuts them, for the function called name. It panics
+// under that name if pos holds a position and starts does not begin at 0,
+// decreases or is empty.
+func segmentsOf(name string, pos Ranges, starts []int) (segment func(t int) int, span func(c int) Range) {
 	if pos.Len() > 0 {
 		if err := checkStarts(starts, math.MaxInt); err != nil {
-			panic("dataset: KeepSegments: " + err.Error())
+			panic("dataset: " + name + ": " + err.Error())
 		}
 	}
-	return keep("KeepSegments", pos, frac, seed,
-		func(t int) int {
+	return func(t int) int {
 			c, _ := slices.BinarySearch(starts, t+1) // the first start past t, so empty segments are skipped
 			return c - 1
 		},
-		func(c int) Range { return segmentSpan(starts, math.MaxInt, c) })
+		func(c int) Range { return segmentSpan(starts, math.MaxInt, c) }
 }
 
-// keep is the draw of KeepChunks and KeepSegments under the name of the caller:
-// segment gives the number of the segment of a position, and span the positions
-// of a segment, empty for a segment that holds none. Segments are consecutive,
-// so a run of pos touches every segment from that of its first position to that
-// of its last, but those that are empty.
-func keep(name string, pos Ranges, frac float64, seed uint64, segment func(t int) int, span func(c int) Range) Ranges {
+// share returns the take of keep that keeps the first ⌊frac·K⌋ of K segments,
+// and panics under the name of the caller unless 0 ≤ frac ≤ 1 (NaN included).
+func share(name string, frac float64) func([]touchedSegment) int {
 	if !(0 <= frac && frac <= 1) {
 		panic(fmt.Sprintf("dataset: %s: frac = %v, want 0 ≤ frac ≤ 1", name, frac))
 	}
+	return func(order []touchedSegment) int { return floorFrac(len(order), frac) }
+}
+
+// touchedSegment is a segment c that the positions of keep touch, and size, how
+// many of them it holds.
+type touchedSegment struct{ c, size int }
+
+// keep is the draw of KeepChunks, KeepSegments and SampleSegments: segment
+// gives the number of the segment of a position, and span the positions of a
+// segment, empty for a segment that holds none. Segments are consecutive, so a
+// run of pos touches every segment from that of its first position to that of
+// its last, but those that are empty. The K segments that pos touches, in
+// ascending order, are shuffled with tensor.NewRNG(seed) (shuffle), and the
+// result is the positions of pos in the first take(order) of them, order being
+// those segments as shuffled, with the positions of pos that each holds.
+func keep(pos Ranges, seed uint64, segment func(t int) int, span func(c int) Range, take func(order []touchedSegment) int) Ranges {
 	// touched calls f with each segment c that a run of pos touches, in order, and
 	// the positions of the run inside it. A run may end in the segment where the
 	// next one starts, so c can come twice in a row, and never goes down.
@@ -272,14 +339,18 @@ func keep(name string, pos Ranges, frac float64, seed uint64, segment func(t int
 			}
 		}
 	}
-	var segs []int // the segments of pos, ascending
-	touched(func(c int, _ Range) {
-		if len(segs) == 0 || segs[len(segs)-1] != c {
-			segs = append(segs, c)
+	var order []touchedSegment // the segments of pos, ascending until shuffled
+	touched(func(c int, part Range) {
+		if len(order) == 0 || order[len(order)-1].c != c {
+			order = append(order, touchedSegment{c: c})
 		}
+		order[len(order)-1].size += part.Hi - part.Lo
 	})
-	shuffle(segs, tensor.NewRNG(seed))
-	kept := segs[:floorFrac(len(segs), frac)]
+	shuffle(order, tensor.NewRNG(seed))
+	kept := make([]int, take(order))
+	for i := range kept {
+		kept[i] = order[i].c
+	}
 	slices.Sort(kept)
 	var out Ranges
 	k := 0 // the first kept segment not below the current one
@@ -297,8 +368,9 @@ func keep(name string, pos Ranges, frac float64, seed uint64, segment func(t int
 // shuffle permutes xs in place by Fisher–Yates: for i = n−1 down to 1 it swaps
 // xs[i] with xs[j], j = rng.IntN(i+1) = ⌊u·(i+1)⌋, a uniform choice from
 // [0, i]. Every one of the n! orders is equally likely (up to the 53 bits of
-// u), and the shuffle consumes n−1 values of rng.
-func shuffle(xs []int, rng *tensor.RNG) {
+// u), and the shuffle consumes n−1 values of rng. The swaps depend on n and rng
+// alone, so slices of any type and the same length are permuted alike.
+func shuffle[T any](xs []T, rng *tensor.RNG) {
 	for i := len(xs) - 1; i > 0; i-- {
 		j := rng.IntN(i + 1)
 		xs[i], xs[j] = xs[j], xs[i]
