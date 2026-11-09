@@ -37,6 +37,11 @@
 // corpora of whole chunks, of at least k positions, val's drawn with the seed
 // -seed + 3 and train's with -seed + 4 (D13 there). A sample is a story's start:
 // <|endoftext|>, which every story follows in training, and then -prompt (D15).
+// -prompts then continues the corpus's evaluation prompts, on tinystories the 44
+// of the TinyStories paper, each after <|endoftext|> with at most 400 tokens of a
+// generator of the seed 1 of its own, cut at the first <|endoftext|> that the
+// model writes; and says how many of them ended, and how many of their words no
+// train story contains (D15). A corpus without such prompts is an error.
 //
 // The program prints the size of the vocabulary, the split, the baseline, the model
 // and its parameters, and every -every steps a line with the mean minibatch loss since
@@ -85,6 +90,7 @@
 //	go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -batch 32 -accum 4 -eval 262144 -prompt 'Once upon a time'
 //	go run ./cmd/train -accum 2 -eval 20000
 //	go run ./cmd/train -save run.ckpt && go run ./cmd/train -resume run.ckpt -save run.ckpt -csv loss.csv
+//	go run ./cmd/train -resume s.ckpt -prompts -n 0   # the continuations of a run that saved its last point in s.ckpt
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -111,6 +117,7 @@ type config struct {
 	recipe                 recipe.Recipe
 	n                      int              // the length of the sample
 	prompt                 string           // the text the sample continues, with \n for a newline
+	prompts                bool             // continue the corpus's evaluation prompts after the sample
 	csv, svg               string           // files for the log and its chart; "" for none
 	cpuprofile, memprofile string           // files for the profiles of the run; "" for none
 	save, resume           string           // the checkpoint to write at every point, and the one to resume; "" for none
@@ -119,7 +126,7 @@ type config struct {
 
 // own are the flags that do not fix a run, cmd/train's own: every other flag is a
 // field of the recipe, which -resume takes from its checkpoint.
-var own = map[string]bool{"data": true, "n": true, "prompt": true, "csv": true, "svg": true,
+var own = map[string]bool{"data": true, "n": true, "prompt": true, "prompts": true, "csv": true, "svg": true,
 	"cpuprofile": true, "memprofile": true, "save": true, "resume": true}
 
 func main() {
@@ -198,6 +205,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, seed + 2 the sample, seed + 3 and seed + 4 the samples of -eval")
 	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
+	fs.BoolVar(&cfg.prompts, "prompts", false, "after the sample, continue the corpus's evaluation prompts, the 44 of the TinyStories paper on tinystories")
 	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
 	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
 	fs.StringVar(&cfg.cpuprofile, "cpuprofile", "", "write a CPU profile of the run to this file, for go tool pprof")
@@ -209,15 +217,17 @@ func newFlags(cfg *config) *flag.FlagSet {
 
 // run trains the GPT of cfg's recipe on its corpus, or with -resume continues the
 // run of a checkpoint, and writes the report to w, the progress lines as training
-// goes, timed by cfg.clock if it is not nil, val at a stride of 1 at -eval 0 and a
-// sample at the end; with -save it writes the run's checkpoint at every point, with
-// -csv and -svg the log and its chart, and with -cpuprofile and -memprofile the
-// profiles. It returns an error for a recipe that fails Check, a negative -n, a
-// checkpoint that recipe.Resume refuses or that is not of a GPT, a corpus that
-// cannot be loaded (recipe.Load), a prompt that the vocabulary cannot encode, a
-// CPU profile that cannot start, a checkpoint that cannot be written, which ends
-// the run there, or the first failed write. All but the last two come before
-// anything is printed.
+// goes, timed by cfg.clock if it is not nil, val at a stride of 1 at -eval 0, a
+// sample at the end, and with -prompts the continuations of the evaluation
+// prompts (recipe.PrintPrompts); with -save it writes the run's checkpoint at
+// every point, with -csv and -svg the log and its chart, and with -cpuprofile
+// and -memprofile the profiles. It returns an error for a recipe that fails
+// Check, a negative -n, a checkpoint that recipe.Resume refuses or that is not
+// of a GPT, a corpus that cannot be loaded (recipe.Load), -prompts on a corpus
+// without evaluation prompts or with a file of them that cannot be read, a
+// prompt that the vocabulary cannot encode, a CPU profile that cannot start, a
+// checkpoint that cannot be written, which ends the run there, or the first
+// failed write. All but the last two come before anything is printed.
 func run(w io.Writer, cfg config) (err error) {
 	if cfg.n < 0 {
 		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
@@ -242,6 +252,12 @@ func run(w io.Writer, cfg config) (err error) {
 	start, err := c.Prompt(prompt, r.Pad())
 	if err != nil {
 		return err
+	}
+	var prompts []string // the evaluation prompts, read before training so that a missing file costs no run
+	if cfg.prompts {
+		if prompts, err = recipe.Prompts(cfg.data, r.Corpus); err != nil {
+			return fmt.Errorf("-prompts: %w", err)
+		}
 	}
 	stop, err := startCPUProfile(cfg.cpuprofile)
 	if err != nil {
@@ -271,6 +287,11 @@ func run(w io.Writer, cfg config) (err error) {
 	}
 	if err := x.PrintSample(out, c, last, start, prompt, cfg.n); err != nil {
 		return err
+	}
+	if cfg.prompts {
+		if err := x.PrintPrompts(out, c, last, prompts, recipe.ContinueIDs); err != nil {
+			return err
+		}
 	}
 	if err := out.Err(); err != nil {
 		return err

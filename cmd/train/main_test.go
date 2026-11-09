@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/cli"
 	"llm/internal/dataset"
+	"llm/internal/fetch"
 	"llm/internal/gpt"
 	"llm/internal/recipe"
 	"llm/internal/studio"
@@ -370,6 +372,58 @@ func TestRunEval(t *testing.T) {
 	}
 }
 
+// TestRunPrompts (D15 of tasks/08-tinystories.md): -prompts ends the report, after
+// the sample, with recipe.PrintPrompts of the prompts' file on the model that
+// recipe.New trains; -resume from the last point continues them the same, which
+// is how the prompts of a long run are continued once it is over. Without the
+// file it is an error before anything is printed.
+func TestRunPrompts(t *testing.T) {
+	dir := t.TempDir()
+	stories := make([]string, dataset.TinyStoriesValid+300)
+	for k := range stories {
+		stories[k] = fmt.Sprintf("Tom had %d.", k)
+	}
+	tokentest.Stories(t, dir, "tinystories", stories, 300)
+	src, _ := fetch.Lookup("tinystories-prompts")
+	yaml := filepath.Join(dir, src.File)
+	if err := os.WriteFile(yaml, []byte("---\n- |-\n  Tom had\n- |-\n  Lily\n\n  had"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := smallConfig(dir)
+	r := &cfg.recipe
+	r.Corpus, r.Vocab, r.Eval = "tinystories", 300, 100
+	cfg.prompts, cfg.n, cfg.save = true, 5, filepath.Join(t.TempDir(), "run.ckpt")
+	out := output(t, cfg)
+
+	c, err := recipe.Load(dir, *r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := recipe.New(*r, c)
+	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+	var b strings.Builder
+	if err := x.PrintPrompts(cli.NewPrinter(&b), c, log[len(log)-1], []string{"Tom had", "Lily\n\nhad"}, recipe.ContinueIDs); err != nil {
+		t.Fatal(err)
+	}
+	want := b.String()
+	if !strings.HasSuffix(out, "\n"+want) || !strings.Contains(out, "\nsample of 5 tokens after") || !strings.Contains(want, "Lily\n\nhad▸") {
+		t.Errorf("the report ends\n%s\nwant\n%s", out, want)
+	}
+	resumed := output(t, config{data: dir, resume: cfg.save, prompts: true})
+	if !strings.HasSuffix(resumed, "\n"+want) || !strings.Contains(resumed, "resumed at step 6") {
+		t.Errorf("resumed with -prompts, the report is\n%s\nwant it to end with\n%s", resumed, want)
+	}
+
+	if err := os.Remove(yaml); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := run(&b, cfg); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "-prompts: dataset: tinystories-prompts: ") ||
+		!strings.Contains(err.Error(), "cmd/fetch tinystories-prompts") || b.Len() != 0 {
+		t.Errorf("no file of prompts: %v, and printed %q", err, b.String())
+	}
+}
+
 // TestRunClock: with a clock the lines of the log end with the time and the speed,
 // which recipe's TestReportClock checks to the digit; without one, as in the other
 // tests, they do not.
@@ -450,6 +504,7 @@ func TestRunErrors(t *testing.T) {
 		{"tokens", func(cfg *config) { cfg.recipe.Vocab = 1024 }, "(run go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens)"},
 		{"window", func(cfg *config) { cfg.recipe.Context = 12000 }, "context = 12000: no window"},
 		{"prompt", func(cfg *config) { cfg.prompt = "x" }, `prompt "x"`},
+		{"prompts", func(cfg *config) { cfg.prompts = true }, "-prompts: shakespeare has no evaluation prompts"},
 		{"cpuprofile", func(cfg *config) { cfg.cpuprofile = filepath.Join(dir, "missing", "cpu.prof") }, "cpu.prof"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -272,3 +272,75 @@ func StorySplit(name string, starts []int, total int) (Positions, error) {
 		Test:  segmentRanges(starts, total, test),
 	}, nil
 }
+
+// TinyStoriesPrompts returns the 44 evaluation prompts of the TinyStories paper,
+// read from the file of the fetch source tinystories-prompts in dir (D15 of
+// tasks/08-tinystories.md): story openings that stop mid-sentence, such as
+// "…She was so weak she could", for a model to continue.
+//
+// Contract:
+//   - the prompts in file order, each as its block holds it: the lines of the
+//     block without their indentation of two spaces, joined by "\n", with the
+//     line breaks at its end stripped and every other white space kept
+//   - errors: a file that cannot be read (errors.Is(err, fs.ErrNotExist) if
+//     cmd/fetch has not run, and the error then says to run it), and what
+//     prompts refuses
+func TinyStoriesPrompts(dir string) ([]string, error) {
+	text, err := readText(dir, "tinystories-prompts")
+	if err != nil {
+		return nil, fmt.Errorf("dataset: tinystories-prompts: %w", err)
+	}
+	list, err := prompts(text)
+	if err != nil {
+		return nil, fmt.Errorf("dataset: tinystories-prompts: %w", err)
+	}
+	return list, nil
+}
+
+// prompts reads the YAML of the prompts' file, the part of YAML that it uses
+// and no more: an optional "---" on the first line, empty lines, then a list
+// whose every item is "- |-", a literal block with the strip indicator, on a
+// line of its own and maybe with spaces after it. A block's lines are indented
+// by two spaces, which are not part of the text, and a shorter line of spaces
+// only is an empty line of the block. "|" keeps every other character of the
+// lines as it is, spaces at either end included, and "-" strips the line
+// breaks at the block's end.
+//
+// Errors: any other line, such as a block's line indented by fewer than two
+// spaces, a scalar that is not "|-", or a line before the first item; more
+// than two spaces before a block's first text, on its line or on an empty line
+// above it, since YAML takes a block's indentation from that line, so they
+// would not be text there; and a prompt that is not valid UTF-8.
+func prompts(text string) ([]string, error) {
+	var list []string
+	var block []string // the lines of the item being read; nil before the first
+	end := func() {
+		if block != nil {
+			list = append(list, strings.TrimRight(strings.Join(block, "\n"), "\n"))
+		}
+	}
+	for i, line := range strings.Split(text, "\n") {
+		switch {
+		case i == 0 && line == "---": // the start of the document
+		case block == nil && strings.TrimLeft(line, " ") == "":
+		case strings.TrimRight(line, " ") == "- |-":
+			end()
+			block = []string{}
+		case block != nil && strings.HasPrefix(line, "   ") && strings.Join(block, "") == "": // no text yet
+			return nil, fmt.Errorf("line %d, %.40q: more than two spaces before a block's first text, which YAML would read as its indentation", i+1, line)
+		case block != nil && strings.HasPrefix(line, "  "):
+			block = append(block, line[2:])
+		case block != nil && strings.TrimLeft(line, " ") == "":
+			block = append(block, "")
+		default:
+			return nil, fmt.Errorf("line %d, %.40q: want \"- |-\" or a line of its block, indented by two spaces", i+1, line)
+		}
+	}
+	end()
+	for i, p := range list {
+		if !utf8.ValidString(p) {
+			return nil, fmt.Errorf("prompt %d is not valid UTF-8: %.40q", i, p)
+		}
+	}
+	return list, nil
+}

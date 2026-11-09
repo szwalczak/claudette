@@ -100,6 +100,9 @@ go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 10m ./internal/tokenizer  # 
 go run ./cmd/train                             # phase 7's GPT on Shakespeare's tokens at V = 1024, from cmd/tokenize's files: val in bits per byte, a sample (about 27 min)
 go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
 go run ./cmd/train -corpus pan-tadeusz -dropout 0.2 -prompt '🙂\n'  # the poem's tokens (cmd/tokenize -corpus pan-tadeusz first); a sample after a character no corpus has
+go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -beta2 0.95 -wd 0.1 \
+  -warmup 330 -steps 3300 -accum 4 -every 250 -eval 524288 -save s.ckpt  # phase 8's S on 27M tokens of the stories (about 80 min)
+go run ./cmd/train -resume s.ckpt -prompts -n 0  # all of val again, then the continuations of the TinyStories paper's 44 prompts, to grade by hand (6 min)
 LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
 go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training step at two shapes: phase 8's baseline, before and after each change (about 15 s)
 go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)

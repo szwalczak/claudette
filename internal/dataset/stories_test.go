@@ -375,3 +375,104 @@ func logLengths(t *testing.T, name string, stories []string) {
 			float64(l.sum)/float64(len(l.xs)), pct(l.xs, 0.9), pct(l.xs, 0.99), l.xs[len(l.xs)-1])
 	}
 }
+
+// TestTinyStoriesPrompts reads files of prompts in the part of YAML that the
+// paper's file uses: blocks "- |-" of lines indented by two spaces, with empty
+// lines inside, spaces kept at either end of a line, the line breaks at a
+// block's end stripped, and a file with or without a line break at its end.
+func TestTinyStoriesPrompts(t *testing.T) {
+	tests := []struct {
+		name, file string
+		want       []string
+	}{
+		{"none", "---\n", nil},
+		{"empty file", "", nil},
+		{"one", "---\n- |-\n  Once upon a time", []string{"Once upon a time"}},
+		{"no ---", "- |-\n  a", []string{"a"}},
+		{"lines of spaces before the first item", "---\n \n   \n- |-\n  a", []string{"a"}},
+		{"a line break at the end", "---\n- |-\n  a\n", []string{"a"}},
+		{"empty lines at a block's end", "- |-\n  a\n\n \n  \n- |-\n  b\n\n", []string{"a", "b"}},
+		{"empty lines inside", "- |-\n  a\n\n  b\n \n  c", []string{"a\n\nb\n\nc"}},
+		{"spaces kept at both ends", "- |-\n  a \n\n   b ", []string{"a \n\n b "}},
+		{"a line of spaces past the indentation", "- |-\n  a\n     \n  b", []string{"a\n   \nb"}},
+		{"spaces after the indicator", "- |-  \n  a\n- |- \n  b", []string{"a", "b"}},
+		{"an empty block", "- |-\n- |-\n  b", []string{"", "b"}},
+		{"what looks like YAML inside a block", "- |-\n  - |-\n  key: value", []string{"- |-\nkey: value"}},
+		{"not ASCII", "- |-\n  “Hi,” said Lily’s mom…", []string{"“Hi,” said Lily’s mom…"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := dataset.TinyStoriesPrompts(storyDir(t, map[string]string{"tinystories-prompts": tt.file}))
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Errorf("%q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+// TestTinyStoriesPromptsErrors: a line that is not part of a list of "- |-"
+// blocks names its number, and so do spaces before a block's first text that
+// YAML would read as its indentation; invalid UTF-8 names its prompt, and a
+// missing file says to fetch it.
+func TestTinyStoriesPromptsErrors(t *testing.T) {
+	tests := []struct {
+		name, file, want string
+	}{
+		{"a line before the first item", "---\n  a\n- |-\n  b", `line 2, "  a": want "- |-" or a line of its block`},
+		{"--- not first", "\n---\n- |-\n  a", `line 2, "---"`},
+		{"indented by one space", "- |-\n  a\n b", `line 3, " b"`},
+		{"indented by a tab", "- |-\n\ta", `line 2, "\ta"`},
+		{"a first line indented by three spaces", "- |-\n   a\n  b", `line 2, "   a": more than two spaces before a block's first text`},
+		{"spaces past the indentation above the first text", "- |-\n  a\n- |-\n\n   \n  b", `line 5, "   ": more than two spaces`},
+		{"a block that keeps its line breaks", "- |\n  a", `line 1, "- |"`},
+		{"a folded block", "- >-\n  a", `line 1, "- >-"`},
+		{"a plain scalar", "- a", `line 1, "- a"`},
+		{"invalid UTF-8", "- |-\n  a\n- |-\n  b\xff", `prompt 1 is not valid UTF-8: "b\xff"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := dataset.TinyStoriesPrompts(storyDir(t, map[string]string{"tinystories-prompts": tt.file}))
+			if err == nil || got != nil || !strings.Contains(err.Error(), "dataset: tinystories-prompts: "+tt.want) {
+				t.Errorf("%q, %v; want an error with %q", got, err, tt.want)
+			}
+		})
+	}
+	_, err := dataset.TinyStoriesPrompts(t.TempDir())
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "run go run ./cmd/fetch tinystories-prompts)") {
+		t.Errorf("no file: %v, want fs.ErrNotExist and the command that fetches it", err)
+	}
+}
+
+// TestRealTinyStoriesPrompts reads the paper's 44 prompts from the registered
+// file (D15 of tasks/08-tinystories.md), with the paragraphs inside a prompt and
+// the space at the end of a line that the file has.
+func TestRealTinyStoriesPrompts(t *testing.T) {
+	list, err := dataset.TinyStoriesPrompts(testutil.DataDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 44 {
+		t.Fatalf("%d prompts, want 44", len(list))
+	}
+	for k, want := range map[int]string{
+		0: "Once upon a time, there lived a bunny in a field. Her name was Lucy. Lucy loved to have feasts and parties with her bunny friends. " +
+			"One day, when Lucy was about to leave for a feast at a friend's house, she realized she's starting to feel sick. She was so weak she could",
+		2: "Once upon a time, there lived a hamster in the forest. Every day, he would walked around the forest and looking for adventures. " +
+			"One day, he heard someone calling out from behind the bushes.\n\nThe hamster listened carefully. He realised that it was a small " +
+			"mouse calling out for help. It got stuck under a heavy log and couldn't get out. The hamster immediately realized that",
+		43: "Once upon a time, there was a little boy who was always naughty. His mom was always telling him to be good, but he kept " +
+			"disobeying her rules and ignoring her warnings. \n\nOne day, he was so naughty that his mom decided to punish him. She told him that he had to",
+	} {
+		if list[k] != want {
+			t.Errorf("prompt %d is\n%q\nwant\n%q", k, list[k], want)
+		}
+	}
+	for k, p := range list {
+		if p == "" || strings.TrimSpace(p) != strings.TrimRight(p, " ") || strings.Contains(p, "\n\n\n") {
+			t.Errorf("prompt %d: %q", k, p)
+		}
+	}
+}
