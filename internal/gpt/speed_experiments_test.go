@@ -5,6 +5,7 @@ package gpt
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/pprof"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
 
@@ -183,5 +185,161 @@ func TestAmdahl(t *testing.T) {
 		if got := amdahl(tt.r, matmulScaling); !(got > tt.want-1e-3 && got < tt.want+1e-3) {
 			t.Errorf("amdahl(%.4f, %v) = %.4f, want %.3f", tt.r, matmulScaling, got, tt.want)
 		}
+	}
+}
+
+// The experiments of step 1 of tasks/09-inference.md (D1, derivation 7): where
+// the time of an id of Sample goes, and what each part of a cached id would
+// cost. Like TestStepCost, their numbers are run alone:
+//
+//	go test -v -run 'TestSample(Cost|Parts)' ./internal/gpt
+
+// sampleParts sort the functions of a profile of Sample into the parts of
+// derivation 7, by the function whose code ran. The products' two kernels are
+// apart: NEON's takes the rows in blocks of 4, and the Go kernel the rest, so
+// a window of one row runs on the Go kernel alone (matmulIKJBlock, in
+// matmulBlockedFrom's leftover rows). The softmaxes are attention's, over the
+// window, and the sampler's, over V. GELU is a tanh per entry of Fc₁'s output.
+// The pages are the heap's: the runtime takes back from the OS, by madvise,
+// pages that its scavenger returned, when an allocation needs them. On macOS
+// that part is mostly the profiler's: its signal lands more often on a thread
+// in a system call. At n = 1 it had 24% of the samples, about 0.45 ms of an
+// id, where Sample's softmax, with the allocations that lead there, takes
+// 26 µs, and the parts of an id timed without the profiler add up to Sample's
+// time with nothing left for it (step 1 of tasks/09-inference.md). A function
+// in no part counts as "other", and TestSampleCost fails if that is more than
+// maxOther of a profile: a function of a part was renamed, or a new one runs.
+var sampleParts = []struct {
+	name  string
+	funcs []string
+}{
+	{"transposes (Hᵀ, Kᵀ)", []string{"llm/internal/tensor.TransposeInto"}},
+	{"products, NEON", []string{"llm/internal/tensor.neonBlocks"}},
+	{"products, Go kernel", []string{"llm/internal/tensor.matmulIKJBlock", "llm/internal/tensor.matmulBlockedFrom"}},
+	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.Softmax", "math.archExp", "math.Exp"}},
+	{"GELU", []string{"math.tanh", "llm/internal/nn.(*GELU).Forward.func1"}},
+	{"the heap's pages", []string{"runtime.madvise", "runtime.mmap", "runtime.memclrNoHeapPointers"}},
+}
+
+// maxOther is the most of a profile of Sample that may fall in no part of
+// sampleParts. Step 1 measured 2–7% at n = 1 and 10–12% at 256, LayerNorm the
+// most. A rename of a function of the large parts moves more than that: the
+// Go kernel's 33–46% or the transposes' 24% at n = 1, and NEON's 42–47% or
+// GELU's 28% at 256 (step 1 of tasks/09-inference.md).
+const maxOther = 0.2
+
+// TestSampleCost: where the time of one id of Sample goes, at the wider M
+// (wideM), at windows of n = 1 and T = 256. Ids are drawn for at least 3 s
+// under the CPU profiler, on one core: on macOS a profile on more cores counts
+// the waits of idle threads as work (D1 of tasks/08-tinystories.md). It logs
+// ms per id, the bytes and allocations of an id, the share of each part of
+// sampleParts in the profile, and its top lines. A flat profile cannot tell
+// attention's products from the Linears': they run on the same kernels, so
+// TestSampleParts times attention alone. About 7 s.
+func TestSampleCost(t *testing.T) {
+	testutil.Experiment(t)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	c := wideM
+	m := New(c, tensor.NewRNG(1))
+	for _, n := range []int{1, c.T} {
+		prompt := testutil.RandomText(tensor.NewRNG(2), n, c.V)
+		rng := tensor.NewRNG(3)
+		cost := measure(t, func() { m.Sample(rng, prompt, 1) }, 3*time.Second)
+		t.Logf("M (d=%d h=%d L=%d V=%d), n = %d, one core, %d ids: %.3f ms per id; per id %.0f bytes, %.1f allocations",
+			c.D, c.Heads, c.L, c.V, n, cost.steps, cost.wall.Seconds()*1000, cost.bytes, cost.allocs)
+		var parts []string
+		rest := 1.0
+		for _, p := range sampleParts {
+			f := cost.share(p.funcs...)
+			rest -= f
+			parts = append(parts, fmt.Sprintf("%s %.1f%%", p.name, 100*f))
+		}
+		t.Logf("  %s, other %.1f%%", strings.Join(parts, ", "), 100*rest)
+		var top []string
+		for _, f := range cost.prof.Top(10) {
+			top = append(top, fmt.Sprintf("%.1f%% %s", 100*cost.share(f), f))
+		}
+		t.Logf("  top: %s", strings.Join(top, ", "))
+		if rest > maxOther {
+			t.Errorf("n = %d: %.1f%% of the profile is in no part of sampleParts, above %.0f%%: was a function renamed?",
+				n, 100*rest, 100*maxOther)
+		}
+	}
+}
+
+// best returns the least time of reps calls of f, after one call that grows
+// its buffers: the floor of f's time, which the noise of a machine only raises.
+func best(reps int, f func()) time.Duration {
+	f()
+	d := time.Duration(math.MaxInt64)
+	for range reps {
+		start := time.Now()
+		f()
+		d = min(d, time.Since(start))
+	}
+	return d
+}
+
+// micros returns d in microseconds.
+func micros(d time.Duration) float64 { return float64(d.Nanoseconds()) / 1e3 }
+
+// TestSampleParts: the parts of an id of derivation 7, each timed alone on
+// random matrices of a shape of sampleShapes, the best of 20 calls on all
+// cores, as the model runs them:
+//   - the head: Hᵀ by TransposeInto (V×d to d×V), which head does again on
+//     every call, and the product of one row by it, 1×d · d×V;
+//   - the four Linears of a block, Proj (d×3d), Out (d×d), Fc₁ (d×4d) and
+//     Fc₂ (4d×d), by MatMulInto as Linear runs them, on one row and on four,
+//     and the one row's GFLOPS;
+//   - attention for one new row over T rows of K and V, in one head of d_h:
+//     Kᵀ by TransposeInto, q·Kᵀ and a·V by MatMulSerialInto, as attend runs
+//     them.
+//
+// Then the sum of these parts of a cached id: L blocks of one-row Linears, the
+// head's product, and attention's products in every head of every layer.
+// Derivation 7 adds the rest, attention's softmax over the cache, GELU, the
+// LayerNorms and the sampler's softmax, from their cost per entry
+// (TestSampleCost's profile at n = 256). About 3 s, most of it GPT-2's Hᵀ.
+func TestSampleParts(t *testing.T) {
+	testutil.Experiment(t)
+	const reps = 20
+	rng := tensor.NewRNG(1)
+	for _, s := range sampleShapes {
+		c := s.c
+		d, dh := c.D, c.D/c.Heads
+		h := tensor.Randn(rng, c.V, d)
+		var hT, z *tensor.Tensor
+		transpose := best(reps, func() { hT = tensor.TransposeInto(hT, h) })
+		y := tensor.Randn(rng, 1, d)
+		head := best(reps, func() { z = tensor.MatMulInto(z, y, hT) })
+		t.Logf("%s (d=%d h=%d L=%d V=%d T=%d): the head's Hᵀ %.1f µs, its product 1×%d·%d×%d %.1f µs",
+			s.name, d, c.Heads, c.L, c.V, c.T, micros(transpose), d, d, c.V, micros(head))
+		var linears time.Duration
+		for _, l := range []struct {
+			name    string
+			in, out int
+		}{{"Proj", d, 3 * d}, {"Out", d, d}, {"Fc₁", d, 4 * d}, {"Fc₂", 4 * d, d}} {
+			w := tensor.Randn(rng, l.in, l.out)
+			x1, x4 := tensor.Randn(rng, 1, l.in), tensor.Randn(rng, 4, l.in)
+			var out *tensor.Tensor
+			one := best(reps, func() { out = tensor.MatMulInto(out, x1, w) })
+			four := best(reps, func() { out = tensor.MatMulInto(out, x4, w) })
+			linears += one
+			t.Logf("  %-4s 1×%d·%d×%d: %.1f µs, %.1f GFLOPS; 4 rows %.1f µs",
+				l.name, l.in, l.in, l.out, micros(one), 2*float64(l.in*l.out)/one.Seconds()/1e9, micros(four))
+		}
+		k, v := tensor.Randn(rng, c.T, dh), tensor.Randn(rng, c.T, dh)
+		q := tensor.Randn(rng, 1, dh)
+		var kT, a, o *tensor.Tensor
+		kTime := best(reps, func() { kT = tensor.TransposeInto(kT, k) })
+		qk := best(reps, func() { a = tensor.MatMulSerialInto(a, q, kT) })
+		av := best(reps, func() { o = tensor.MatMulSerialInto(o, a, v) })
+		units := time.Duration(c.Heads * c.L)
+		attention := units * (kTime + qk + av)
+		t.Logf("  attention for one row over %d, one head of %d: Kᵀ %.2f µs, q·Kᵀ %.2f µs, a·V %.2f µs; %d heads × %d layers %.3f ms, Kᵀ %.3f ms",
+			c.T, dh, micros(kTime), micros(qk), micros(av), c.Heads, c.L, attention.Seconds()*1000, (units*kTime).Seconds()*1000)
+		blocks := time.Duration(c.L) * linears
+		t.Logf("  a cached id's products: %d × %.1f µs of Linears + the head %.1f µs + attention %.1f µs = %.3f ms",
+			c.L, micros(linears), micros(head), micros(attention), (blocks+head+attention).Seconds()*1000)
 	}
 }

@@ -1,6 +1,7 @@
 package gpt
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -768,5 +769,58 @@ func BenchmarkLoss(b *testing.B) {
 	pos := testutil.Span(c.T, c.T+32*c.T/2)
 	for b.Loop() {
 		m.Loss(ids, pos)
+	}
+}
+
+// wideM is the shape of phase 8's wider M, the model of mw85.ckpt and plm.ckpt
+// (D14 and step 11 of tasks/08-tinystories.md), at T = 256: not stepShapes'
+// M, which is the deeper one.
+var wideM = Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4}
+
+// sampleShapes are the models whose sampling phase 9 times (D1 of
+// tasks/09-inference.md), with random weights, since the time of an id does not
+// depend on them: phase 8's S and its wider M, and the shape of GPT-2's small
+// model, which phase 10 loads. ns are the lengths of the window at which each is
+// timed, up to its T. New draws GPT-2's 124M parameters, and the model holds
+// 1 GB with its gradients, so it runs only under LLM_LONG (long).
+var sampleShapes = []struct {
+	name string
+	c    Config
+	ns   []int
+	long bool
+}{
+	{"S", Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4}, []int{1, 16, 64, 128, 256}, false},
+	{"M", wideM, []int{1, 16, 64, 128, 256}, false},
+	{"GPT-2", Config{V: 50257, T: 1024, D: 768, Heads: 12, L: 12}, []int{1, 64, 256, 512, 1024}, true},
+}
+
+// BenchmarkSample times one id of Sample after a prompt of n random ids, for
+// each shape and n of sampleShapes, and reports it in ms per id: the time that
+// the KV cache is measured against (D1 and derivation 7 of
+// tasks/09-inference.md). Sample computes the whole window again for every id,
+// so the time grows with n. One id is drawn before the loop, which grows the
+// model's buffers to the window. GPT-2's shape runs only under LLM_LONG:
+//
+//	go test -run '^$' -bench Sample ./internal/gpt
+func BenchmarkSample(b *testing.B) {
+	for _, s := range sampleShapes {
+		b.Run(s.name, func(b *testing.B) {
+			if s.long {
+				testutil.LongExperiment(b)
+			}
+			m := New(s.c, tensor.NewRNG(1))
+			for _, n := range s.ns {
+				b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+					prompt := testutil.RandomText(tensor.NewRNG(2), n, s.c.V)
+					rng := tensor.NewRNG(3)
+					m.Sample(rng, prompt, 1)
+					b.ReportAllocs()
+					for b.Loop() {
+						m.Sample(rng, prompt, 1)
+					}
+					b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/id")
+				})
+			}
+		})
 	}
 }
