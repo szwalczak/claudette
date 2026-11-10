@@ -85,11 +85,8 @@ func TestStories(t *testing.T) {
 			got.V, tok.Size(), tokenizer.EndOfText, end, len(got.IDs), len(got.Starts), len(want.IDs), len(want.Starts))
 	}
 	for k, s := range stories {
-		end := len(got.IDs)
-		if k+1 < len(got.Starts) {
-			end = got.Starts[k+1]
-		}
-		if text, err := tok.Decode(dataset.Ints(got.IDs[got.Starts[k]:end])); err != nil || text != s+tokenizer.EndOfText {
+		r := dataset.SegmentSpan(got.Starts, len(got.IDs), k)
+		if text, err := tok.Decode(dataset.Ints(got.IDs[r.Lo:r.Hi])); err != nil || text != s+tokenizer.EndOfText {
 			t.Errorf("segment %d decodes to %q (%v), want %q and %s", k, text, err, s, tokenizer.EndOfText)
 		}
 	}

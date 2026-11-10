@@ -233,11 +233,8 @@ func checkTokens(t *testing.T, path string, b *tokenizer.BPE, text string) {
 		t.Fatalf("%s: %d segments, want %d", path, len(toks.Starts), len(segs))
 	}
 	for k, seg := range segs {
-		end := len(toks.IDs)
-		if k+1 < len(segs) {
-			end = toks.Starts[k+1]
-		}
-		if got, err := b.Decode(dataset.Ints(toks.IDs[toks.Starts[k]:end])); err != nil || got != seg {
+		r := dataset.SegmentSpan(toks.Starts, len(toks.IDs), k)
+		if got, err := b.Decode(dataset.Ints(toks.IDs[r.Lo:r.Hi])); err != nil || got != seg {
 			t.Errorf("%s: segment %d decodes to %q, %v, want %q", path, k, got, err, seg)
 		}
 	}

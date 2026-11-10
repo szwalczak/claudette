@@ -261,11 +261,8 @@ func (c *corpus) encode(t *tokenizer.BPE) (err error) {
 func (c *corpus) tokensOf(part []int) int {
 	n := 0
 	for _, k := range part {
-		end := len(c.ids)
-		if k+1 < len(c.starts) {
-			end = c.starts[k+1]
-		}
-		n += end - c.starts[k]
+		r := dataset.SegmentSpan(c.starts, len(c.ids), k)
+		n += r.Hi - r.Lo
 		if c.stories {
 			n--
 		}

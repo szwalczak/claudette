@@ -72,13 +72,13 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 
 ```sh
 go test ./...                          # all tests, with the experiments (under two minutes)
-go test -short ./...                   # skips the experiments
-go test -race -short ./...                     # the race detector over the fast tests (about 4 min)
+go test -short ./...                   # skips the experiments (about 15 s)
+go test -race -short ./...                     # the race detector over the fast tests (about 2 min)
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
 benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
 go vet ./...
-go run ./cmd/fetch                             # download datasets into data/
+go run ./cmd/fetch                             # download every dataset into data/ and check its SHA-256; TinyStories' train is 2.2 GB
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
@@ -101,8 +101,8 @@ go run ./cmd/train                             # phase 7's GPT on Shakespeare's 
 go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
 go run ./cmd/train -corpus pan-tadeusz -dropout 0.2 -prompt '🙂\n'  # the poem's tokens (cmd/tokenize -corpus pan-tadeusz first); a sample after a character no corpus has
 go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -beta2 0.95 -wd 0.1 \
-  -warmup 330 -steps 3300 -accum 4 -every 250 -eval 524288 -save s.ckpt  # phase 8's S on 27M tokens of the stories (about 80 min)
-go run ./cmd/train -resume s.ckpt -prompts -n 0  # all of val again, then the continuations of the TinyStories paper's 44 prompts, to grade by hand (6 min)
+  -warmup 330 -steps 3300 -accum 4 -every 250 -eval 524288 -save s.ckpt  # phase 8's S on 27M tokens of the stories (about 40 min)
+go run ./cmd/train -resume s.ckpt -prompts -n 0  # all of val again, then the continuations of the TinyStories paper's 44 prompts, to grade by hand (about 4 min)
 LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
 go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training step at two shapes: phase 8's baseline, before and after each change (about 15 s)
 go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)
@@ -125,17 +125,17 @@ internal/         # library code, importable only from inside this module
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8)
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
-  optim/          # SGD, Adam, AdamW, LR schedules (phase 5)
-  trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7)
+  optim/          # SGD, Adam, AdamW, LR schedules (phase 5); their state as bytes, for a checkpoint (phase 8)
+  trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7); gradient accumulation, and the state of a run that resumes it (phase 8)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
-  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories (phase 8)
+  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories, checkpoints and the evaluation prompts (phase 8)
   studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7); the page's two tabs, its help, its look and logo (phase 7b)
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7); stories encoded on all cores (phase 8)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6, into ranges of positions from phase 8), the token file (phase 6), mapped (phase 8), a text as uint16 (phase 8), the stories of TinyStories and PolishStories and their split (phase 8), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6), replacing one by a rename (phase 8)
   parquet/        # one column of strings from a Parquet file: the Thrift compact protocol, Snappy, the hybrid of run-length and bit-packed runs, dictionary pages (phase 8)
   testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8)
-  gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7)
+  gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
 assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)

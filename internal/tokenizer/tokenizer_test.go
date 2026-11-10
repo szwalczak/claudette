@@ -229,11 +229,8 @@ func checkSegmentSplit(t *testing.T, tok Tokenizer, text string) (ids, starts []
 		t.Fatal(err)
 	}
 	for k, seg := range segs {
-		end := len(ids)
-		if k+1 < len(starts) {
-			end = starts[k+1]
-		}
-		if got, err := tok.Decode(ids[starts[k]:end]); err != nil || got != seg {
+		r := dataset.SegmentSpan(starts, len(ids), k)
+		if got, err := tok.Decode(ids[r.Lo:r.Hi]); err != nil || got != seg {
 			t.Fatalf("chunk %d decodes to %q, %v, want %q", k, got, err, seg)
 		}
 	}

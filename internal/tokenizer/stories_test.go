@@ -57,10 +57,8 @@ func TestEncodeStories(t *testing.T) {
 	}
 	ids, starts, _ := EncodeStories(b, stories)
 	for k, s := range stories {
-		seg := ids[starts[k]:]
-		if k+1 < len(starts) {
-			seg = ids[starts[k]:starts[k+1]]
-		}
+		r := dataset.SegmentSpan(starts, len(ids), k)
+		seg := ids[r.Lo:r.Hi]
 		text, err := b.Decode(dataset.Ints(seg[:len(seg)-1]))
 		if err != nil || text != s || seg[len(seg)-1] != uint16(end) || slices.Contains(seg[:len(seg)-1], uint16(end)) {
 			t.Fatalf("story %d: %q decodes to %q (%v), or its segment does not end in the one id %d", k, s, text, err, end)
@@ -164,12 +162,9 @@ func encodeStories(t *testing.T, b *BPE, stories []string) storyTokens {
 		t.Fatal(err)
 	}
 	lengths := make([]int, len(starts))
-	for k, s := range starts {
-		end := len(ids)
-		if k+1 < len(starts) {
-			end = starts[k+1]
-		}
-		lengths[k] = end - s
+	for k := range starts {
+		r := dataset.SegmentSpan(starts, len(ids), k)
+		lengths[k] = r.Hi - r.Lo
 	}
 	tokens := len(ids) - len(stories)
 	return storyTokens{float64(bytesIn(stories)) / float64(tokens), tokens, took, lengths}

@@ -131,13 +131,10 @@ func storyParts(t *testing.T, s dataset.Positions, starts []int, total int) []in
 	t.Helper()
 	part := partOf(t, s, total)
 	parts := make([]int, len(starts))
-	for c, start := range starts {
-		parts[c] = part[start]
-		end := total
-		if c+1 < len(starts) {
-			end = starts[c+1]
-		}
-		for x := start; x < end; x++ {
+	for c := range starts {
+		r := dataset.SegmentSpan(starts, total, c)
+		parts[c] = part[r.Lo]
+		for x := r.Lo; x < r.Hi; x++ {
 			if part[x] != parts[c] {
 				t.Fatalf("story %d is in parts %d and %d", c, parts[c], part[x])
 			}

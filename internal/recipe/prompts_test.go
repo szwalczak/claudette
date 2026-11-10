@@ -424,6 +424,7 @@ func TestWordSpans(t *testing.T) {
 	}{
 		{"", nil},
 		{"Don't go!", [][2]int{{0, 3}, {4, 5}, {6, 8}}},
+		{"'Hi,' she said.", [][2]int{{1, 3}, {6, 9}, {10, 14}}}, // an apostrophe after no letter starts no word
 		{"Zażółć jaźń.", [][2]int{{0, 10}, {11, 17}}},
 		{"x\xffy", [][2]int{{0, 1}, {2, 3}}},
 		{" 🌸a", [][2]int{{5, 6}}},

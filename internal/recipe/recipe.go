@@ -9,7 +9,11 @@
 // the two commands share (report.go). The split and the baseline are those of D1
 // and step 1 of tasks/04-mlp.md, the optimizers and schedules those of
 // tasks/05-deep.md, and bits per byte, in which the programs report a loss, and
-// the token files those of tasks/06-bpe.md.
+// the token files those of tasks/06-bpe.md. tasks/08-tinystories.md added the
+// corpora of stories, on a token file mapped once (corpus.go); a step's
+// micro-batches (Accum) and a log scored on a sample of whole stories or chunks
+// (Eval); a run's checkpoint and its resumption (checkpoint.go); and the
+// evaluation prompts, whose continuations are graded by hand (prompts.go).
 package recipe
 
 import (

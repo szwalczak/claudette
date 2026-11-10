@@ -54,11 +54,11 @@ func TestReuse(t *testing.T) {
 	}
 
 	small := FromSlice(seq(6), 2, 3)
-	got := Reuse(small, 3, 3)
+	got := Reuse(small, 7) // one past the capacity
 	if got == small || sameMemory(got.Data, small.Data) {
 		t.Error("Reuse past the capacity kept the tensor")
 	}
-	checkTensor(t, got, []int{3, 3}, make([]float32, 9))
+	checkTensor(t, got, []int{7}, make([]float32, 7))
 	checkTensor(t, small, []int{2, 3}, seq(6))
 
 	if n := testing.AllocsPerRun(100, func() { Reuse(buf, 3, 4) }); n != 0 {
