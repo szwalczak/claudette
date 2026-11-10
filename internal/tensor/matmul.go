@@ -19,15 +19,19 @@ import (
 // The sum is accumulated in float32 (decision D4); derivation 6 bounds its
 // error. For k = 0 every sum is empty, so C is all zeros.
 //
-// It runs the fastest kernel (step 12): matmulBlocked on one core, or
-// matmulParallel on every core once m·k·n reaches parallelMin. Both add the
-// terms of each cᵢⱼ in the order of matmulNaive, so the result does not
-// depend on the choice, nor on the number of cores (derivation 6).
+// It runs the fastest kernel (step 12): matmulFast on one core, which is
+// matmulNEON on arm64 (step 13 of tasks/08-tinystories.md) and matmulBlocked
+// elsewhere, or matmulParallel on every core once m·k·n reaches parallelMin.
+// All of them add the terms of each cᵢⱼ in the order of matmulNaive, so the
+// result does not depend on the choice, nor on the number of cores, nor on the
+// build tag purego (derivation 6). It may depend on the architecture: arm64
+// fuses each step into one multiply-add, rounded once, and amd64 fuses it
+// only from GOAMD64=v3 on.
 //
 // Panics unless a and b are 2-D and a.Shape[1] == b.Shape[0].
 func MatMul(a, b *Tensor) *Tensor { return matmul(nil, a, b, true) }
 
-// MatMulSerial is MatMul on the calling goroutine, with matmulBlocked at every
+// MatMulSerial is MatMul on the calling goroutine, with matmulFast at every
 // size (D7 of tasks/08-tinystories.md): for the products inside a unit of
 // ParallelFor, which other goroutines already run in parallel. Its result is
 // MatMul's, to the bit. Panics as MatMul does.
@@ -54,7 +58,7 @@ func matmul(c, a, b *Tensor, parallel bool) *Tensor {
 	}
 	m, k, n := a.Shape[0], a.Shape[1], b.Shape[1]
 	c = Reuse(c, m, n)
-	kernel := matmulBlocked
+	kernel := matmulFast
 	if parallel && m*k*n >= parallelMin {
 		kernel = matmulParallel
 	}
@@ -64,8 +68,14 @@ func matmul(c, a, b *Tensor, parallel bool) *Tensor {
 }
 
 // parallelMin is the size m·k·n from which MatMul runs on every core: 64³,
-// about 0.5 MFLOP, 18 µs on one core. For smaller products, starting the
-// workers and waking their threads costs more than they save (step 10).
+// about 0.5 MFLOP, 18 µs on one core with matmulBlocked. For smaller products,
+// starting the workers and waking their threads costs more than they save
+// (step 10). matmulNEON takes 4.5 µs at 64³, where eight workers are 7–11%
+// slower than one, and they are 28% faster at 72³ (step 13 of
+// tasks/08-tinystories.md).
+// That puts the crossing near 68³, as phase 1's rule T₁ > t₀·S/(S − 1) does at
+// t₀ ≈ 4 µs, so 64³ stays: a threshold anywhere between costs a few percent on
+// the products near it, and none of a training step's are.
 const parallelMin = 64 * 64 * 64
 
 // matmulNaive computes C = A·B on row-major buffers: a holds A (m×k), b holds
@@ -211,7 +221,14 @@ func matmulTiledBy(c, a, b []float32, m, k, n, t int) {
 //
 // When m or n is not a multiple of 4, the rows and columns left over go to
 // matmulIKJBlock.
-func matmulBlocked(c, a, b []float32, m, k, n int) {
+func matmulBlocked(c, a, b []float32, m, k, n int) { matmulBlockedFrom(c, a, b, m, k, n, 0) }
+
+// matmulBlockedFrom is matmulBlocked on all of C but the block in rows
+// [0, m−m%4) and columns [0, j0), which matmulNEON's assembly has computed: the
+// 4×4 blocks from column j0 on, then the columns and the rows left over. The
+// block is left unchanged. j0 is a multiple of 4, at most n−n%4; this is not
+// checked. At j0 = 0 it is matmulBlocked.
+func matmulBlockedFrom(c, a, b []float32, m, k, n, j0 int) {
 	m4, n4 := m-m%4, n-n%4
 	for i := 0; i < m4; i += 4 {
 		// Rows i…i+3 of A, all of length k, so a0[p] … a3[p] for p < k need
@@ -220,7 +237,7 @@ func matmulBlocked(c, a, b []float32, m, k, n int) {
 		a1 := a[(i+1)*k:][:k]
 		a2 := a[(i+2)*k:][:k]
 		a3 := a[(i+3)*k:][:k]
-		for j := 0; j < n4; j += 4 {
+		for j := j0; j < n4; j += 4 {
 			var c00, c01, c02, c03,
 				c10, c11, c12, c13,
 				c20, c21, c22, c23,
@@ -248,11 +265,11 @@ func matmulBlocked(c, a, b []float32, m, k, n int) {
 }
 
 // parallelRows is the number of rows of C in each block of matmulParallelBy:
-// the height of matmulBlocked's 4×4 block, so only the last block has rows
-// left over. Every 4 rows read all of B whatever the block size, so smaller
-// blocks cost only more steps of the counter, and leave less work for the
-// slowest core at the end (derivation 5). Of 4, 8, 16 and 32 rows, 4 was the
-// fastest (step 10).
+// the height of matmulBlocked's 4×4 block and of matmulNEON's 4×16, so only
+// the last block has rows left over. Every 4 rows read all of B whatever the
+// block size, so smaller blocks cost only more steps of the counter, and leave
+// less work for the slowest core at the end (derivation 5). Of 4, 8, 16 and 32
+// rows, 4 was the fastest (step 10).
 const parallelRows = 4
 
 // matmulParallel computes C = A·B like matmulNaive (same buffers, lengths and
@@ -263,20 +280,20 @@ func matmulParallel(c, a, b []float32, m, k, n int) {
 }
 
 // matmulParallelBy computes C = A·B like matmulNaive, with up to w workers
-// running matmulBlocked at once, each on its own blocks of rows of C
+// running matmulFast at once, each on its own blocks of rows of C
 // (derivation 5). The rows I = [i₀, i₁) of C need only the same rows of A,
 // and all of B:
 //
 //	c[I,:] = a[I,:]·B
 //
 // In row-major order these rows are the subslices c[i₀n : i₁n] and
-// a[i₀k : i₁k], so matmulBlocked computes them unchanged. The workers write
+// a[i₀k : i₁k], so matmulFast computes them unchanged. The workers write
 // disjoint rows of C and only read A and B, so they need no locks. A worker
 // that finishes a block takes the next one from a shared counter, so faster
 // cores do more blocks (dynamic scheduling): parallelForBy, whose caller is one
 // of the workers, and returns when every block is done.
 //
-// Each cᵢⱼ is computed by matmulBlocked, so its terms come in the order
+// Each cᵢⱼ is computed by matmulFast, so its terms come in the order
 // p = 0, 1, …, k−1, starting from 0, as in matmulNaive.
 //
 // Panics if w < 1.
@@ -285,6 +302,6 @@ func matmulParallelBy(c, a, b []float32, m, k, n, w int) {
 	parallelForBy(blocks, w, func(i int) {
 		i0 := i * parallelRows
 		i1 := min(i0+parallelRows, m)
-		matmulBlocked(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n)
+		matmulFast(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n)
 	})
 }

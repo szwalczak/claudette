@@ -106,6 +106,7 @@ go run ./cmd/train -resume s.ckpt -prompts -n 0  # all of val again, then the co
 LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
 go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training step at two shapes: phase 8's baseline, before and after each change (about 15 s)
 go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)
+go test -tags purego ./internal/tensor          # the Go kernel in place of the NEON assembly (phase 8 step 13)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```
@@ -119,7 +120,7 @@ that are not libraries: programs in `cmd/`, all other code in `internal/`.
 cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7); later sample
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8)
-  tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, and the buffers a layer keeps (phase 8)
+  tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8)
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7)

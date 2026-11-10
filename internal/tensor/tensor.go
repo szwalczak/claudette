@@ -1,6 +1,8 @@
 // Package tensor implements an n-dimensional float32 array (a flat buffer
 // seen through a shape and strides) and the linear algebra the model needs.
-// The plan and derivations are in tasks/01-tensors.md.
+// The plan and derivations are in tasks/01-tensors.md. Phase 8 ran every op on
+// all cores, let a layer keep its buffers, and gave arm64 a matrix product in
+// NEON assembly (parallel.go, matmul_arm64.s, tasks/08-tinystories.md).
 //
 // Conventions:
 //   - Row-major layout: the last index varies fastest.

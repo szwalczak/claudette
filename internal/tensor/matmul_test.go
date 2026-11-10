@@ -14,14 +14,16 @@ type matmulKernel struct {
 }
 
 // matmulKernels lists every matmul kernel (decision D5); BenchmarkMatMul
-// runs each one.
-var matmulKernels = []matmulKernel{
+// runs each one. archKernels are those of the machine's architecture: neon on
+// arm64 (matmul_arm64_test.go), none elsewhere.
+var matmulKernels = slices.Concat([]matmulKernel{
 	{"naive", matmulNaive},
 	{"ikj", matmulIKJ},
 	{"tiled", matmulTiled},
 	{"blocked", matmulBlocked},
+}, archKernels, []matmulKernel{
 	{"parallel", matmulParallel},
-}
+})
 
 // matmulTestKernels are the kernels the tests run: matmulKernels plus
 // matmulTiledBy with tiles of 1 (one element per block) and 3 (a clipped
@@ -235,8 +237,70 @@ func bitDiffs(got, want []float32) int {
 	return differ
 }
 
+// sentinel is a NaN with a payload, 0x7fc0dead. The hardware's NaNs have none
+// (0x7fc00000), so no product of the tests gives these bits. A test fills C
+// with it, and so sees which elements a kernel writes.
+var sentinel = math.Float32frombits(0x7fc0dead)
+
+// checkWritten returns nil if got, an m×n result, holds want's bits where
+// written(i, j) holds and sentinel's everywhere else. Otherwise it returns an
+// error for the first element that does not.
+func checkWritten(got, want []float32, m, n int, written func(i, j int) bool) error {
+	for i := range m {
+		for j := range n {
+			x := sentinel
+			if written(i, j) {
+				x = want[i*n+j]
+			}
+			if g := got[i*n+j]; math.Float32bits(g) != math.Float32bits(x) {
+				return fmt.Errorf("c[%d,%d] = %v (%#08x), want %v (%#08x)",
+					i, j, g, math.Float32bits(g), x, math.Float32bits(x))
+			}
+		}
+	}
+	return nil
+}
+
+// edgeShapes are the shapes of the tests of the kernels' edges: every m from
+// 0 to 9 and n from 0 to 37 at k = 0, 1, 2 and 19. So no block of 4 rows, one
+// and two of them, no block of 16 columns, one and two, and every remainder of
+// m mod 4 and of n mod 16.
+func edgeShapes() []matmulShape {
+	var shapes []matmulShape
+	for _, k := range []int{0, 1, 2, 19} {
+		for m := range 10 {
+			for n := range 38 {
+				shapes = append(shapes, matmulShape{m, k, n})
+			}
+		}
+	}
+	return shapes
+}
+
+// TestMatMulBlockedFrom checks the part of matmulBlocked that matmulNEON
+// calls: from every column j0 that is a multiple of 4, it gives
+// matmulBlocked's bits everywhere but the block of rows [0, m−m%4) and columns
+// [0, j0), which it leaves as it was. An element that matmulNEON wrote twice,
+// once in its assembly and once here, would get the same bits both times, so
+// only C filled with the sentinel shows it.
+func TestMatMulBlockedFrom(t *testing.T) {
+	for _, s := range edgeShapes() {
+		a, b := s.inputs()
+		want := make([]float32, s.m*s.n)
+		matmulBlocked(want, a, b, s.m, s.k, s.n)
+		m4 := s.m - s.m%4
+		for j0 := 0; j0 <= s.n-s.n%4; j0 += 4 {
+			got := slices.Repeat([]float32{sentinel}, s.m*s.n)
+			matmulBlockedFrom(got, a, b, s.m, s.k, s.n, j0)
+			if err := checkWritten(got, want, s.m, s.n, func(i, j int) bool { return i >= m4 || j >= j0 }); err != nil {
+				t.Errorf("%v from column %d: %v", s, j0, err)
+			}
+		}
+	}
+}
+
 // TestMatMulDispatch runs MatMul just below parallelMin, where it uses
-// matmulBlocked, and at it, where it uses matmulParallel. Either way the
+// matmulFast, and at it, where it uses matmulParallel. Either way the
 // result is naive's bit for bit (derivation 6); which kernel ran shows only
 // in the speed.
 func TestMatMulDispatch(t *testing.T) {
@@ -319,12 +383,13 @@ func BenchmarkTileSize(b *testing.B) {
 	benchmarkKernels(b, kernelsBy("tiled", matmulTiledBy, 16, 32, 64, 128, 256), benchmarkShapes)
 }
 
-// BenchmarkWorkers measures matmulParallelBy's speedup over matmulBlocked
-// with 1, 2, 4 and 8 workers (step 10). Besides the protocol sizes it runs
+// BenchmarkWorkers measures matmulParallelBy's speedup over matmulFast, the
+// kernel that each of its workers runs, with 1, 2, 4 and 8 workers (step 10;
+// matmulFast was matmulBlocked then). Besides the protocol sizes it runs
 // N = 32 and 48, between which parallelism starts to pay off. Like
 // BenchmarkTileSize, the benchmark protocol skips it.
 func BenchmarkWorkers(b *testing.B) {
-	kernels := slices.Concat([]matmulKernel{{"blocked", matmulBlocked}},
+	kernels := slices.Concat([]matmulKernel{{"fast", matmulFast}},
 		kernelsBy("parallel", matmulParallelBy, 1, 2, 4, 8))
 	benchmarkKernels(b, kernels, slices.Concat([]matmulShape{{32, 32, 32}, {48, 48, 48}}, benchmarkShapes))
 }
