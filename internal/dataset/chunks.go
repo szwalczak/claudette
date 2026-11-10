@@ -106,14 +106,17 @@ func SegmentSplit(starts []int, total int, valFrac, testFrac float64, seed uint6
 func segmentRanges(starts []int, total int, segs []int) Ranges {
 	var r Ranges
 	for _, c := range segs {
-		r.add(segmentSpan(starts, total, c))
+		r.add(SegmentSpan(starts, total, c))
 	}
 	return r
 }
 
-// segmentSpan returns the positions of segment c of starts in a text of total
-// positions: [starts[c], starts[c+1]), the last one [starts[K−1], total).
-func segmentSpan(starts []int, total, c int) Range {
+// SegmentSpan returns the positions of segment c of starts in a text of total
+// positions: [starts[c], starts[c+1]), the last one [starts[K−1], total). On a
+// token file, segment c is IDs[SegmentSpan(Starts, len(IDs), c)], a story and
+// its <|endoftext|> on a corpus of stories (D4 of tasks/08-tinystories.md). It
+// does not check starts, and panics unless 0 ≤ c < K.
+func SegmentSpan(starts []int, total, c int) Range {
 	end := total
 	if c+1 < len(starts) {
 		end = starts[c+1]
@@ -302,7 +305,7 @@ func segmentsOf(name string, pos Ranges, starts []int) (segment func(t int) int,
 			c, _ := slices.BinarySearch(starts, t+1) // the first start past t, so empty segments are skipped
 			return c - 1
 		},
-		func(c int) Range { return segmentSpan(starts, math.MaxInt, c) }
+		func(c int) Range { return SegmentSpan(starts, math.MaxInt, c) }
 }
 
 // share returns the take of keep that keeps the first ⌊frac·K⌋ of K segments,
@@ -314,39 +317,68 @@ func share(name string, frac float64) func([]touchedSegment) int {
 	return func(order []touchedSegment) int { return floorFrac(len(order), frac) }
 }
 
-// touchedSegment is a segment c that the positions of keep touch, and size, how
-// many of them it holds.
+// touchedSegment is a segment c that the positions of a draw touch, and size,
+// how many of them it holds.
 type touchedSegment struct{ c, size int }
 
-// keep is the draw of KeepChunks, KeepSegments and SampleSegments: segment
-// gives the number of the segment of a position, and span the positions of a
-// segment, empty for a segment that holds none. Segments are consecutive, so a
-// run of pos touches every segment from that of its first position to that of
-// its last, but those that are empty. The K segments that pos touches, in
-// ascending order, are shuffled with tensor.NewRNG(seed) (shuffle), and the
-// result is the positions of pos in the first take(order) of them, order being
-// those segments as shuffled, with the positions of pos that each holds.
-func keep(pos Ranges, seed uint64, segment func(t int) int, span func(c int) Range, take func(order []touchedSegment) int) Ranges {
-	// touched calls f with each segment c that a run of pos touches, in order, and
-	// the positions of the run inside it. A run may end in the segment where the
-	// next one starts, so c can come twice in a row, and never goes down.
-	touched := func(f func(c int, part Range)) {
-		for _, run := range pos.runs {
-			for c, last := segment(run.Lo), segment(run.Hi-1); c <= last; c++ {
-				if s := span(c); s.Lo < s.Hi {
-					f(c, Range{max(run.Lo, s.Lo), min(run.Hi, s.Hi)})
-				}
+// ShuffledSegments returns the numbers of the segments of starts that pos
+// touches, in the order in which KeepSegments and SampleSegments draw them with
+// this seed: ascending, then shuffled with tensor.NewRNG(seed). So
+// SampleSegments(pos, starts, n, seed) holds the positions of pos in a prefix
+// of it, and so does KeepSegments(pos, starts, frac, seed), in the first
+// ⌊frac·K⌋ of its K. A draw of whole segments by a rule of their own takes
+// them in this order: the openings of the val stories that the Polish models
+// continue (D15 of tasks/08-tinystories.md).
+//
+// An empty segment is never among them, and no positions touch none. The same
+// arguments give the same order. Panics as KeepSegments does for starts.
+func ShuffledSegments(pos Ranges, starts []int, seed uint64) []int {
+	segment, span := segmentsOf("ShuffledSegments", pos, starts)
+	order := shuffled(pos, seed, segment, span)
+	cs := make([]int, len(order))
+	for i, s := range order {
+		cs[i] = s.c
+	}
+	return cs
+}
+
+// touched calls f with each segment c that a run of pos touches, in order, and
+// the positions of the run inside it: segment gives the number of the segment
+// of a position, and span the positions of a segment, empty for a segment that
+// holds none. Segments are consecutive, so a run of pos touches every segment
+// from that of its first position to that of its last, but those that are
+// empty. A run may end in the segment where the next one starts, so c can come
+// twice in a row, and never goes down.
+func touched(pos Ranges, segment func(t int) int, span func(c int) Range, f func(c int, part Range)) {
+	for _, run := range pos.runs {
+		for c, last := segment(run.Lo), segment(run.Hi-1); c <= last; c++ {
+			if s := span(c); s.Lo < s.Hi {
+				f(c, Range{max(run.Lo, s.Lo), min(run.Hi, s.Hi)})
 			}
 		}
 	}
+}
+
+// shuffled returns the K segments that pos touches (touched), each with the
+// positions of pos that it holds, in ascending order shuffled with
+// tensor.NewRNG(seed) (shuffle).
+func shuffled(pos Ranges, seed uint64, segment func(t int) int, span func(c int) Range) []touchedSegment {
 	var order []touchedSegment // the segments of pos, ascending until shuffled
-	touched(func(c int, part Range) {
+	touched(pos, segment, span, func(c int, part Range) {
 		if len(order) == 0 || order[len(order)-1].c != c {
 			order = append(order, touchedSegment{c: c})
 		}
 		order[len(order)-1].size += part.Hi - part.Lo
 	})
 	shuffle(order, tensor.NewRNG(seed))
+	return order
+}
+
+// keep is the draw of KeepChunks, KeepSegments and SampleSegments, with segment
+// and span as touched takes them: the positions of pos in the first take(order)
+// segments of order, the segments that pos touches as shuffled returns them.
+func keep(pos Ranges, seed uint64, segment func(t int) int, span func(c int) Range, take func(order []touchedSegment) int) Ranges {
+	order := shuffled(pos, seed, segment, span)
 	kept := make([]int, take(order))
 	for i := range kept {
 		kept[i] = order[i].c
@@ -354,7 +386,7 @@ func keep(pos Ranges, seed uint64, segment func(t int) int, span func(c int) Ran
 	slices.Sort(kept)
 	var out Ranges
 	k := 0 // the first kept segment not below the current one
-	touched(func(c int, part Range) {
+	touched(pos, segment, span, func(c int, part Range) {
 		for k < len(kept) && kept[k] < c {
 			k++
 		}

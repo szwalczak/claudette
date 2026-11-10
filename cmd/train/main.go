@@ -38,7 +38,8 @@
 // -seed + 3 and train's with -seed + 4 (D13 there). A sample is a story's start:
 // <|endoftext|>, which every story follows in training, and then -prompt (D15).
 // -prompts then continues the corpus's evaluation prompts, on tinystories the 44
-// of the TinyStories paper, each after <|endoftext|> with at most 400 tokens of a
+// of the TinyStories paper and on polishstories the openings of 20 val stories,
+// their first 25 words, each after <|endoftext|> with at most 400 tokens of a
 // generator of the seed 1 of its own, cut at the first <|endoftext|> that the
 // model writes; and says how many of them ended, and how many of their words no
 // train story contains (D15). A corpus without such prompts is an error.
@@ -205,7 +206,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, seed + 2 the sample, seed + 3 and seed + 4 the samples of -eval")
 	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
-	fs.BoolVar(&cfg.prompts, "prompts", false, "after the sample, continue the corpus's evaluation prompts, the 44 of the TinyStories paper on tinystories")
+	fs.BoolVar(&cfg.prompts, "prompts", false, "after the sample, continue the corpus's evaluation prompts: the 44 of the TinyStories paper on tinystories, the openings of 20 val stories on polishstories")
 	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
 	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
 	fs.StringVar(&cfg.cpuprofile, "cpuprofile", "", "write a CPU profile of the run to this file, for go tool pprof")
@@ -224,8 +225,8 @@ func newFlags(cfg *config) *flag.FlagSet {
 // and -memprofile the profiles. It returns an error for a recipe that fails
 // Check, a negative -n, a checkpoint that recipe.Resume refuses or that is not
 // of a GPT, a corpus that cannot be loaded (recipe.Load), -prompts on a corpus
-// without evaluation prompts or with a file of them that cannot be read, a
-// prompt that the vocabulary cannot encode, a CPU profile that cannot start, a
+// whose evaluation prompts recipe.Prompts cannot give, a prompt that the
+// vocabulary cannot encode, a CPU profile that cannot start, a
 // checkpoint that cannot be written, which ends the run there, or the first
 // failed write. All but the last two come before anything is printed.
 func run(w io.Writer, cfg config) (err error) {
@@ -255,7 +256,7 @@ func run(w io.Writer, cfg config) (err error) {
 	}
 	var prompts []string // the evaluation prompts, read before training so that a missing file costs no run
 	if cfg.prompts {
-		if prompts, err = recipe.Prompts(cfg.data, r.Corpus); err != nil {
+		if prompts, err = recipe.Prompts(cfg.data, c); err != nil {
 			return fmt.Errorf("-prompts: %w", err)
 		}
 	}

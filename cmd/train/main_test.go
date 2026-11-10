@@ -424,6 +424,52 @@ func TestRunPrompts(t *testing.T) {
 	}
 }
 
+// TestRunPolishPrompts: on polishstories, -prompts continues the openings of
+// val stories that recipe.Prompts gives, and the report ends with what
+// PrintPrompts writes of them. Too few val stories of more than 25 words for
+// the prompts is an error before anything is printed.
+func TestRunPolishPrompts(t *testing.T) {
+	dir := t.TempDir()
+	stories := make([]string, 800)
+	for k := range stories {
+		stories[k] = fmt.Sprintf("Ola %d ma psa.%s Koniec.", k, strings.Repeat(" Pies biega po łące i szczeka.", 6))
+	}
+	tokentest.Stories(t, dir, "polishstories", stories, 300)
+	cfg := smallConfig(dir)
+	r := &cfg.recipe
+	r.Corpus, r.Vocab, r.Eval = "polishstories", 300, 100
+	cfg.prompts, cfg.n = true, 5
+	out := output(t, cfg)
+
+	c, err := recipe.Load(dir, *r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts, err := recipe.Prompts(dir, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := recipe.New(*r, c)
+	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+	var b strings.Builder
+	if err := x.PrintPrompts(cli.NewPrinter(&b), c, log[len(log)-1], prompts, recipe.ContinueIDs); err != nil {
+		t.Fatal(err)
+	}
+	want := b.String()
+	if !strings.HasSuffix(out, "\n"+want) || !strings.Contains(want, "\ncontinuations of 20 prompts") {
+		t.Errorf("the report ends\n%s\nwant\n%s", out, want)
+	}
+
+	for k := range stories {
+		stories[k] = fmt.Sprintf("Ola %d ma psa.", k)
+	}
+	tokentest.Stories(t, dir, "polishstories", stories, 300)
+	b.Reset()
+	if err := run(&b, cfg); err == nil || !strings.HasPrefix(err.Error(), "-prompts: polishstories has 0 val stories of more than 25 words, want 20") || b.Len() != 0 {
+		t.Errorf("stories too short for the prompts: %v, and printed %q", err, b.String())
+	}
+}
+
 // TestRunClock: with a clock the lines of the log end with the time and the speed,
 // which recipe's TestReportClock checks to the digit; without one, as in the other
 // tests, they do not.

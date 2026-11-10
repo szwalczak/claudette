@@ -23,14 +23,69 @@ const (
 	ContinueSeed = 1
 )
 
-// Prompts returns the evaluation prompts of the corpus called corpus, read
-// from dir: on tinystories the 44 of the TinyStories paper
-// (dataset.TinyStoriesPrompts). Any other corpus has none, which is an error.
-func Prompts(dir, corpus string) ([]string, error) {
-	if corpus != "tinystories" {
-		return nil, fmt.Errorf("%s has no evaluation prompts: tinystories has the 44 of its paper (D15 of tasks/08-tinystories.md)", corpus)
+// The prompts of PolishStories (D15 of tasks/08-tinystories.md): the openings
+// of PolishPrompts val stories drawn with OpeningSeed, each cut after its first
+// OpeningWords words.
+const (
+	PolishPrompts = 20
+	OpeningWords  = 25
+	OpeningSeed   = 1
+)
+
+// Prompts returns the evaluation prompts of c (D15 of tasks/08-tinystories.md):
+// on tinystories the 44 of the TinyStories paper, read from dir
+// (dataset.TinyStoriesPrompts); on polishstories the openings of PolishPrompts
+// of its val stories (Corpus.openings), which train does not hold and nobody
+// has to write. Any other corpus has none, which is an error.
+func Prompts(dir string, c *Corpus) ([]string, error) {
+	switch c.Name {
+	case "tinystories":
+		return dataset.TinyStoriesPrompts(dir)
+	case "polishstories":
+		return c.openings(PolishPrompts, OpeningWords, OpeningSeed)
 	}
-	return dataset.TinyStoriesPrompts(dir)
+	return nil, fmt.Errorf("%s has no evaluation prompts: tinystories has the 44 of its paper, and polishstories the openings of %d val stories (D15 of tasks/08-tinystories.md)",
+		c.Name, PolishPrompts)
+}
+
+// openings returns the openings of n val stories of c, a corpus of stories. It
+// takes the val stories in the order of dataset.ShuffledSegments with seed, and
+// of each that has more than k words (words) the text up to the end of its kth
+// (afterWords), until it has n. A story is its segment (dataset.SegmentSpan)
+// decoded without its <|endoftext|>. So an opening stops after a word,
+// mid-sentence most often, as the TinyStories paper's prompts do, and its story
+// goes on past it. It is an error if val holds fewer than n such stories.
+func (c *Corpus) openings(n, k int, seed uint64) ([]string, error) {
+	var list []string
+	for _, s := range dataset.ShuffledSegments(c.Split.Val, c.Starts, seed) {
+		if len(list) == n {
+			break
+		}
+		story := dataset.SegmentSpan(c.Starts, len(c.IDs), s)
+		text, _ := c.Tok.Decode(dataset.Ints(c.IDs[story.Lo : story.Hi-1])) // ids of the vocabulary decode; Hi−1 is its <|endoftext|> (D4)
+		if end, ok := afterWords(text, k); ok {
+			list = append(list, text[:end])
+		}
+	}
+	if len(list) < n {
+		return nil, fmt.Errorf("%s has %d val stories of more than %d words, want %d", c.Name, len(list), k, n)
+	}
+	return list, nil
+}
+
+// afterWords returns the byte just past the kth word of text (wordSpans), and
+// whether another word follows: where an opening of k words ends, if its story
+// goes on. A text of k words or fewer gives the end of its last word, if any,
+// and false; k = 0 gives 0, and whether text has a word.
+func afterWords(text string, k int) (int, bool) {
+	i, end := 0, 0 // the words read, and the byte past the last of them
+	for _, hi := range wordSpans(text) {
+		if i == k {
+			return end, true
+		}
+		i, end = i+1, hi
+	}
+	return end, false
 }
 
 // continuation is what a model wrote after a prompt.
@@ -123,26 +178,38 @@ func percent(k, n int) string {
 	return fmt.Sprintf("%.1f%%", 100*float64(k)/float64(n))
 }
 
-// words yields the words of text in order, each lowercased: its maximal runs of
-// letters (unicode.IsLetter), so that "Don't" is "don" and "t", and a byte
-// that is not UTF-8 ends a word as a space would. Lowercase makes the first
-// word of a sentence the word it is elsewhere.
+// words yields the words of text (wordSpans) in order, each lowercased, so that
+// the first word of a sentence is the word it is elsewhere.
 func words(text string) iter.Seq[string] {
 	return func(yield func(string) bool) {
+		for lo, hi := range wordSpans(text) {
+			if !yield(strings.ToLower(text[lo:hi])) {
+				return
+			}
+		}
+	}
+}
+
+// wordSpans yields the words of text in order, each as the bytes [lo, hi) that
+// it takes in text: its maximal runs of letters (unicode.IsLetter), so that
+// "Don't" is "Don" and "t", and a byte that is not UTF-8 ends a word as a
+// space would.
+func wordSpans(text string) iter.Seq2[int, int] {
+	return func(yield func(lo, hi int) bool) {
 		start := -1 // the first byte of the word being read; -1 between words
 		for i, r := range text {
 			switch {
 			case unicode.IsLetter(r) && start < 0:
 				start = i
 			case !unicode.IsLetter(r) && start >= 0:
-				if !yield(strings.ToLower(text[start:i])) {
+				if !yield(start, i) {
 					return
 				}
 				start = -1
 			}
 		}
 		if start >= 0 {
-			yield(strings.ToLower(text[start:]))
+			yield(start, len(text))
 		}
 	}
 }

@@ -82,11 +82,7 @@ func namedStories(n int) []string {
 // by its last position, its <|endoftext|>: the first FirstTarget positions are
 // nobody's.
 func inTrainPart(c *Corpus, k int) bool {
-	end := len(c.IDs)
-	if k+1 < len(c.Starts) {
-		end = c.Starts[k+1]
-	}
-	return c.Train.Contains(end - 1)
+	return c.Train.Contains(dataset.SegmentSpan(c.Starts, len(c.IDs), k).Hi - 1)
 }
 
 // TestUnseen: the words that train never contains are the words of the stories
@@ -274,23 +270,205 @@ func TestPrintPromptsEdges(t *testing.T) {
 	}
 }
 
-// TestPrompts: tinystories has the prompts of its file, and the other corpora
-// none, which is an error that names the corpus; a missing file says to fetch it.
+// TestPrompts: tinystories has the prompts of its file, polishstories the
+// openings of its val stories (TestOpenings), and the other corpora none, which
+// is an error that names the corpus; a missing file says to fetch it.
 func TestPrompts(t *testing.T) {
 	dir := t.TempDir()
 	src, _ := fetch.Lookup("tinystories-prompts")
 	if err := os.WriteFile(filepath.Join(dir, src.File), []byte("---\n- |-\n  Once upon a time\n- |-\n  Lily\n\n  saw"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := Prompts(dir, "tinystories"); err != nil || !slices.Equal(got, []string{"Once upon a time", "Lily\n\nsaw"}) {
+	tiny := &Corpus{Name: "tinystories"}
+	if got, err := Prompts(dir, tiny); err != nil || !slices.Equal(got, []string{"Once upon a time", "Lily\n\nsaw"}) {
 		t.Errorf("tinystories: %q, %v", got, err)
 	}
-	for _, corpus := range []string{"polishstories", "shakespeare"} {
-		if got, err := Prompts(dir, corpus); err == nil || got != nil || !strings.HasPrefix(err.Error(), corpus+" has no evaluation prompts") {
-			t.Errorf("%s: %q, %v", corpus, got, err)
+	for _, name := range []string{"shakespeare", "pan-tadeusz", "shakespeare, its first 10003 characters"} {
+		if got, err := Prompts(dir, &Corpus{Name: name}); err == nil || got != nil || !strings.HasPrefix(err.Error(), name+" has no evaluation prompts") {
+			t.Errorf("%s: %q, %v", name, got, err)
 		}
 	}
-	if _, err := Prompts(t.TempDir(), "tinystories"); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "cmd/fetch tinystories-prompts") {
+	if _, err := Prompts(t.TempDir(), tiny); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "cmd/fetch tinystories-prompts") {
 		t.Errorf("a missing file: %v", err)
+	}
+}
+
+// openingStories returns n distinct stories whose words, and what lies between
+// them, are known, and by k the opening of each story k that has more than
+// OpeningWords words: its first OpeningWords words and the separators between
+// them. Story k has 10 words if k%4 = 1 and OpeningWords if k%4 = 2, so that
+// neither has an opening, and OpeningWords + 1 + k%7 otherwise. Its first word
+// is nameOf(k), and the others are Polish. The separators are of spaces,
+// punctuation, an empty line, an apostrophe and an emoji, so that no
+// separator is a word, and a story ends with ".".
+func openingStories(n int) (stories []string, opening map[int]string) {
+	vocab := []string{"Ala", "żółw", "Ćma", "kot", "zając", "Jaś", "łąka"}
+	seps := []string{" ", ", ", "! ", "\n\n", "'", " 🌸 ", " — "}
+	stories, opening = make([]string, n), map[int]string{}
+	for k := range stories {
+		m := OpeningWords + 1 + k%7
+		switch k % 4 {
+		case 1:
+			m = 10
+		case 2:
+			m = OpeningWords
+		}
+		var b strings.Builder
+		b.WriteString(nameOf(k))
+		for j := 1; j < m; j++ {
+			b.WriteString(seps[(j+k)%len(seps)] + vocab[(3*j+k)%len(vocab)])
+			if j == OpeningWords-1 && m > OpeningWords {
+				opening[k] = b.String()
+			}
+		}
+		stories[k] = b.String() + "."
+	}
+	return stories, opening
+}
+
+// TestOpenings (D15 of tasks/08-tinystories.md): the prompts of polishstories
+// are the openings of the first PolishPrompts val stories, in the order of
+// dataset.ShuffledSegments with OpeningSeed, that have more than OpeningWords
+// words: their first OpeningWords words and what lies between them. Stories of
+// fewer words, and of exactly as many, are passed over, and train holds none of
+// the stories taken. Another seed draws other stories, and asking for more
+// than val holds is an error that counts them.
+func TestOpenings(t *testing.T) {
+	dir := t.TempDir()
+	stories, opening := openingStories(1600)
+	tokentest.Stories(t, dir, "polishstories", stories, storiesV)
+	c, err := Load(dir, smallStories("polishstories"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	passed := map[int]bool{} // the kinds k%4 of the stories passed over before the last taken
+	for _, s := range dataset.ShuffledSegments(c.Split.Val, c.Starts, OpeningSeed) {
+		if len(want) == PolishPrompts {
+			break
+		}
+		if inTrainPart(c, s) {
+			t.Errorf("story %d, of val, is in train", s)
+		}
+		if o, ok := opening[s]; ok {
+			want = append(want, o)
+		} else {
+			passed[s%4] = true
+		}
+	}
+	if len(want) != PolishPrompts || !passed[1] || !passed[2] {
+		t.Fatalf("%d openings, and stories of the kinds %v passed over: the test needs %d, and kinds 1 and 2", len(want), passed, PolishPrompts)
+	}
+	got, err := Prompts(dir, c)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("the prompts of polishstories:\n%q, %v\nwant\n%q", got, err, want)
+	}
+	if other, err := c.openings(PolishPrompts, OpeningWords, OpeningSeed+1); err != nil || slices.Equal(other, got) {
+		t.Errorf("seed %d gives the openings of seed %d: %v", OpeningSeed+1, OpeningSeed, err)
+	}
+	all := 0 // the val stories that have an opening
+	for k := range stories {
+		if _, ok := opening[k]; ok && c.Split.Val.Contains(c.Starts[k]) {
+			all++
+		}
+	}
+	wantErr := fmt.Sprintf("polishstories has %d val stories of more than %d words, want %d", all, OpeningWords, all+1)
+	if got, err := c.openings(all+1, OpeningWords, OpeningSeed); got != nil || err == nil || err.Error() != wantErr {
+		t.Errorf("one more than val holds: %q, %v, want the error %q", got, err, wantErr)
+	}
+	if got, err := c.openings(all, OpeningWords, OpeningSeed); err != nil || len(got) != all {
+		t.Errorf("all that val holds: %d, %v, want %d", len(got), err, all)
+	}
+}
+
+// TestRealPolishPrompts: the prompts of the real PolishStories, at V = 4096, are
+// 20 distinct openings of OpeningWords words each, and each is the start of a val
+// story of dataset.Stories, which goes on past it. They are logged, to be read.
+func TestRealPolishPrompts(t *testing.T) {
+	r := smallStories("polishstories")
+	r.Vocab = 4096
+	c, err := Load(testutil.DataDir, r)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts, err := Prompts(testutil.DataDir, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stories := testutil.Stories(t, "polishstories")
+	if len(prompts) != PolishPrompts || len(slices.Compact(slices.Sorted(slices.Values(prompts)))) != PolishPrompts {
+		t.Errorf("%d prompts, want %d distinct", len(prompts), PolishPrompts)
+	}
+	for i, p := range prompts {
+		if n := len(slices.Collect(words(p))); n != OpeningWords {
+			t.Errorf("prompt %d has %d words, want %d: %q", i+1, n, OpeningWords, p)
+		}
+		k := slices.IndexFunc(stories, func(s string) bool { return strings.HasPrefix(s, p) })
+		if k < 0 || !c.Split.Val.Contains(c.Starts[k]) || len(stories[k]) == len(p) {
+			t.Errorf("prompt %d starts story %d, which is not a val story that goes on past it: %q", i+1, k, p)
+		}
+		t.Logf("%d. story %d: %q", i+1, k, p)
+	}
+}
+
+// TestWordSpans: the bytes of each word in text, its letters of two bytes
+// included, and what a byte that is not UTF-8 or an emoji leaves out. Breaking
+// off the loop stops the spans.
+func TestWordSpans(t *testing.T) {
+	for _, tt := range []struct {
+		text string
+		want [][2]int
+	}{
+		{"", nil},
+		{"Don't go!", [][2]int{{0, 3}, {4, 5}, {6, 8}}},
+		{"Zażółć jaźń.", [][2]int{{0, 10}, {11, 17}}},
+		{"x\xffy", [][2]int{{0, 1}, {2, 3}}},
+		{" 🌸a", [][2]int{{5, 6}}},
+	} {
+		var got [][2]int
+		for lo, hi := range wordSpans(tt.text) {
+			got = append(got, [2]int{lo, hi})
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("wordSpans(%q) = %v, want %v", tt.text, got, tt.want)
+		}
+	}
+	var first [][2]int
+	for lo, hi := range wordSpans("one two") {
+		first = append(first, [2]int{lo, hi})
+		break
+	}
+	if !slices.Equal(first, [][2]int{{0, 3}}) {
+		t.Errorf("the spans before a break: %v", first)
+	}
+}
+
+// TestAfterWords: the byte past the kth word, and whether a word follows; a
+// text of k words or fewer, with or without what follows its last, ends at
+// that word, and k = 0 at 0.
+func TestAfterWords(t *testing.T) {
+	for _, tt := range []struct {
+		text string
+		k    int
+		end  int
+		ok   bool
+	}{
+		{"one two three", 2, 7, true},
+		{"one, two! three", 2, 8, true},
+		{"Don't stop", 1, 3, true},
+		{"x\xffy z", 2, 3, true},
+		{"one two", 2, 7, false},
+		{"one two.", 2, 7, false},
+		{"one", 3, 3, false},
+		{"", 1, 0, false},
+		{"one two", 0, 0, true},
+		{"…", 0, 0, false},
+	} {
+		if end, ok := afterWords(tt.text, tt.k); end != tt.end || ok != tt.ok {
+			t.Errorf("afterWords(%q, %d) = %d, %v, want %d, %v", tt.text, tt.k, end, ok, tt.end, tt.ok)
+		}
 	}
 }
