@@ -1,9 +1,9 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
-// form's values and the recipe they make, the fields that a choice shows, a
-// status as the text of the run panel, a run that has ended as a row of the
-// list of runs, the pieces of a text scored, an answer's error, the charts'
-// URLs, the tab that a URL's fragment names, and the help's line of which
-// choices read a field.
+// form's values and the recipe they make, the fields that a choice shows, the
+// buttons that a status enables, a status as the text of the run panel, a run
+// that has ended as a row of the list of runs, the pieces of a text scored, an
+// answer's error, the charts' URLs, the tab that a URL's fragment names, and
+// the help's line of which choices read a field.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -144,17 +144,25 @@ export function sampleBody(values) {
 // D7), as needs does in studio.go, with Stop while training. The page
 // enables only their buttons; the server refuses the others with a 409.
 const allowed = {
-  empty: ["build"],
-  ready: ["build", "train", "sample", "score"],
+  empty: ["build", "load"],
+  ready: ["build", "train", "sample", "score", "load"],
   training: ["stop", "sample", "score"],
   stopping: ["sample", "score"],
-  done: ["build", "sample", "score"],
+  done: ["build", "resume", "sample", "score", "save", "load"],
 };
 
 // allows reports whether a session in state allows action: "build",
-// "train", "stop", "sample" or "score".
+// "train", "resume", "stop", "sample", "score", "save" or "load".
 export function allows(state, action) {
   return allowed[state]?.includes(action) ?? false;
+}
+
+// enabled reports whether the page enables the button of action for the
+// status st: an action that its state allows, and Resume only for a model that
+// can go on, as Status.Resumable says: one that has steps left and has not
+// diverged (step 12 of tasks/08-tinystories.md).
+export function enabled(st, action) {
+  return allows(st.state, action) && (action !== "resume" || st.resumable);
 }
 
 const dash = "–"; // a number that is not known, or null in JSON (D10)

@@ -17,19 +17,19 @@ import (
 	"llm/internal/trainer"
 )
 
-// byHand is design note 5 done by hand: the n steps of a run, the i-th of
-// which (i = 0 … n−1) is step i + 1, cut into buckets of k = ⌈n/500⌉
+// byHand is design note 5 done by hand: n steps of a run, the i-th of which
+// (i = 0 … n−1) is step from + i + 1, cut into buckets of k = ⌈n/500⌉
 // consecutive steps, the last one partial when k does not divide n, and for
 // each the mean of its steps, and the mean and the largest of value(i) over
 // them, summed in the order of i.
-func byHand(n int, value func(i int) float64) (k int, steps, means, largest []float64) {
+func byHand(from, n int, value func(i int) float64) (k int, steps, means, largest []float64) {
 	k = max(1, int(math.Ceil(float64(n)/500)))
 	for lo := 0; lo < n; lo += k {
 		hi := min(lo+k, n)
 		var step, sum float64
 		big := math.Inf(-1)
 		for i := lo; i < hi; i++ {
-			step, sum, big = step+float64(i+1), sum+value(i), max(big, value(i))
+			step, sum, big = step+float64(from+i+1), sum+value(i), max(big, value(i))
 		}
 		c := float64(hi - lo)
 		steps, means, largest = append(steps, step/c), append(means, sum/c), append(largest, big)
@@ -38,25 +38,27 @@ func byHand(n int, value func(i int) float64) (k int, steps, means, largest []fl
 }
 
 // TestBuckets is design note 5: the buckets of n steps are at most 500, of
-// bucketSize(n) steps, and byHand's to the bit, for values of either sign. A
-// loss that is not finite makes its bucket's mean so too, and a NaN is its
-// largest.
+// bucketSize(n) steps, and byHand's to the bit, for values of either sign,
+// from step 1 and from after a checkpoint's step (model.base). A loss that is
+// not finite makes its bucket's mean so too, and a NaN is its largest.
 func TestBuckets(t *testing.T) {
 	value := func(i int) float64 { return float64((i*7919)%101-50) / 7 }
-	for _, n := range []int{0, 1, 2, 499, 500, 501, 999, 1000, 1001, 2500, 50000, 50001} {
-		bs := buckets(n, value)
-		k, steps, means, largest := byHand(n, value)
-		if len(bs) != len(steps) || len(bs) > 500 || bucketSize(n) != k {
-			t.Errorf("n = %d: %d buckets of k = %d, want %d of k = %d", n, len(bs), bucketSize(n), len(steps), k)
-			continue
-		}
-		for j, b := range bs {
-			if b.step != steps[j] || b.mean != means[j] || b.max != largest[j] {
-				t.Errorf("n = %d, bucket %d: %+v, want step %v, mean %v, max %v", n, j, b, steps[j], means[j], largest[j])
+	for _, from := range []int{0, 1, 3300} {
+		for _, n := range []int{0, 1, 2, 499, 500, 501, 999, 1000, 1001, 2500, 50000, 50001} {
+			bs := buckets(from, n, value)
+			k, steps, means, largest := byHand(from, n, value)
+			if len(bs) != len(steps) || len(bs) > 500 || bucketSize(n) != k {
+				t.Errorf("from %d, n = %d: %d buckets of k = %d, want %d of k = %d", from, n, len(bs), bucketSize(n), len(steps), k)
+				continue
+			}
+			for j, b := range bs {
+				if b.step != steps[j] || b.mean != means[j] || b.max != largest[j] {
+					t.Errorf("from %d, n = %d, bucket %d: %+v, want step %v, mean %v, max %v", from, n, j, b, steps[j], means[j], largest[j])
+				}
 			}
 		}
 	}
-	bs := buckets(1000, func(i int) float64 {
+	bs := buckets(0, 1000, func(i int) float64 {
 		if i == 3 {
 			return math.NaN()
 		}
@@ -90,8 +92,10 @@ func isSVG(t *testing.T, chart []byte) {
 }
 
 // TestCharts: each chart (D9) is XML, and plot.Lines of its series as they
-// are built here from the model's ticks and log, once the model is built and
-// once it has trained for 1,001 steps, in buckets of k = 3, the last of two.
+// are built here from the model's ticks and log, once the model is built,
+// once it has trained for 1,001 steps, in buckets of k = 3, the last of two,
+// and once a checkpoint of it at step 400 is loaded and resumed, whose ticks
+// start at step 401, in buckets of k = 2 (step 12 of tasks/08-tinystories.md).
 // The loss chart has the mean minibatch loss of each bucket, train and val at
 // every point, and the counted bigram's val loss across the planned steps;
 // the norm chart the mean and the largest norm of each bucket, and the
@@ -109,9 +113,19 @@ func TestCharts(t *testing.T) {
 		}
 		lr, ends := recipe.New(r, c).TC.LR, []float64{0, 1001}
 		baseline, _ := c.Baseline()
-		for _, when := range []State{Ready, Done} {
-			if when == Done {
+		checkpointAt(t, dir, s.ckptDir, "at400", r, 400)
+		for _, when := range []string{"ready", "done", "resumed"} {
+			switch when {
+			case "done":
 				if err := s.Train(); err != nil {
+					t.Fatal(err)
+				}
+				wait(t, s, Done)
+			case "resumed":
+				if err := s.Load("at400"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Resume(); err != nil {
 					t.Fatal(err)
 				}
 				wait(t, s, Done)
@@ -120,13 +134,16 @@ func TestCharts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if from := map[string]int{"ready": 0, "done": 0, "resumed": 400}[when]; m.base != from || m.step() != len(m.ticks)+from {
+				t.Fatalf("%s: ticks from step %d to %d, want from %d", when, m.base, m.step(), from)
+			}
 			ticks := func(f func(trainer.Tick) float64) (k int, x, means, largest []float64) {
-				return byHand(len(m.ticks), func(i int) float64 { return f(m.ticks[i]) })
+				return byHand(m.base, len(m.ticks), func(i int) float64 { return f(m.ticks[i]) })
 			}
 			k, x, loss, _ := ticks(func(tk trainer.Tick) float64 { return tk.Loss })
 			_, _, norm, largest := ticks(func(tk trainer.Tick) float64 { return tk.Norm })
 			_, done, rates, _ := ticks(func(tk trainer.Tick) float64 { return float64(tk.LR) })
-			_, plan, planned, _ := byHand(r.Steps, func(i int) float64 { return float64(lr(i)) })
+			_, plan, planned, _ := byHand(0, r.Steps, func(i int) float64 { return float64(lr(i)) })
 			var steps, train, val []float64
 			for _, p := range m.log {
 				steps, train, val = append(steps, float64(p.Step)), append(train, p.Train), append(val, p.Val)
@@ -315,7 +332,7 @@ func TestCompareTokens(t *testing.T) {
 func BenchmarkChart(b *testing.B) {
 	r := small()
 	r.Steps, r.Every, r.Clip = 50000, 2500, 0.5
-	s := NewSession(testutil.CorpusDir(b, abText))
+	s := NewSession(testutil.CorpusDir(b, abText), b.TempDir())
 	defer s.Close()
 	changed, cancel := s.Subscribe()
 	defer cancel()

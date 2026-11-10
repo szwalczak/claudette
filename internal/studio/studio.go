@@ -9,6 +9,8 @@
 // unit that cmd/mlp and cmd/train also report, and the only one in which runs on
 // different tokenizers compare. The page that http.go embeds has two tabs, Train
 // and Sample, and a dialog of help for each of its parts (tasks/07b-studio-ux.md).
+// A session saves its model as a checkpoint, loads one, and resumes a run that
+// was stopped (checkpoints.go, step 12 of tasks/08-tinystories.md).
 package studio
 
 import (
@@ -32,8 +34,10 @@ import (
 
 // State is where a session is in the life of its model (D3): Empty before
 // the first Build, Ready with a model just built, Training and Stopping while
-// it trains, and Done once its run has ended, finished, stopped or diverged.
-// A model trains once: Done goes on to Ready only through Build.
+// it trains, and Done once its run has ended, finished, stopped or diverged,
+// or with a model loaded from a checkpoint. Train starts a run from step 0
+// once: Done goes on to Ready only through Build, and back to Training only
+// through Resume, which continues the run from its last point.
 type State string
 
 const (
@@ -47,7 +51,8 @@ const (
 // action is what a caller asks of a session, and needs the states in which
 // each is allowed (D3, D7). Stop is allowed in every state, and does nothing
 // unless the session is training. A model that diverged cannot be sampled,
-// but it can score a text: its losses are NaN or +Inf.
+// saved or resumed, but it can score a text: its losses are NaN or +Inf. A run
+// that has done all its steps cannot be resumed.
 // The compare chart reads only the runs that have ended (D15), so it is
 // allowed in every state; like every action, it is refused once the session
 // is closed.
@@ -61,6 +66,9 @@ const (
 	chart   action = "chart"
 	csv     action = "csv"
 	compare action = "compare"
+	save    action = "save"
+	load    action = "load"
+	resume  action = "resume"
 )
 
 var needs = map[action][]State{
@@ -71,6 +79,9 @@ var needs = map[action][]State{
 	chart:   {Ready, Training, Stopping, Done},
 	csv:     {Ready, Training, Stopping, Done},
 	compare: {Empty, Ready, Training, Stopping, Done},
+	save:    {Done},
+	load:    {Empty, Ready, Done},
+	resume:  {Done},
 }
 
 var (
@@ -113,12 +124,18 @@ type Status struct {
 	Steps   int            `json:"steps"`   // the recipe's steps
 	Last    *trainer.Point `json:"-"`       // the last point of the log; nil before the first
 
+	// Resumable is whether Resume is allowed: the session is Done, with a model
+	// that has not diverged and has steps left. The page enables Resume by it.
+	Resumable bool `json:"resumable"`
+
 	// The run's times (D17), in seconds, its evaluations and the samples drawn
-	// in it included. Elapsed is the run's so far, or the whole run's once it
-	// has ended, and 0 before it starts; PerSec is Step/Elapsed, 0 before the
-	// first step; Left is the time to the last step at PerSec while training,
-	// NaN when unknown or not training; Evaluating is the share of Elapsed
-	// spent evaluating the points of the log.
+	// in it included, since it started or was last resumed. Elapsed is the run's
+	// so far, or the whole run's once it has ended, and 0 before it starts and
+	// for a model loaded and not resumed; PerSec is the steps done in that time
+	// over Elapsed, 0 before the first of them; Left is the time to the last
+	// step at PerSec while training, NaN before the first of those steps, when
+	// PerSec is 0, or when not training; Evaluating is the share of Elapsed spent
+	// evaluating the points of the log.
 	Elapsed, PerSec, Left, Evaluating float64 `json:"-"`
 
 	Baseline float64 `json:"-"` // the counted bigram's val loss, the line to beat (recipe.Corpus.Baseline)
@@ -129,19 +146,20 @@ type Status struct {
 	TrainBits float64 `json:"trainBits"`
 	ValBits   float64 `json:"valBits"`
 
-	Note string `json:"note"` // why the run ended, once it has (note)
+	Note string `json:"note"` // why the run ended, once it has (note), after where it was resumed or loaded from
 	Err  string `json:"err"`  // the message of the last action, if it failed: Build, Train, Sample or Score
 
 	// The runs of the session that have ended, numbered from 1 in the order
-	// they ended (D15). A run joins them in the change that leaves it Done,
-	// so a Done status's model is the last of them. Status never leaves it
-	// nil, so that its JSON is a list.
+	// they ended (D15), and the runs of the checkpoints it loaded. A run joins
+	// them in the change that leaves it Done, so a Done status's model is the
+	// last of them; a run resumed joins them again when it ends, with its whole
+	// log. Status never leaves it nil, so that its JSON is a list.
 	Runs []RunSummary `json:"runs"`
 }
 
 // RunSummary is what the page lists of a run that has ended (D15),
-// finished, stopped or diverged. Its JSON (json.go) writes Val as null when
-// it is not finite.
+// finished, stopped or diverged, or of a checkpoint loaded. Its JSON (json.go)
+// writes Val as null when it is not finite.
 type RunSummary struct {
 	N       int           `json:"n"` // numbered from 1
 	Recipe  recipe.Recipe `json:"recipe"`
@@ -193,6 +211,7 @@ type Score struct {
 // reader touches a tensor.
 type Session struct {
 	dataDir string
+	ckptDir string        // the directory of checkpoints that Save writes and Load reads (checkpoints.go)
 	cmds    chan command  // to the owner
 	quit    chan struct{} // closed by Close: the owner returns
 	ended   chan struct{} // closed once the owner has returned
@@ -207,21 +226,21 @@ type Session struct {
 	subs   map[chan struct{}]struct{} // Subscribe's channels
 }
 
-// ended is a run that has ended (D15): its summary, and its log of points
-// for the compare chart, a few kB. Neither changes once the run has ended,
-// and runs is only appended to, so that a reader that took runs under the
-// mutex may go on reading them once it has released it. The model and its
-// ticks are not kept.
+// ended is a run that has ended (D15), or a checkpoint loaded: its summary,
+// and its log of points for the compare chart, a few kB. Neither changes once
+// the run has ended, and runs is only appended to, so that a reader that took
+// runs under the mutex may go on reading them once it has released it. The
+// model and its ticks are not kept.
 type ended struct {
 	summary RunSummary
 	log     []trainer.Point
 }
 
-// model is a model built by Build, and what its run has published. The owner
-// writes its fields under the session's mutex, and only appends to ticks and
-// log, so that a reader that took them under the mutex may go on reading
-// them once it has released it: what it took is never written again
-// (snapshot).
+// model is a model built by Build or loaded by Load, and what its run has
+// published. The owner writes its fields under the session's mutex, and only
+// appends to ticks and log, so that a reader that took them under the mutex
+// may go on reading them once it has released it: what it took is never
+// written again (snapshot).
 type model struct {
 	recipe   recipe.Recipe
 	command  string
@@ -232,13 +251,39 @@ type model struct {
 
 	trainBits, valBits float64 // Status.TrainBits and ValBits
 
+	// base is the steps done before the first of ticks: 0 for a model built,
+	// and the checkpoint's step for a model loaded, since a checkpoint keeps
+	// the points of its log but not the ticks of its steps. Tick i is step
+	// base + i + 1.
+	base int
+
+	// saved is the state of the run's loop at its last point (trainer.State),
+	// which Save writes with the model and a run starts from: nil for a model
+	// built, whose run starts at step 0; once Done, the last state that
+	// trainer.Run gave Config.Save, or the checkpoint's for a model loaded.
+	// Neither Save nor Resume takes a model that diverged (allows), so its
+	// state is never read. It is the owner's alone.
+	saved *trainer.State
+
 	stop       chan struct{} // the run's Done, closed by Stop
 	ticks      []trainer.Tick
 	log        []trainer.Point
-	start, end time.Time     // of the run: zero before it starts, and end until it ends
-	evaluating time.Duration // the time spent evaluating the points logged so far (D17)
+	first      int           // the steps done when the run started or was resumed, for its speed
+	start, end time.Time     // of the run since then: zero before it starts, and end until it ends
+	evaluating time.Duration // the time spent evaluating the points logged since then (D17)
 	diverged   bool          // the run has ended on a point that Diverged, as cmd/mlp tests it
 	note       string
+}
+
+// step returns the steps that m has done.
+func (m *model) step() int { return m.base + len(m.ticks) }
+
+// summary returns what the list of runs shows of m once its run has ended or
+// it has been loaded, as the n-th run: its recipe, its note, and its last point.
+func (m *model) summary(n int) RunSummary {
+	last := m.log[len(m.log)-1]
+	return RunSummary{N: n, Recipe: m.recipe, Shape: m.recipe.Shape(), Command: m.command, Note: m.note,
+		Steps: last.Step, Val: last.Val, ValBits: m.valBits}
 }
 
 // command is an action that the owner runs. Its f gives the action's answer,
@@ -249,11 +294,12 @@ type command struct {
 	answer chan error // capacity 1, so that the owner never waits on it
 }
 
-// NewSession returns an Empty session that loads its corpora from dataDir,
+// NewSession returns an Empty session that loads its corpora from dataDir and
+// keeps its checkpoints in ckptDir, which Save creates if it does not exist,
 // and starts its owner. Close ends the owner.
-func NewSession(dataDir string) *Session {
-	s := &Session{dataDir: dataDir, cmds: make(chan command), quit: make(chan struct{}), ended: make(chan struct{}),
-		state: Empty, subs: map[chan struct{}]struct{}{}}
+func NewSession(dataDir, ckptDir string) *Session {
+	s := &Session{dataDir: dataDir, ckptDir: ckptDir, cmds: make(chan command), quit: make(chan struct{}),
+		ended: make(chan struct{}), state: Empty, subs: map[chan struct{}]struct{}{}}
 	go s.own()
 	return s
 }
@@ -324,7 +370,11 @@ func (s *Session) allows(a action) error {
 		}
 		return fmt.Errorf("%w: %s while %s (%s needs %s)", ErrState, a, s.state, a, strings.Join(names, ", "))
 	case a == sample && s.m.diverged:
-		return fmt.Errorf("%w: sample from a model that diverged at step %d", ErrState, len(s.m.ticks))
+		return fmt.Errorf("%w: sample from a model that diverged at step %d", ErrState, s.m.step())
+	case (a == save || a == resume) && s.m.diverged:
+		return fmt.Errorf("%w: %s a model that diverged at step %d", ErrState, a, s.m.step())
+	case a == resume && s.m.step() == s.m.recipe.Steps:
+		return fmt.Errorf("%w: resume while done: the run has done all its %d steps", ErrState, s.m.recipe.Steps)
 	}
 	return nil
 }
@@ -380,13 +430,19 @@ func (s *Session) Build(r recipe.Recipe) error {
 		if err != nil {
 			return nil, err
 		}
-		x := recipe.New(r, c)
-		baseline, _ := c.Baseline()
-		m := &model{recipe: r, command: commandLine(r), corpus: c, run: x, params: x.Model.NumParams(), baseline: baseline,
-			trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)), valBits: c.BitsPerNat(x.Val)}
+		m := newModel(recipe.New(r, c), c)
 		s.update(func() { s.state, s.m, s.built = Ready, m, s.built+1 })
 		return nil, nil
 	})
+}
+
+// newModel returns the model of the run x on the corpus c, as Build and Load
+// make it, with what the status shows of it before it trains: its counted
+// bigram, and what 1 nat is in bits per byte at its train and val columns.
+func newModel(x *recipe.Run, c *recipe.Corpus) *model {
+	baseline, _ := c.Baseline()
+	return &model{recipe: x.Recipe, command: commandLine(x.Recipe), corpus: c, run: x, params: x.Model.NumParams(),
+		baseline: baseline, trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)), valBits: c.BitsPerNat(x.Val)}
 }
 
 // commandLine returns the command that runs r (done-when 2, done-when 6 of
@@ -404,28 +460,57 @@ func commandLine(r recipe.Recipe) string {
 // It is allowed while Ready only, and leaves the session Training; the run
 // leaves it Done. It returns an error wrapping ErrState otherwise.
 func (s *Session) Train() error {
-	return s.do(train, func() (func(), error) {
-		var m *model
-		s.update(func() {
-			m = s.m
-			m.stop, m.start = make(chan struct{}), time.Now()
-			s.state = Training
-		})
-		return func() { s.run(m) }, nil
-	})
+	return s.do(train, func() (func(), error) { return s.begin(), nil })
 }
 
-// run trains m in the owner with trainer.Run and its recipe's settings, with
-// the hooks of D6. Each tick is published, and then the owner serves at most
-// one command, so that a client that keeps asking cannot hold the run; each
-// point is published with the time of its evaluation, from the end of the
-// last tick to the point (D17). Once trainer.Run returns, the run is Done, with its
-// note, and its model has diverged if its last point has; in the same change,
-// the run joins the session's runs (D15).
+// Resume continues the run of the session's model from its last point, to its
+// recipe's last step, as trainer.Run does from a State (D12 of
+// tasks/08-tinystories.md): a run that Stop ended, in this session or in the
+// one that saved its checkpoint, goes on as if it had never stopped. Its log
+// goes on from the points it has, and its time and speed start again. It returns
+// once the run has started, as Train does. It is allowed while Done, for a model
+// that has not diverged and has steps left, and leaves the session Training; the
+// run leaves it Done, and joins the session's runs again. It returns an error
+// wrapping ErrState otherwise.
+func (s *Session) Resume() error {
+	return s.do(resume, func() (func(), error) { return s.begin(), nil })
+}
+
+// begin starts the run of the session's model, in the owner, for Train and
+// Resume, which needs tells apart: it leaves the session Training, with the
+// run's time and speed counted from now, and returns the run, for do to run
+// once it has answered.
+func (s *Session) begin() func() {
+	var m *model
+	s.update(func() {
+		m = s.m
+		m.stop, m.start, m.end, m.first, m.evaluating = make(chan struct{}), time.Now(), time.Time{}, m.step(), 0
+		m.note = ""
+		s.state = Training
+	})
+	return func() { s.run(m) }
+}
+
+// run trains m in the owner with trainer.Run and its recipe's settings, from
+// the state of its last point (model.saved), or from step 0 for a model built,
+// which has none, with the hooks of D6. Each tick is published, and then the
+// owner serves at most one command, so that a client that keeps asking cannot
+// hold the run; each point is published with the time of its evaluation, from
+// the end of the last tick to the point (D17). Once trainer.Run returns, the
+// run is Done, with its note, and its model has diverged if its last point
+// has; in the same change, the run joins the session's runs (D15), and m keeps
+// the state of its last point: the last that trainer.Run gave Config.Save, or
+// the one it started from if it gave none.
 func (s *Session) run(m *model) {
 	x, c := m.run, m.corpus
 	tc := x.TC
-	tc.Done = m.stop
+	from := m.saved
+	saved := from
+	tc.Done, tc.From = m.stop, from
+	tc.Save = func(st trainer.State) error {
+		saved = &st
+		return nil
+	}
 	mark := m.start // the end of the last tick
 	tc.Tick = func(k trainer.Tick) {
 		s.update(func() { m.ticks = append(m.ticks, k) })
@@ -445,12 +530,21 @@ func (s *Session) run(m *model) {
 	}
 	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, tc)
 	last := log[len(log)-1]
+	why := note(last, m.recipe.Steps, tc.LR)
+	if from != nil {
+		why = fmt.Sprintf("resumed at step %d: %s", from.Step, why)
+	}
 	s.update(func() {
-		m.end, m.note, m.diverged = time.Now(), note(last, m.recipe.Steps, tc.LR), last.Diverged()
-		s.state = Done
-		s.runs = append(s.runs, ended{RunSummary{N: len(s.runs) + 1, Recipe: m.recipe, Shape: m.recipe.Shape(),
-			Command: m.command, Note: m.note, Steps: last.Step, Val: last.Val, ValBits: m.valBits}, m.log})
+		m.end, m.note, m.diverged, m.saved = time.Now(), why, last.Diverged(), saved
+		s.done(m)
 	})
+}
+
+// done leaves the session Done with m, its model, which has just ended its run
+// or been loaded, and adds m's run to the session's runs (D15), with s.mu held.
+func (s *Session) done(m *model) {
+	s.state = Done
+	s.runs = append(s.runs, ended{m.summary(len(s.runs) + 1), m.log})
 }
 
 // note says why a run whose last point is last ended: it diverged (Point's
@@ -527,7 +621,7 @@ func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step i
 func (s *Session) current() (m *model, step int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.m, len(s.m.ticks)
+	return s.m, s.m.step()
 }
 
 // drawSample is m.Sample, with its one panic left as an error wrapping
@@ -630,7 +724,7 @@ func (s *Session) Status() Status {
 	r := m.recipe
 	st.Recipe, st.Command, st.Params, st.Baseline, st.Note = &r, m.command, m.params, m.baseline, m.note
 	st.TrainBits, st.ValBits = m.trainBits, m.valBits
-	st.Step, st.Steps = len(m.ticks), r.Steps
+	st.Step, st.Steps, st.Resumable = m.step(), r.Steps, s.allows(resume) == nil
 	if n := len(m.log); n > 0 {
 		last := m.log[n-1]
 		st.Last = &last
@@ -644,10 +738,10 @@ func (s *Session) Status() Status {
 	}
 	if elapsed > 0 {
 		st.Elapsed = elapsed.Seconds()
-		st.PerSec = float64(st.Step) / st.Elapsed
+		st.PerSec = float64(st.Step-m.first) / st.Elapsed
 		st.Evaluating = m.evaluating.Seconds() / st.Elapsed
 	}
-	if s.state == Training && st.Step > 0 {
+	if s.state == Training && st.Step > m.first {
 		st.Left = float64(st.Steps-st.Step) / st.PerSec
 	}
 	return st

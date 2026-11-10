@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -126,13 +128,15 @@ var statusRoutes = []string{"/api/status", "/api/build", "/api/train", "/api/sto
 
 // TestRoutes: every route's status code, media type and body (D10), in the
 // states of one session in turn: empty, ready, training, done after a stop,
-// and ready again. An error is {"error": message}: 409 for an action that
-// the state does not allow, 404 for a chart that does not exist, and 400 for
-// a recipe that fails Check, a corpus not fetched, a body that is not one
-// JSON value of the request's keys within 1 MB, a sample out of bounds, a
-// text to score that is empty or outside the vocabulary (D18), or a
-// compare chart of runs that are not numbers or have not ended (D15). Every
-// status answered is consistent.
+// saved, resumed and stopped again, loaded, and ready again. An error is
+// {"error": message}: 409 for an action that the state does not allow, 404 for
+// a chart that does not exist, and 400 for a recipe that fails Check, a corpus
+// not fetched, a body that is not one JSON value of the request's keys within
+// 1 MB, a sample out of bounds, a text to score that is empty or outside the
+// vocabulary (D18), a compare chart of runs that are not numbers or have not
+// ended (D15), or a checkpoint's name that is not one, already taken, or of no
+// file (step 12 of tasks/08-tinystories.md). Every status answered is
+// consistent.
 func TestRoutes(t *testing.T) {
 	s := newSession(t, testutil.CorpusDir(t, abText))
 	srv := serve(t, s)
@@ -155,7 +159,14 @@ func TestRoutes(t *testing.T) {
 		{"a route that does not exist", "GET", "/api/none", "", 404, "text/plain", "not found", ""},
 		{"a route by another method", "GET", "/api/build", "", 405, "text/plain", "Method Not Allowed", ""},
 		{"the status while empty", "GET", "/api/status", "", 200, "application/json", `{"state":"empty","built":0,"recipe":null,`, ""},
-		{"the presets", "GET", "/api/presets", "", 200, "application/json", `{"corpora":["pan-tadeusz","shakespeare"],`, ""},
+		{"the presets", "GET", "/api/presets", "", 200, "application/json",
+			`{"corpora":["pan-tadeusz","polishstories","shakespeare","tinystories"],`, ""},
+		{"no checkpoints", "GET", "/api/checkpoints", "", 200, "application/json", `{"checkpoints":[]}`, ""},
+		{"save while empty", "POST", "/api/save", `{"name":"a"}`, 409, "application/json", "save while empty", ""},
+		{"resume while empty", "POST", "/api/resume", "", 409, "application/json", "resume while empty", ""},
+		{"load a checkpoint that does not exist", "POST", "/api/load", `{"name":"a"}`, 400, "application/json", "a.ckpt: no such file", ""},
+		{"load a name that is not one", "POST", "/api/load", `{"name":"../a"}`, 400, "application/json", `a checkpoint named "../a"`, ""},
+		{"load's unknown key", "POST", "/api/load", `{"file":"a"}`, 400, "application/json", `unknown field "file"`, ""},
 		{"train while empty", "POST", "/api/train", "", 409, "application/json", "train while empty", ""},
 		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},
 		{"a score while empty", "POST", "/api/score", `{"text":"ąb"}`, 409, "application/json", "score while empty", ""},
@@ -179,7 +190,7 @@ func TestRoutes(t *testing.T) {
 		{"build, from a body of 1 MB", "POST", "/api/build", full, 200, "application/json", `"state":"ready"`, ""},
 		{"the status while ready", "GET", "/api/status", "", 200, "application/json",
 			`"command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000",` +
-				`"params":41,"step":0,"steps":1000000,"trainBits":`, ""},
+				`"params":41,"step":0,"steps":1000000,"resumable":false,"trainBits":`, ""},
 		{"the end of that status", "GET", "/api/status", "", 200, "application/json",
 			`"note":"","err":"","runs":[],"last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
 		{"a sample at step 0", "POST", "/api/sample", `{"prompt":"ą","n":5,"seed":1}`, 200, "application/json", `"step":0}`, ""},
@@ -222,6 +233,20 @@ func TestRoutes(t *testing.T) {
 		{"a sample when done", "POST", "/api/sample", `{"n":5}`, 200, "application/json", `"text":"`, ""},
 		{"a score when done", "POST", "/api/score", `{"text":"b"}`, 200, "application/json", `{"pieces":["b"],`, ""},
 		{"the log when done", "GET", "/log.csv", "", 200, csvType, "\n0,NaN,", ""},
+		{"save", "POST", "/api/save", `{"name":"a"}`, 200, "application/json", `"state":"done"`, ""},
+		{"the checkpoint saved", "GET", "/api/checkpoints", "", 200, "application/json", `{"checkpoints":["a"]}`, ""},
+		{"save under a name taken", "POST", "/api/save", `{"name":"a"}`, 400, "application/json", "Save never replaces a checkpoint", ""},
+		{"save under a name that is not one", "POST", "/api/save", `{"name":"a/b"}`, 400, "application/json", `a checkpoint named "a/b"`, ""},
+		{"save's unknown key", "POST", "/api/save", `{"file":"b"}`, 400, "application/json", `unknown field "file"`, ""},
+		{"resume", "POST", "/api/resume", "", 200, "application/json", `"state":"training"`, ""},
+		{"save while training", "POST", "/api/save", `{"name":"b"}`, 409, "application/json", "save while training", ""},
+		{"load while training", "POST", "/api/load", `{"name":"a"}`, 409, "application/json", "load while training", ""},
+		{"resume while training", "POST", "/api/resume", "", 409, "application/json", "resume while training", ""},
+		{"stop again", "POST", "/api/stop", "", 200, "application/json", `"state":"`, Done},
+		{"the runs when stopped again", "GET", "/api/status", "", 200, "application/json", `"n":2,`, ""},
+		{"the note of a run resumed", "GET", "/api/status", "", 200, "application/json", `"note":"resumed at step `, ""},
+		{"load", "POST", "/api/load", `{"name":"a"}`, 200, "application/json", `"resumable":true,`, ""},
+		{"the note of a checkpoint loaded", "GET", "/api/status", "", 200, "application/json", `"note":"loaded from a.ckpt: stopped at step `, ""},
 		{"build again", "POST", "/api/build", jsonOf(t, r), 200, "application/json", `"state":"ready"`, ""},
 	} {
 		code, typ, body, err := request(srv.Client(), c.method, srv.URL+c.path, c.body)
@@ -255,9 +280,10 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
-// TestPresets: /api/presets reads back as the corpora that dataset.Load
-// knows and the recipes of phases 4 and 5 and phase 7's sweep model, which
-// /api/build builds as they are, as the page will send them.
+// TestPresets: /api/presets reads back as the corpora that dataset.Load and
+// dataset.Stories know, sorted, and the recipes of phases 4 and 5 and phase
+// 7's sweep model, which /api/build builds as they are, as the page will send
+// them.
 func TestPresets(t *testing.T) {
 	s := newSession(t, testutil.CorpusDir(t, abText))
 	srv := serve(t, s)
@@ -272,8 +298,8 @@ func TestPresets(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &p); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(p.Corpora, dataset.Corpora()) {
-		t.Errorf("corpora %q, want %q", p.Corpora, dataset.Corpora())
+	if want := slices.Sorted(slices.Values(slices.Concat(dataset.Corpora(), dataset.StoryCorpora()))); !slices.Equal(p.Corpora, want) {
+		t.Errorf("corpora %q, want %q", p.Corpora, want)
 	}
 	for _, c := range []struct {
 		name string
@@ -373,6 +399,24 @@ func TestLogCSV(t *testing.T) {
 		if err != nil || code != 200 || typ != "text/csv" || body != want.String() {
 			t.Errorf("%s: %d %s %v\n%s\nwant 200 text/csv\n%s", when, code, typ, err, body, want.String())
 		}
+	}
+}
+
+// TestCheckpointsRoute: /api/checkpoints answers the error of a directory of
+// checkpoints that cannot be read, a file, with a 400 (step 12 of
+// tasks/08-tinystories.md); TestRoutes has the list of one that can.
+func TestCheckpointsRoute(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSession(t.TempDir(), file)
+	t.Cleanup(s.Close)
+	srv := serve(t, s)
+	code, typ, body, err := request(srv.Client(), "GET", srv.URL+"/api/checkpoints", "")
+	if err != nil || code != 400 || typ != "application/json" || !strings.Contains(body, "the checkpoints: ") ||
+		!strings.Contains(body, "not a directory") {
+		t.Errorf("GET /api/checkpoints of a file = %d %s %q, %v; want 400 with the error of reading it", code, typ, body, err)
 	}
 }
 

@@ -497,7 +497,7 @@ func TestStudioCommand(t *testing.T) {
 			if r.Vocab = v; v > 0 {
 				tokentest.Files(t, dir, abText, v)
 			}
-			s := studio.NewSession(dir)
+			s := studio.NewSession(dir, t.TempDir())
 			defer s.Close()
 			changed, cancel := s.Subscribe()
 			defer cancel()
@@ -530,6 +530,56 @@ func TestStudioCommand(t *testing.T) {
 				t.Errorf("%q wrote\n%s (%v)\nwant the studio's log:\n%s", command, got, err, page.Bytes())
 			}
 		})
+	}
+}
+
+// TestStudioCheckpoint is step 12 of tasks/08-tinystories.md, end to end: a run
+// of the studio, stopped and saved from its page, and resumed by -resume, writes
+// the log to the byte that the studio writes when it resumes the run itself. So
+// a checkpoint of the studio goes on in cmd/train, with dropout on.
+func TestStudioCheckpoint(t *testing.T) {
+	dir, ckpt := testutil.CorpusDir(t, abText), t.TempDir()
+	r := smallConfig(dir).recipe
+	r.Steps, r.Every = 200, 50 // long enough to stop from outside, even under -race
+	s := studio.NewSession(dir, ckpt)
+	defer s.Close()
+	changed, cancel := s.Subscribe()
+	defer cancel()
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	for s.Status().Step == 0 {
+		<-changed
+	}
+	s.Stop()
+	for s.Status().State != studio.Done {
+		<-changed
+	}
+	if st := s.Status(); !st.Resumable {
+		t.Fatalf("the run ended at step %d of %d before Stop, or cannot be resumed", st.Step, r.Steps)
+	}
+	if err := s.Save("run"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	for s.Status().State != studio.Done {
+		<-changed
+	}
+	var page bytes.Buffer
+	if err := s.WriteCSV(&page); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "loss.csv")
+	if err := run(io.Discard, config{data: dir, resume: filepath.Join(ckpt, "run.ckpt"), csv: path}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, page.Bytes()) {
+		t.Errorf("-resume wrote\n%s (%v)\nwant the studio's log after it resumed:\n%s", got, err, page.Bytes())
 	}
 }
 

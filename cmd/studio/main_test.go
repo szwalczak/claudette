@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -38,8 +40,9 @@ func TestParse(t *testing.T) {
 		args []string
 		want config
 	}{
-		{nil, config{addr: "127.0.0.1:8080", data: "data", open: true}},
-		{[]string{"-addr", "[::1]:9000", "-data", "elsewhere", "-open=false"}, config{addr: "[::1]:9000", data: "elsewhere"}},
+		{nil, config{addr: "127.0.0.1:8080", data: "data", checkpoints: "checkpoints", open: true}},
+		{[]string{"-addr", "[::1]:9000", "-data", "elsewhere", "-checkpoints", "saved", "-open=false"},
+			config{addr: "[::1]:9000", data: "elsewhere", checkpoints: "saved"}},
 	} {
 		if got, err := parse(c.args); err != nil || got != c.want {
 			t.Errorf("parse(%q) = %+v, %v, want %+v", c.args, got, err, c.want)
@@ -100,11 +103,15 @@ func long() recipe.Recipe {
 
 // TestRun: run serves the studio on a free loopback port and prints its
 // address, which it opens if -open, saying so if that fails and going on.
-// The page answers, and a model builds and trains. When ctx ends, as on
+// The page answers, lists the checkpoints of -checkpoints, and a model builds
+// and trains. When ctx ends, as on
 // Ctrl+C, run stops the run, ends the stream of events still open, shuts the
 // server down and returns nil.
 func TestRun(t *testing.T) {
-	dir := testutil.CorpusDir(t, strings.Repeat("ąb\n", 4000))
+	dir, ckpt := testutil.CorpusDir(t, strings.Repeat("ąb\n", 4000)), t.TempDir()
+	if err := os.WriteFile(filepath.Join(ckpt, "x.ckpt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	build, err := json.Marshal(long())
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +129,7 @@ func TestRun(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		out, opened, done := make(lines, 10), make(chan string, 1), make(chan error, 1)
 		go func() {
-			done <- run(ctx, out, config{addr: "127.0.0.1:0", data: dir, open: c.open}, func(url string) error {
+			done <- run(ctx, out, config{addr: "127.0.0.1:0", data: dir, checkpoints: ckpt, open: c.open}, func(url string) error {
 				opened <- url
 				return c.openErr
 			})
@@ -161,6 +168,7 @@ func TestRun(t *testing.T) {
 
 		for _, q := range []struct{ method, path, body, want string }{
 			{"GET", "", "", "<title>claudette studio</title>"},
+			{"GET", "api/checkpoints", "", `{"checkpoints":["x"]}`},
 			{"POST", "api/build", string(build), `"state":"ready"`},
 			{"POST", "api/train", "", `"state":"training"`},
 		} {

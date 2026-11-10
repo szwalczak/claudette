@@ -3,7 +3,9 @@
 // runs, trains it while its charts grow, stops it, samples from it and scores a
 // text with it, before, during and after its run, and compares the val losses
 // of the runs that have ended. Making a model and using it go on two tabs, and
-// a "?" beside each part of the page explains it (tasks/07b-studio-ux.md).
+// a "?" beside each part of the page explains it (tasks/07b-studio-ux.md). A
+// model is saved as a checkpoint, loaded, and its run resumed, with the files of
+// cmd/train's -save and -resume (step 12 of tasks/08-tinystories.md).
 //
 // Usage:
 //
@@ -13,9 +15,10 @@
 // loopback address but no other (D11): the studio has no login. It prints
 // the page's address and, with -open (the default), opens it in the default
 // browser (D13). The corpora are read from -data, which cmd/fetch fills, and
-// their tokens from -data/tokens, which cmd/tokenize fills. The session and its
-// models live in memory: Ctrl+C stops a run, shuts the server down, and loses
-// them. For example:
+// their tokens from -data/tokens, which cmd/tokenize fills. The checkpoints are
+// the files name.ckpt of -checkpoints, which the page's Save creates if needed.
+// The session and its models live in memory: Ctrl+C stops a run, shuts the
+// server down, and loses them, but for the checkpoints saved. For example:
 //
 //	go run ./cmd/studio
 //	go run ./cmd/studio -addr 127.0.0.1:9000 -open=false
@@ -40,8 +43,8 @@ import (
 
 // config holds the flag values.
 type config struct {
-	addr, data string
-	open       bool
+	addr, data, checkpoints string
+	open                    bool
 }
 
 // shutdownTime is how long the server waits for its requests to end once it
@@ -72,6 +75,7 @@ func parse(args []string) (config, error) {
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8080", "the loopback address to listen on, host:port; port 0 picks a free one")
 	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it), and their tokens in its tokens/ (go run ./cmd/tokenize)")
+	fs.StringVar(&cfg.checkpoints, "checkpoints", "checkpoints", "directory of the checkpoints that the page saves and loads, as cmd/train's -save writes them")
 	fs.BoolVar(&cfg.open, "open", true, "open the page in the default browser")
 	return cfg, fs.Parse(args)
 }
@@ -90,7 +94,7 @@ func run(ctx context.Context, w io.Writer, cfg config, open func(url string) err
 	if err != nil {
 		return err
 	}
-	s := studio.NewSession(cfg.data)
+	s := studio.NewSession(cfg.data, cfg.checkpoints)
 	defer s.Close()
 	srv := &http.Server{
 		Handler:           studio.Handler(s),

@@ -13,8 +13,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
-  allows, chartURL, compareURL, duration, failure, fields, float, formValues, grouped, maxCompare, nats, perByte, reads,
-  readWith, recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
+  allows, chartURL, compareURL, duration, enabled, failure, fields, float, formValues, grouped, maxCompare, nats, perByte,
+  reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -173,16 +173,36 @@ test("a sample's body", () => {
   assert.throws(() => sampleBody({prompt: "", n: "1", seed: "1.5"}), {message: /^seed: want a whole number/});
 });
 
+// The buttons of the page, which the elements' test below finds in index.html.
+const buttons = ["build", "train", "resume", "stop", "save", "load", "sample", "score"];
+
 test("the buttons that each state allows are those of the server's needs, and Stop while training", () => {
   const states = new Set(Object.values(page.needs).flat());
   assert.deepEqual([...states].sort(), ["done", "empty", "ready", "stopping", "training"]);
   for (const state of states) {
-    for (const action of ["build", "train", "sample", "score"]) {
+    for (const action of buttons.filter((b) => b !== "stop")) {
       assert.equal(allows(state, action), page.needs[action].includes(state), `${action} while ${state}`);
     }
     assert.equal(allows(state, "stop"), state === "training", `stop while ${state}`);
   }
   assert.equal(allows("unknown", "build"), false);
+});
+
+test("a status enables what its state allows, and Resume only when the server says it can go on", () => {
+  const {training, stopped, loaded, diverged, ready} = page.statuses;
+  for (const st of Object.values(page.statuses)) {
+    for (const action of buttons.filter((b) => b !== "resume")) {
+      assert.equal(enabled(st, action), allows(st.state, action), `${action} while ${st.state}: as its state allows`);
+    }
+  }
+  assert.equal(enabled(stopped, "resume"), true, "a run stopped");
+  assert.equal(enabled(loaded, "resume"), true, "a checkpoint loaded at step 1,000 of 3,300");
+  assert.equal(enabled({...stopped, resumable: false}, "resume"), false, "a run done, or one that diverged");
+  assert.equal(enabled(diverged, "resume"), false, "a run that diverged");
+  assert.equal(enabled({...training, resumable: true}, "resume"), false, "while training, whatever resumable says");
+  assert.equal(enabled(diverged, "save"), true, "Save follows the state, and the server says why it refuses");
+  assert.equal(enabled(ready, "save"), false);
+  assert.equal(enabled(ready, "load"), true);
 });
 
 test("numbers as text", () => {
@@ -227,6 +247,12 @@ test("the run panel of a status in each state", () => {
       ...dashes, state: "done", steps: "7 of 50,000", perSec: "140.0 steps/s", elapsed: "0.1 s", evaluating: "0.0%",
       at: "step 7", params: "50,769", baseline: "2.4547 nats = 3.682 bits per byte", command: "go run ./cmd/mlp -lr 30",
       note: "diverged at step 7: the minibatch loss is not finite",
+    }],
+    // A checkpoint loaded has a last point, but no time until it is resumed.
+    ["loaded", {
+      ...dashes, state: "done", steps: "1,000 of 3,300", at: "step 1,000", train: "2.1250 nats = 2.656 bits per byte",
+      val: "2.0625 nats = 3.094 bits per byte", params: "1,350,400", baseline: "3.5151 nats = 5.273 bits per byte",
+      command: statuses.loaded.command, note: statuses.loaded.note,
     }],
   ]) {
     assert.deepEqual(runText(statuses[name]), want, name);
@@ -310,7 +336,7 @@ test("the page has an element for each thing that logic.mjs gives app.js", () =>
   // The session's bar repeats some of the run panel's fields (D3 of tasks/07b-studio-ux.md).
   assert.deepEqual(new Set(all(/data-run="([^"]+)"/g, html)), new Set(Object.keys(runText(page.statuses.training))),
     "the run panel's elements");
-  assert.deepEqual(all(/data-action="([^"]+)"/g, html), ["build", "train", "stop", "sample", "score"], "the buttons");
+  assert.deepEqual(all(/data-action="([^"]+)"/g, html), buttons, "the buttons");
   // A panel for each tab, and a link to each in the nav, in the same order.
   const tabs = all(/data-tab="([^"]+)"/g, html), nav = html.slice(html.indexOf("<nav"), html.indexOf("</nav>"));
   assert.deepEqual(tabs, ["train", "sample"], "the tabs");

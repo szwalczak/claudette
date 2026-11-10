@@ -76,10 +76,11 @@ func longGPT() recipe.Recipe {
 // enough for the slowest run of these tests under -race.
 const timeout = 2 * time.Minute
 
-// newSession returns a session on the corpora in dir, closed when t ends.
+// newSession returns a session on the corpora in dir, with a directory of
+// checkpoints of its own, closed when t ends.
 func newSession(t *testing.T, dir string) *Session {
 	t.Helper()
-	s := NewSession(dir)
+	s := NewSession(dir, t.TempDir())
 	t.Cleanup(s.Close)
 	return s
 }
@@ -202,7 +203,8 @@ func checkStatusBits(t *testing.T, r recipe.Recipe) {
 // exactly when Done, with the last point at the steps done, a time left only
 // while Training, and finite, and a share of evaluation in [0, 1]; a list of
 // runs numbered from 1 in order, of which a Done model is the last, with its
-// command, note and steps (D15).
+// command, note and steps (D15); and Resumable only for a Done model that has
+// steps left and has not diverged.
 func consistent(st Status) error {
 	numbered := st.Runs != nil
 	for i, r := range st.Runs {
@@ -225,6 +227,7 @@ func consistent(st Status) error {
 		{numbered, "a list of runs numbered from 1 in order"},
 		{st.State != Done || n > 0 && st.Runs[n-1].Command == st.Command && st.Runs[n-1].Note == st.Note &&
 			st.Runs[n-1].Steps == st.Step, "a done model the last of the runs"},
+		{!st.Resumable || st.State == Done && st.Step < st.Steps && !st.Last.Diverged(), "resumable only when done with steps left"},
 	} {
 		if !c.ok {
 			return fmt.Errorf("status %+v (last %+v): want %s", st, st.Last, c.want)
@@ -239,7 +242,10 @@ func consistent(st Status) error {
 // two steps (hold), so that they stay as they are: an action that is refused
 // there answers without waiting for the owner, and a Sample or a Score that
 // is allowed waits for it. A Sample or a Score while Stopping is served once
-// the run has ended, and so leaves the session Done.
+// the run has ended, and so leaves the session Done. Done comes twice: after a
+// run that did all its steps, which cannot be resumed, and after a run stopped,
+// which can (step 12 of tasks/08-tinystories.md). Load takes a checkpoint of a
+// run stopped after 10 of its 30 steps.
 func TestStates(t *testing.T) {
 	type cell struct {
 		after   State
@@ -259,21 +265,36 @@ func TestStates(t *testing.T) {
 		{"Score", true, func(s *Session) error { _, err := s.Score("ąb"); return err }},
 		{"Chart", false, func(s *Session) error { return s.Chart(io.Discard, "loss") }},
 		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
+		{"Save", true, func(s *Session) error { return s.Save("saved") }},
+		{"Load", true, func(s *Session) error { return s.Load("c") }},
+		{"Resume", true, (*Session).Resume},
+	}
+	stopping := func(t *testing.T, s *Session) func() {
+		if err := s.Build(long()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Train(); err != nil {
+			t.Fatal(err)
+		}
+		release := hold(t, s)
+		s.Stop()
+		return release
 	}
 	tests := []struct {
+		name  string
 		state State
 		setup func(t *testing.T, s *Session) (release func()) // nil: the session is not held
 		want  []cell                                          // per action
 	}{
-		{Empty, func(*testing.T, *Session) func() { return nil },
-			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty), no(Empty)}},
-		{Ready, func(t *testing.T, s *Session) func() {
+		{"empty", Empty, func(*testing.T, *Session) func() { return nil },
+			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty), no(Empty), no(Empty), ok(Done), no(Empty)}},
+		{"ready", Ready, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
 			}
 			return nil
-		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready), ok(Ready)}},
-		{Training, func(t *testing.T, s *Session) func() {
+		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready), ok(Ready), no(Ready), ok(Done), no(Ready)}},
+		{"training", Training, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
 			}
@@ -281,19 +302,12 @@ func TestStates(t *testing.T) {
 				t.Fatal(err)
 			}
 			return hold(t, s)
-		}, []cell{no(Training), no(Training), ok(Stopping), ok(Training), ok(Training), ok(Training), ok(Training)}},
-		{Stopping, func(t *testing.T, s *Session) func() {
-			if err := s.Build(long()); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.Train(); err != nil {
-				t.Fatal(err)
-			}
-			release := hold(t, s)
-			s.Stop()
-			return release
-		}, []cell{no(Stopping), no(Stopping), ok(Stopping), ok(Done), ok(Done), ok(Stopping), ok(Stopping)}},
-		{Done, func(t *testing.T, s *Session) func() {
+		}, []cell{no(Training), no(Training), ok(Stopping), ok(Training), ok(Training), ok(Training), ok(Training),
+			no(Training), no(Training), no(Training)}},
+		{"stopping", Stopping, stopping,
+			[]cell{no(Stopping), no(Stopping), ok(Stopping), ok(Done), ok(Done), ok(Stopping), ok(Stopping),
+				no(Stopping), no(Stopping), no(Stopping)}},
+		{"done", Done, func(t *testing.T, s *Session) func() {
 			if err := s.Build(small()); err != nil {
 				t.Fatal(err)
 			}
@@ -302,13 +316,20 @@ func TestStates(t *testing.T) {
 			}
 			wait(t, s, Done)
 			return nil
-		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done)}},
+		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), no(Done)}},
+		{"stopped", Done, func(t *testing.T, s *Session) func() {
+			stopping(t, s)()
+			wait(t, s, Done)
+			return nil
+		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Training)}},
 	}
 	for _, tt := range tests {
 		for i, a := range actions {
 			want := tt.want[i]
-			t.Run(fmt.Sprintf("%s/%s", tt.state, a.name), func(t *testing.T) {
-				s := newSession(t, testutil.CorpusDir(t, abText))
+			t.Run(fmt.Sprintf("%s/%s", tt.name, a.name), func(t *testing.T) {
+				dir := testutil.CorpusDir(t, abText)
+				s := newSession(t, dir)
+				checkpointAt(t, dir, s.ckptDir, "c", small(), 10)
 				release := tt.setup(t, s)
 				if got := s.Status().State; got != tt.state {
 					t.Fatalf("set up %s, want %s", got, tt.state)
@@ -526,8 +547,9 @@ func TestStop(t *testing.T) {
 // TestDiverged: a run that diverges ends Done with a note that says so, and
 // its model refuses Sample with an error wrapping ErrState that says so too,
 // and not only the one drawSample gives for logits that are not finite,
-// which the status shows; it still scores a text, and its charts and its log
-// are still there.
+// which the status shows; Save and Resume too, and the status says that it
+// cannot be resumed, although it has steps left. It still scores a text, and
+// its charts and its log are still there.
 func TestDiverged(t *testing.T) {
 	r := small()
 	r.Act, r.LR = "gelu", 1000 // diverges at step 5
@@ -540,6 +562,21 @@ func TestDiverged(t *testing.T) {
 	if want := fmt.Sprintf("diverged at step %d", st.Step); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) ||
 		s.Status().Err != err.Error() {
 		t.Errorf("Sample = %v, status error %q; want ErrState with %q in both", err, s.Status().Err, want)
+	}
+	for _, a := range []struct {
+		name string
+		do   func() error
+	}{{"save", func() error { return s.Save("x") }}, {"resume", s.Resume}} {
+		want := fmt.Sprintf("%s a model that diverged at step %d", a.name, st.Step)
+		if err := a.do(); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s = %v, want ErrState with %q", a.name, err, want)
+		}
+	}
+	if st.Resumable || st.Step == st.Steps {
+		t.Errorf("Resumable = %v at step %d of %d, want false with steps left", st.Resumable, st.Step, st.Steps)
+	}
+	if names, err := s.Checkpoints(); err != nil || len(names) != 0 {
+		t.Errorf("Checkpoints = %q, %v; want none saved", names, err)
 	}
 	if sc, err := s.Score("ąb"); err != nil || len(sc.Losses) != 2 {
 		t.Errorf("Score = %+v, %v; want 2 losses", sc, err)
@@ -1252,7 +1289,7 @@ func BenchmarkScore(b *testing.B) {
 		name string
 		r    recipe.Recipe
 	}{{"phase4", recipe.Phase4()}, {"phase5", recipe.Phase5()}, {"sweep", recipe.Phase7Sweep()}, {"main", main}} {
-		s := NewSession(testutil.DataDir)
+		s := NewSession(testutil.DataDir, b.TempDir())
 		if err := s.Build(tt.r); err != nil {
 			b.Fatal(err)
 		}

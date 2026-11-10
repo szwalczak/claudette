@@ -441,6 +441,12 @@ button.close {
   width: 8rem;
 }
 
+/* The checkpoints' row, under its legend, across its group's grid. */
+fieldset .row {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+
 /* An alert: a note, such as the Sample tab's while there is no model, or in
    red an error of an action or the studio that does not answer. */
 .alert, .error {

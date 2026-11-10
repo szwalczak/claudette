@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,9 +43,13 @@ const eventGap = 250 * time.Millisecond
 //   - GET /api/status is s.Status() as JSON, and GET /api/events the same
 //     after every change, as server-sent events (events).
 //   - GET /api/presets is {"corpora", "phase4", "phase5", "phase7"}: the corpora
-//     that dataset.Load knows, and the recipes the form starts from.
-//   - POST /api/build takes a recipe, POST /api/train and /api/stop no body,
-//     and they answer with the status after the action.
+//     that dataset.Load and dataset.Stories know, and the recipes the form
+//     starts from.
+//   - POST /api/build takes a recipe, POST /api/train, /api/resume and
+//     /api/stop no body, and POST /api/save and /api/load take {"name"}, a
+//     checkpoint's; they answer with the status after the action.
+//   - GET /api/checkpoints is {"checkpoints"}: s.Checkpoints(), the names that
+//     /api/load takes.
 //   - POST /api/sample takes {"prompt", "n", "seed"} and answers {"text",
 //     "step"}, and POST /api/score takes {"text"} and answers s.Score of it.
 //   - GET /chart/{name}.svg is s.Chart(name), and GET
@@ -76,7 +81,17 @@ func Handler(s *Session) http.Handler {
 			Phase4  recipe.Recipe `json:"phase4"`
 			Phase5  recipe.Recipe `json:"phase5"`
 			Phase7  recipe.Recipe `json:"phase7"`
-		}{dataset.Corpora(), recipe.Phase4(), recipe.Phase5(), recipe.Phase7Sweep()})
+		}{corpora(), recipe.Phase4(), recipe.Phase5(), recipe.Phase7Sweep()})
+	})
+	mux.HandleFunc("GET /api/checkpoints", func(w http.ResponseWriter, r *http.Request) {
+		names, err := s.Checkpoints()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, http.StatusOK, struct {
+			Checkpoints []string `json:"checkpoints"`
+		}{names})
 	})
 	mux.HandleFunc("POST /api/build", func(w http.ResponseWriter, r *http.Request) {
 		var rc recipe.Recipe
@@ -89,6 +104,11 @@ func Handler(s *Session) http.Handler {
 	mux.HandleFunc("POST /api/train", func(w http.ResponseWriter, r *http.Request) {
 		status(w, s, s.Train())
 	})
+	mux.HandleFunc("POST /api/resume", func(w http.ResponseWriter, r *http.Request) {
+		status(w, s, s.Resume())
+	})
+	mux.HandleFunc("POST /api/save", named(s, s.Save))
+	mux.HandleFunc("POST /api/load", named(s, s.Load))
 	mux.HandleFunc("POST /api/stop", func(w http.ResponseWriter, r *http.Request) {
 		s.Stop()
 		status(w, s, nil)
@@ -149,6 +169,31 @@ func Handler(s *Session) http.Handler {
 		render(w, "text/csv; charset=utf-8", s.WriteCSV)
 	})
 	return guard(http.NewCrossOriginProtection().Handler(mux))
+}
+
+// named answers an action of s that takes a checkpoint's name, Save or Load,
+// whose body is {"name"}, with the status after it.
+func named(s *Session, action func(name string) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Name string `json:"name"`
+		}
+		err := decode(w, r, &q)
+		if err == nil {
+			err = action(q.Name)
+		}
+		status(w, s, err)
+	}
+}
+
+// corpora returns the names of the corpora that the form offers, sorted: the
+// texts that dataset.Load knows and the stories that dataset.Stories knows. A
+// model of stories reads tokens (D4 of tasks/08-tinystories.md), and the
+// form shows the recipe of a checkpoint loaded, which may well be of stories.
+func corpora() []string {
+	names := slices.Concat(dataset.Corpora(), dataset.StoryCorpora())
+	slices.Sort(names)
+	return names
 }
 
 // guard refuses, before h sees them, the requests that D11 refuses and

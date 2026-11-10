@@ -24,15 +24,16 @@ type bucket struct {
 // bucketSize is the k of buckets for n steps: ⌈n/maxBuckets⌉, and 1 for none.
 func bucketSize(n int) int { return max(1, (n+maxBuckets-1)/maxBuckets) }
 
-// buckets cuts the steps of a run, the i-th of which (i = 0 … n−1) is step
-// i + 1 as Tick.Step counts, into buckets of k = bucketSize(n) consecutive
-// steps, at most maxBuckets of them; the last one has the n − (⌈n/k⌉ − 1)·k
-// steps left. Each has the mean of its steps, and the mean and the largest of
-// value(i) over them, summed in the order of i. The mean of k minibatch
-// losses has the noise σ_B/√k (design note 5). A NaN or ±Inf value makes its
-// bucket's mean NaN or ±Inf, which breaks the chart's line there, and a NaN
-// its largest (Go's max).
-func buckets(n int, value func(i int) float64) []bucket {
+// buckets cuts n steps of a run, the i-th of which (i = 0 … n−1) is step
+// from + i + 1 as Tick.Step counts, into buckets of k = bucketSize(n)
+// consecutive steps, at most maxBuckets of them; the last one has the
+// n − (⌈n/k⌉ − 1)·k steps left. Each has the mean of its steps, and the mean and
+// the largest of value(i) over them, summed in the order of i. The mean of k
+// minibatch losses has the noise σ_B/√k (design note 5). A NaN or ±Inf value
+// makes its bucket's mean NaN or ±Inf, which breaks the chart's line there, and
+// a NaN its largest (Go's max). from is 0 but for the ticks of a model loaded
+// from a checkpoint, which start after its step (model.base).
+func buckets(from, n int, value func(i int) float64) []bucket {
 	k := bucketSize(n)
 	var bs []bucket
 	for lo := 0; lo < n; lo += k {
@@ -42,8 +43,8 @@ func buckets(n int, value func(i int) float64) []bucket {
 			v := value(i)
 			sum, largest = sum+v, max(largest, v)
 		}
-		// The steps lo + 1 … hi, whose mean is halfway between the two.
-		bs = append(bs, bucket{step: float64(lo+1+hi) / 2, mean: sum / float64(hi-lo), max: largest})
+		// The steps from + lo + 1 … from + hi, whose mean is halfway between the two.
+		bs = append(bs, bucket{step: float64(2*from+lo+1+hi) / 2, mean: sum / float64(hi-lo), max: largest})
 	}
 	return bs
 }
@@ -99,7 +100,7 @@ func ends(steps int) []float64 { return []float64{0, float64(steps)} }
 // steps, the train and val losses of every point of the log, and the counted
 // bigram's val loss as the line to beat, across the planned steps.
 func lossChart(w io.Writer, m model) error {
-	x, means, _ := columns(buckets(len(m.ticks), func(i int) float64 { return m.ticks[i].Loss }))
+	x, means, _ := columns(buckets(m.base, len(m.ticks), func(i int) float64 { return m.ticks[i].Loss }))
 	steps, train, val := points(m.log)
 	return plot.Lines(w, "Loss", "step", "loss (nats)", nil, []plot.Series{
 		{Name: fmt.Sprintf("minibatch (k = %d)", bucketSize(len(m.ticks))), X: x, Y: means},
@@ -115,7 +116,7 @@ func lossChart(w io.Writer, m model) error {
 // phase 5 showed before they died, and the clipping norm if there is one.
 func normChart(w io.Writer, m model) error {
 	n := len(m.ticks)
-	x, means, largest := columns(buckets(n, func(i int) float64 { return m.ticks[i].Norm }))
+	x, means, largest := columns(buckets(m.base, n, func(i int) float64 { return m.ticks[i].Norm }))
 	series := []plot.Series{
 		{Name: fmt.Sprintf("mean (k = %d)", bucketSize(n)), X: x, Y: means},
 		{Name: "largest", X: x, Y: largest},
@@ -131,8 +132,8 @@ func normChart(w io.Writer, m model) error {
 // step, and over it the rates of the steps done so far.
 func rateChart(w io.Writer, m model) error {
 	lr := m.run.TC.LR
-	plan, planned, _ := columns(buckets(m.recipe.Steps, func(i int) float64 { return float64(lr(i)) }))
-	done, rates, _ := columns(buckets(len(m.ticks), func(i int) float64 { return float64(m.ticks[i].LR) }))
+	plan, planned, _ := columns(buckets(0, m.recipe.Steps, func(i int) float64 { return float64(lr(i)) }))
+	done, rates, _ := columns(buckets(m.base, len(m.ticks), func(i int) float64 { return float64(m.ticks[i].LR) }))
 	return plot.Lines(w, "Learning rate", "step", "η", nil, []plot.Series{
 		{Name: "schedule", X: plan, Y: planned},
 		{Name: "steps done", X: done, Y: rates},

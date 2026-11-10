@@ -80,9 +80,23 @@
     <p class="actions">
       <button data-action="build" disabled>Build</button>
       <button type="button" data-action="train" disabled>Train</button>
+      <button type="button" data-action="resume" disabled>Resume</button>
       <button type="button" data-action="stop" class="destructive" disabled>Stop</button>
     </p>
     <p class="error" id="recipe-error"></p>
+  </form>
+  <form name="checkpoint">
+    <fieldset>
+      <legend>Checkpoints</legend>
+      <button type="button" class="help" data-help="help-checkpoints" aria-label="About Checkpoints">?</button>
+      <div class="row">
+        <label>name <input name="name" autocomplete="off" spellcheck="false"></label>
+        <button data-action="save" disabled>Save</button>
+        <label>checkpoint <select name="file"></select></label>
+        <button type="button" data-action="load" disabled>Load</button>
+      </div>
+    </fieldset>
+    <p class="error" id="checkpoint-error"></p>
   </form>
 </section>
 <div class="column">
@@ -122,8 +136,8 @@
 <section id="runs-part" class="card" hidden>
   <div class="title"><h2>Runs</h2>
     <button type="button" class="help" data-help="help-runs" aria-label="About Runs">?</button></div>
-  <p class="muted">The runs of this session, in the order they ended. Tick up to <span id="max-compare"></span> to
-    draw their val losses on one chart.</p>
+  <p class="muted">The runs of this session and the checkpoints it loaded, in the order they ended or came. Tick up
+    to <span id="max-compare"></span> to draw their val losses on one chart.</p>
   <table id="runs">
     <thead>
       <tr><th></th><th>run</th><th>corpus</th><th>model</th><th>optimizer</th><th>η</th><th>steps</th>
@@ -220,13 +234,48 @@
         <a href="https://en.wikipedia.org/wiki/Random_seed" target="_blank">seed</a>, and counts the
         <a href="https://en.wikipedia.org/wiki/Bigram" target="_blank">bigram</a> that the run has to beat. The model before it, its sample and its score are gone.</dd>
       <dt>Train</dt>
-      <dd>Runs the recipe's steps on the model built. A model trains once: to train again, build again. While
-        it trains, the Sample tab can sample it and score a text with it, between two steps, which changes no
-        number of the run.</dd>
+      <dd>Runs the recipe's steps on the model built. A model trains from its first step once: to start again,
+        build again. While it trains, the Sample tab can sample it and score a text with it, between two steps,
+        which changes no number of the run.</dd>
+      <dt>Resume</dt>
+      <dd>Continues a run that Stop ended, or one loaded from a checkpoint, from its last point to the recipe's
+        last step, as if it had never stopped: the same batches, the same rate, the same numbers. Its log goes on
+        from the points it had, and its time and speed start again. A run that has done all its steps, or that
+        diverged, cannot go on. D12 of <code>tasks/08-tinystories.md</code>.</dd>
       <dt>Stop</dt>
       <dd>Ends the run before its last step, once it has evaluated a last point. Stopping is not shortening:
         the rate is still where the schedule had it, not at its end, so a run stopped halfway ends higher than
-        a run planned half as long. Design note 3 of <code>tasks/05b-studio.md</code>.</dd>
+        a run planned half as long. Design note 3 of <code>tasks/05b-studio.md</code>. Resume goes on from
+        there.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-checkpoints" aria-labelledby="help-checkpoints-title">
+  <div class="title"><h2 id="help-checkpoints-title">Checkpoints</h2>
+    <form method="dialog"><button class="close" aria-label="Close">×</button></form></div>
+  <div class="text">
+    <p>A <a href="https://en.wikipedia.org/wiki/Application_checkpointing" target="_blank">checkpoint</a> is a run
+      at a point of its log, in a file: its recipe, its weights, the optimizer's moments, the state of the random
+      generators of its batches and of dropout, and its log so far. Everything else is drawn from the recipe's
+      seed again, so Resume continues the run as if it had never stopped, to the same numbers. The files are those
+      of <code>cmd/train</code>'s <code>-save</code> and <code>-resume</code>, in <code>checkpoints/</code> (the
+      studio's <code>-checkpoints</code>): a run of hours saved there is sampled, scored and resumed here, and a
+      model saved here goes on there. A checkpoint takes 12 bytes a parameter, 16 MB for a model of 1.35M. D12
+      and derivation 7 of <code>tasks/08-tinystories.md</code>.</p>
+    <dl>
+      <dt>name</dt>
+      <dd data-explains="checkpoint.name">What Save calls the checkpoint: the file <code>name.ckpt</code>. It is 1
+        to 64 letters a–z and A–Z, digits, dots, dashes and underscores, and starts with a letter or a digit. Save
+        writes the model at the last point of its run, once the run has ended, done or stopped; a model that
+        diverged is not saved. It never replaces a file, so a name already taken is an error.</dd>
+      <dt>checkpoint</dt>
+      <dd data-explains="checkpoint.file">The checkpoints in the directory, read when the page opens and after
+        each Save: reload the page to see one that <code>cmd/train</code> has written since. Load builds the model
+        of the one chosen in place of the session's model, as Build does, and fills the form with its recipe. The
+        model is done at the checkpoint's step, with its log, a note that names the file, and a row among the
+        runs. Its corpus and its tokens must be in <code>data/</code>, and a corpus of stories takes a few seconds
+        to load.</dd>
     </dl>
   </div>
 </dialog>
@@ -247,7 +296,12 @@
         <a href="https://en.wikipedia.org/wiki/Pan_Tadeusz" target="_blank">Mickiewicz's poem</a>: 445,642
         characters of Polish, 87 distinct. The poem is less than half as long, so a model
         <a href="https://en.wikipedia.org/wiki/Overfitting" target="_blank">overfits</a> it sooner. Every preset takes
-        shakespeare. <code>go run ./cmd/fetch</code> downloads both.</dd>
+        shakespeare. <b>tinystories</b> and <b>polishstories</b> are phase 8's short stories for children:
+        2,717,495 in English, written by GPT-4 for the TinyStories paper, and 38,713 in Polish. A model reads
+        them as tokens only, each story ended by <code>&lt;|endoftext|&gt;</code>, and its points score a sample of
+        val, so eval is above 0 (<code>tasks/08-tinystories.md</code>). A model of them that writes stories takes
+        hours, so here they are mostly the corpora of checkpoints that <code>cmd/train -save</code> wrote.
+        <code>go run ./cmd/fetch</code> downloads all four.</dd>
       <dt>cut</dt>
       <dd data-explains="recipe.cut">Keeps only the first cut characters of the text, before it is split; 0
         keeps all of it, as every preset does. Phase 4 cut Shakespeare to the poem's 445,642 characters, so that
@@ -267,7 +321,8 @@
         each token has fewer examples to learn from, and the embedding table grows with V. Phase 7 takes V = 1024
         on both corpora (D13 of <code>tasks/07-gpt.md</code>), and the studio's GPT preset 0. The tokenizer and
         its tokens come from <code>go run ./cmd/tokenize -vocab 1024 -out data/tokens</code>, with
-        <code>-corpus pan-tadeusz</code> for the poem; a Build without them names the command. A loss per token and one per character do not compare; in bits per byte they do (derivation 6 of
+        <code>-corpus pan-tadeusz</code> for the poem, or <code>-corpus tinystories -vocab 4096</code> for phase 8's
+        stories; a Build without them names the command. A loss per token and one per character do not compare; in bits per byte they do (derivation 6 of
         <code>tasks/06-bpe.md</code>).</dd>
     </dl>
   </div>
@@ -534,9 +589,11 @@
       <dt>steps</dt>
       <dd data-explains="run.steps">The steps done, of the recipe's steps.</dd>
       <dt>speed</dt>
-      <dd data-explains="run.perSec">Steps a second, over the run so far, its points included.</dd>
+      <dd data-explains="run.perSec">Steps a second, over the run since it started or was resumed, its points
+        included.</dd>
       <dt>elapsed</dt>
-      <dd data-explains="run.elapsed">The run's time so far, or the whole run's once it has ended.</dd>
+      <dd data-explains="run.elapsed">The run's time since it started or was resumed, or until it ended. A model
+        loaded from a checkpoint has none until it is resumed.</dd>
       <dt>left</dt>
       <dd data-explains="run.left">The time to the last step at that speed, while training.</dd>
       <dt>evaluating</dt>
@@ -561,7 +618,8 @@
         <code>tasks/03-bigram.md</code>.</dd>
       <dt>note</dt>
       <dd data-explains="run.note">Why the run ended: done; stopped, with the rate it still had; or diverged, at
-        a loss that was no longer a finite number.</dd>
+        a loss that was no longer a finite number. Before it, the step a run was resumed at, or the checkpoint a
+        model was loaded from.</dd>
       <dt>The command</dt>
       <dd data-explains="run.command">The same run from the terminal, <code>cmd/mlp</code> or
         <code>cmd/train</code> with the recipe's flags. It logs the same numbers. <code>log.csv</code> is the log
@@ -575,7 +633,8 @@
     <form method="dialog"><button class="close" aria-label="Close">×</button></form></div>
   <div class="text">
     <p>Three charts of the run, drawn in Go and fetched again at most once a second while it trains. D2 and D9
-      of <code>tasks/05b-studio.md</code>.</p>
+      of <code>tasks/05b-studio.md</code>. A checkpoint keeps the points of its log but not the steps between
+      them, so for a model loaded the minibatch losses, the norms and the steps done start at its step.</p>
     <dl>
       <dt>Loss</dt>
       <dd>The minibatch loss, as a mean over stretches of steps, and train's and val's at every point, in nats;
@@ -599,9 +658,10 @@
   <div class="title"><h2 id="help-runs-title">Runs</h2>
     <form method="dialog"><button class="close" aria-label="Close">×</button></form></div>
   <div class="text">
-    <p>Every run of this session that has ended, done, stopped or diverged, in the order they ended: its corpus,
-      its model's shape, its optimizer and rate, its steps done of its steps, and its last val loss in bits per
-      byte, the loss that compares across tokenizers. Under each are its note and its command.</p>
+    <p>Every run of this session that has ended, done, stopped or diverged, and every checkpoint loaded, in the
+      order they ended or came. A run resumed is listed again when it ends, with its whole log. Each row has its
+      corpus, its model's shape, its optimizer and rate, its steps done of its steps, and its last val loss in bits
+      per byte, the loss that compares across tokenizers. Under each are its note and its command.</p>
     <p>Tick a few runs to draw their val losses on one chart. Runs that differ only in their
       <a href="https://en.wikipedia.org/wiki/Random_seed" target="_blank">seed</a> still end apart, and a
       difference that small is noise. How small depends on the model. In phase 5 the MLP's val moved between
@@ -609,8 +669,8 @@
       <a href="https://en.wikipedia.org/wiki/Nat_(unit)" target="_blank">nats</a>, so a difference below about
       0.01 nats, 0.014 bits per byte on Shakespeare's characters, is noise. In phase 7 three seeds of the GPT
       ended within 0.0044 bits per byte of each other on Shakespeare's tokens (step 10 of
-      <code>tasks/07-gpt.md</code>). The runs live in memory, and go when the studio ends. D15 of
-      <code>tasks/05b-studio.md</code>.</p>
+      <code>tasks/07-gpt.md</code>). The runs live in memory, and go when the studio ends, but for the checkpoints
+      saved. D15 of <code>tasks/05b-studio.md</code>.</p>
   </div>
 </dialog>
 

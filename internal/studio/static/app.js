@@ -7,7 +7,7 @@
 // never parsed as HTML: a sample or a text scored may well contain "<".
 
 import {
-  allows, chartURL, compareURL, failure, fields, formValues, grouped, maxCompare, nats, reads, readWith, recipe, runRow,
+  chartURL, compareURL, enabled, failure, fields, formValues, grouped, maxCompare, nats, reads, readWith, recipe, runRow,
   runText, sampleBody, scorePieces, tabOf,
 } from "./logic.mjs";
 
@@ -15,6 +15,7 @@ const $ = (id) => document.getElementById(id);
 // The forms go by their names: an id that a tab's fragment named would be
 // scrolled to (D3 of tasks/07b-studio-ux.md).
 const recipeForm = document.forms.recipe, sampleForm = document.forms.sample, scoreForm = document.forms.score;
+const checkpointForm = document.forms.checkpoint;
 
 // call sends a request to the API's path, with body as JSON unless it is
 // undefined, and returns the answer's JSON. It throws an Error with the
@@ -79,7 +80,7 @@ function showFields() {
 
 // show writes the status st into the page: the run panel, and the session's
 // bar, which repeats three of its fields and whose dot takes its color from
-// the state; the buttons that the state allows, the charts, and the list of
+// the state; the buttons that the status enables, the charts, and the list of
 // runs. While the session has no model, the parts that show one are hidden,
 // and the Sample tab's line that says so is shown. What the page shows of a
 // model that has gone is forgotten.
@@ -95,7 +96,7 @@ function show(st) {
   }
   $("bar").dataset.state = st.state;
   for (const button of document.querySelectorAll("button[data-action]")) {
-    button.disabled = !allows(st.state, button.dataset.action);
+    button.disabled = !enabled(st, button.dataset.action);
   }
   const empty = st.state === "empty";
   for (const part of document.querySelectorAll(".model")) {
@@ -222,6 +223,18 @@ function showScore(sc) {
   $("scored").hidden = false;
 }
 
+// listCheckpoints fills the list of checkpoints with the names that the
+// studio has (Session.Checkpoints), and chooses chosen if it is one of them,
+// or else the one chosen before, if it is still there.
+async function listCheckpoints(chosen = checkpointForm.elements.file.value) {
+  const {checkpoints} = await call("GET", "/api/checkpoints");
+  const list = checkpointForm.elements.file;
+  list.replaceChildren(...checkpoints.map((name) => new Option(name)));
+  if (checkpoints.includes(chosen)) {
+    list.value = chosen;
+  }
+}
+
 // showTab shows the tab that the URL's fragment names (tabOf), hides the
 // other, and marks the link of the tab shown as the page's current one. The
 // fragment is the only place the tab is kept: a reload keeps it, and Back and
@@ -305,10 +318,27 @@ recipeForm.addEventListener("submit", (e) => {
   e.preventDefault();
   act($("recipe-error"), () => call("POST", "/api/build", recipe(values())));
 });
-for (const action of ["train", "stop"]) {
+for (const action of ["train", "resume", "stop"]) {
   const button = recipeForm.querySelector(`[data-action="${action}"]`);
   button.addEventListener("click", () => act($("recipe-error"), () => call("POST", `/api/${action}`)));
 }
+// The checkpoints (step 12 of tasks/08-tinystories.md): the list is read once
+// here and again after each Save. A model loaded fills the form with its
+// recipe, as a page opened on it does.
+act($("checkpoint-error"), listCheckpoints);
+checkpointForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  act($("checkpoint-error"), async () => {
+    const name = checkpointForm.elements.name.value;
+    await call("POST", "/api/save", {name});
+    await listCheckpoints(name);
+  });
+});
+checkpointForm.querySelector('[data-action="load"]').addEventListener("click", () => {
+  act($("checkpoint-error"), async () => {
+    fill(formValues((await call("POST", "/api/load", {name: checkpointForm.elements.file.value})).recipe));
+  });
+});
 sampleForm.addEventListener("submit", (e) => {
   e.preventDefault();
   act($("sample-error"), async () => {
