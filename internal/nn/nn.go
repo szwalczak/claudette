@@ -2,11 +2,12 @@
 // parameters, layers with a Forward and a hand-derived Backward, softmax with
 // cross-entropy, and the draw of a sample from a distribution. The plan and
 // derivations are in tasks/04-mlp.md, those of the gains, LayerNorm and
-// BatchNorm (phase 5) in tasks/05-deep.md, and those of attention and dropout
-// (phase 7) in tasks/07-gpt.md. Softmax, cross-entropy and the
-// draw were written and derived for the bigram model of phase 3
-// (tasks/03-bigram.md, derivations 4–6), and moved here when the MLP became
-// their second user.
+// BatchNorm (phase 5) in tasks/05-deep.md, those of attention and dropout
+// (phase 7) in tasks/07-gpt.md, and those of the sampler, with its
+// temperature, top-k and top-p (phase 9), in tasks/09-inference.md. Softmax,
+// cross-entropy and the draw were written and derived for the bigram model of
+// phase 3 (tasks/03-bigram.md, derivations 4–6), and moved here when the MLP
+// became their second user.
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in
@@ -51,11 +52,12 @@ func byRows(b, h int, fn func(lo, hi int)) { tensor.ForBlocks(b, rowBlock, b*h, 
 // which one unit sums over the rows in order.
 func byCols(b, h int, fn func(lo, hi int)) { tensor.ForBlocks(h, colBlock, b*h, fn) }
 
-// floats returns n float64s in s's memory if its capacity holds them, or new
-// ones: Reuse for the float64 buffers of a layer. The contents are undefined.
-func floats(s []float64, n int) []float64 {
+// reuse returns n elements in s's memory if its capacity holds them, or new
+// ones: tensor.Reuse for the plain buffers of a layer or the sampler. The
+// contents are undefined.
+func reuse[T any](s []T, n int) []T {
 	if cap(s) < n {
-		return make([]float64, n)
+		return make([]T, n)
 	}
 	return s[:n]
 }
@@ -68,7 +70,7 @@ func floats(s []float64, n int) []float64 {
 // threshold, the one call of fn takes the first block's. It returns s, which
 // the layer keeps for its next call.
 func byRowsScratch(s []float64, b, h, w int, fn func(lo, hi int, scratch []float64)) []float64 {
-	s = floats(s, (b+rowBlock-1)/rowBlock*w)
+	s = reuse(s, (b+rowBlock-1)/rowBlock*w)
 	byRows(b, h, func(lo, hi int) { fn(lo, hi, s[lo/rowBlock*w:][:w]) })
 	return s
 }

@@ -79,7 +79,7 @@ func (l *LayerNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 	}
 	b := x.Shape[0]
 	xs := x.Contiguous().Data
-	l.y, l.xhat, l.r = tensor.Reuse(l.y, b, h), tensor.Reuse(l.xhat, b, h), floats(l.r, b)
+	l.y, l.xhat, l.r = tensor.Reuse(l.y, b, h), tensor.Reuse(l.xhat, b, h), reuse(l.r, b)
 	y, xhat, r := l.y, l.xhat, l.r
 	gamma, beta := l.Gain.W.Data, l.Bias.W.Data
 	byRows(b, h, func(lo, hi int) {
@@ -135,7 +135,7 @@ func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 			}
 		}
 	})
-	l.dg, l.db = floats(l.dg, h), floats(l.db, h)
+	l.dg, l.db = reuse(l.dg, h), reuse(l.db, h)
 	byCols(b, h, func(lo, hi int) {
 		dgamma, dbeta := l.dg[lo:hi], l.db[lo:hi] // of the columns [lo, hi)
 		clear(dgamma)
@@ -242,10 +242,10 @@ func (bn *BatchNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 	bn.y = tensor.Reuse(bn.y, b, h)
 	y := bn.y
 	gamma, beta := bn.Gain.W.Data, bn.Bias.W.Data
-	bn.mean, bn.r = floats(bn.mean, h), floats(bn.r, h)
+	bn.mean, bn.r = reuse(bn.mean, h), reuse(bn.r, h)
 	mean, r := bn.mean, bn.r
 	if train {
-		bn.variance = floats(bn.variance, h)
+		bn.variance = reuse(bn.variance, h)
 		variance := bn.variance
 		clear(mean)
 		clear(variance)
@@ -306,7 +306,7 @@ func (bn *BatchNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	}
 	g := checkedDY("BatchNorm", bn.xhat, dy)
 	b, h := bn.xhat.Shape[0], bn.xhat.Shape[1]
-	bn.dgamma, bn.dbeta = floats(bn.dgamma, h), floats(bn.dbeta, h)
+	bn.dgamma, bn.dbeta = reuse(bn.dgamma, h), reuse(bn.dbeta, h)
 	dgamma, dbeta := bn.dgamma, bn.dbeta
 	clear(dgamma)
 	clear(dbeta)

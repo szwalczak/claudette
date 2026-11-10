@@ -94,7 +94,7 @@ func (ce *CrossEntropy) Loss(logits *tensor.Tensor, y []int, w []float32, dz *te
 	}
 
 	z := logits.Contiguous().Data
-	ce.losses = floats(ce.losses, b)
+	ce.losses = reuse(ce.losses, b)
 	losses := ce.losses // ℓₖ
 	// The scratch of a row is e^(zⱼ−m), which only dz needs.
 	width := 0

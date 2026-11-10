@@ -107,6 +107,7 @@ LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestF
 go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training step at two shapes: phase 8's baseline, before and after each change (about 15 s)
 go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)
 go test -run '^$' -bench Sample ./internal/gpt  # one id of Sample against the window's length at S and M (phase 9); GPT-2's shape with LLM_LONG=1
+go test -run '^$' -bench SamplerDraw ./internal/nn  # one draw of the sampler at V = 4096 and 50,257, for each kind of setting (phase 9)
 go test -v -run 'TestSample(Cost|Parts)' ./internal/gpt  # where an id's time goes, and the parts of a cached id (about 10 s)
 go test -tags purego ./internal/tensor          # the Go kernel in place of the NEON assembly (phase 8 step 13)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
@@ -125,7 +126,7 @@ internal/         # library code, importable only from inside this module
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8)
-  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7)
+  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7); the sampler: temperature, top-k, top-p (phase 9)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5); their state as bytes, for a checkpoint (phase 8)
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7); gradient accumulation, and the state of a run that resumes it (phase 8)

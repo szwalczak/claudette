@@ -103,7 +103,7 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	for i, g := range l.dw.Data {
 		l.W.Grad.Data[i] += g
 	}
-	l.sums = floats(l.sums, out)
+	l.sums = reuse(l.sums, out)
 	byCols(b, out, func(lo, hi int) {
 		sums := l.sums[lo:hi] // of the columns [lo, hi)
 		clear(sums)

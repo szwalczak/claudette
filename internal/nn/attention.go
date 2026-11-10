@@ -231,7 +231,7 @@ func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
 	h.kT = tensor.TransposeInto(h.kT, k)
 	h.a = tensor.MatMulSerialInto(h.a, q, h.kT)
 	scale(h.a, h.c)
-	h.e = floats(h.e, q.Shape[0])
+	h.e = reuse(h.e, q.Shape[0])
 	causalSoftmax(h.a, h.e)
 	h.o = tensor.MatMulSerialInto(h.o, h.a, v)
 	return h.o
