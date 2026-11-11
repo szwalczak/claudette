@@ -258,8 +258,8 @@ func TestPrintPromptsEdges(t *testing.T) {
 		n    int
 		want string
 	}{
-		{"n < 0", x, c, -1, "recipe: PrintPrompts: on polishstories with n = -1"},
-		{"not stories", New(rc, cc), cc, 1, "recipe: PrintPrompts: on shakespeare with n = 1"},
+		{"n < 0", x, c, -1, "recipe: PrintContinuations: on polishstories with n = -1"},
+		{"not stories", New(rc, cc), cc, 1, "recipe: PrintContinuations: on shakespeare with n = 1"},
 	} {
 		func() {
 			defer func() {
@@ -269,6 +269,105 @@ func TestPrintPromptsEdges(t *testing.T) {
 			}()
 			_ = tt.x.PrintPrompts(cli.NewPrinter(&strings.Builder{}), tt.c, trainer.Point{}, nil, tt.n)
 		}()
+	}
+}
+
+// TestPrintContinuations (D13 of tasks/09-inference.md): k continuations of
+// each prompt, prompt by prompt, each drawn by the Continuer with a generator
+// of its seed, 1 to k, after the prompt's ids padded, and printed with its
+// seed, its ids and whether it ended; the counts are over all of them. A
+// prompt that does not encode is an error before anything is printed, and a
+// continuation that does not decode an error after the header.
+func TestPrintContinuations(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	c, err := Load(dir, smallStories("polishstories"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts := []string{"Ala", "kot\nma"}
+	const pad = 8 // longer than either prompt, so that both are padded
+	calls := 0
+	cont := func(rng *tensor.RNG, start []uint16, n int) ([]uint16, bool) {
+		prompt, seed := prompts[calls/2], uint64(calls%2+1)
+		want, err := c.Prompt(prompt, pad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, wantU := rng.Float64(), tensor.NewRNG(seed).Float64(); got != wantU || !slices.Equal(start, want) || len(start) != pad || n != 5 {
+			t.Errorf("call %d: the generator's first value %v, start %v, n = %d; want %v (seed %d), %v, 5", calls, got, start, n, wantU, seed, want)
+		}
+		ids, err := c.Tok.Encode(fmt.Sprintf(" zzz %d", calls))
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls++
+		return dataset.Uint16s(ids), calls%2 == 0
+	}
+	var b strings.Builder
+	if err := c.PrintContinuations(cli.NewPrinter(&b), prompts, pad, 5, 2, cont); err != nil {
+		t.Fatal(err)
+	}
+	ids := func(k int) int { e, _ := c.Tok.Encode(fmt.Sprint(" zzz ", k)); return len(e) }
+	want := "\ncontinuations of 2 prompts, each after <|endoftext|>, of at most 5 tokens drawn with the seeds 1 to 2, cut at the first <|endoftext|>:\n" +
+		fmt.Sprintf("\n1. seed 1, %d tokens, did not end:\nAla▸ zzz 0\n", ids(0)) +
+		fmt.Sprintf("\n1. seed 2, %d tokens, ended:\nAla▸ zzz 1\n", ids(1)) +
+		fmt.Sprintf("\n2. seed 1, %d tokens, did not end:\nkot\nma▸ zzz 2\n", ids(2)) +
+		fmt.Sprintf("\n2. seed 2, %d tokens, ended:\nkot\nma▸ zzz 3\n", ids(3)) +
+		"\nended within 5 tokens: 2 of 4 (50.0%)\nwords that train never contains: 4 of 4 (100.0%): zzz\n"
+	if got := b.String(); got != want || calls != 4 {
+		t.Errorf("%d calls, and the continuations\n%s\nwant 4 and\n%s", calls, got, want)
+	}
+
+	chars := *c
+	chars.Tok = tokenizer.NewChar("Ala ma kota\n")
+	b.Reset()
+	if err := chars.PrintContinuations(cli.NewPrinter(&b), []string{"Ala", "Zosia"}, 1, 5, 1, cont); err == nil ||
+		!strings.Contains(err.Error(), `prompt "Zosia"`) || b.Len() != 0 {
+		t.Errorf("a prompt that does not encode: %v, and printed %q", err, b.String())
+	}
+	far := func(*tensor.RNG, []uint16, int) ([]uint16, bool) { return []uint16{storiesV}, false }
+	b.Reset()
+	if err := c.PrintContinuations(cli.NewPrinter(&b), prompts, 1, 5, 1, far); err == nil || !strings.HasPrefix(b.String(), "\ncontinuations of 2 prompts") {
+		t.Errorf("an id outside the vocabulary: %v, and printed %q", err, b.String())
+	}
+	testutil.MustPanicWith(t, "k = 0", "recipe: PrintContinuations: on polishstories with n = 5 and k = 0",
+		func() { _ = c.PrintContinuations(cli.NewPrinter(&b), prompts, 1, 5, 0, cont) })
+}
+
+// TestCut: Cut keeps the ids before the first <|endoftext|> of a corpus of
+// stories and says that one ended them; on other text no id ends a sample.
+func TestCut(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	c, err := Load(dir, smallStories("polishstories"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := uint16(c.end)
+	chars, err := Load(testutil.CorpusDir(t, abText), smallGPT())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unset := uint16(chars.end) // 0 off stories: an id of the text, which must not end it
+	for _, tt := range []struct {
+		c     *Corpus
+		ids   []uint16
+		want  []uint16
+		ended bool
+	}{
+		{c, []uint16{5, 6, end, 7, end}, []uint16{5, 6}, true},
+		{c, []uint16{end}, []uint16{}, true},
+		{c, []uint16{5, 6}, []uint16{5, 6}, false},
+		{c, nil, nil, false},
+		{chars, []uint16{1, unset, 2}, []uint16{1, unset, 2}, false},
+	} {
+		if got, ended := tt.c.Cut(tt.ids); !slices.Equal(got, tt.want) || ended != tt.ended {
+			t.Errorf("%s: Cut(%v) = %v, %v; want %v, %v", tt.c.Name, tt.ids, got, ended, tt.want, tt.ended)
+		}
+	}
+	if chars.Ends(unset) || !c.Ends(end) || c.Ends(end+1) {
+		t.Error("Ends: <|endoftext|> ends a sample of stories alone, and no id one of other text")
 	}
 }
 

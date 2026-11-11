@@ -89,69 +89,96 @@ func afterWords(text string, k int) (int, bool) {
 	return end, false
 }
 
-// continuation is what a model wrote after a prompt.
-type continuation struct {
-	text  string // up to its first <|endoftext|>, without it, and U+FFFD where it is not UTF-8
-	ids   int    // the ids that text decodes from
-	ended bool   // whether the model wrote <|endoftext|> within the ids drawn
-}
+// A Continuer continues the ids start, a prompt that Corpus.Prompt gave, by at
+// most n ids drawn with rng, and returns them up to the end of the story, with
+// whether it ended within the n: the contract of Continue, which draws through
+// Generate, and of Cut of Sample's n ids.
+type Continuer func(rng *tensor.RNG, start []uint16, n int) (ids []uint16, ended bool)
 
 // PrintPrompts writes to out the continuations of prompts by the model of a
 // run whose last point is last, on the corpus of stories c (D15 of
 // tasks/08-tinystories.md), and then two numbers that need no reader: how many
 // of them ended, and how many of their words no train text of c contains.
 //
-// Each prompt starts with <|endoftext|>, which c.Prompt puts before it, as every
-// story follows one in training. Then n ids are drawn by Sample, plain, with
-// tensor.NewRNG(ContinueSeed), a generator of its own, and the continuation is
-// cut at the first <|endoftext|>. By causality that is what a sampler that
-// stopped there would give: no later draw changes an earlier one. It is
-// Sample's and not Continue's, so that the report stays phase 8's to the byte:
-// past T, Generate shifts its window (D3 and D7 of tasks/09-inference.md).
-// Each is printed as its number, its ids and whether it ended, then the
-// prompt, "▸" and the continuation. A word is what words finds, and the words
-// that train never contains (unseen) are listed once each, sorted. A model
-// that diverged gets a line that says so, and nothing is drawn.
+// It is PrintContinuations at one seed, ContinueSeed, of n ids drawn by Sample,
+// plain, and cut at the first <|endoftext|> (Cut). By causality that is what a
+// sampler that stopped there would give: no later draw changes an earlier one.
+// It is Sample's and not Continue's, so that the report stays phase 8's to the
+// byte: past T, Generate shifts its window (D3 and D7 of
+// tasks/09-inference.md). A model that diverged gets a line that says so, and
+// nothing is drawn.
 //
-// It returns an error if a prompt cannot be encoded (c.Prompt) or a
-// continuation decoded, before anything is printed. Panics if c is not a corpus
-// of stories, or n < 0.
+// It returns an error as PrintContinuations does. Panics as it does, unless the
+// model diverged.
 func (x *Run) PrintPrompts(out *cli.Printer, c *Corpus, last trainer.Point, prompts []string, n int) error {
-	if !c.Stories || n < 0 {
-		panic(fmt.Sprintf("recipe: PrintPrompts: on %s with n = %d, want a corpus of stories and n ≥ 0", c.Name, n))
-	}
 	if last.Diverged() {
 		out.Printf("\nno continuations from a model that diverged\n")
 		return nil
 	}
-	cs := make([]continuation, len(prompts))
-	for k, prompt := range prompts {
-		start, err := c.Prompt(prompt, x.Recipe.Pad())
-		if err != nil {
-			return err
-		}
-		ids := x.Model.Sample(tensor.NewRNG(ContinueSeed), start, n, nil)
-		end := slices.Index(ids, uint16(c.end))
-		if end < 0 {
-			end = len(ids)
-		}
-		text, err := c.Tok.Decode(dataset.Ints(ids[:end]))
-		if err != nil {
-			return err
-		}
-		cs[k] = continuation{strings.ToValidUTF8(text, "\uFFFD"), end, end < len(ids)}
+	sampled := func(rng *tensor.RNG, start []uint16, n int) ([]uint16, bool) {
+		return c.Cut(x.Model.Sample(rng, start, n, nil))
 	}
-	out.Printf("\ncontinuations of %d prompts, each after %s, of at most %d %ss drawn with the seed %d, cut at the first %s:\n",
-		len(prompts), tokenizer.EndOfText, n, c.Unit, ContinueSeed, tokenizer.EndOfText)
-	texts := make([]string, len(cs))
-	ended := 0
-	for k, cont := range cs {
-		how := "did not end"
-		if cont.ended {
-			how, ended = "ended", ended+1
+	return c.PrintContinuations(out, prompts, x.Recipe.Pad(), n, 1, sampled)
+}
+
+// PrintContinuations writes to out k continuations of each of prompts on the
+// corpus of stories c, drawn by cont with the generators of the seeds
+// ContinueSeed … ContinueSeed + k − 1, at most n ids each (D15 of
+// tasks/08-tinystories.md, D13 of tasks/09-inference.md); and then two numbers
+// that need no reader: how many of them ended, and how many of their words no
+// train text of c contains.
+//
+// Each prompt is c.Prompt's ids of it, padded to pad ids, which start with
+// <|endoftext|>, as every story follows one in training. A continuation draws
+// from a generator of its own, so that it does not depend on the ones before
+// it. After a header, each is printed as soon as it is drawn: its number, its
+// seed at k > 1, its ids and whether it ended, then the prompt, "▸" and the
+// continuation, with U+FFFD where it is not UTF-8. They come prompt by prompt,
+// and the seeds of a prompt together. A word is what words finds, and the words
+// that train never contains (unseen) are listed once each, sorted. At k = 1
+// this is phase 8's report.
+//
+// It returns an error if a prompt cannot be encoded (c.Prompt), before anything
+// is printed, or a continuation decoded, which ids of the vocabulary always
+// are. Panics if c is not a corpus of stories, n < 0 or k < 1.
+func (c *Corpus) PrintContinuations(out *cli.Printer, prompts []string, pad, n, k int, cont Continuer) error {
+	if !c.Stories || n < 0 || k < 1 {
+		panic(fmt.Sprintf("recipe: PrintContinuations: on %s with n = %d and k = %d, want a corpus of stories, n ≥ 0 and k ≥ 1",
+			c.Name, n, k))
+	}
+	starts := make([][]uint16, len(prompts))
+	for i, prompt := range prompts {
+		var err error
+		if starts[i], err = c.Prompt(prompt, pad); err != nil {
+			return err
 		}
-		out.Printf("\n%d. %d %ss, %s:\n%s▸%s\n", k+1, cont.ids, c.Unit, how, prompts[k], cont.text)
-		texts[k] = cont.text
+	}
+	seeds := fmt.Sprintf("the seed %d", ContinueSeed)
+	if k > 1 {
+		seeds = fmt.Sprintf("the seeds %d to %d", ContinueSeed, ContinueSeed+k-1)
+	}
+	out.Printf("\ncontinuations of %d prompts, each after %s, of at most %d %ss drawn with %s, cut at the first %s:\n",
+		len(prompts), tokenizer.EndOfText, n, c.Unit, seeds, tokenizer.EndOfText)
+	texts := make([]string, 0, len(prompts)*k)
+	ended := 0
+	for i, start := range starts {
+		for seed := uint64(ContinueSeed); seed < ContinueSeed+uint64(k); seed++ {
+			ids, end := cont(tensor.NewRNG(seed), start, n)
+			text, err := c.Tok.Decode(dataset.Ints(ids))
+			if err != nil {
+				return err
+			}
+			text = strings.ToValidUTF8(text, "\uFFFD")
+			label, how := "", "did not end"
+			if k > 1 {
+				label = fmt.Sprintf("seed %d, ", seed)
+			}
+			if end {
+				how, ended = "ended", ended+1
+			}
+			out.Printf("\n%d. %s%d %ss, %s:\n%s▸%s\n", i+1, label, len(ids), c.Unit, how, prompts[i], text)
+			texts = append(texts, text)
+		}
 	}
 	never := c.unseen(texts)
 	all, count := 0, 0 // the words of the continuations, and those that train never contains
@@ -163,7 +190,7 @@ func (x *Run) PrintPrompts(out *cli.Printer, c *Corpus, last trainer.Point, prom
 			all++
 		}
 	}
-	out.Printf("\nended within %d %ss: %d of %d (%s)\n", n, c.Unit, ended, len(cs), percent(ended, len(cs)))
+	out.Printf("\nended within %d %ss: %d of %d (%s)\n", n, c.Unit, ended, len(texts), percent(ended, len(texts)))
 	out.Printf("words that train never contains: %d of %d (%s)", count, all, percent(count, all))
 	if len(never) > 0 {
 		out.Printf(": %s", strings.Join(never, ", "))
@@ -175,9 +202,10 @@ func (x *Run) PrintPrompts(out *cli.Printer, c *Corpus, last trainer.Point, prom
 // Continue draws at most n ids after start from m's Generate with rng and s,
 // and returns them with whether the sample ended (D4 of tasks/09-inference.md).
 // On a corpus of stories the first <|endoftext|> ends it: Continue stops there,
-// drops it, and says that the sample ended. By causality that is PrintPrompts'
-// cut of n ids at the first <|endoftext|>, without drawing the ids after it. On
-// any other corpus nothing ends a sample early, and it draws n ids.
+// drops it, and says that the sample ended. By causality that is the Cut of
+// Generate's first n ids, without drawing the ids after the end. On any other
+// corpus nothing ends a sample early, and it draws n ids. Bound to m and s, it
+// is a Continuer.
 //
 // Contract:
 //   - ids are those of Generate's first n up to the first <|endoftext|>, which
@@ -197,12 +225,26 @@ func (c *Corpus) Continue(m Model, rng *tensor.RNG, start []uint16, n int, s *nn
 		return ids, false
 	}
 	for id := range gen {
-		if c.Stories && int(id) == c.end {
+		if c.Ends(id) {
 			return ids, true
 		}
 		if ids = append(ids, id); len(ids) == n {
 			break
 		}
+	}
+	return ids, false
+}
+
+// Ends reports whether id ends a sample on c (D4 of tasks/09-inference.md):
+// <|endoftext|> on a corpus of stories, and no id on any other.
+func (c *Corpus) Ends(id uint16) bool { return c.Stories && int(id) == c.end }
+
+// Cut returns ids up to the first that Ends a sample, without it, and whether
+// one did: a sample of n ids cut where Continue would have stopped. ids are
+// not copied.
+func (c *Corpus) Cut(ids []uint16) ([]uint16, bool) {
+	if i := slices.IndexFunc(ids, c.Ends); i >= 0 {
+		return ids[:i], true
 	}
 	return ids, false
 }
