@@ -41,12 +41,17 @@ import (
 // units run on every core (D9 of tasks/08-tinystories.md). A unit writes only
 // its attend and its own columns of the rows of its window. Each attend keeps its
 // buffers, so the layer keeps those of the most windows it has seen (D10 there).
+//
+// Extend (kv.go) runs the same layer on one sequence a few rows at a time, for
+// generation: the keys and values of the rows before are kept in a KV, and are
+// not computed again (D5 of tasks/09-inference.md). It runs through the attends
+// of window 0, and overwrites what Backward and Weights read.
 type Attention struct {
 	Proj, Out *Linear // d → 3d (GPT-2's c_attn), d → d (c_proj)
 	Heads     int
 
-	t       int            // T of the last Forward
-	attends []attend       // one per (window, head) of the last Forward: see head; beyond them, those of more windows before
+	t       int            // T of the last Forward; 0 before one, and after an Extend
+	attends []attend       // one per (window, head) of the last Forward, none after an Extend: see head; beyond them, those of more windows before
 	o, dz   *tensor.Tensor // O and dZ, kept from call to call (D10 of tasks/08-tinystories.md)
 }
 
@@ -65,8 +70,8 @@ func NewAttention(d, heads int, std, outStd float32, rng *tensor.RNG) *Attention
 func (a *Attention) Params() []*Param { return slices.Concat(a.Proj.Params(), a.Out.Params()) }
 
 // Forward returns Y ((B·t)×d) for x ((B·t)×d), windows of t rows, Out's tensor
-// until the next Forward. It keeps x, not a copy, for Backward: x must not change
-// until then. A view is read through MatMul.
+// until the next Forward or Extend. It keeps x, not a copy, for Backward: x must
+// not change until then. A view is read through MatMul.
 //
 // Panics unless x is a matrix of d columns and B·t rows, with B ≥ 1 and t ≥ 1.
 func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
@@ -77,18 +82,15 @@ func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 	d, windows := x.Shape[1], x.Shape[0]/t
 	dh := d / a.Heads
 	units := windows * a.Heads
-	if units > cap(a.attends) {
-		a.attends = slices.Grow(a.attends[:cap(a.attends)], units-cap(a.attends))
-	}
-	a.t, a.attends = t, a.attends[:units] // the attends of more windows before keep their buffers
+	a.t, a.attends = t, a.grow(units)
 	a.o = tensor.Reuse(a.o, x.Shape[0], d)
 	o := a.o
-	a.eachHead(func(b, h int) {
+	a.eachHead(units, units*t*t, func(b, h int) {
 		r, c, head := b*t, h*dh, a.head(b, h)
-		q := cut(head.q, z, r, c, t, dh)
-		k := cut(head.k, z, r, d+c, t, dh)
-		v := cut(head.v, z, r, 2*d+c, t, dh)
-		paste(o, r, c, head.forward(q, k, v))
+		head.cq = cut(head.cq, z, r, c, t, dh)
+		head.ck = cut(head.ck, z, r, d+c, t, dh)
+		head.cv = cut(head.cv, z, r, 2*d+c, t, dh)
+		paste(o, r, c, head.forward(head.cq, head.ck, head.cv))
 	})
 	return a.Out.Forward(o)
 }
@@ -98,15 +100,19 @@ func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 // until the next Backward. Gradients accumulate: two calls with the same dy add
 // twice, exactly. A view is read through Contiguous.
 //
-// Panics, in Out, with nothing added, if no Forward came before, or unless dy
-// has the shape of Y.
+// Panics, with nothing added, if no Forward came before, or an Extend came
+// after it, and, in Out, unless dy has the shape of Y.
 func (a *Attention) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	if a.t == 0 {
+		panic("nn: Attention.Backward: no Forward before it, or an Extend since")
+	}
 	do := a.Out.Backward(dy)
 	d, t := do.Shape[1], a.t
 	dh := d / a.Heads
 	a.dz = tensor.Reuse(a.dz, do.Shape[0], 3*d)
 	dz := a.dz
-	a.eachHead(func(b, h int) {
+	units := len(a.attends)
+	a.eachHead(units, units*t*t, func(b, h int) {
 		r, c, head := b*t, h*dh, a.head(b, h)
 		head.do = cut(head.do, do, r, c, t, dh)
 		dq, dk, dv := head.backward(head.do)
@@ -117,12 +123,20 @@ func (a *Attention) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	return a.Proj.Backward(dz)
 }
 
-// eachHead runs fn(b, h) for every window b and head h of the last Forward, as
-// one unit each of tensor.ForBlocks. Their work is the entries of the B·Heads
-// matrices A, each T×T.
-func (a *Attention) eachHead(fn func(b, h int)) {
-	units := len(a.attends)
-	tensor.ForBlocks(units, 1, units*a.t*a.t, func(lo, hi int) {
+// grow returns the first n attends of the layer, which it grows to n if it
+// keeps fewer. Those beyond n keep their buffers for a later call of more.
+func (a *Attention) grow(n int) []attend {
+	if n > cap(a.attends) {
+		a.attends = slices.Grow(a.attends[:cap(a.attends)], n-cap(a.attends))
+	}
+	return a.attends[:n]
+}
+
+// eachHead runs fn(b, h) for the windows b and heads h of units = windows·Heads
+// pairs, as one unit each of tensor.ForBlocks. work is the entries of their
+// matrices A: B·Heads of T×T for Forward, Heads of r×n for Extend.
+func (a *Attention) eachHead(units, work int, fn func(b, h int)) {
+	tensor.ForBlocks(units, 1, work, func(lo, hi int) {
 		for u := lo; u < hi; u++ {
 			fn(u/a.Heads, u%a.Heads)
 		}
@@ -130,10 +144,11 @@ func (a *Attention) eachHead(fn func(b, h int)) {
 }
 
 // Weights returns A (T×T) of window b and head h from the last Forward (D15).
-// It is the tensor that Backward reads, not a copy, so it must not change.
+// It is the tensor that Backward reads, not a copy, so it must not change. The
+// next Forward or Extend overwrites it.
 //
 // Panics unless the last Forward has that window and the layer that head, so
-// also if no Forward came before.
+// also if no Forward came before, or an Extend came after it.
 func (a *Attention) Weights(b, h int) *tensor.Tensor {
 	windows := len(a.attends) / a.Heads
 	if b < 0 || b >= windows || h < 0 || h >= a.Heads {
@@ -166,16 +181,20 @@ func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
 }
 
 // attend is one head of attention on one sequence (D3 of tasks/07-gpt.md). Its
-// queries Q, keys K and values V are T×d_h, a row per position, and position i
-// gets a weighted average of the values of positions j ≤ i, with weights
-// computed from Q and K (derivation 2):
+// keys K and values V are n×d_h, a row per position, and its queries Q are
+// r×d_h, those of the last r positions, n₀ … n−1 with n₀ = n − r. Row i of Q,
+// position n₀ + i, gets a weighted average of the values of positions
+// j ≤ n₀ + i, with weights computed from Q and K (derivation 2):
 //
-//	S    = Q·Kᵀ·c,   c = 1/√d_h                         (T×T)
-//	A_ij = exp(S_ij) / Σ_{l≤i} exp(S_il),   j ≤ i       (T×T)
-//	A_ij = 0,                               j > i
-//	O    = A·V                                          (T×d_h)
+//	S    = Q·Kᵀ·c,   c = 1/√d_h                         (r×n)
+//	A_ij = exp(S_ij) / Σ_{l≤n₀+i} exp(S_il),   j ≤ n₀+i (r×n)
+//	A_ij = 0,                                  j > n₀+i
+//	O    = A·V                                          (r×d_h)
 //
-// and, given dO = ∂L/∂O (T×d_h), the chain rule gives (derivations 3 and 4)
+// Training is the offset n₀ = 0, every position at once: r = n = T. Generation
+// asks for the last rows, with the K and V of a cache (D5 and derivation 6 of
+// tasks/09-inference.md). Backward runs only after a forward at n₀ = 0, where,
+// given dO = ∂L/∂O (T×d_h), the chain rule gives (derivations 3 and 4)
 //
 //	dV    = Aᵀ·dO                                       (T×d_h)
 //	dA    = dO·Vᵀ                                       (T×T)
@@ -186,52 +205,61 @@ func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
 //	dK    = c·dSᵀ·Q                                     (T×d_h)
 //
 // Contract:
-//   - causality: for a finite V, row i of O reads row i of Q and rows j ≤ i of K
-//     and V, and nothing else, to the bit. Only the outputs are causal: row j of
-//     dK and dV reads later rows, as a later output depends on position j
+//   - causality: for a finite V, row i of O reads row i of Q and rows
+//     j ≤ n₀ + i of K and V, and nothing else, to the bit. Only the outputs are
+//     causal: row j of dK and dV reads later rows, as a later output depends on
+//     position j
+//   - an offset is the last rows of the whole: at n₀, O is rows n₀ … n−1 of the
+//     O of all n queries at n₀ = 0, to the bit, a zero's sign included, as each
+//     row adds the same n terms in the same order (derivation 6 of
+//     tasks/09-inference.md)
 //   - every row of A is ≥ 0 and sums to 1 up to the rounding of its entries,
-//     and row 0 is exactly (1, 0, …, 0), so at T = 1 O = V
+//     and at n₀ = 0 row 0 is exactly (1, 0, …, 0), so at T = 1 O = V
 //   - scores of any finite size give a finite A (D2)
-//   - a NaN is not hidden. In row r of Q it makes row r of A NaN, and in row r of
-//     K rows ≥ r, leaving the rows before r alone; in V it reaches every row of
-//     O, as O = A·V multiplies the rest of V by 0 and 0·NaN = NaN
+//   - a NaN is not hidden. In row i of Q it makes row i of A NaN, and in row j
+//     of K the rows of the positions ≥ j, leaving those before alone; in V it
+//     reaches every row of O, as O = A·V multiplies the rest of V by 0 and
+//     0·NaN = NaN
 //   - the products go through tensor.MatMulSerial, since an attend is one unit
 //     of a parallel loop, and sum in float32; the softmax and its backward run
 //     in float64 and round once (derivation 3)
 //
 // The zero value is ready to use, and a forward pass replaces all it holds, so
-// T and d_h may change from one call to the next. Its results and its scratch
-// are its own, kept from call to call (D10 of tasks/08-tinystories.md).
+// r, n and d_h may change from one call to the next. Its results and its
+// scratch are its own, kept from call to call (D10 of tasks/08-tinystories.md).
 type attend struct {
-	q, k, v *tensor.Tensor // the inputs of the last forward, for backward: T×d_h each
-	a       *tensor.Tensor // A of the last forward, T×T
+	q, k, v *tensor.Tensor // the inputs of the last forward, for backward: r×d_h, and n×d_h each for K and V
+	a       *tensor.Tensor // A of the last forward, r×n
 	c       float32        // 1/√d_h
 
-	o, dq, dk, dv *tensor.Tensor // the results of forward and backward, T×d_h each
+	cq, ck, cv    *tensor.Tensor // Q, K and V as Attention cuts them for it, in its own memory; q, k and v are the cache's K and V after an Extend, which no cut may overwrite
+	o, dq, dk, dv *tensor.Tensor // the results of forward and backward, r×d_h each
 	do            *tensor.Tensor // dO, which Attention cuts for backward
-	kT, vT        *tensor.Tensor // Kᵀ and Vᵀ, d_h×T, the copies that the products read
+	kT, vT        *tensor.Tensor // Kᵀ and Vᵀ, d_h×n, the copies that the products read
 	tT            *tensor.Tensor // Aᵀ, then dSᵀ: a T×T copy for a product, one after the other
 	ds            *tensor.Tensor // dA, then dS in its place, T×T
-	e             []float64      // the softmax's terms of a row of A, T of them
+	e             []float64      // the softmax's terms of a row of A, n of them
 }
 
-// forward returns O = A·V (T×d_h) for q, k and v (T×d_h each), the attend's own
-// tensor until the next forward, and keeps A. It keeps q, k and v, not copies,
-// for backward: they must not change until then. Views are read through
-// MatMulSerialInto, which copies them, and Kᵀ through TransposeInto.
+// forward returns O = A·V (r×d_h) for q (r×d_h), and k and v (n×d_h each), the
+// attend's own tensor until the next forward, and keeps A. The offset n₀ = n − r
+// follows from the shapes. It keeps q, k and v, not copies, for backward: they
+// must not change until then. Views are read through MatMulSerialInto, which
+// copies them, and Kᵀ through TransposeInto.
 //
-// Panics unless q, k and v have one shape T×d_h with T ≥ 1 and d_h ≥ 1.
+// Panics unless q is r×d_h, and k and v have one shape n×d_h, with
+// 1 ≤ r ≤ n and d_h ≥ 1.
 func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
-	if len(q.Shape) != 2 || q.Shape[0] < 1 || q.Shape[1] < 1 ||
-		!slices.Equal(k.Shape, q.Shape) || !slices.Equal(v.Shape, q.Shape) {
-		panic(fmt.Sprintf("nn: attend.forward: Q, K and V have shapes %v, %v and %v, want one T×d_h with T, d_h ≥ 1", q.Shape, k.Shape, v.Shape))
+	if len(q.Shape) != 2 || q.Shape[0] < 1 || q.Shape[1] < 1 || len(k.Shape) != 2 ||
+		k.Shape[0] < q.Shape[0] || k.Shape[1] != q.Shape[1] || !slices.Equal(v.Shape, k.Shape) {
+		panic(fmt.Sprintf("nn: attend.forward: Q, K and V have shapes %v, %v and %v, want r×d_h and two n×d_h with 1 ≤ r ≤ n and d_h ≥ 1", q.Shape, k.Shape, v.Shape))
 	}
 	h.q, h.k, h.v = q, k, v
 	h.c = float32(1 / math.Sqrt(float64(q.Shape[1])))
 	h.kT = tensor.TransposeInto(h.kT, k)
 	h.a = tensor.MatMulSerialInto(h.a, q, h.kT)
 	scale(h.a, h.c)
-	h.e = reuse(h.e, q.Shape[0])
+	h.e = reuse(h.e, k.Shape[0])
 	causalSoftmax(h.a, h.e)
 	h.o = tensor.MatMulSerialInto(h.o, h.a, v)
 	return h.o
@@ -243,9 +271,13 @@ func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
 // nothing, and two calls give the same result. A view is read through
 // MatMulSerialInto.
 //
-// Panics if no forward came before, or unless do has the shape of O.
+// Panics if no forward came before, unless do has the shape of O, or if the
+// last forward was at an offset n₀ > 0.
 func (h *attend) backward(do *tensor.Tensor) (dq, dk, dv *tensor.Tensor) {
-	checkedDY("attend", h.v, do)
+	checkedDY("attend", h.o, do)
+	if h.q.Shape[0] != h.k.Shape[0] {
+		panic(fmt.Sprintf("nn: attend.backward: after a forward of %d queries at the offset %d, want one at 0", h.q.Shape[0], h.k.Shape[0]-h.q.Shape[0]))
+	}
 	h.tT = tensor.TransposeInto(h.tT, h.a)
 	h.dv = tensor.MatMulSerialInto(h.dv, h.tT, do)
 	h.vT = tensor.TransposeInto(h.vT, h.v)
@@ -267,22 +299,23 @@ func scale(t *tensor.Tensor, c float32) {
 	}
 }
 
-// causalSoftmax turns the scores in s (T×T, contiguous) into A, in place: row i
-// becomes the softmax of the first i + 1 entries of row i of s, and 0 after
-// them (D2). Each row is computed in float64 and rounded once, as in Softmax,
-// and this is the A that Softmax gives with S_ij = −Inf above the diagonal.
-// Entries of s above the diagonal are not read. e is the scratch of a row, T
-// numbers.
+// causalSoftmax turns the scores in s (r×n, contiguous, r ≤ n) into A, in
+// place: row i, position n₀ + i with n₀ = n − r, becomes the softmax of its
+// first n₀ + i + 1 entries, and 0 after them (D2). Each row is computed in
+// float64 and rounded once, as in Softmax, and this is the A that Softmax gives
+// with S_ij = −Inf after position n₀ + i. Those entries of s are not read. At
+// n₀ = 0, s is square, and row i keeps its entries up to the diagonal. e is the
+// scratch of a row, n numbers.
 func causalSoftmax(s *tensor.Tensor, e []float64) {
-	t := s.Shape[0]
-	for i := range t {
-		n := i + 1
-		row := s.Data[i*t : (i+1)*t]
-		_, sum := expShifted(row[:n], e[:n])
-		for j, x := range e[:n] {
+	r, n := s.Shape[0], s.Shape[1]
+	for i := range r {
+		k := n - r + i + 1
+		row := s.Data[i*n : (i+1)*n]
+		_, sum := expShifted(row[:k], e[:k])
+		for j, x := range e[:k] {
 			row[j] = float32(x / sum)
 		}
-		clear(row[n:])
+		clear(row[k:])
 	}
 }
 

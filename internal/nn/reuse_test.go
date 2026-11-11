@@ -68,6 +68,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 	ln, _, _ := newTestLayerNorm(3, b, h)
 	bn, _, _ := newTestBatchNorm(4, b, h)
 	attention, _, _ := newTestAttention(5, 2, b/2, h, 2, attentionStd)
+	kv := NewKV(h, 2, 2*b)
 	emb, _ := newTestEmbedding(6, 10, 4, b, 2)
 	ids := [][]int{{1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2}, {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8}}
 	var tanh Tanh
@@ -86,6 +87,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 		{"BatchNorm", func(k int) *tensor.Tensor { return bn.Forward(x[k], true) }, func(k int) *tensor.Tensor { return bn.Backward(dy[k]) }},
 		{"Dropout", func(k int) *tensor.Tensor { return drop.Forward(x[k], tensor.NewRNG(7)) }, func(k int) *tensor.Tensor { return drop.Backward(dy[k]) }},
 		{"Attention", func(k int) *tensor.Tensor { return attention.Forward(x[k], b/2) }, func(k int) *tensor.Tensor { return attention.Backward(dy[k]) }},
+		{"Attention.Extend", func(k int) *tensor.Tensor { return attention.Extend(x[k], kv) }, nil},
 		{"Embedding", func(k int) *tensor.Tensor { return emb.Forward(ids[k], 2) }, nil},
 	} {
 		y := tt.forward(0)

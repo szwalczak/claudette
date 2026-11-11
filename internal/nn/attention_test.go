@@ -467,6 +467,10 @@ func TestAttendReuse(t *testing.T) {
 	}
 }
 
+// TestAttendBadShapesPanic: Q, K and V that are not r×d_h and two n×d_h with
+// 1 ≤ r ≤ n panic in forward, and backward panics before a forward and for a
+// dO of another shape than O, each with attend's message. K and V of more rows
+// than Q are no error, but an offset (derivation 6 of tasks/09-inference.md).
 func TestAttendBadShapesPanic(t *testing.T) {
 	ok := tensor.New(3, 2)
 	for _, tt := range []struct {
@@ -476,23 +480,30 @@ func TestAttendBadShapesPanic(t *testing.T) {
 		{"Q not a matrix", tensor.New(6), tensor.New(6), tensor.New(6)},
 		{"no positions", tensor.New(0, 2), tensor.New(0, 2), tensor.New(0, 2)},
 		{"no columns", tensor.New(3, 0), tensor.New(3, 0), tensor.New(3, 0)},
-		{"K of fewer rows", ok, tensor.New(2, 2), ok},
-		{"K of more rows", ok, tensor.New(4, 2), ok},
+		{"K not a matrix", ok, tensor.New(8), tensor.New(4, 2)},
+		{"K and V of fewer rows", ok, tensor.New(2, 2), tensor.New(2, 2)},
+		{"K of more rows than V", ok, tensor.New(4, 2), ok},
 		{"K of other columns", ok, tensor.New(3, 1), ok},
+		{"K and V of other columns", ok, tensor.New(4, 3), tensor.New(4, 3)},
 		{"V of other rows", ok, ok, tensor.New(2, 2)},
+		{"V of more rows than K", ok, tensor.New(4, 2), tensor.New(5, 2)},
 		{"V of other columns", ok, ok, tensor.New(3, 1)},
 	} {
-		testutil.MustPanic(t, tt.name, func() {
+		testutil.MustPanicWith(t, tt.name, "nn: attend.forward: Q, K and V have shapes", func() {
 			var h attend
 			h.forward(tt.q, tt.k, tt.v)
 		})
 	}
-	testutil.MustPanic(t, "backward before forward", func() {
+	var offset attend
+	if o := offset.forward(ok, tensor.New(4, 2), tensor.New(4, 2)); !slices.Equal(o.Shape, []int{3, 2}) {
+		t.Errorf("at the offset 1 O has shape %v, want 3×2", o.Shape)
+	}
+	testutil.MustPanicWith(t, "backward before forward", "nn: attend.Backward: no Forward before it", func() {
 		var h attend
 		h.backward(ok)
 	})
 	for _, shape := range [][]int{{3}, {2, 2}, {3, 1}} {
-		testutil.MustPanic(t, fmt.Sprintf("backward with dO of shape %v", shape), func() {
+		testutil.MustPanicWith(t, fmt.Sprintf("backward with dO of shape %v", shape), "nn: attend.Backward: dy has shape", func() {
 			var h attend
 			h.forward(ok, ok, ok)
 			h.backward(tensor.New(shape...))

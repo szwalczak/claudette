@@ -1,6 +1,7 @@
 package nn
 
 import (
+	"slices"
 	"testing"
 
 	"llm/internal/dataset"
@@ -100,6 +101,14 @@ func TestParallelOps(t *testing.T) {
 			dx := a.Backward(dy)
 			a.Backward(dy)
 			return append(testutil.Float64s(y, dx), grads(a.Params())...)
+		}},
+		{"Attention.Extend", func(rng *tensor.RNG) []float64 {
+			a := NewAttention(12, 3, 0.5, 0.5, rng)
+			x, c := tensor.Randn(rng, 9, 12), NewKV(12, 3, 9) // 3 units: a prefill of 6 rows, then 2 and 1
+			prefill := clone(a.Extend(rowsOf(x, 0, 6), c))
+			step := clone(a.Extend(rowsOf(x, 6, 8), c))
+			last := a.Extend(rowsOf(x, 8, 9), c)
+			return testutil.Float64s(append([]*tensor.Tensor{prefill, step, last}, slices.Concat(c.k, c.v)...)...)
 		}},
 		{"Dropout", func(rng *tensor.RNG) []float64 {
 			d := NewDropout(0.3)

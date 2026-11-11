@@ -1,0 +1,297 @@
+package nn
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+)
+
+// The decisions and derivations these tests cite are those of
+// tasks/09-inference.md.
+
+// sameBits reports whether a and b hold the same float32 bits, so that −0
+// differs from +0 and a NaN equals the same NaN.
+func sameBits(a, b []float32) bool {
+	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
+}
+
+// rowsOf returns rows lo … hi−1 of x (contiguous, d columns), a matrix that
+// shares x's memory.
+func rowsOf(x *tensor.Tensor, lo, hi int) *tensor.Tensor {
+	d := x.Shape[1]
+	return tensor.FromSlice(x.Data[lo*d:hi*d], hi-lo, d)
+}
+
+// TestAttendAtAnOffset is attend's contract at n₀ = n − r > 0 (derivation 6):
+// the r queries of the last positions give the last r rows of O and of A of
+// all n queries, to the bit, a zero's sign included, at every r from 1 to n.
+// The keys and values are those of all n positions, so each row adds the same
+// terms in the same order. V has a column of +0 and one of −0, so O has zeros,
+// whose signs must match too.
+func TestAttendAtAnOffset(t *testing.T) {
+	const n, dh = 9, 4
+	q, k, v, _ := attendInputs(21, n, dh)
+	for i := range n {
+		v.Set(0, i, 1) // a column of +0
+		v.Set(float32(math.Copysign(0, -1)), i, 2)
+	}
+	var whole, last attend
+	wantO, wantA := clone(whole.forward(q, k, v)), clone(whole.a)
+	for r := 1; r <= n; r++ {
+		o := last.forward(rowsOf(q, n-r, n), k, v)
+		if !slices.Equal(o.Shape, []int{r, dh}) || !slices.Equal(last.a.Shape, []int{r, n}) {
+			t.Errorf("r = %d: O has shape %v and A %v, want %d×%d and %d×%d", r, o.Shape, last.a.Shape, r, dh, r, n)
+			continue
+		}
+		if !sameBits(o.Data, wantO.Data[(n-r)*dh:]) {
+			t.Errorf("r = %d: O = %v, want the last rows of %v", r, o, wantO)
+		}
+		if !sameBits(last.a.Data, wantA.Data[(n-r)*n:]) {
+			t.Errorf("r = %d: A = %v, want the last rows of %v", r, last.a, wantA)
+		}
+	}
+}
+
+// TestAttendBackwardAfterAnOffset: backward runs only after a forward at n₀ = 0.
+// After one at an offset, a dO of O's shape panics, and so does one of V's, as
+// a dO of another shape than O does. A forward at 0 then makes backward run
+// again, as on a fresh attend.
+func TestAttendBackwardAfterAnOffset(t *testing.T) {
+	const n, dh = 5, 3
+	q, k, v, r := attendInputs(22, n, dh)
+	var h, fresh attend
+	h.forward(rowsOf(q, 2, n), k, v)
+	testutil.MustPanicWith(t, "backward after an offset", "nn: attend.backward: after a forward of 3 queries at the offset 2, want one at 0", func() {
+		h.backward(tensor.New(n-2, dh))
+	})
+	testutil.MustPanicWith(t, "backward with dO of V's shape after an offset", "nn: attend.Backward: dy has shape [5 3], want [3 3]", func() {
+		h.backward(tensor.New(n, dh))
+	})
+	h.forward(q, k, v)
+	fresh.forward(q, k, v)
+	gotQ, gotK, gotV := h.backward(r)
+	wantQ, wantK, wantV := fresh.backward(r)
+	if !slices.Equal(gotQ.Data, wantQ.Data) || !slices.Equal(gotK.Data, wantK.Data) || !slices.Equal(gotV.Data, wantV.Data) {
+		t.Error("backward after a forward at 0 differs from a fresh attend's")
+	}
+}
+
+// extendStd is the σ of the weights of the tests of Extend, at d = extendD: the
+// entries of Z are then about 1, as attentionStd makes them at d = 12.
+const (
+	extendD   = 64
+	extendStd = 0.15
+)
+
+// chunkings returns ways to cut t rows into chunks: all at once, one row at a
+// time, chunks of 3 and 5 in turn, and three random splits from rng. Each is a
+// list of sizes ≥ 1 that sum to t.
+func chunkings(t int, rng *tensor.RNG) [][]int {
+	whole, ones, alternating := []int{t}, make([]int, t), []int{}
+	for i := range ones {
+		ones[i] = 1
+	}
+	for left, i := t, 0; left > 0; i++ {
+		size := min(left, 3+2*(i%2))
+		alternating = append(alternating, size)
+		left -= size
+	}
+	all := [][]int{whole, ones, alternating}
+	for range 3 {
+		var split []int
+		for left := t; left > 0; {
+			size := 1 + rng.IntN(min(left, 20))
+			split = append(split, size)
+			left -= size
+		}
+		all = append(all, split)
+	}
+	return all
+}
+
+// TestExtendIsForward is D5's contract (derivation 6): the rows of a window of t
+// rows built by Extend in chunks, from an empty cache, are Forward's rows of the
+// window, to the bit, with +0 and −0 as one value, and the cache then holds
+// Forward's K and V, to the bit. At t = 64 the full pass's products of Proj and
+// Out run on every core and its heads' on the NEON kernel's blocks of 4 rows,
+// while a chunk of one row runs on the Go kernel on one core.
+func TestExtendIsForward(t *testing.T) {
+	for _, heads := range []int{1, 2, 4} {
+		for _, n := range []int{1, 7, 64} {
+			a, x, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
+			want := clone(a.Forward(x, n))
+			z := clone(a.Proj.Forward(x))
+			dh := extendD / heads
+			for _, chunks := range chunkings(n, tensor.NewRNG(uint64(n))) {
+				name := fmt.Sprintf("%d heads, t = %d, chunks %v", heads, n, chunks)
+				c := NewKV(extendD, heads, n+1)
+				lo := 0
+				for _, r := range chunks {
+					y := a.Extend(rowsOf(x, lo, lo+r), c)
+					if !slices.Equal(y.Data, want.Data[lo*extendD:(lo+r)*extendD]) {
+						t.Errorf("%s: rows %d … %d differ from Forward's", name, lo, lo+r-1)
+					}
+					lo += r
+					if c.Len() != lo {
+						t.Errorf("%s: Len = %d after %d rows", name, c.Len(), lo)
+					}
+				}
+				for h := range heads {
+					for i := range n {
+						row := z.Data[i*3*extendD:]
+						if !sameBits(c.k[h].Data[i*dh:(i+1)*dh], row[extendD+h*dh:extendD+(h+1)*dh]) ||
+							!sameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
+							t.Errorf("%s: head %d holds another K or V at position %d", name, h, i)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestKV: a new cache is empty, Len 0 and each head's K and V of no rows, each
+// Extend adds its rows, a cache at capacity refuses another row and changes
+// nothing, and Reset empties it and keeps its memory: the next sequence is
+// what a new cache gives.
+func TestKV(t *testing.T) {
+	const n, heads, capacity = 6, 2, 5
+	a, x, _ := newTestAttention(31, 1, n, extendD, heads, extendStd)
+	c := NewKV(extendD, heads, capacity)
+	empty := func(when string) {
+		for h := range heads {
+			if c.Len() != 0 || c.k[h].Shape[0] != 0 || c.v[h].Shape[0] != 0 || len(c.k[h].Data) != 0 || len(c.v[h].Data) != 0 {
+				t.Errorf("%s: Len = %d, and head %d's K has %d rows and %d numbers, V %d and %d",
+					when, c.Len(), h, c.k[h].Shape[0], len(c.k[h].Data), c.v[h].Shape[0], len(c.v[h].Data))
+			}
+		}
+	}
+	empty("a new cache")
+	a.Extend(rowsOf(x, 0, 3), c)
+	a.Extend(rowsOf(x, 3, 5), c)
+	if c.Len() != capacity {
+		t.Fatalf("Len = %d after 5 rows", c.Len())
+	}
+	k, v := slices.Clone(c.k[1].Data), slices.Clone(c.v[1].Data)
+	testutil.MustPanicWith(t, "a row past the capacity", "nn: Attention.Extend: 1 rows after the 5 of a cache of capacity 5", func() {
+		a.Extend(rowsOf(x, 5, 6), c)
+	})
+	if c.Len() != capacity || !sameBits(c.k[1].Data, k) || !sameBits(c.v[1].Data, v) {
+		t.Errorf("a refused Extend changed the cache: Len %d", c.Len())
+	}
+
+	memory := &c.k[0].Data[:1][0]
+	c.Reset()
+	empty("after Reset")
+	got := clone(a.Extend(rowsOf(x, 2, 6), c))
+	if &c.k[0].Data[0] != memory {
+		t.Error("Reset gave the cache new memory")
+	}
+	if want := a.Extend(rowsOf(x, 2, 6), NewKV(extendD, heads, capacity)); !sameBits(got.Data, want.Data) {
+		t.Errorf("after Reset Y = %v, want a new cache's %v", got, want)
+	}
+}
+
+// TestExtendThenForward: an Extend overwrites what Backward and Weights read, so
+// both panic until the next Forward. After it the layer gives what a fresh
+// layer gives, in both passes, and a Forward, here of another sequence, does
+// not touch the cache: Extend goes on from where it was, as though nothing had
+// run in between.
+func TestExtendThenForward(t *testing.T) {
+	const windows, n, heads = 2, 5, 4
+	used, x, r := newTestAttention(41, windows, n, extendD, heads, extendStd)
+	fresh, _, _ := newTestAttention(41, windows, n, extendD, heads, extendStd)
+	_, other, _ := newTestAttention(42, windows, n, extendD, heads, extendStd)
+	want := clone(fresh.Forward(other, n))
+	wantDX := clone(fresh.Backward(r))
+	wantW := clone(fresh.Weights(1, 3))
+
+	c := NewKV(extendD, heads, n)
+	rows := clone(used.Forward(x, n)) // window 0's are the rows Extend gives
+	first := clone(used.Extend(rowsOf(x, 0, 2), c))
+	testutil.MustPanicWith(t, "Backward after Extend", "nn: Attention.Backward: no Forward before it, or an Extend since", func() {
+		used.Backward(r)
+	})
+	testutil.MustPanicWith(t, "Weights after Extend", "nn: Attention.Weights: window 0 and head 0, of 0 windows", func() {
+		used.Weights(0, 0)
+	})
+
+	if got := used.Forward(other, n); !slices.Equal(got.Data, want.Data) {
+		t.Errorf("Forward after Extend: Y = %v, want %v", got, want)
+	}
+	if got := used.Backward(r); !slices.Equal(got.Data, wantDX.Data) {
+		t.Errorf("Backward after Extend and Forward: dX = %v, want %v", got, wantDX)
+	}
+	if got := used.Weights(1, 3); !slices.Equal(got.Data, wantW.Data) {
+		t.Errorf("Weights after Extend and Forward: %v, want %v", got, wantW)
+	}
+	rest := used.Extend(rowsOf(x, 2, n), c)
+	if !slices.Equal(first.Data, rows.Data[:2*extendD]) || !slices.Equal(rest.Data, rows.Data[2*extendD:n*extendD]) {
+		t.Error("Extend before and after a Forward of another sequence differs from Forward's rows of the window")
+	}
+}
+
+// TestExtendAllocates (D5, D10 of tasks/08-tinystories.md): once a prefill has
+// grown the buffers, an Extend of one row allocates no tensor. It allocates as
+// often as a Forward of one row, the same bytes at every length of the cache,
+// so no buffer grows with it, and fewer than one row of Y: what is left is the
+// closures of the parallel loops. The cache stands at its length n₀ before
+// each call, by resize, which keeps its rows.
+func TestExtendAllocates(t *testing.T) {
+	const heads, capacity = 4, 64
+	a, x, _ := newTestAttention(51, 1, capacity, extendD, heads, extendStd)
+	one := rowsOf(x, 0, 1)
+	forward, _ := testutil.Allocated(10, func() { a.Forward(one, 1) })
+	c := NewKV(extendD, heads, capacity)
+	a.Extend(rowsOf(x, 0, capacity), c) // the prefill: every buffer at its largest
+	first := -1.0
+	for _, n0 := range []int{0, 1, capacity / 2, capacity - 1} {
+		allocs, bytes := testutil.Allocated(10, func() {
+			c.resize(n0)
+			a.Extend(one, c)
+		})
+		t.Logf("n₀ = %d: %.0f allocations, %.0f bytes; a Forward of one row %.0f allocations", n0, allocs, bytes, forward)
+		if first < 0 {
+			first = bytes
+		}
+		if row := float64(4 * extendD); allocs > forward || bytes != first || !(bytes < row) {
+			t.Errorf("at n₀ = %d an Extend of one row allocates %.0f times, %.0f bytes; want at most %.0f times, %.0f bytes as at n₀ = 0, under a row's %.0f",
+				n0, allocs, bytes, forward, first, row)
+		}
+	}
+}
+
+// TestKVBadInputPanics: every way to misuse a cache panics, with the package's
+// message, and a refused Extend changes nothing.
+func TestKVBadInputPanics(t *testing.T) {
+	for _, tt := range []struct{ d, heads, capacity int }{
+		{0, 1, 4}, {4, 0, 4}, {4, -1, 4}, {6, 4, 4}, {4, 2, 0}, {4, 2, -1},
+	} {
+		testutil.MustPanicWith(t, fmt.Sprintf("NewKV(%d, %d, %d)", tt.d, tt.heads, tt.capacity), "nn: NewKV", func() {
+			NewKV(tt.d, tt.heads, tt.capacity)
+		})
+	}
+	const d, heads = 8, 2
+	a, x, _ := newTestAttention(61, 1, 3, d, heads, attentionStd)
+	for _, tt := range []struct {
+		name string
+		x    *tensor.Tensor
+		c    *KV
+	}{
+		{"x not a matrix", tensor.New(d), NewKV(d, heads, 4)},
+		{"no rows", tensor.New(0, d), NewKV(d, heads, 4)},
+		{"other columns", tensor.New(2, d+1), NewKV(d, heads, 4)},
+		{"a cache of other heads", x, NewKV(2*d, 2*heads, 4)}, // d_h as the layer's
+		{"a cache of another width", x, NewKV(2*d, heads, 4)},
+		{"a cache too short", x, NewKV(d, heads, 2)},
+	} {
+		testutil.MustPanicWith(t, tt.name, "nn: Attention.Extend", func() { a.Extend(tt.x, tt.c) })
+		if tt.c.Len() != 0 {
+			t.Errorf("%s: the cache holds %d positions", tt.name, tt.c.Len())
+		}
+	}
+}

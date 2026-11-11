@@ -4,7 +4,8 @@
 // derivations are in tasks/04-mlp.md, those of the gains, LayerNorm and
 // BatchNorm (phase 5) in tasks/05-deep.md, those of attention and dropout
 // (phase 7) in tasks/07-gpt.md, and those of the sampler, with its
-// temperature, top-k and top-p (phase 9), in tasks/09-inference.md. Softmax,
+// temperature, top-k and top-p, and of the KV cache (phase 9), in
+// tasks/09-inference.md. Softmax,
 // cross-entropy and the draw were written and derived for the bigram model of
 // phase 3 (tasks/03-bigram.md, derivations 4–6), and moved here when the MLP
 // became their second user.
@@ -24,8 +25,9 @@
 //     grows them to the largest batch it has seen, so that a training step
 //     allocates no tensor after its first (D10 there). The tensor that a
 //     Forward or a Backward returns is the layer's own, valid until the next
-//     call of the same method: a caller that keeps two results of one layer
-//     copies the first.
+//     call of the same method, or for Attention of Forward or Extend, which
+//     share theirs: a caller that keeps two results of one layer copies the
+//     first.
 package nn
 
 import (
