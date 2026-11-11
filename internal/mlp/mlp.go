@@ -27,6 +27,7 @@ package mlp
 
 import (
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 
@@ -506,41 +507,83 @@ func (m *Model) Losses(ids []uint16, pos []int) []float64 {
 	return losses
 }
 
-// Sample continues the text prompt by n ids drawn from the model (D9), and
-// returns them without the prompt. Each id is drawn by nn.Draw from the
-// softmax, computed in float64 (nn.Softmax), of the logits of the c = Context
+// Sample continues the text prompt by n ids drawn from the model by s (D9, and
+// D3 of tasks/09-inference.md), and returns them without the prompt: the first
+// n ids of Generate. Each id is drawn by s from the logits of the c = Context
 // ids before it in evaluation mode, and then joins them (n here is the length
 // of the sample, not of the context):
 //
-//	x_t ~ softmax(Z(x_{t−c}, …, x_{t−1})),   t = len(prompt), …, len(prompt) + n − 1
+//	x_t ~ s(Z(x_{t−c}, …, x_{t−1})),   t = len(prompt), …, len(prompt) + n − 1
 //
-// The context starts as the last Context ids of prompt. Padding a shorter
-// prompt is the caller's: D9 pads with the id of "\n", which only the
-// tokenizer knows.
+// A nil s is plain sampling, softmax(Z): s.Draw is then nn.Draw of
+// nn.Softmax, to the bit, so a nil s draws phase 4's ids. The context starts as
+// the last Context ids of prompt. Padding a shorter prompt is the caller's: D9
+// pads with the id of "\n", which only the tokenizer knows.
 //
 // Contract:
 //   - only the last Context ids of prompt matter
-//   - the same model, prompt, seed and n give the same sample; the draws
-//     consume n values of rng.Float64, one per id
+//   - the same model, prompt, seed, n and setting give the same sample; the
+//     draws consume n values of rng.Float64, one per id, at every setting
 //   - n = 0 gives an empty sample
 //   - like Loss, it runs Forward, so the layers keep its last context (D3)
 //
-// Panics unless len(prompt) ≥ Context and n ≥ 0, as Forward does for an id
-// outside [0, V), or if the logits of a context are NaN or +Inf, as a model
-// that diverged (Point.Diverged) may give: their softmax has no positive
-// probability to draw.
-func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int) []uint16 {
-	ctx := m.Config.Context
-	if len(prompt) < ctx || n < 0 {
+// Panics unless len(prompt) ≥ Context and n ≥ 0, or if s fails Check, before
+// anything is drawn; as Forward does for an id outside [0, V); or as s.Draw
+// does if the logits of a context are NaN or +Inf, as a model that diverged
+// (Point.Diverged) may give: they have no distribution to draw from.
+func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) []uint16 {
+	if len(prompt) < m.Config.Context || n < 0 {
 		panic(fmt.Sprintf("mlp: Sample: a prompt of %d ids and n = %d, want at least Context = %d ids and n ≥ 0",
-			len(prompt), n, ctx))
+			len(prompt), n, m.Config.Context))
 	}
-	text := append(make([]uint16, 0, ctx+n), prompt[len(prompt)-ctx:]...)
-	for range n {
-		p := nn.Softmax(m.forward(text, []int{len(text)}, false, nil))
-		text = append(text, uint16(nn.Draw(p.Data, rng.Float64()))) // an id below V ≤ dataset.MaxVocab
+	if err := s.Check(); err != nil {
+		panic("mlp: Sample: " + err.Error())
 	}
-	return text[ctx:]
+	return nn.Take(m.Generate(rng, prompt, s), n)
+}
+
+// Generate continues the text prompt by ids drawn from the model by s, one at
+// a time, for as long as the caller ranges (D3 of tasks/09-inference.md), as
+// Sample describes them. A pass of the MLP is one row per id already, so
+// nothing is cached: the context is the last Context ids, which slide by one
+// at each id. Each range of the sequence starts again after prompt, drawing
+// from rng where it stands. It draws through one nn.Plain for a nil s, so that
+// a plain sample does not allocate the sampler's scratch at every id.
+//
+// Contract:
+//   - prompt is copied when Generate is called, so the caller may change it
+//   - each id yielded has consumed one value of rng.Float64, and the range
+//     draws none after the id at which the caller stops
+//   - while a range runs, it holds the layers' buffers: a pass of any kind, or
+//     a change to the weights, in between two ids makes the rest of the
+//     sample undefined
+//
+// Panics unless len(prompt) ≥ Context, or if s fails Check, when it is
+// called; and in the range as Sample does.
+func (m *Model) Generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16] {
+	ctx := m.Config.Context
+	if len(prompt) < ctx {
+		panic(fmt.Sprintf("mlp: Generate: a prompt of %d ids, want at least Context = %d", len(prompt), ctx))
+	}
+	if err := s.Check(); err != nil {
+		panic("mlp: Generate: " + err.Error())
+	}
+	if s == nil {
+		s = nn.Plain()
+	}
+	start := slices.Clone(prompt[len(prompt)-ctx:])
+	return func(yield func(uint16) bool) {
+		context := slices.Clone(start)
+		for {
+			z := m.forward(context, []int{ctx}, false, nil) // the position after the context, which has no target
+			id := uint16(s.Draw(z.Data, rng.Float64()))     // an id below V ≤ dataset.MaxVocab
+			if !yield(id) {
+				return
+			}
+			copy(context, context[1:])
+			context[ctx-1] = id
+		}
+	}
 }
 
 // targets returns ids[t] for every t of pos, as ints in the model's buffer until

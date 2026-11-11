@@ -19,7 +19,7 @@ import (
 //     times theirs, for p in (0, 1]; 1 keeps them all.
 //
 // The zero Sampler is not a setting: its TopP is 0, which Check refuses. A
-// nil *Sampler is plain sampling, the same as {Temp: 1, TopP: 1}.
+// nil *Sampler is plain sampling, the same as Plain(), {Temp: 1, TopP: 1}.
 //
 // A Sampler keeps its scratch from call to call, so it is not safe for
 // concurrent use.
@@ -32,6 +32,12 @@ type Sampler struct {
 	p   []float32 // its probabilities; on the truncated path, 0 outside the kept set
 	idx []int     // its ids in order of probability, when a filter is on
 }
+
+// Plain returns a new Sampler of plain sampling, {Temp: 1, TopP: 1}: the
+// setting that a nil *Sampler stands for, defined here alone. A generator that
+// is given nil draws through one Plain for its whole sample, so that its
+// scratch serves every id.
+func Plain() *Sampler { return &Sampler{Temp: 1, TopP: 1} }
 
 // Check returns an error unless s is a setting that Draw takes: Temp finite
 // and ≥ 0, TopK ≥ 0, and TopP in (0, 1]. NaN fails each. A nil s is plain
@@ -50,6 +56,16 @@ func (s *Sampler) Check() error {
 		return fmt.Errorf("topp = %v, want 0 < p ≤ 1 (1 keeps every id)", s.TopP)
 	}
 	return nil
+}
+
+// String returns the setting as the flags of cmd/sample name it (D13 of
+// tasks/09-inference.md), "temp 0.7 topk 40 topp 0.95", and "plain" for a nil
+// s, so that a log or a test's message reads a setting and not its scratch.
+func (s *Sampler) String() string {
+	if s == nil {
+		return "plain"
+	}
+	return fmt.Sprintf("temp %v topk %d topp %v", s.Temp, s.TopK, s.TopP)
 }
 
 // Draw returns one id of the row of logits z (len V) for one uniform
@@ -93,7 +109,7 @@ func (s *Sampler) Check() error {
 // panics on Softmax's row of NaN.
 func (s *Sampler) Draw(z []float32, u float64) int {
 	if s == nil {
-		s = &Sampler{Temp: 1, TopP: 1}
+		s = Plain()
 	}
 	if err := s.Check(); err != nil {
 		panic("nn: Sampler.Draw: " + err.Error())

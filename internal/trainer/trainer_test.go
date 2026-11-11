@@ -618,7 +618,7 @@ func TestRunSampling(t *testing.T) {
 			samples := 0
 			tc.Tick = func(k Tick) {
 				if k.Step%10 == 0 {
-					m.Sample(tensor.NewRNG(uint64(k.Step)), ids[:cfg.Context], 20)
+					m.Sample(tensor.NewRNG(uint64(k.Step)), ids[:cfg.Context], 20, nil)
 					samples++
 				}
 			}

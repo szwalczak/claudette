@@ -904,7 +904,7 @@ func TestSampleTokens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(1), start, 200)))
+		raw, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(1), start, 200, nil)))
 		if err != nil {
 			t.Fatal(err)
 		}

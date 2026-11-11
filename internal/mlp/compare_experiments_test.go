@@ -573,7 +573,7 @@ func sampleText(t *testing.T, c *corpus, m *Model, n int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, err := c.tok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(3), dataset.Uint16s(slices.Repeat(newline, m.Config.Context)), n)))
+	text, err := c.tok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(3), dataset.Uint16s(slices.Repeat(newline, m.Config.Context)), n, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -189,7 +189,7 @@ func (x *Run) PrintSample(out *cli.Printer, c *Corpus, last trainer.Point, start
 		return nil
 	}
 	seed := x.Recipe.Seed + 2
-	sample, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(seed), start, n)))
+	sample, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(seed), start, n, nil)))
 	if err != nil {
 		return err
 	}

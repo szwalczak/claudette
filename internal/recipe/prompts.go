@@ -9,6 +9,7 @@ import (
 
 	"llm/internal/cli"
 	"llm/internal/dataset"
+	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/tokenizer"
 	"llm/internal/trainer"
@@ -101,14 +102,16 @@ type continuation struct {
 // of them ended, and how many of their words no train text of c contains.
 //
 // Each prompt starts with <|endoftext|>, which c.Prompt puts before it, as every
-// story follows one in training. Then n ids are drawn by Sample with
+// story follows one in training. Then n ids are drawn by Sample, plain, with
 // tensor.NewRNG(ContinueSeed), a generator of its own, and the continuation is
 // cut at the first <|endoftext|>. By causality that is what a sampler that
-// stopped there would give: no later draw changes an earlier one. Each is
-// printed as its number, its ids and whether it ended, then the prompt, "▸" and
-// the continuation. A word is what words finds, and the words that train never
-// contains (unseen) are listed once each, sorted. A model that diverged gets a
-// line that says so, and nothing is drawn.
+// stopped there would give: no later draw changes an earlier one. It is
+// Sample's and not Continue's, so that the report stays phase 8's to the byte:
+// past T, Generate will shift its window (D3 and D7 of tasks/09-inference.md).
+// Each is printed as its number, its ids and whether it ended, then the
+// prompt, "▸" and the continuation. A word is what words finds, and the words
+// that train never contains (unseen) are listed once each, sorted. A model
+// that diverged gets a line that says so, and nothing is drawn.
 //
 // It returns an error if a prompt cannot be encoded (c.Prompt) or a
 // continuation decoded, before anything is printed. Panics if c is not a corpus
@@ -127,7 +130,7 @@ func (x *Run) PrintPrompts(out *cli.Printer, c *Corpus, last trainer.Point, prom
 		if err != nil {
 			return err
 		}
-		ids := x.Model.Sample(tensor.NewRNG(ContinueSeed), start, n)
+		ids := x.Model.Sample(tensor.NewRNG(ContinueSeed), start, n, nil)
 		end := slices.Index(ids, uint16(c.end))
 		if end < 0 {
 			end = len(ids)
@@ -167,6 +170,41 @@ func (x *Run) PrintPrompts(out *cli.Printer, c *Corpus, last trainer.Point, prom
 	}
 	out.Printf("\n")
 	return nil
+}
+
+// Continue draws at most n ids after start from m's Generate with rng and s,
+// and returns them with whether the sample ended (D4 of tasks/09-inference.md).
+// On a corpus of stories the first <|endoftext|> ends it: Continue stops there,
+// drops it, and says that the sample ended. By causality that is PrintPrompts'
+// cut of n ids at the first <|endoftext|>, without drawing the ids after it. On
+// any other corpus nothing ends a sample early, and it draws n ids.
+//
+// Contract:
+//   - ids are those of Generate's first n up to the first <|endoftext|>, which
+//     ended says came within the n; ended is false on a corpus of other text
+//   - it draws one value of rng per id, an <|endoftext|> included, and none
+//     after the last id it reads
+//   - n = 0 draws nothing, and the sample has not ended
+//
+// Panics if n < 0, and as m.Generate does.
+func (c *Corpus) Continue(m Model, rng *tensor.RNG, start []uint16, n int, s *nn.Sampler) (ids []uint16, ended bool) {
+	if n < 0 {
+		panic(fmt.Sprintf("recipe: Continue: n = %d, want ≥ 0", n))
+	}
+	gen := m.Generate(rng, start, s) // it checks start and s now, even for n = 0
+	ids = make([]uint16, 0, n)
+	if n == 0 {
+		return ids, false
+	}
+	for id := range gen {
+		if c.Stories && int(id) == c.end {
+			return ids, true
+		}
+		if ids = append(ids, id); len(ids) == n {
+			break
+		}
+	}
+	return ids, false
 }
 
 // percent returns k of n as a percentage with one decimal, "12.5%", or "-"

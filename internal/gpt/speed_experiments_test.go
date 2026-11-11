@@ -199,16 +199,18 @@ func TestAmdahl(t *testing.T) {
 // apart: NEON's takes the rows in blocks of 4, and the Go kernel the rest, so
 // a window of one row runs on the Go kernel alone (matmulIKJBlock, in
 // matmulBlockedFrom's leftover rows). The softmaxes are attention's, over the
-// window, and the sampler's, over V. GELU is a tanh per entry of Fc₁'s output.
-// The pages are the heap's: the runtime takes back from the OS, by madvise,
-// pages that its scavenger returned, when an allocation needs them. On macOS
-// that part is mostly the profiler's: its signal lands more often on a thread
-// in a system call. At n = 1 it had 24% of the samples, about 0.45 ms of an
-// id, where Sample's softmax, with the allocations that lead there, takes
-// 26 µs, and the parts of an id timed without the profiler add up to Sample's
-// time with nothing left for it (step 1 of tasks/09-inference.md). A function
-// in no part counts as "other", and TestSampleCost fails if that is more than
-// maxOther of a profile: a function of a part was renamed, or a new one runs.
+// window, and the sampler's, over V: nn.Sampler's since step 3 of
+// tasks/09-inference.md, and nn.Softmax's before. GELU is a tanh per entry of
+// Fc₁'s output. The pages are the heap's: the runtime takes back from the OS,
+// by madvise, pages that its scavenger returned, when an allocation needs
+// them. On macOS that part is mostly the profiler's: its signal lands more
+// often on a thread in a system call. At n = 1 it had 24% of the samples,
+// about 0.45 ms of an id, where Sample's softmax, with the allocations that
+// lead there, takes 26 µs, and the parts of an id timed without the profiler
+// add up to Sample's time with nothing left for it (step 1 of
+// tasks/09-inference.md). A function in no part counts as "other", and
+// TestSampleCost fails if that is more than maxOther of a profile: a function
+// of a part was renamed, or a new one runs.
 var sampleParts = []struct {
 	name  string
 	funcs []string
@@ -216,7 +218,7 @@ var sampleParts = []struct {
 	{"transposes (Hᵀ, Kᵀ)", []string{"llm/internal/tensor.TransposeInto"}},
 	{"products, NEON", []string{"llm/internal/tensor.neonBlocks"}},
 	{"products, Go kernel", []string{"llm/internal/tensor.matmulIKJBlock", "llm/internal/tensor.matmulBlockedFrom"}},
-	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.Softmax", "math.archExp", "math.Exp"}},
+	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
 	{"GELU", []string{"math.tanh", "llm/internal/nn.(*GELU).Forward.func1"}},
 	{"the heap's pages", []string{"runtime.madvise", "runtime.mmap", "runtime.memclrNoHeapPointers"}},
 }
@@ -244,7 +246,7 @@ func TestSampleCost(t *testing.T) {
 	for _, n := range []int{1, c.T} {
 		prompt := testutil.RandomText(tensor.NewRNG(2), n, c.V)
 		rng := tensor.NewRNG(3)
-		cost := measure(t, func() { m.Sample(rng, prompt, 1) }, 3*time.Second)
+		cost := measure(t, func() { m.Sample(rng, prompt, 1, nil) }, 3*time.Second)
 		t.Logf("M (d=%d h=%d L=%d V=%d), n = %d, one core, %d ids: %.3f ms per id; per id %.0f bytes, %.1f allocations",
 			c.D, c.Heads, c.L, c.V, n, cost.steps, cost.wall.Seconds()*1000, cost.bytes, cost.allocs)
 		var parts []string

@@ -16,7 +16,8 @@
 // the tests of the programs, and for DrawChart, from the tests of mlp, in
 // tasks/07-gpt.md for FormatRow, from the tests of mlp too, and in
 // tasks/08-tinystories.md for ReadProfile, SameAtWorkers, and Stories, from the
-// tests of dataset.
+// tests of dataset, and in tasks/09-inference.md for MustPanicWith, from the
+// tests of gpt, and RNGAfter.
 package testutil
 
 import (
@@ -219,6 +220,17 @@ func RandomText(rng *tensor.RNG, l, v int) []uint16 {
 	return ids
 }
 
+// RNGAfter returns tensor.NewRNG(seed) after n draws of Float64: where a
+// generator stands once a sampler that draws one number per id has drawn n
+// ids from it (derivation 1 of tasks/09-inference.md).
+func RNGAfter(seed uint64, n int) *tensor.RNG {
+	rng := tensor.NewRNG(seed)
+	for range n {
+		rng.Float64()
+	}
+	return rng
+}
+
 // IsZero reports whether every number of xs is 0.
 func IsZero(xs []float32) bool {
 	return !slices.ContainsFunc(xs, func(x float32) bool { return x != 0 })
@@ -265,6 +277,19 @@ func MustPanic(t testing.TB, what string, f func()) {
 	defer func() {
 		if recover() == nil {
 			t.Errorf("%s did not panic", what)
+		}
+	}()
+	f()
+}
+
+// MustPanicWith fails t unless f panics with a message that starts with
+// prefix, which tells a function's own check from an index out of range
+// further on. what names the call in the message.
+func MustPanicWith(t testing.TB, what, prefix string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r == nil || !strings.HasPrefix(fmt.Sprint(r), prefix) {
+			t.Errorf("%s: panic %v, want one that starts with %q", what, r, prefix)
 		}
 	}()
 	f()

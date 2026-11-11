@@ -19,6 +19,7 @@ package recipe
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"strconv"
 	"time"
@@ -438,12 +439,15 @@ func (r Recipe) schedule() (sched optim.Schedule, when string) {
 }
 
 // Model is what a program does with a model of either kind (D10 of
-// tasks/07-gpt.md): mlp.Model and gpt.Model both are one.
+// tasks/07-gpt.md): mlp.Model and gpt.Model both are one. Sample draws n ids
+// at once, and Generate one at a time for as long as the caller ranges, each
+// by a sampler that is plain sampling when nil (D3 of tasks/09-inference.md).
 type Model interface {
 	trainer.Model
 	NumParams() int
 	Losses(ids []uint16, pos []int) []float64
-	Sample(rng *tensor.RNG, prompt []uint16, n int) []uint16
+	Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) []uint16
+	Generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16]
 }
 
 // Run is a recipe built: a fresh model, its optimizer, and the settings of

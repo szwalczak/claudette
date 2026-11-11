@@ -2,6 +2,7 @@ package gpt
 
 import (
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"testing"
@@ -439,7 +440,7 @@ func TestLossDraws(t *testing.T) {
 		t.Errorf("Loss gave %v and %v", a, b)
 	}
 	m.Losses(ids, pos)
-	m.Sample(tensor.NewRNG(3), ids[:2], 2)
+	m.Sample(tensor.NewRNG(3), ids[:2], 2, nil)
 	if a, b := rng.Float64(), same.Float64(); a != b {
 		t.Errorf("the generator moved: %v, want %v", a, b)
 	}
@@ -509,7 +510,7 @@ func TestDivergedEvaluation(t *testing.T) {
 		if l := m.Losses(ids, []int{6}); finite(l[0]) {
 			t.Errorf("%v in the head: Losses = %v", bad, l)
 		}
-		panicsWith(t, "Sample", "nn: Draw", func() { m.Sample(tensor.NewRNG(3), []uint16{1, 2}, 1) })
+		testutil.MustPanicWith(t, "Sample", "nn: Sampler.Draw", func() { m.Sample(tensor.NewRNG(3), []uint16{1, 2}, 1, nil) })
 	}
 }
 
@@ -534,27 +535,29 @@ func TestEvaluationPanics(t *testing.T) {
 		{"an id outside [0, V)", outside, []int{10}, "nn: "},
 		{"a target outside [0, V)", last, []int{29}, "nn: "},
 	} {
-		panicsWith(t, "LossAt: "+tt.name, tt.prefix, func() { m.LossAt(tt.ids, tt.pos, 1) })
-		panicsWith(t, "Losses: "+tt.name, tt.prefix, func() { m.Losses(tt.ids, tt.pos) })
+		testutil.MustPanicWith(t, "LossAt: "+tt.name, tt.prefix, func() { m.LossAt(tt.ids, tt.pos, 1) })
+		testutil.MustPanicWith(t, "Losses: "+tt.name, tt.prefix, func() { m.Losses(tt.ids, tt.pos) })
 	}
 	for _, s := range []int{-1, 0, c.T + 1} {
-		panicsWith(t, "stride", check, func() { m.LossAt(ids, []int{7}, s) })
+		testutil.MustPanicWith(t, "stride", check, func() { m.LossAt(ids, []int{7}, s) })
 	}
-	panicsWith(t, "no positions", "gpt: LossAt", func() { m.LossAt(ids, nil, 1) })
-	panicsWith(t, "Loss, no positions", "gpt: LossAt", func() { m.Loss(ids, nil) })
+	testutil.MustPanicWith(t, "no positions", "gpt: LossAt", func() { m.LossAt(ids, nil, 1) })
+	testutil.MustPanicWith(t, "Loss, no positions", "gpt: LossAt", func() { m.Loss(ids, nil) })
 }
 
 func TestWindowsAndRunsPanics(t *testing.T) {
-	panicsWith(t, "t = 0", "gpt: Windows", func() { Windows(dataset.RangesOf([]int{1, 2}), 0) })
-	panicsWith(t, "s = 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{5}), 0, 1, 1) })
-	panicsWith(t, "n = 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{5}), 1, 0, 1) })
-	panicsWith(t, "no ends", "gpt: Runs", func() { Runs(dataset.Ranges{}, 1, 1, 1) })
-	panicsWith(t, "a run to position 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{3, 9}), 4, 1, 1) })
+	testutil.MustPanicWith(t, "t = 0", "gpt: Windows", func() { Windows(dataset.RangesOf([]int{1, 2}), 0) })
+	testutil.MustPanicWith(t, "s = 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{5}), 0, 1, 1) })
+	testutil.MustPanicWith(t, "n = 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{5}), 1, 0, 1) })
+	testutil.MustPanicWith(t, "no ends", "gpt: Runs", func() { Runs(dataset.Ranges{}, 1, 1, 1) })
+	testutil.MustPanicWith(t, "a run to position 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{3, 9}), 4, 1, 1) })
 }
 
 // sampleByHand is Sample through Forward and every row of the head, from the
-// definition of D14.
-func sampleByHand(m *Model, rng *tensor.RNG, prompt []uint16, n int) []uint16 {
+// definition of D14 of tasks/07-gpt.md: each id drawn by s from the logits of
+// the window's last row, and for a nil s by nn.Draw of nn.Softmax, the draw of
+// phase 7.
+func sampleByHand(m *Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) []uint16 {
 	v := m.Config.V
 	text := slices.Clone(prompt)
 	for range n {
@@ -562,9 +565,26 @@ func sampleByHand(m *Model, rng *tensor.RNG, prompt []uint16, n int) []uint16 {
 		x := text[start:]
 		z := m.Forward(x, len(x))
 		last := tensor.FromSlice(z.Data[(len(x)-1)*v:], 1, v)
-		text = append(text, uint16(nn.Draw(nn.Softmax(last).Data, rng.Float64())))
+		var id int
+		if s == nil {
+			id = nn.Draw(nn.Softmax(last).Data, rng.Float64())
+		} else {
+			id = s.Draw(last.Data, rng.Float64())
+		}
+		text = append(text, uint16(id))
 	}
 	return text[len(prompt):]
+}
+
+// settings returns new samplers of every kind (D2 of tasks/09-inference.md),
+// for the V = 7 of small: plain, a temperature, each filter alone, their
+// composition, and greedy. Each call gives samplers of their own, whose scratch
+// no other test shares.
+func settings() []*nn.Sampler {
+	return []*nn.Sampler{
+		nil, {Temp: 0.7, TopP: 1}, {Temp: 1, TopK: 3, TopP: 1}, {Temp: 1, TopP: 0.6},
+		{Temp: 1.3, TopK: 4, TopP: 0.9}, {TopP: 1},
+	}
 }
 
 // sharp is small(l) at σ = 1, where every id of a window moves the next draw. At
@@ -577,18 +597,81 @@ func sharp(l int) Config {
 }
 
 // TestSampleByHand follows the text as it grows past T, from prompts shorter than
-// T, of T and longer.
+// T, of T and longer, at every kind of setting. A nil sampler draws phase 7's
+// ids. Each setting draws one number per id, greedy too, so the generator
+// stands where the definition's does.
 func TestSampleByHand(t *testing.T) {
 	for _, c := range []Config{small(2), untied(small(2)), sharp(2), untied(sharp(2))} {
 		m := New(c, tensor.NewRNG(1))
 		text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
-		for _, l := range []int{1, 2, c.T, 2 * c.T} {
-			got := m.Sample(tensor.NewRNG(3), text[:l], 3*c.T)
-			want := sampleByHand(m, tensor.NewRNG(3), text[:l], 3*c.T)
-			if !slices.Equal(got, want) {
-				t.Errorf("a prompt of %d: %v, by hand %v", l, got, want)
+		ref := settings()
+		for k, s := range settings() {
+			for _, l := range []int{1, 2, c.T, 2 * c.T} {
+				rng, byHand := tensor.NewRNG(3), tensor.NewRNG(3)
+				got := m.Sample(rng, text[:l], 3*c.T, s)
+				want := sampleByHand(m, byHand, text[:l], 3*c.T, ref[k])
+				if !slices.Equal(got, want) {
+					t.Errorf("%v, a prompt of %d: %v, by hand %v", s, l, got, want)
+				}
+				if rng.Float64() != byHand.Float64() {
+					t.Errorf("%v, a prompt of %d: the generator is not where the definition's is", s, l)
+				}
 			}
 		}
+	}
+}
+
+// TestGenerate: until the cache of step 5 of tasks/09-inference.md, the first n
+// ids of Generate are Sample's at every setting, past T. A caller that stops
+// after k ids leaves the generator k draws on; the prompt was copied when
+// Generate was called; a second range starts again after the prompt, drawing
+// from the generator where the first left it; and the sampler allocates
+// nothing at an id, nil included: once the window is full, an id allocates
+// what a pass of the window does, the closures of the parallel loops.
+func TestGenerate(t *testing.T) {
+	c := sharp(2)
+	m := New(c, tensor.NewRNG(1))
+	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
+	for _, s := range settings() {
+		for _, l := range []int{1, c.T, 2 * c.T} {
+			want := m.Sample(tensor.NewRNG(3), text[:l], 3*c.T, s)
+			if got := nn.Take(m.Generate(tensor.NewRNG(3), text[:l], s), 3*c.T); !slices.Equal(got, want) {
+				t.Errorf("%v, a prompt of %d: Generate %v, Sample %v", s, l, got, want)
+			}
+		}
+	}
+
+	const k = 4
+	prompt := slices.Clone(text[:3])
+	rng := tensor.NewRNG(5)
+	gen := m.Generate(rng, prompt, nil)
+	prompt[2] = (prompt[2] + 1) % uint16(c.V)
+	var got []uint16
+	for id := range gen {
+		if got = append(got, id); len(got) == k {
+			break
+		}
+	}
+	if want := m.Sample(tensor.NewRNG(5), text[:3], k, nil); !slices.Equal(got, want) {
+		t.Errorf("the first %d ids: %v, want Sample's %v of the prompt as it was", k, got, want)
+	}
+	if a, b := rng.Float64(), testutil.RNGAfter(5, k).Float64(); a != b {
+		t.Errorf("after a break at %d ids the generator gives %v, want %v", k, a, b)
+	}
+	again := nn.Take(gen, k) // the generator k + 1 draws on: k, and the one just read
+	if want := m.Sample(testutil.RNGAfter(5, k+1), text[:3], k, nil); !slices.Equal(again, want) {
+		t.Errorf("a second range: %v, want %v", again, want)
+	}
+
+	window := text[:c.T]
+	pass, _ := testutil.Allocated(20, func() { m.logits(m.stream(m.ints(window), c.T, nil, nil), []int{c.T - 1}) })
+	for _, s := range settings() {
+		next, stop := iter.Pull(m.Generate(tensor.NewRNG(6), window, s))
+		next() // the window is full from the first id on, and the first grows the buffers
+		if allocs, _ := testutil.Allocated(20, func() { next() }); allocs > pass {
+			t.Errorf("%v: an id allocates %.1f times, a pass of its window %.1f", s, allocs, pass)
+		}
+		stop()
 	}
 }
 
@@ -600,22 +683,22 @@ func TestSampleContract(t *testing.T) {
 	const n = 40
 	prompt := append(make([]uint16, 0, 100), testutil.RandomText(tensor.NewRNG(2), 9, c.V)...)
 	backing := slices.Clone(prompt[:100])
-	got := m.Sample(tensor.NewRNG(3), prompt, n)
+	got := m.Sample(tensor.NewRNG(3), prompt, n, nil)
 	if len(got) != n {
 		t.Fatalf("%d ids, want %d", len(got), n)
 	}
 	if !slices.Equal(prompt[:100], backing) {
 		t.Error("Sample changed the prompt, or what is past its end")
 	}
-	if again := m.Sample(tensor.NewRNG(3), prompt, n); !slices.Equal(got, again) {
+	if again := m.Sample(tensor.NewRNG(3), prompt, n, nil); !slices.Equal(got, again) {
 		t.Errorf("one seed gave %v and %v", got, again)
 	}
-	if other := m.Sample(tensor.NewRNG(4), prompt, n); slices.Equal(got, other) {
+	if other := m.Sample(tensor.NewRNG(4), prompt, n, nil); slices.Equal(got, other) {
 		t.Errorf("seeds 3 and 4 both gave %v", got)
 	}
 	changed := slices.Clone(prompt)
 	changed[len(prompt)-c.T-1] = (changed[len(prompt)-c.T-1] + 1) % uint16(c.V)
-	if same := m.Sample(tensor.NewRNG(3), changed, n); !slices.Equal(got, same) {
+	if same := m.Sample(tensor.NewRNG(3), changed, n, nil); !slices.Equal(got, same) {
 		t.Errorf("an id before the last T changed the sample: %v, want %v", same, got)
 	}
 	// The oldest of the last T reaches only the first draw, and it does reach it.
@@ -623,23 +706,20 @@ func TestSampleContract(t *testing.T) {
 	changed[len(prompt)-c.T] = (changed[len(prompt)-c.T] + 1) % uint16(c.V)
 	reached := false
 	for seed := range uint64(20) {
-		a, b := m.Sample(tensor.NewRNG(seed), prompt, 1), m.Sample(tensor.NewRNG(seed), changed, 1)
+		a, b := m.Sample(tensor.NewRNG(seed), prompt, 1, nil), m.Sample(tensor.NewRNG(seed), changed, 1, nil)
 		reached = reached || a[0] != b[0]
 	}
 	if !reached {
 		t.Errorf("id %d of the prompt, the oldest of the last T, changed no first draw of 20", len(prompt)-c.T)
 	}
 
-	rng, same := tensor.NewRNG(5), tensor.NewRNG(5)
-	m.Sample(rng, prompt, n)
-	for range n {
-		same.Float64()
-	}
-	if a, b := rng.Float64(), same.Float64(); a != b {
+	rng := tensor.NewRNG(5)
+	m.Sample(rng, prompt, n, nil)
+	if a, b := rng.Float64(), testutil.RNGAfter(5, n).Float64(); a != b {
 		t.Errorf("after the sample the generator gives %v, want %v: not n draws", a, b)
 	}
 	rng = tensor.NewRNG(5)
-	if none := m.Sample(rng, prompt, 0); len(none) != 0 {
+	if none := m.Sample(rng, prompt, 0, nil); len(none) != 0 {
 		t.Errorf("n = 0 gave %v", none)
 	}
 	if a, b := rng.Float64(), tensor.NewRNG(5).Float64(); a != b {
@@ -650,9 +730,16 @@ func TestSampleContract(t *testing.T) {
 func TestSamplePanics(t *testing.T) {
 	c := small(1)
 	m := New(c, tensor.NewRNG(1))
-	panicsWith(t, "no prompt", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), nil, 1) })
-	panicsWith(t, "n < 0", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), []uint16{1}, -1) })
-	panicsWith(t, "an id outside [0, V)", "nn: ", func() { m.Sample(tensor.NewRNG(1), []uint16{uint16(c.V)}, 1) })
+	testutil.MustPanicWith(t, "no prompt", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), nil, 1, nil) })
+	testutil.MustPanicWith(t, "n < 0", "gpt: Sample", func() { m.Sample(tensor.NewRNG(1), []uint16{1}, -1, nil) })
+	testutil.MustPanicWith(t, "an id outside [0, V)", "nn: ", func() { m.Sample(tensor.NewRNG(1), []uint16{uint16(c.V)}, 1, nil) })
+	testutil.MustPanicWith(t, "a bad sampler, n = 0", "gpt: Sample: temp = -1,", func() {
+		m.Sample(tensor.NewRNG(1), []uint16{1}, 0, &nn.Sampler{Temp: -1, TopP: 1})
+	})
+	testutil.MustPanicWith(t, "Generate, no prompt", "gpt: Generate: a prompt of 0 ids", func() { m.Generate(tensor.NewRNG(1), nil, nil) })
+	testutil.MustPanicWith(t, "Generate, the zero sampler", "gpt: Generate: topp = 0,", func() {
+		m.Generate(tensor.NewRNG(1), []uint16{1}, &nn.Sampler{})
+	})
 }
 
 // TestLoop trains a model by trainer.Run, on the ends of Windows, with its train
@@ -678,7 +765,7 @@ func TestLoop(t *testing.T) {
 		t.Errorf("val %v after training, want below 0.001", last.Val)
 	}
 	for _, start := range []int{0, 2, 4} {
-		for k, id := range m.Sample(tensor.NewRNG(4), []uint16{uint16(start)}, 3*c.T) {
+		for k, id := range m.Sample(tensor.NewRNG(4), []uint16{uint16(start)}, 3*c.T, nil) {
 			if want := (start + k + 1) % period; int(id) != want {
 				t.Errorf("from %d: id %d of the sample is %d, want %d", start, k, id, want)
 			}
@@ -813,10 +900,10 @@ func BenchmarkSample(b *testing.B) {
 				b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
 					prompt := testutil.RandomText(tensor.NewRNG(2), n, s.c.V)
 					rng := tensor.NewRNG(3)
-					m.Sample(rng, prompt, 1)
+					m.Sample(rng, prompt, 1, nil)
 					b.ReportAllocs()
 					for b.Loop() {
-						m.Sample(rng, prompt, 1)
+						m.Sample(rng, prompt, 1, nil)
 					}
 					b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/id")
 				})

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"testing"
 
 	"llm/internal/dataset"
@@ -636,18 +635,6 @@ func TestInspectLeavesARun(t *testing.T) {
 	}
 }
 
-// panicsWith fails unless f panics with a message that starts with prefix, which
-// tells the model's own check from an index out of range further on.
-func panicsWith(t *testing.T, name, prefix string, f func()) {
-	t.Helper()
-	defer func() {
-		if r := recover(); !strings.HasPrefix(fmt.Sprint(r), prefix) {
-			t.Errorf("%s: panic %v, want one that starts with %q", name, r, prefix)
-		}
-	}()
-	f()
-}
-
 // TestBadInputPanics: Forward, Backward and LossGrad, each with its own message
 // where it checks for itself, and with nothing added.
 func TestBadInputPanics(t *testing.T) {
@@ -664,10 +651,10 @@ func TestBadInputPanics(t *testing.T) {
 		{"t above T", make([]uint16, 12), 6},
 		{"ids not a multiple of t", make([]uint16, 7), 5},
 	} {
-		panicsWith(t, tt.name, "gpt: Forward: ", func() { newModel().Forward(tt.ids, tt.n) })
+		testutil.MustPanicWith(t, tt.name, "gpt: Forward: ", func() { newModel().Forward(tt.ids, tt.n) })
 	}
 	testutil.MustPanic(t, "an id of V", func() { newModel().Forward([]uint16{uint16(c.V)}, 1) })
-	panicsWith(t, "Backward before Forward", "gpt: Backward: ", func() { newModel().Backward(tensor.New(5, c.V)) })
+	testutil.MustPanicWith(t, "Backward before Forward", "gpt: Backward: ", func() { newModel().Backward(tensor.New(5, c.V)) })
 
 	noGradient := func(name string, m *Model) {
 		t.Helper()
@@ -679,7 +666,7 @@ func TestBadInputPanics(t *testing.T) {
 		name := fmt.Sprintf("Backward of dZ %v", shape)
 		m := newModel()
 		m.Forward(make([]uint16, 5), 5)
-		panicsWith(t, name, "gpt: Backward: ", func() { m.Backward(tensor.New(shape...)) })
+		testutil.MustPanicWith(t, name, "gpt: Backward: ", func() { m.Backward(tensor.New(shape...)) })
 		noGradient(name, m)
 	}
 
@@ -694,14 +681,14 @@ func TestBadInputPanics(t *testing.T) {
 		{"a good end, then a bad one", "gpt: window end ", []int{c.T, 12}},
 	} {
 		m := newModel()
-		panicsWith(t, tt.name, tt.prefix, func() { m.LossGrad(ids, tt.ends) })
+		testutil.MustPanicWith(t, tt.name, tt.prefix, func() { m.LossGrad(ids, tt.ends) })
 		noGradient(tt.name, m)
 	}
 	m := newModel()
 	bad := slices.Concat(ids, []uint16{uint16(c.V)}) // only a target reads it
 	testutil.MustPanic(t, "a target of V", func() { m.LossGrad(bad, []int{12}) })
 	noGradient("a target of V", m)
-	panicsWith(t, "Inspect of no windows", "gpt: Forward: ", func() { newModel().Inspect(ids, nil) })
+	testutil.MustPanicWith(t, "Inspect of no windows", "gpt: Forward: ", func() { newModel().Inspect(ids, nil) })
 }
 
 // TestOverfitOneBatch: done-when 3 of the plan. A batch of 4 windows of 32,

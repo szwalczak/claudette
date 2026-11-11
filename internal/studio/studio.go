@@ -624,7 +624,7 @@ func (s *Session) current() (m *model, step int) {
 	return s.m, s.m.step()
 }
 
-// drawSample is m.Sample, with its one panic left as an error wrapping
+// drawSample is m.Sample, plain, with its one panic left as an error wrapping
 // ErrState: once the prompt and n are checked, it panics only for logits that
 // are not finite. A model may diverge before its run ends on a point that
 // shows it, in an update or in the step whose loss is not finite, and a panic
@@ -635,7 +635,7 @@ func drawSample(m recipe.Model, rng *tensor.RNG, prompt []uint16, n int) (ids []
 			err = fmt.Errorf("%w: sample: %v", ErrState, p)
 		}
 	}()
-	return m.Sample(rng, prompt, n), nil
+	return m.Sample(rng, prompt, n, nil), nil
 }
 
 // Score scores text with the session's model (Score): the loss of each of

@@ -585,7 +585,7 @@ func TestMainModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sample, err := c.Tok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(firstSeed), dataset.Uint16s(prompt), 500)))
+	sample, err := c.Tok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(firstSeed), dataset.Uint16s(prompt), 500, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

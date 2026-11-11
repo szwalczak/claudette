@@ -359,6 +359,37 @@ func TestSamplerCheck(t *testing.T) {
 	}
 }
 
+// TestPlain: plain sampling's setting, which passes Check, and a Sampler of
+// its own at each call, so that two samples share no scratch.
+func TestPlain(t *testing.T) {
+	a, b := Plain(), Plain()
+	if a.Temp != 1 || a.TopK != 0 || a.TopP != 1 || a.Check() != nil {
+		t.Errorf("Plain() = %v, want temp 1 topk 0 topp 1", a)
+	}
+	if a == b {
+		t.Error("two calls of Plain gave one Sampler")
+	}
+}
+
+// TestSamplerString: a setting by its flags, nil as plain, and nothing of the
+// scratch.
+func TestSamplerString(t *testing.T) {
+	used := &Sampler{Temp: 0.7, TopK: 40, TopP: 0.95}
+	used.Draw([]float32{1, 2, 3}, 0.5)
+	for _, tt := range []struct {
+		s    *Sampler
+		want string
+	}{
+		{nil, "plain"},
+		{used, "temp 0.7 topk 40 topp 0.95"},
+		{&Sampler{TopP: 1}, "temp 0 topk 0 topp 1"},
+	} {
+		if got := fmt.Sprint(tt.s); got != tt.want {
+			t.Errorf("%q, want %q", got, tt.want)
+		}
+	}
+}
+
 // TestSamplerDrawPanics: a setting that fails Check, and a row without a
 // distribution, panic with the package's message, not Draw's dump of the row.
 func TestSamplerDrawPanics(t *testing.T) {

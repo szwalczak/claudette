@@ -1,6 +1,9 @@
 package nn
 
-import "fmt"
+import (
+	"fmt"
+	"iter"
+)
 
 // Draw inverts the cumulative distribution of the probabilities p at
 // u ∈ [0, 1) (derivation 4 of tasks/03-bigram.md): it returns the first j with
@@ -28,4 +31,32 @@ func Draw(p []float32, u float64) int {
 		}
 	}
 	panic(fmt.Sprintf("nn: Draw: no entry of %v is positive", p))
+}
+
+// Take returns the first n ids that seq yields, and stops it there: a model's
+// Sample is Take of its generator of ids (D3 of tasks/09-inference.md).
+//
+// Contract:
+//   - a seq that draws one uniform number per id it yields, as a model's
+//     generator does, has drawn n of them when Take returns, and no more: the
+//     range ends right after the nth id, before seq draws another
+//   - n = 0 gives an empty slice and does not start seq
+//   - a seq that ends before n ids gives the ids it yielded
+//
+// Panics if n < 0.
+func Take(seq iter.Seq[uint16], n int) []uint16 {
+	if n < 0 {
+		panic(fmt.Sprintf("nn: Take: n = %d, want ≥ 0", n))
+	}
+	ids := make([]uint16, 0, n)
+	if n == 0 {
+		return ids
+	}
+	for id := range seq {
+		ids = append(ids, id)
+		if len(ids) == n {
+			break
+		}
+	}
+	return ids
 }

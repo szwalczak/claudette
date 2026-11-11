@@ -161,6 +161,19 @@ func TestRandomText(t *testing.T) {
 	}
 }
 
+// TestRNGAfter: the generator of a seed n draws on, and at n = 0 a new one.
+func TestRNGAfter(t *testing.T) {
+	for _, n := range []int{0, 1, 5} {
+		want := tensor.NewRNG(3)
+		for range n {
+			want.Float64()
+		}
+		if a, b := RNGAfter(3, n).Float64(), want.Float64(); a != b {
+			t.Errorf("n = %d: %v, want %v", n, a, b)
+		}
+	}
+}
+
 // TestIsZero: true for no numbers and for zeros of either sign, false for any
 // other number, NaN included.
 func TestIsZero(t *testing.T) {
@@ -291,6 +304,28 @@ func TestMustPanic(t *testing.T) {
 	MustPanic(&r, "no panic", func() {})
 	if !r.failed {
 		t.Error("MustPanic did not fail a function that returns normally")
+	}
+}
+
+// TestMustPanicWith: a panic with the prefix passes; another panic, a panic
+// that is not a string, and none at all fail, an empty prefix too.
+func TestMustPanicWith(t *testing.T) {
+	for _, tt := range []struct {
+		name, prefix string
+		f            func()
+		fails        bool
+	}{
+		{"the prefix", "pkg: F:", func() { panic("pkg: F: n = -1") }, false},
+		{"an error with the prefix", "pkg: F:", func() { panic(errors.New("pkg: F: bad")) }, false},
+		{"another message", "pkg: F:", func() { panic("index out of range") }, true},
+		{"no panic", "pkg: F:", func() {}, true},
+		{"no panic, an empty prefix", "", func() {}, true},
+	} {
+		var r recorder
+		MustPanicWith(&r, tt.name, tt.prefix, tt.f)
+		if r.failed != tt.fails {
+			t.Errorf("%s: failed %v, want %v", tt.name, r.failed, tt.fails)
+		}
 	}
 }
 

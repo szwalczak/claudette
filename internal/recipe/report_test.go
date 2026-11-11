@@ -275,7 +275,7 @@ func TestPrintSample(t *testing.T) {
 			if err := x.PrintSample(out, c, trainer.Point{}, start, "\n", 40); err != nil {
 				t.Fatal(err)
 			}
-			text, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(3), start, 40)))
+			text, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(3), start, 40, nil)))
 			if err != nil {
 				t.Fatal(err)
 			}

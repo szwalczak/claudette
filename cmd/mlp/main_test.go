@@ -140,7 +140,7 @@ func trainByHand(t *testing.T, cfg config) (*mlp.Model, []trainer.Point) {
 // print: n characters drawn with the seed + 2 of cfg, decoded.
 func sampleByHand(t *testing.T, cfg config, m *mlp.Model, prompt []uint16) string {
 	t.Helper()
-	sample, err := abTok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(cfg.seed+2), prompt, cfg.n)))
+	sample, err := abTok.Decode(dataset.Ints(m.Sample(tensor.NewRNG(cfg.seed+2), prompt, cfg.n, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

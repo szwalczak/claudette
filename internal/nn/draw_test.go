@@ -2,6 +2,7 @@ package nn
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"llm/internal/testutil"
@@ -72,4 +73,45 @@ func TestDrawRowWithoutProbabilityPanics(t *testing.T) {
 	for _, row := range [][]float32{{}, {0}, {0, 0, 0}} {
 		testutil.MustPanic(t, "draw from a row with no positive entry", func() { Draw(row, 0.5) })
 	}
+}
+
+// counting yields 0, 1, 2, … up to limit ids (no limit if limit < 0), and
+// counts in *drawn the ids it has made, each before it yields it, as a model's
+// generator draws a uniform number before it yields the id.
+func counting(drawn *int, limit int) func(yield func(uint16) bool) {
+	return func(yield func(uint16) bool) {
+		for id := 0; limit < 0 || id < limit; id++ {
+			*drawn++
+			if !yield(uint16(id)) {
+				return
+			}
+		}
+	}
+}
+
+// TestTake: the first n ids, made n times and no more; n = 0 does not start
+// the sequence, and a sequence that ends early gives what it yielded.
+func TestTake(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		limit, n int
+		want     []uint16
+	}{
+		{"n = 0", -1, 0, []uint16{}},
+		{"one", -1, 1, []uint16{0}},
+		{"five", -1, 5, []uint16{0, 1, 2, 3, 4}},
+		{"all of a short sequence", 3, 3, []uint16{0, 1, 2}},
+		{"more than a short sequence", 3, 5, []uint16{0, 1, 2}},
+		{"an empty sequence", 0, 2, []uint16{}},
+	} {
+		drawn := 0
+		got := Take(counting(&drawn, tt.limit), tt.n)
+		if !slices.Equal(got, tt.want) || got == nil {
+			t.Errorf("%s: Take = %#v, want %v", tt.name, got, tt.want)
+		}
+		if drawn != len(tt.want) {
+			t.Errorf("%s: the sequence made %d ids, want %d", tt.name, drawn, len(tt.want))
+		}
+	}
+	testutil.MustPanicWith(t, "Take(n = -1)", "nn: Take: n = -1", func() { Take(counting(new(int), -1), -1) })
 }

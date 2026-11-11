@@ -2,6 +2,7 @@ package mlp
 
 import (
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"strconv"
@@ -1255,26 +1256,24 @@ func TestBadInputPanics(t *testing.T) {
 		{"Losses of a position with no target", func() { m.Losses(ids, []int{3, 5}) }},
 		{"Losses of a position before n", func() { m.Losses(ids, []int{2}) }},
 		{"Backward of the wrong shape", func() { m.Forward(ids, []int{3, 4}); m.Backward(tensor.New(3, good.V)) }},
-		{"Sample after an id outside [0, V)", func() { m.Sample(tensor.NewRNG(1), []uint16{1, 7, 2}, 5) }},
+		{"Sample after an id outside [0, V)", func() { m.Sample(tensor.NewRNG(1), []uint16{1, 7, 2}, 5, nil) }},
 	}
 	for _, c := range calls {
 		testutil.MustPanic(t, c.name, c.call)
 	}
 	for _, c := range []struct {
-		name string
-		call func()
+		name, want string
+		call       func()
 	}{
-		{"a prompt shorter than the context", func() { m.Sample(tensor.NewRNG(1), []uint16{1, 2}, 5) }},
-		{"n < 0", func() { m.Sample(tensor.NewRNG(1), ids, -1) }},
+		{"Sample of a prompt shorter than the context", "mlp: Sample: ", func() { m.Sample(tensor.NewRNG(1), []uint16{1, 2}, 5, nil) }},
+		{"Sample of n < 0", "mlp: Sample: ", func() { m.Sample(tensor.NewRNG(1), ids, -1, nil) }},
+		{"Sample with a bad sampler, n = 0", "mlp: Sample: topk = -1,", func() {
+			m.Sample(tensor.NewRNG(1), ids, 0, &nn.Sampler{Temp: 1, TopK: -1, TopP: 1})
+		}},
+		{"Generate of a prompt shorter than the context", "mlp: Generate: a prompt of 2 ids", func() { m.Generate(tensor.NewRNG(1), []uint16{1, 2}, nil) }},
+		{"Generate with the zero sampler", "mlp: Generate: topp = 0,", func() { m.Generate(tensor.NewRNG(1), ids, &nn.Sampler{}) }},
 	} {
-		func() {
-			defer func() {
-				if r := recover(); !strings.HasPrefix(fmt.Sprint(r), "mlp: Sample: ") {
-					t.Errorf("Sample of %s: panic %v, want Sample's own", c.name, r)
-				}
-			}()
-			c.call()
-		}()
+		testutil.MustPanicWith(t, c.name, c.want, c.call)
 	}
 	for i, p := range m.Params() {
 		if !testutil.IsZero(p.Grad.Data) {
@@ -1285,7 +1284,7 @@ func TestBadInputPanics(t *testing.T) {
 		diverged := New(good, tensor.NewRNG(1))
 		diverged.Out.B.W.Data[2] = x
 		testutil.MustPanic(t, fmt.Sprintf("Sample from a model with a logit of %v", x),
-			func() { diverged.Sample(tensor.NewRNG(1), ids, 5) })
+			func() { diverged.Sample(tensor.NewRNG(1), ids, 5, nil) })
 	}
 
 	bn := New(withNorm(good, "batch"), tensor.NewRNG(1))
@@ -1342,7 +1341,7 @@ func TestNormModes(t *testing.T) {
 		{"Inspect", true, func() { m.Inspect(ids, pos) }},
 		{"Loss", false, func() { m.Loss(ids, pos) }},
 		{"Losses", false, func() { m.Losses(ids, pos) }},
-		{"Sample", false, func() { m.Sample(tensor.NewRNG(1), ids, 3) }},
+		{"Sample", false, func() { m.Sample(tensor.NewRNG(1), ids, 3, nil) }},
 	} {
 		before := running(m)
 		c.call()
@@ -1386,7 +1385,7 @@ func TestSampleFollowsTheContext(t *testing.T) {
 				m.Out.W.W.Data[j*3+(j+tt.shift)%3] = 50
 			}
 			for seed := range uint64(5) {
-				if got := m.Sample(tensor.NewRNG(seed), tt.prompt, len(tt.want)); !slices.Equal(got, tt.want) {
+				if got := m.Sample(tensor.NewRNG(seed), tt.prompt, len(tt.want), nil); !slices.Equal(got, tt.want) {
 					t.Errorf("seed %d: Sample = %v, want %v", seed, got, tt.want)
 				}
 			}
@@ -1406,7 +1405,7 @@ func TestSampleDraws(t *testing.T) {
 	prompt := testutil.RandomText(tensor.NewRNG(2), cfg.Context, cfg.V)
 	for _, n := range []int{0, 1, 1000} {
 		rng, us := tensor.NewRNG(3), tensor.NewRNG(3)
-		got := m.Sample(rng, prompt, n)
+		got := m.Sample(rng, prompt, n, nil)
 		want := make([]uint16, n)
 		for k := range want {
 			want[k] = uint16(us.Float64() * float64(cfg.V))
@@ -1417,6 +1416,107 @@ func TestSampleDraws(t *testing.T) {
 		if rng.Float64() != us.Float64() {
 			t.Errorf("n = %d: the RNG has not moved by exactly n draws", n)
 		}
+	}
+}
+
+// sampleByHand is Sample from its definition (D9): each id drawn by s from the
+// logits of the Context ids before it, through forward in evaluation mode, and
+// for a nil s by nn.Draw of nn.Softmax, the draw of phase 4.
+func sampleByHand(m *Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) []uint16 {
+	text := slices.Clone(prompt)
+	for range n {
+		z := m.forward(text, []int{len(text)}, false, nil)
+		var id int
+		if s == nil {
+			id = nn.Draw(nn.Softmax(z).Data, rng.Float64())
+		} else {
+			id = s.Draw(z.Data, rng.Float64())
+		}
+		text = append(text, uint16(id))
+	}
+	return text[len(prompt):]
+}
+
+// settings returns new samplers of every kind (D2 of tasks/09-inference.md),
+// for the V = 7 of small: plain, a temperature, each filter alone, their
+// composition, and greedy. Each call gives samplers of their own.
+func settings() []*nn.Sampler {
+	return []*nn.Sampler{
+		nil, {Temp: 0.7, TopP: 1}, {Temp: 1, TopK: 3, TopP: 1}, {Temp: 1, TopP: 0.6},
+		{Temp: 1.3, TopK: 4, TopP: 0.9}, {TopP: 1},
+	}
+}
+
+// TestSampleByHand: at every kind of setting, Sample is its definition, from
+// a prompt of Context ids and from a longer one, without a norm and with each
+// norm; a nil sampler draws phase 4's ids. Each setting draws one number per
+// id, greedy too, so the generator stands where the definition's does.
+func TestSampleByHand(t *testing.T) {
+	for _, cfg := range []Config{small("gelu"), withNorm(smallDeep("tanh", 2), "layer"), withNorm(smallDeep("gelu", 2), "batch")} {
+		m, ids, _ := newSmall(4, cfg)
+		ref := settings()
+		for k, s := range settings() {
+			for _, l := range []int{cfg.Context, len(ids)} {
+				rng, byHand := tensor.NewRNG(3), tensor.NewRNG(3)
+				got := m.Sample(rng, ids[:l], 30, s)
+				want := sampleByHand(m, byHand, ids[:l], 30, ref[k])
+				if !slices.Equal(got, want) {
+					t.Errorf("%s, %v, a prompt of %d: %v, by hand %v", describe(cfg), s, l, got, want)
+				}
+				if rng.Float64() != byHand.Float64() {
+					t.Errorf("%s, %v, a prompt of %d: the generator is not where the definition's is", describe(cfg), s, l)
+				}
+			}
+		}
+	}
+}
+
+// TestGenerate: the first n ids of Generate are Sample's at every setting. A
+// caller that stops after k ids leaves the generator k draws on; the prompt was
+// copied when Generate was called; a second range starts again after the
+// prompt, drawing from the generator where the first left it; and the sampler
+// allocates nothing at an id, nil included: an id allocates what a pass of its
+// context does, the closures of the layers' parallel loops.
+func TestGenerate(t *testing.T) {
+	m, ids, _ := newSmall(4, small("gelu"))
+	for _, s := range settings() {
+		want := m.Sample(tensor.NewRNG(3), ids, 50, s)
+		if got := nn.Take(m.Generate(tensor.NewRNG(3), ids, s), 50); !slices.Equal(got, want) {
+			t.Errorf("%v: Generate %v, Sample %v", s, got, want)
+		}
+	}
+
+	const k = 4
+	prompt := slices.Clone(ids[:5])
+	rng := tensor.NewRNG(5)
+	gen := m.Generate(rng, prompt, nil)
+	prompt[4] = (prompt[4] + 1) % uint16(m.Config.V)
+	var got []uint16
+	for id := range gen {
+		if got = append(got, id); len(got) == k {
+			break
+		}
+	}
+	if want := m.Sample(tensor.NewRNG(5), ids[:5], k, nil); !slices.Equal(got, want) {
+		t.Errorf("the first %d ids: %v, want Sample's %v of the prompt as it was", k, got, want)
+	}
+	if a, b := rng.Float64(), testutil.RNGAfter(5, k).Float64(); a != b {
+		t.Errorf("after a break at %d ids the generator gives %v, want %v", k, a, b)
+	}
+	again := nn.Take(gen, k) // the generator k + 1 draws on: k, and the one just read
+	if want := m.Sample(testutil.RNGAfter(5, k+1), ids[:5], k, nil); !slices.Equal(again, want) {
+		t.Errorf("a second range: %v, want %v", again, want)
+	}
+
+	context := ids[len(ids)-m.Config.Context:]
+	pass, _ := testutil.Allocated(20, func() { m.forward(context, []int{len(context)}, false, nil) })
+	for _, s := range settings() {
+		next, stop := iter.Pull(m.Generate(tensor.NewRNG(6), ids, s))
+		next() // the first id grows the buffers
+		if allocs, _ := testutil.Allocated(20, func() { next() }); allocs > pass {
+			t.Errorf("%v: an id allocates %.1f times, a pass of its context %.1f", s, allocs, pass)
+		}
+		stop()
 	}
 }
 

@@ -157,8 +157,8 @@ func TestEvaluationHasNoMasks(t *testing.T) {
 	if !slices.Equal(m.Losses(ids, pos), plain.Losses(ids, pos)) {
 		t.Error("Losses differ from the model without dropout")
 	}
-	sample := m.Sample(tensor.NewRNG(4), ids[:3], 10)
-	if !slices.Equal(sample, plain.Sample(tensor.NewRNG(4), ids[:3], 10)) {
+	sample := m.Sample(tensor.NewRNG(4), ids[:3], 10, nil)
+	if !slices.Equal(sample, plain.Sample(tensor.NewRNG(4), ids[:3], 10, nil)) {
 		t.Error("Sample differs from the model without dropout")
 	}
 	if got, want := m.drop.Float64(), untouched.drop.Float64(); got != want {
@@ -169,7 +169,7 @@ func TestEvaluationHasNoMasks(t *testing.T) {
 	if got := m.Loss(ids, pos); got != loss {
 		t.Errorf("Loss = %v after a LossGrad, %v before", got, loss)
 	}
-	if !slices.Equal(m.Sample(tensor.NewRNG(4), ids[:3], 10), sample) {
+	if !slices.Equal(m.Sample(tensor.NewRNG(4), ids[:3], 10, nil), sample) {
 		t.Error("Sample differs after a LossGrad")
 	}
 }

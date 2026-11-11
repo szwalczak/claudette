@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"iter"
 	"maps"
 	"math"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/fetch"
+	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
@@ -162,7 +164,7 @@ func TestPrintPrompts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ids := x.Model.Sample(tensor.NewRNG(ContinueSeed), start, n)
+			ids := x.Model.Sample(tensor.NewRNG(ContinueSeed), start, n, nil)
 			end, how := len(ids), "did not end"
 			if i := slices.Index(ids, uint16(c.end)); i >= 0 {
 				end, how = i, "ended"
@@ -268,6 +270,140 @@ func TestPrintPromptsEdges(t *testing.T) {
 			_ = tt.x.PrintPrompts(cli.NewPrinter(&strings.Builder{}), tt.c, trainer.Point{}, nil, tt.n)
 		}()
 	}
+}
+
+// scripted is a Model whose Generate yields the ids of its script and counts
+// in drawn the ids it has made, each before it yields it, as a model draws a
+// number before it yields an id. Every other method is the nil Model's, which
+// Continue does not call.
+type scripted struct {
+	Model
+	script []uint16
+	drawn  int // the ids made, over every range
+	calls  int // the calls of Generate
+}
+
+func (m *scripted) Generate(*tensor.RNG, []uint16, *nn.Sampler) iter.Seq[uint16] {
+	m.calls++
+	return func(yield func(uint16) bool) {
+		for _, id := range m.script {
+			m.drawn++
+			if !yield(id) {
+				return
+			}
+		}
+	}
+}
+
+// TestContinueScripted (D4 of tasks/09-inference.md): on a corpus of stories
+// whose <|endoftext|> is 9, Continue stops at the first 9, drops it and says
+// the sample ended, also when it is the nth id or the first; a sample that
+// does not reach it within n is n ids that did not end. It reads no id past
+// the last it needs. n = 0 reads none, but calls Generate, which checks the
+// prompt and the sampler. On a corpus of other text, 9 is an id like any other.
+func TestContinueScripted(t *testing.T) {
+	stories, other := &Corpus{Stories: true, end: 9}, &Corpus{end: 9}
+	for _, tt := range []struct {
+		name   string
+		c      *Corpus
+		script []uint16
+		n      int
+		want   []uint16
+		ended  bool
+	}{
+		{"an end within n", stories, []uint16{3, 4, 9, 5, 6}, 4, []uint16{3, 4}, true},
+		{"the end as the nth id", stories, []uint16{3, 4, 9, 5}, 3, []uint16{3, 4}, true},
+		{"the end as the first id", stories, []uint16{9, 3}, 2, []uint16{}, true},
+		{"the end after n", stories, []uint16{3, 4, 5, 9}, 3, []uint16{3, 4, 5}, false},
+		{"a second end", stories, []uint16{3, 9, 4, 9}, 4, []uint16{3}, true},
+		{"n = 0", stories, []uint16{9}, 0, []uint16{}, false},
+		{"another corpus", other, []uint16{3, 9, 0, 4, 5}, 4, []uint16{3, 9, 0, 4}, false},
+	} {
+		m := &scripted{script: tt.script}
+		ids, ended := tt.c.Continue(m, nil, nil, tt.n, nil)
+		if !slices.Equal(ids, tt.want) || ids == nil || ended != tt.ended {
+			t.Errorf("%s: %#v, ended %v; want %v, %v", tt.name, ids, ended, tt.want, tt.ended)
+		}
+		drawn := len(tt.want)
+		if tt.ended {
+			drawn++
+		}
+		if m.drawn != drawn || m.calls != 1 {
+			t.Errorf("%s: %d ids made in %d calls of Generate, want %d in 1", tt.name, m.drawn, m.calls, drawn)
+		}
+	}
+	testutil.MustPanicWith(t, "n = -1", "recipe: Continue: n = -1", func() { stories.Continue(&scripted{}, nil, nil, -1, nil) })
+}
+
+// TestContinue (D4 of tasks/09-inference.md): on a corpus of stories, and a
+// model trained so that some continuations end and some do not, the ids of
+// Continue are those of Sample, at every setting, up to the first
+// <|endoftext|>, and it says whether that came within n. It draws one number
+// per id it reads, the <|endoftext|> included, and none after. On a corpus of
+// other text, Continue is Sample. A bad sampler panics as Generate does, at
+// n = 0 too.
+func TestContinue(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", namedStories(400), storiesV)
+	r := smallStories("polishstories")
+	r.Steps, r.Eval = 100, 100
+	c, err := Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := New(r, c)
+	trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+	endings := map[bool]int{} // over the settings, prompts and seeds at n = 30
+	for _, s := range []*nn.Sampler{nil, {Temp: 0.8, TopP: 0.9}, {Temp: 1.2, TopK: 20, TopP: 1}, {TopP: 1}} {
+		for _, prompt := range []string{"Ala ma", "", "kot"} {
+			start, err := c.Prompt(prompt, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for seed := range uint64(4) {
+				for _, n := range []int{0, 1, 30} {
+					sample := x.Model.Sample(tensor.NewRNG(seed), start, n, s)
+					want, wantEnded := sample, false
+					if i := slices.Index(sample, uint16(c.end)); i >= 0 {
+						want, wantEnded = sample[:i], true
+					}
+					rng := tensor.NewRNG(seed)
+					ids, ended := c.Continue(x.Model, rng, start, n, s)
+					if !slices.Equal(ids, want) || ended != wantEnded {
+						t.Errorf("%v, %q, seed %d, n = %d: %v, ended %v; want %v, %v", s, prompt, seed, n, ids, ended, want, wantEnded)
+					}
+					read := len(want) // the ids Continue read, an <|endoftext|> included
+					if wantEnded {
+						read++
+					}
+					if rng.Float64() != testutil.RNGAfter(seed, read).Float64() {
+						t.Errorf("%v, %q, seed %d, n = %d: not one draw per id read, %d", s, prompt, seed, n, read)
+					}
+					if n == 30 {
+						endings[ended]++
+					}
+				}
+			}
+		}
+	}
+	if endings[true] == 0 || endings[false] == 0 {
+		t.Errorf("%d continuations ended and %d did not; the test needs both", endings[true], endings[false])
+	}
+
+	chars := testutil.CorpusDir(t, abText)
+	rc := smallGPT()
+	cc, err := Load(chars, rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(rc, cc).Model
+	start := []uint16{0, 1}
+	if ids, ended := cc.Continue(m, tensor.NewRNG(1), start, 40, nil); !slices.Equal(ids, m.Sample(tensor.NewRNG(1), start, 40, nil)) || ended {
+		t.Errorf("%s: %v, ended %v; want Sample's 40 ids, not ended", cc.Name, ids, ended)
+	}
+	testutil.MustPanicWith(t, "the zero sampler, n = 0", "gpt: Generate: topp = 0,", func() {
+		c.Continue(x.Model, tensor.NewRNG(1), start, 0, &nn.Sampler{})
+	})
 }
 
 // TestPrompts: tinystories has the prompts of its file, polishstories the
