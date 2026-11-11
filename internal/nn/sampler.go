@@ -28,9 +28,10 @@ type Sampler struct {
 	TopK int
 	TopP float64
 
-	e   []float64 // e^((zⱼ−m)/τ) of the last row
-	p   []float32 // its probabilities; on the truncated path, 0 outside the kept set
-	idx []int     // its ids in order of probability, when a filter is on
+	e         []float64 // e^((zⱼ−m)/τ) of the last row
+	p         []float32 // its probabilities; on the truncated path, 0 outside the kept set
+	idx       []int     // its ids in order of probability, when a filter is on
+	keys, tmp []uint64  // the two buffers of the radix sort that orders them
 }
 
 // Plain returns a new Sampler of plain sampling, {Temp: 1, TopP: 1}: the
@@ -156,23 +157,10 @@ func (s *Sampler) probs(z []float32, m float64) []float32 {
 }
 
 // truncate sets to 0 every entry of p outside the kept set of TopK and TopP
-// (step 4 of Draw, derivation 3). The full sort is the reference, as phase 6
-// kept naive BPE: step 6 of the plan may replace it with a heap that yields
-// the same order, and so the same set.
+// (step 4 of Draw, derivation 3). It walks the ids in the order that s.order
+// writes into s.idx.
 func (s *Sampler) truncate(p []float32) {
-	s.idx = reuse(s.idx, len(p))
-	for i := range s.idx {
-		s.idx[i] = i
-	}
-	slices.SortFunc(s.idx, func(a, b int) int {
-		switch {
-		case p[a] > p[b]:
-			return -1
-		case p[a] < p[b]:
-			return 1
-		}
-		return a - b
-	})
+	s.order(p)
 	k := len(p)
 	if s.TopK > 0 {
 		k = min(s.TopK, k)
@@ -193,4 +181,70 @@ func (s *Sampler) truncate(p []float32) {
 	for _, j := range s.idx[n:] {
 		p[j] = 0
 	}
+}
+
+// The digits of order's radix sort: radixBits bits each, so that radixPasses
+// passes cover the 32 bits of a probability (11, 11 and 10).
+const (
+	radixBits   = 11
+	radixPasses = (32 + radixBits - 1) / radixBits
+)
+
+// order writes into s.idx the ids of p in derivation 3's order: by p,
+// descending, ties going to the smaller id (step 4 of Draw; step 7b of
+// tasks/09-inference.md).
+//
+// Each id j becomes one key, ^bits(pⱼ)<<32 | j. For p ≥ +0 a float32's bits
+// grow with its value, so their complement shrinks: ascending keys put the
+// larger p first, and of two equal p the smaller id. The keys are written in
+// id order and sorted by their upper 32 bits alone, by a radix sort that takes
+// the lowest digit first. Each pass is a counting sort by one digit: a
+// digit's count gives its first place in the other buffer, and the keys go
+// there in the order they come. So a pass keeps the order of equal digits,
+// the keys end ordered by all three digits, and keys of equal p keep their ids
+// ascending without a pass over the low 32 bits.
+//
+// Contract:
+//   - every pⱼ is +0 or positive, and not NaN, as probs makes them: the bits
+//     of −0, or of a NaN, would put it before every probability
+//   - len(p) ≤ 2³², so that an id fits a key's low 32 bits
+//   - s.idx is a permutation of [0, len(p)), the order of slices.SortFunc
+//     with that comparison to the id (the tests keep it as the reference);
+//     p is not modified
+//   - allocates nothing once s's scratch holds len(p); the counts, 48 KB,
+//     are on the stack
+func (s *Sampler) order(p []float32) {
+	s.keys, s.tmp, s.idx = reuse(s.keys, len(p)), reuse(s.tmp, len(p)), reuse(s.idx, len(p))
+	for j, x := range p {
+		s.keys[j] = uint64(^math.Float32bits(x))<<32 | uint64(j)
+	}
+	var count [radixPasses][1 << radixBits]int
+	for _, key := range s.keys { // every pass's counts in one read
+		for d := range radixPasses {
+			count[d][digit(key, d)]++
+		}
+	}
+	src, dst := s.keys, s.tmp
+	for d := range radixPasses {
+		c := &count[d]
+		at := 0
+		for b, n := range c { // each digit's first place in dst
+			c[b], at = at, at+n
+		}
+		for _, key := range src {
+			b := digit(key, d)
+			dst[c[b]] = key
+			c[b]++
+		}
+		src, dst = dst, src
+	}
+	for i, key := range src {
+		s.idx[i] = int(uint32(key))
+	}
+}
+
+// digit returns digit d of key's upper 32 bits, from the lowest: bits
+// 32 + d·radixBits and up.
+func digit(key uint64, d int) int {
+	return int(key >> (32 + d*radixBits) & (1<<radixBits - 1))
 }

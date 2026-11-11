@@ -286,9 +286,9 @@ func keptSet(s *Sampler, z []float32) []int {
 }
 
 // TestSamplerTies: the order breaks a tie by the smaller id, so a cut inside a
-// group of ties keeps its smallest ids, whatever the sort does with equal
-// keys. The large rows have only three distinct logits, so that pdqsort
-// permutes equal keys unless the comparator orders them.
+// group of ties keeps its smallest ids. The large rows have only three
+// distinct logits, so that most ids tie: an order that broke ties another
+// way would keep other ids.
 func TestSamplerTies(t *testing.T) {
 	z := []float32{1, 3, 1, 2, 3, 1, 3}
 	tests := []struct {
@@ -322,6 +322,87 @@ func TestSamplerTies(t *testing.T) {
 			if got := keptSet(&s, z); !slices.Equal(got, wantIDs) {
 				t.Errorf("V = %d, %+v: keeps %d ids, want %d, the smallest of each tie", v, s, len(got), len(wantIDs))
 			}
+		}
+	}
+}
+
+// wantOrder returns the ids of p in derivation 3's order by the comparison
+// itself: slices.SortFunc of the ids, the sampler's sort until step 7b of
+// tasks/09-inference.md, and order's reference.
+func wantOrder(p []float32) []int {
+	idx := make([]int, len(p))
+	for i := range idx {
+		idx[i] = i
+	}
+	slices.SortFunc(idx, func(a, b int) int {
+		switch {
+		case p[a] > p[b]:
+			return -1
+		case p[a] < p[b]:
+			return 1
+		}
+		return a - b
+	})
+	return idx
+}
+
+// TestSamplerOrder: the radix sort gives wantOrder's order to the id, and
+// leaves p as it was. The rows:
+//   - random bits of float32s in [0, 1], subnormals and 0 among them, so
+//     that every digit of every pass takes many values, up to GPT-2's V;
+//   - rows of a few values, where most ids tie;
+//   - softmaxes of random logits, at a spread wide enough for zeros;
+//   - small rows by hand, at the ends of float32: 0, the smallest
+//     subnormals, the smallest normal, 1, and neighbours that differ in the
+//     lowest bit alone.
+//
+// One Sampler orders every row, the small ones after the large, so its
+// scratch is reused with what the last row left in it.
+func TestSamplerOrder(t *testing.T) {
+	rng := tensor.NewRNG(9)
+	randomBits := func(v, distinct int) []float32 {
+		values := make([]float32, distinct)
+		for i := range values {
+			values[i] = math.Float32frombits(uint32(rng.IntN(0x3F800001))) // bits(1) = 0x3F800000
+		}
+		p := make([]float32, v)
+		for j := range p {
+			p[j] = values[rng.IntN(distinct)]
+		}
+		return p
+	}
+	var rows [][]float32
+	for _, v := range []int{2, 3, 100, 2048, 2049, 4096, 50257} {
+		rows = append(rows, randomBits(v, v), randomBits(v, 3))
+	}
+	for _, scale := range []float32{3, 30} {
+		for _, z := range randomRows(10, 2, 4096, scale) {
+			rows = append(rows, Softmax(tensor.FromSlice(z, 1, len(z))).Data)
+		}
+	}
+	tiny, normal := math.Float32frombits(1), math.Float32frombits(0x00800000)
+	rows = append(rows,
+		[]float32{0},
+		[]float32{0.5, 0.5},
+		[]float32{0, 1, 0, 1},
+		[]float32{normal, 0, 1, tiny, math.Nextafter32(0.5, 1), 2 * tiny, 0.5, 0, math.Nextafter32(0.5, 0), tiny, 1, normal},
+	)
+	var s Sampler
+	for _, p := range rows {
+		was := slices.Clone(p)
+		s.order(p)
+		switch want := wantOrder(p); {
+		case len(s.idx) != len(want):
+			t.Errorf("V = %d: %d ids, want %d", len(p), len(s.idx), len(want))
+		case !slices.Equal(s.idx, want):
+			i := 0
+			for s.idx[i] == want[i] {
+				i++
+			}
+			t.Errorf("V = %d: place %d holds id %d of p %v, want id %d of p %v", len(p), i, s.idx[i], p[s.idx[i]], want[i], p[want[i]])
+		}
+		if !slices.EqualFunc(p, was, func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+			t.Errorf("V = %d: order changed p", len(p))
 		}
 	}
 }
@@ -440,8 +521,9 @@ func TestSamplerAllocates(t *testing.T) {
 // BenchmarkSamplerDraw times one draw at the vocabularies of the stories and
 // of GPT-2, for each kind of setting, on logits drawn normal with σ = 3 as the
 // planning measurement drew them (D2: a sort of 188 µs and 4.1 ms, a softmax
-// of 26 and 320 µs). The filters sort every id, so step 6 compares their
-// time with a cached id's.
+// of 26 and 320 µs). The filters order every id, so a filtered draw less a
+// plain one is the order's time, which D2's rule compares with a cached id's
+// (steps 6, 7 and 7b).
 //
 //	go test -run '^$' -bench SamplerDraw ./internal/nn
 func BenchmarkSamplerDraw(b *testing.B) {
