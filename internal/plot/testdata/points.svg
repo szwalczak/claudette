@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="720" height="450" viewBox="0 0 720 450" font-family="system-ui, sans-serif" font-size="12">
+<rect width="720" height="450" fill="#fcfcfb"/>
+<line x1="163.4" y1="48" x2="163.4" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="163.4" y="414" text-anchor="middle" fill="#52514e">-1.0</text>
+<line x1="321.0" y1="48" x2="321.0" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="321.0" y="414" text-anchor="middle" fill="#52514e">-0.5</text>
+<line x1="478.5" y1="48" x2="478.5" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="478.5" y="414" text-anchor="middle" fill="#52514e">0.0</text>
+<line x1="636.1" y1="48" x2="636.1" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="636.1" y="414" text-anchor="middle" fill="#52514e">0.5</text>
+<line x1="72" y1="329.9" x2="696" y2="329.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="333.9" text-anchor="end" fill="#52514e">-1</text>
+<line x1="72" y1="208.9" x2="696" y2="208.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="212.9" text-anchor="end" fill="#52514e">0</text>
+<line x1="72" y1="87.9" x2="696" y2="87.9" stroke="#e1e0d9" stroke-width="1"/>
+<text x="64" y="91.9" text-anchor="end" fill="#52514e">1</text>
+<path d="M72 48V394H696" fill="none" stroke="#c3c2b7" stroke-width="1"/>
+<text x="72" y="28" font-size="16" font-weight="600" fill="#0b0b0b">Two quantities</text>
+<text x="384" y="436" text-anchor="middle" fill="#52514e">repeated word 4-grams (%)</text>
+<text transform="translate(20 221) rotate(-90)" text-anchor="middle" fill="#52514e">unseen words (%)</text>
+<circle cx="636.1" cy="63.7" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="643.1" y="67.7" fill="#0b0b0b">a</text>
+<circle cx="667.6" cy="87.9" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="674.6" y="91.9" fill="#0b0b0b">e</text>
+<circle cx="651.9" cy="75.8" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="658.9" y="79.8" fill="#0b0b0b">ą</text>
+<circle cx="100.4" cy="245.2" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="107.4" y="249.2" fill="#0b0b0b">&lt;</text>
+<circle cx="163.4" cy="269.4" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="170.4" y="273.4" fill="#0b0b0b">&amp;</text>
+<circle cx="510.1" cy="378.3" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="517.1" y="382.3" fill="#0b0b0b">␣</text>
+</svg>

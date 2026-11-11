@@ -49,29 +49,51 @@ func Prompts(dir string, c *Corpus) ([]string, error) {
 		c.Name, PolishPrompts)
 }
 
-// openings returns the openings of n val stories of c, a corpus of stories. It
-// takes the val stories in the order of dataset.ShuffledSegments with seed, and
-// of each that has more than k words (words) the text up to the end of its kth
-// (afterWords), until it has n. A story is its segment (dataset.SegmentSpan)
-// decoded without its <|endoftext|>. So an opening stops after a word,
-// mid-sentence most often, as the TinyStories paper's prompts do, and its story
-// goes on past it. It is an error if val holds fewer than n such stories.
+// openings returns the openings of n val stories of c, a corpus of stories:
+// the text of each of the first n of longStories up to the end of its kth
+// word. So an opening stops after a word, mid-sentence most often, as the
+// TinyStories paper's prompts do, and its story goes on past it. It is an error
+// if val holds fewer than n such stories.
 func (c *Corpus) openings(n, k int, seed uint64) ([]string, error) {
 	var list []string
-	for _, s := range dataset.ShuffledSegments(c.Split.Val, c.Starts, seed) {
+	for s := range c.longStories(k, seed) {
 		if len(list) == n {
 			break
 		}
-		story := dataset.SegmentSpan(c.Starts, len(c.IDs), s)
-		text, _ := c.Tok.Decode(dataset.Ints(c.IDs[story.Lo : story.Hi-1])) // ids of the vocabulary decode; Hi−1 is its <|endoftext|> (D4)
-		if end, ok := afterWords(text, k); ok {
-			list = append(list, text[:end])
-		}
+		list = append(list, s.text[:s.end])
 	}
 	if len(list) < n {
 		return nil, fmt.Errorf("%s has %d val stories of more than %d words, want %d", c.Name, len(list), k, n)
 	}
 	return list, nil
+}
+
+// longStory is a story that goes on past its kth word: its ids without its
+// <|endoftext|>, their text, and the byte of the text just past the kth word
+// (afterWords), where its opening ends.
+type longStory struct {
+	ids  []uint16
+	text string
+	end  int
+}
+
+// longStories yields the val stories of c, a corpus of stories, in the order
+// of dataset.ShuffledSegments with seed, that have more than k words (words).
+// A story is its segment (dataset.SegmentSpan) without its <|endoftext|>, and
+// its ids are c.IDs, not copied. These are the stories whose openings are the
+// prompts of polishstories (openings), and whose rest is step 10's line of real
+// stories (D12 of tasks/09-inference.md).
+func (c *Corpus) longStories(k int, seed uint64) iter.Seq[longStory] {
+	return func(yield func(longStory) bool) {
+		for _, s := range dataset.ShuffledSegments(c.Split.Val, c.Starts, seed) {
+			span := dataset.SegmentSpan(c.Starts, len(c.IDs), s)
+			ids := c.IDs[span.Lo : span.Hi-1]          // Hi−1 is its <|endoftext|> (D4)
+			text, _ := c.Tok.Decode(dataset.Ints(ids)) // ids of the vocabulary decode
+			if end, ok := afterWords(text, k); ok && !yield(longStory{ids, text, end}) {
+				return
+			}
+		}
+	}
 }
 
 // afterWords returns the byte just past the kth word of text (wordSpans), and

@@ -493,12 +493,19 @@ var goldenPoints = []Point{
 	{-1.2, -0.3, "<"}, {-1.0, -0.5, "&"}, {0.1, -1.4, "␣"}, {nan, 0, "x"}, {0, inf, "y"},
 }
 
-// scatter draws points and returns the elements of the chart, and the
-// centres of its dots.
+// scatter draws points by Scatter and returns the elements of the chart, and
+// the centres of its dots.
 func scatter(t *testing.T, points []Point) (elems []elem, dots [][2]float64) {
 	t.Helper()
+	return drawPoints(t, func(w io.Writer) error { return Scatter(w, "Embeddings, d = 2", points) })
+}
+
+// drawPoints returns the elements of the chart that draw draws, and the
+// centres of its dots.
+func drawPoints(t *testing.T, draw func(io.Writer) error) (elems []elem, dots [][2]float64) {
+	t.Helper()
 	var b bytes.Buffer
-	if err := Scatter(&b, "Embeddings, d = 2", points); err != nil {
+	if err := draw(&b); err != nil {
 		t.Fatal(err)
 	}
 	elems = parseSVG(t, b.Bytes())
@@ -549,6 +556,52 @@ func TestScatter(t *testing.T) {
 	}
 }
 
+// TestPoints: Scatter's dots and labels, but each axis spans its own values,
+// so X stretched 4 times leaves every dot where it was, and the axes have their
+// labels. Each axis has its own ticks: the X stretched gives other labels on x
+// and the same on y.
+func TestPoints(t *testing.T) {
+	draw := func(points []Point) ([]elem, [][2]float64) {
+		return drawPoints(t, func(w io.Writer) error { return Points(w, "Proxies", "repeated (%)", "unseen (%)", points) })
+	}
+	elems, dots := draw(goldenPoints)
+	stretched := slices.Clone(goldenPoints)
+	for i := range stretched {
+		stretched[i].X *= 4
+	}
+	elems4, dots4 := draw(stretched)
+	if len(dots) != 6 || !slices.Equal(dots, dots4) {
+		t.Errorf("dots %v, and with X × 4 %v, want the same 6", dots, dots4)
+	}
+	got := texts(elems)
+	for _, want := range []string{"Proxies", "repeated (%)", "unseen (%)", "a", "&", "␣"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("texts %q, want %q", got, want)
+		}
+	}
+	if slices.Contains(got, "x") || slices.Contains(got, "y") {
+		t.Errorf("texts %q, want no label x or y", got)
+	}
+	ticks := func(elems []elem, anchor string) []string { // the tick labels of one axis
+		var s []string
+		for _, e := range elems {
+			if e.name == "text" && e.attrs["text-anchor"] == anchor && e.attrs["fill"] == inkSoft && !strings.Contains(e.text, "(%)") {
+				s = append(s, e.text)
+			}
+		}
+		return s
+	}
+	if x, x4 := ticks(elems, "middle"), ticks(elems4, "middle"); slices.Equal(x, x4) {
+		t.Errorf("x ticks %q, and %q with X × 4, want others", x, x4)
+	}
+	if y, y4 := ticks(elems, "end"), ticks(elems4, "end"); !slices.Equal(y, y4) {
+		t.Errorf("y ticks %q, and %q with X × 4, want the same", y, y4)
+	}
+	if err := Points(failingWriter{}, "", "", "", goldenPoints); !errors.Is(err, errWrite) {
+		t.Errorf("Points to a failing writer = %v, want its error", err)
+	}
+}
+
 // TestGolden compares the charts with the files in testdata, which a browser
 // shows as they are. To change the drawing, run
 // go test ./internal/plot -run TestGolden -update and look at the files.
@@ -562,6 +615,9 @@ func TestGolden(t *testing.T) {
 				[]Series{{Name: "train", Y: goldenTrain}, {Name: "val", Y: goldenVal}})
 		}},
 		{"scatter.svg", func(w io.Writer) error { return Scatter(w, "Embeddings, d = 2", goldenPoints) }},
+		{"points.svg", func(w io.Writer) error {
+			return Points(w, "Two quantities", "repeated word 4-grams (%)", "unseen words (%)", goldenPoints)
+		}},
 	}
 	for _, tt := range tests {
 		var got bytes.Buffer

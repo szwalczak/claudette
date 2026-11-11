@@ -3,8 +3,9 @@
 // a d = 2 model). The output is plain SVG 1.1 with no scripts and no external
 // fonts, readable in any browser and in the IDE. Axes have round ticks
 // (derivation 12). See tasks/04-mlp.md, D10; a series with x values of its
-// own, for the studio's charts, is D9 of tasks/05b-studio.md, and a chart of
-// lines that rise is step 7 of tasks/06-bpe.md.
+// own, for the studio's charts, is D9 of tasks/05b-studio.md, a chart of
+// lines that rise is step 7 of tasks/06-bpe.md, and labelled points on axes of
+// their own are step 10 of tasks/09-inference.md.
 package plot
 
 import (
@@ -142,16 +143,31 @@ type Point struct {
 // its middle. A point with an X or Y that is NaN, ±Inf or beyond ±maxValue
 // is left out. It returns the error of the one Write to w.
 func Scatter(w io.Writer, title string, points []Point) error {
+	return pointChart(w, true, title, "", "", points)
+}
+
+// Points is Scatter with axes of their own, for points whose X and Y are
+// different quantities (step 10 of tasks/09-inference.md): each axis spans its
+// own values, padded as a line chart's are, and has the label xLabel or yLabel,
+// left out if empty.
+func Points(w io.Writer, title, xLabel, yLabel string, points []Point) error {
+	return pointChart(w, false, title, xLabel, yLabel, points)
+}
+
+// pointChart writes the chart of Scatter if oneScale, and of Points if not.
+func pointChart(w io.Writer, oneScale bool, title, xLabel, yLabel string, points []Point) error {
 	xs, ys := make([]float64, len(points)), make([]float64, len(points))
 	for i, p := range points {
 		xs[i], ys[i] = p.X, p.Y
 	}
 	xlo, xhi := padded([][]float64{xs})
 	ylo, yhi := padded([][]float64{ys})
-	unit := max((xhi-xlo)/(right-left), (yhi-ylo)/(bottom-top)) // per pixel
-	xlo, xhi = centered(xlo, xhi, unit*(right-left))
-	ylo, yhi = centered(ylo, yhi, unit*(bottom-top))
-	c := newChart(title, "", "", newAxis(xlo, xhi, left, right, xTicks), newAxis(ylo, yhi, bottom, top, yTicks))
+	if oneScale {
+		unit := max((xhi-xlo)/(right-left), (yhi-ylo)/(bottom-top)) // per pixel
+		xlo, xhi = centered(xlo, xhi, unit*(right-left))
+		ylo, yhi = centered(ylo, yhi, unit*(bottom-top))
+	}
+	c := newChart(title, xLabel, yLabel, newAxis(xlo, xhi, left, right, xTicks), newAxis(ylo, yhi, bottom, top, yTicks))
 	for _, p := range points {
 		if !drawable(p.X) || !drawable(p.Y) {
 			continue
