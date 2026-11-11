@@ -1013,14 +1013,24 @@ func BenchmarkSample(b *testing.B) {
 // tables of tasks/09-inference.md: ns/op in a custom metric.
 func msPerOp(b *testing.B) float64 { return b.Elapsed().Seconds() * 1000 / float64(b.N) }
 
+// warmSteps is how many steps BenchmarkGenerate takes, untimed, between a
+// prefill and the step it times. A prefill runs on every core, and a step
+// right after it is slow: at M at n = 256, after step 7 of
+// tasks/09-inference.md, 0.99 ms, 0.79 after 1 and 3 steps, 0.61 after 10, and
+// 0.54 after 30, the time of TestGenerateCost's steps one after another. A
+// sample takes one prefill and then hundreds of steps, so the steps it times
+// are those after 32.
+const warmSteps = 32
+
 // BenchmarkGenerate times the work of Generate against the window's length n,
 // for each shape and n of sampleShapes, beside BenchmarkSample (step 6 and
 // derivation 7 of tasks/09-inference.md). H is transposed once, before them
 // all, as a range transposes it once at its start (D6), so no line counts it:
 //   - step: one id of Generate from a window of n ids, whose n − 1 before it
 //     the caches hold: one row through every block's Extend, the head and the
-//     draw, in ms/id. The prefill of the n − 1 runs with the timer stopped,
-//     so the time and the allocations are the step's alone. These lines also
+//     draw, in ms/id. The caches are filled with the timer stopped, so the time
+//     and the allocations are the step's alone: a prefill, then warmSteps
+//     steps, as in a sample, where a step follows steps. These lines also
 //     report the caches' memory, 2·L·T·d float32s, as the heap counted it when
 //     the model's first range made them (cache-MB)
 //   - prefill: the first id of a range after a prompt of n ids: the n rows
@@ -1053,10 +1063,14 @@ func BenchmarkGenerate(b *testing.B) {
 			for _, n := range s.ns {
 				prompt := testutil.RandomText(tensor.NewRNG(2), n, s.c.V)
 				b.Run(fmt.Sprintf("n=%d/step", n), func(b *testing.B) {
-					fill := func() { // the caches hold the first n − 1 ids
+					fill := func() { // the caches hold the first n − 1 ids, the last of them put there by steps
 						m.restart()
-						if n > 1 {
-							m.extend(prompt[:n-1])
+						steps := min(n-1, warmSteps)
+						if n-1 > steps {
+							m.extend(prompt[:n-1-steps])
+						}
+						for i := n - 1 - steps; i < n-1; i++ {
+							draw(m.extend(prompt[i : i+1]))
 						}
 					}
 					fill()

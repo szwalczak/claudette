@@ -108,7 +108,7 @@ func TestParallelOps(t *testing.T) {
 			prefill := clone(a.Extend(rowsOf(x, 0, 6), c))
 			step := clone(a.Extend(rowsOf(x, 6, 8), c))
 			last := a.Extend(rowsOf(x, 8, 9), c)
-			return testutil.Float64s(append([]*tensor.Tensor{prefill, step, last}, slices.Concat(c.k, c.v)...)...)
+			return testutil.Float64s(append([]*tensor.Tensor{prefill, step, last}, slices.Concat(c.kT, c.v)...)...)
 		}},
 		{"Dropout", func(rng *tensor.RNG) []float64 {
 			d := NewDropout(0.3)

@@ -11,33 +11,37 @@ import "fmt"
 // matmulFast is the kernel that MatMul runs on one core, and on each block of
 // rows of matmulParallelBy: matmulNEON here, matmulBlocked where there is no
 // NEON kernel.
-func matmulFast(c, a, b []float32, m, k, n int) { matmulNEON(c, a, b, m, k, n) }
+func matmulFast(c, a, b []float32, m, k, n, ldb int) { matmulNEON(c, a, b, m, k, n, ldb) }
 
-// matmulNEON computes C = A·B like matmulNaive (same buffers and overlap rule),
-// with neonBlocks for the 4×16 blocks of C and matmulBlockedFrom for the rest:
-// 4×4 blocks in the columns that do not fill a block of 16, then the columns
-// and rows left over. Each cᵢⱼ gets its terms in the order p = 0 … k−1,
-// starting from 0, every one fused, so the result is matmulBlocked's to the
-// bit (derivation 10).
+// matmulNEON computes C = A·B like matmulNaive (same buffers and overlap rule)
+// in three parts: neonBlocks for the 4×16 blocks of C, neonRows for the 1×16
+// blocks of the rows left over (m mod 4: all of a product of one row, step 7 of
+// tasks/09-inference.md), and matmulBlockedFrom for the columns that do not
+// fill a block of 16, in 4×4 blocks and then one at a time. Each cᵢⱼ gets its
+// terms in the order p = 0 … k−1, starting from 0, every one fused, so the
+// result is matmulBlocked's to the bit (derivation 10).
 //
 // The assembly has no bounds checks, so this checks the lengths that
-// matmulNaive only states: len(a) = m·k, len(b) = k·n and len(c) = m·n, or at
-// least those. A mistake then panics, as a Go kernel's would, and does not
-// write into memory that is not c's.
-func matmulNEON(c, a, b []float32, m, k, n int) {
-	if len(a) < m*k || len(b) < k*n || len(c) < m*n {
-		panic(fmt.Sprintf("tensor: buffers of %d, %d and %d elements for a product %d×%d×%d",
-			len(a), len(b), len(c), m, k, n))
+// matmulNaive only states: len(a) = m·k, len(b) = span(k, n, ldb) and
+// len(c) = m·n, or at least those. A mistake then panics, as a Go kernel's
+// would, and does not write into memory that is not c's.
+func matmulNEON(c, a, b []float32, m, k, n, ldb int) {
+	if len(a) < m*k || len(b) < span(k, n, ldb) || len(c) < m*n {
+		panic(fmt.Sprintf("tensor: buffers of %d, %d and %d elements for a product %d×%d×%d, B's rows %d apart",
+			len(a), len(b), len(c), m, k, n, ldb))
 	}
-	neonBlocks(c, a, b, m/4, n/16, k, n)
-	matmulBlockedFrom(c, a, b, m, k, n, n-n%16)
+	m4, n16 := m-m%4, n-n%16
+	neonBlocks(c, a, b, m/4, n/16, k, n, ldb)
+	neonRows(c[m4*n:], a[m4*k:], b, m%4, n/16, k, n, ldb)
+	matmulBlockedFrom(c, a, b, m, k, n, ldb, n16)
 }
 
 // neonBlocks computes the 4×16 blocks of C = A·B in rows [0, 4·panels) and
 // columns [0, 16·blocks), in arm64 assembly (matmul_arm64.s). Buffers as in
-// matmulNaive: a holds A (m×k), b holds B (k×n) and c receives C (m×n), row
-// by row, so it reads and writes only within them when 4·panels ≤ m and
-// 16·blocks ≤ n. Nothing is checked: matmulNEON checks for it.
+// matmulNaive: a holds A (m×k), b holds B (k×n) with its rows ldb apart, and c
+// receives C (m×n), row by row, so it reads and writes only within them when
+// 4·panels ≤ m and 16·blocks ≤ n. Nothing is checked: matmulNEON checks for
+// it.
 //
 // For the block of rows i … i+3 and columns j … j+15, each step p adds a
 // column of A times a row of B, as matmulBlocked's 4×4 block does, but four
@@ -52,4 +56,26 @@ func matmulNEON(c, a, b []float32, m, k, n int) {
 // writes zeros.
 //
 //go:noescape
-func neonBlocks(c, a, b []float32, panels, blocks, k, n int)
+func neonBlocks(c, a, b []float32, panels, blocks, k, n, ldb int)
+
+// neonRows computes the 1×16 blocks of C = A·B in rows [0, rows) and columns
+// [0, 16·blocks), in arm64 assembly (matmul_arm64.s): neonBlocks one row at a
+// time, for the rows that do not fill a block of 4 (step 7 of
+// tasks/09-inference.md). Buffers as in neonBlocks, and it reads and writes
+// only within them when rows ≤ m and 16·blocks ≤ n. Nothing is checked:
+// matmulNEON checks for it.
+//
+// For row i and the columns j … j+15, each step p adds a[i, p] times a row of
+// B to four vector registers:
+//
+//	c[i, j … j+15] += a[i, p]·b[p, j … j+15]  for p = 0 … k−1
+//
+// with one FMLA per lane, as in neonBlocks, so each cᵢⱼ gets matmulBlocked's
+// bits. A product of one row, a step of generation, uses each entry of B once,
+// so no block of rows can reuse it: the time goes to B's loads and to each
+// sum's chain of FMLAs (D8 of tasks/09-inference.md). Elements of C outside the
+// blocks are left unchanged. With rows or blocks 0 it returns at once, and with
+// k = 0 it writes zeros.
+//
+//go:noescape
+func neonRows(c, a, b []float32, rows, blocks, k, n, ldb int)

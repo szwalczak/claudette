@@ -108,8 +108,9 @@ go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training 
 go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)
 go test -run '^$' -bench Sample ./internal/gpt  # one id of Sample against the window's length at S and M (phase 9); GPT-2's shape with LLM_LONG=1
 go test -run '^$' -bench SamplerDraw ./internal/nn  # one draw of the sampler at V = 4096 and 50,257, for each kind of setting (phase 9)
+go test -run '^$' -bench OneRow ./internal/tensor  # a product of one row: the Go kernel against NEON's 1×16 path, at M's and GPT-2's shapes (phase 9)
 go test -v -run 'TestSample(Cost|Parts)' ./internal/gpt  # where an id's time goes, and the parts of a cached id (about 10 s)
-go test -run '^$' -bench Generate ./internal/gpt  # a cached step, the prefill and the window against n at S and M (phase 9, about 1.5 min); GPT-2's shape with LLM_LONG=1
+go test -run '^$' -bench Generate ./internal/gpt  # a cached step after 32 others, the prefill and the window against n at S and M (phase 9, about 7 min); GPT-2's shape with LLM_LONG=1
 go test -v -run TestGenerateCost ./internal/gpt  # where a cached step's time goes, at M (about 9 s); GPT-2's shape with LLM_LONG=1
 LLM_LONG=1 go test -v -run TestGenerateOnCheckpoints ./internal/recipe  # the cache against Sample on phase 8's checkpoints (about 3 min)
 go test -tags purego ./internal/tensor          # the Go kernel in place of the NEON assembly (phase 8 step 13)
@@ -126,10 +127,10 @@ that are not libraries: programs in `cmd/`, all other code in `internal/`.
 cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7); later sample
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8)
-  tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8)
+  tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8); NEON's path for a product of one row, and a B read in place by its row stride (phase 9)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8)
-  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7); the sampler: temperature, top-k, top-p, and the first n ids of a generator; the KV cache and Attention.Extend (phase 9)
+  nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7); the sampler: temperature, top-k, top-p, and the first n ids of a generator; the KV cache, which keeps Kᵀ, and Attention.Extend (phase 9)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5); generation one id at a time (phase 9)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5); their state as bytes, for a checkpoint (phase 8)
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7); gradient accumulation, and the state of a run that resumes it (phase 8)

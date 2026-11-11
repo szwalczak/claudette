@@ -199,4 +199,10 @@ func TestIntoOps(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { MatMulSerialInto(c, a, b) }); n != 0 {
 		t.Errorf("MatMulSerialInto allocates %v times, want 0", n)
 	}
+	// The first 8 columns of an 8×12 matrix, as a cache keeps Kᵀ: read in
+	// place, with no copy (step 7 of tasks/09-inference.md).
+	cols := &Tensor{Data: Randn(rng, 8, 12).Data, Shape: []int{8, 8}, Strides: []int{12, 1}}
+	if n := testing.AllocsPerRun(100, func() { MatMulSerialInto(c, a, cols) }); n != 0 {
+		t.Errorf("MatMulSerialInto of the first columns of a wider B allocates %v times, want 0", n)
+	}
 }

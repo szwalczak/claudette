@@ -223,16 +223,18 @@ func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
 //   - the products go through tensor.MatMulSerial, since an attend is one unit
 //     of a parallel loop, and sum in float32; the softmax and its backward run
 //     in float64 and round once (derivation 3)
+//   - from a cache: forwardT takes Kᵀ in place of K, as a cache keeps it, and
+//     gives forward's O and A to the bit (step 7 of tasks/09-inference.md)
 //
 // The zero value is ready to use, and a forward pass replaces all it holds, so
 // r, n and d_h may change from one call to the next. Its results and its
 // scratch are its own, kept from call to call (D10 of tasks/08-tinystories.md).
 type attend struct {
-	q, k, v *tensor.Tensor // the inputs of the last forward, for backward: r×d_h, and n×d_h each for K and V
+	q, k, v *tensor.Tensor // the inputs of the last forward, for backward: r×d_h, and n×d_h each for K and V; no K after a forwardT
 	a       *tensor.Tensor // A of the last forward, r×n
 	c       float32        // 1/√d_h
 
-	cq, ck, cv    *tensor.Tensor // Q, K and V as Attention cuts them for it, in its own memory; q, k and v are the cache's K and V after an Extend, which no cut may overwrite
+	cq, ck, cv    *tensor.Tensor // Q, K and V as Attention cuts them for it, in its own memory; v is the cache's V after an Extend, which no cut may overwrite
 	o, dq, dk, dv *tensor.Tensor // the results of forward and backward, r×d_h each
 	do            *tensor.Tensor // dO, which Attention cuts for backward
 	kT, vT        *tensor.Tensor // Kᵀ and Vᵀ, d_h×n, the copies that the products read
@@ -244,8 +246,8 @@ type attend struct {
 // forward returns O = A·V (r×d_h) for q (r×d_h), and k and v (n×d_h each), the
 // attend's own tensor until the next forward, and keeps A. The offset n₀ = n − r
 // follows from the shapes. It keeps q, k and v, not copies, for backward: they
-// must not change until then. Views are read through MatMulSerialInto, which
-// copies them, and Kᵀ through TransposeInto.
+// must not change until then. Views are read through MatMulSerialInto, and K
+// through TransposeInto, into a Kᵀ of the attend's own, which forwardT reads.
 //
 // Panics unless q is r×d_h, and k and v have one shape n×d_h, with
 // 1 ≤ r ≤ n and d_h ≥ 1.
@@ -254,12 +256,26 @@ func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
 		k.Shape[0] < q.Shape[0] || k.Shape[1] != q.Shape[1] || !slices.Equal(v.Shape, k.Shape) {
 		panic(fmt.Sprintf("nn: attend.forward: Q, K and V have shapes %v, %v and %v, want r×d_h and two n×d_h with 1 ≤ r ≤ n and d_h ≥ 1", q.Shape, k.Shape, v.Shape))
 	}
-	h.q, h.k, h.v = q, k, v
-	h.c = float32(1 / math.Sqrt(float64(q.Shape[1])))
 	h.kT = tensor.TransposeInto(h.kT, k)
-	h.a = tensor.MatMulSerialInto(h.a, q, h.kT)
+	o := h.forwardT(q, h.kT, v)
+	h.k = k
+	return o
+}
+
+// forwardT is forward from kT = Kᵀ (d_h×n) in place of K, as a cache keeps the
+// keys (KV): S = Q·Kᵀ·c reads kT where it is, through MatMulSerialInto, which
+// reads in place a view whose rows are each contiguous, such as the first n
+// columns of a cache's d_h×capacity buffer (step 7 of tasks/09-inference.md).
+// The products and the softmax are forward's, so O and A are forward's to the
+// bit. It keeps q and v for backward, and no K, so backward panics until the
+// next forward. Its shapes are Extend's to make, q r×d_h, kT d_h×n and v
+// n×d_h with 1 ≤ r ≤ n, and are not checked here.
+func (h *attend) forwardT(q, kT, v *tensor.Tensor) *tensor.Tensor {
+	h.q, h.k, h.v = q, nil, v
+	h.c = float32(1 / math.Sqrt(float64(q.Shape[1])))
+	h.a = tensor.MatMulSerialInto(h.a, q, kT)
 	scale(h.a, h.c)
-	h.e = reuse(h.e, k.Shape[0])
+	h.e = reuse(h.e, kT.Shape[1])
 	causalSoftmax(h.a, h.e)
 	h.o = tensor.MatMulSerialInto(h.o, h.a, v)
 	return h.o
@@ -271,10 +287,13 @@ func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
 // nothing, and two calls give the same result. A view is read through
 // MatMulSerialInto.
 //
-// Panics if no forward came before, unless do has the shape of O, or if the
-// last forward was at an offset n₀ > 0.
+// Panics if no forward came before, unless do has the shape of O, if the last
+// forward was a forwardT, which keeps no K, or if it was at an offset n₀ > 0.
 func (h *attend) backward(do *tensor.Tensor) (dq, dk, dv *tensor.Tensor) {
 	checkedDY("attend", h.o, do)
+	if h.k == nil {
+		panic("nn: attend.backward: after a forward from Kᵀ, want one from K")
+	}
 	if h.q.Shape[0] != h.k.Shape[0] {
 		panic(fmt.Sprintf("nn: attend.backward: after a forward of %d queries at the offset %d, want one at 0", h.q.Shape[0], h.k.Shape[0]-h.q.Shape[0]))
 	}

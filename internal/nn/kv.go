@@ -14,12 +14,19 @@ import (
 // that generation keeps of the sequence.
 //
 // It holds at most the capacity that NewKV gave it, whose memory, 2·capacity·d
-// float32s, NewKV allocates once. Each head's K and V are a buffer of their
-// own, the rows in order, so that the product A·V reads V in place. One KV holds
-// one sequence of one layer: a model keeps one for each of its blocks.
+// float32s, NewKV allocates once. Each head keeps two buffers of its own, so
+// that both products of attention read them in place, with no copy at a step:
+//   - Kᵀ⁽ʰ⁾, d_h×capacity, a column per position. Q·Kᵀ reads its first Len()
+//     columns, a view whose rows are capacity apart, which tensor.MatMul reads
+//     where it is (step 7 of tasks/09-inference.md). Its transpose for every
+//     step took 14% of a cached step at GPT-2's shape (D5 there)
+//   - V⁽ʰ⁾, capacity×d_h, a row per position. A·V reads its first Len() rows
+//
+// One KV holds one sequence of one layer: a model keeps one for each of its
+// blocks.
 type KV struct {
-	k, v        []*tensor.Tensor // per head: K⁽ʰ⁾ and V⁽ʰ⁾, Len()×d_h, the first rows of a buffer of capacity rows
-	dh          int              // d_h, the columns of each
+	kT, v       []*tensor.Tensor // per head: Kᵀ⁽ʰ⁾, d_h×Len(), the first columns of a d_h×capacity buffer; V⁽ʰ⁾, Len()×d_h, the first rows of a capacity×d_h one
+	dh          int              // d_h
 	n, capacity int              // the positions held, and the most there is room for
 }
 
@@ -31,9 +38,9 @@ func NewKV(d, heads, capacity int) *KV {
 	if d < 1 || heads < 1 || d%heads != 0 || capacity < 1 {
 		panic(fmt.Sprintf("nn: NewKV: d = %d, heads = %d, capacity = %d; want heads ≥ 1 dividing d ≥ 1, and capacity ≥ 1", d, heads, capacity))
 	}
-	c := &KV{k: make([]*tensor.Tensor, heads), v: make([]*tensor.Tensor, heads), dh: d / heads, capacity: capacity}
+	c := &KV{kT: make([]*tensor.Tensor, heads), v: make([]*tensor.Tensor, heads), dh: d / heads, capacity: capacity}
 	for h := range heads {
-		c.k[h], c.v[h] = tensor.New(capacity, c.dh), tensor.New(capacity, c.dh)
+		c.kT[h], c.v[h] = tensor.New(c.dh, capacity), tensor.New(capacity, c.dh)
 	}
 	c.Reset()
 	return c
@@ -45,11 +52,12 @@ func (c *KV) Len() int { return c.n }
 // Reset empties c, Len 0, and keeps its memory for the next sequence.
 func (c *KV) Reset() { c.resize(0) }
 
-// resize sets Len to n, 0 ≤ n ≤ capacity: each head's K and V become the first
-// n rows of their buffers, whose numbers stay where they are.
+// resize sets Len to n, 0 ≤ n ≤ capacity: each head's Kᵀ becomes the first n
+// columns of its buffer, its Shape[1] = n with its strides (capacity, 1) kept,
+// and its V the first n rows of its own. Their numbers stay where they are.
 func (c *KV) resize(n int) {
-	for h := range c.k {
-		firstRows(c.k[h], n)
+	for h := range c.kT {
+		c.kT[h].Shape[1] = n
 		firstRows(c.v[h], n)
 	}
 	c.n = n
@@ -65,16 +73,19 @@ func firstRows(t *tensor.Tensor, n int) {
 
 // append adds r positions to c, whose keys and values are in z (r×3d, Proj's
 // output for them, in Attention's order of columns): for each head h, the
-// columns d + h·d_h … of K and 2d + h·d_h … of V, after the Len() rows held.
+// columns d + h·d_h … of K, as columns of Kᵀ, and 2d + h·d_h … of V, as rows,
+// after the Len() positions held.
 func (c *KV) append(z *tensor.Tensor) {
 	r, d, n0 := z.Shape[0], z.Shape[1]/3, c.n
 	c.resize(n0 + r)
-	for h := range c.k {
-		k, v, dh := c.k[h].Data, c.v[h].Data, c.dh
+	for h := range c.kT {
+		kT, v, dh := c.kT[h].Data, c.v[h].Data, c.dh
 		for i := range r {
-			row, at := z.Data[i*3*d:(i+1)*3*d], (n0+i)*dh
-			copy(k[at:at+dh], row[d+h*dh:])
-			copy(v[at:at+dh], row[2*d+h*dh:])
+			row, at := z.Data[i*3*d:(i+1)*3*d], n0+i
+			for p, x := range row[d+h*dh : d+(h+1)*dh] {
+				kT[p*c.capacity+at] = x // Kᵀ[p, n₀+i]
+			}
+			copy(v[at*dh:(at+1)*dh], row[2*d+h*dh:])
 		}
 	}
 }
@@ -89,6 +100,8 @@ func (c *KV) append(z *tensor.Tensor) {
 //	K⁽ʰ⁾, V⁽ʰ⁾ = c's rows of head h, then those of Z after them ((n₀+r)×d_h)
 //	O⁽ʰ⁾       = attend(Q⁽ʰ⁾, K⁽ʰ⁾, V⁽ʰ⁾), at the offset n₀       (r×d_h)
 //	Y          = Out(O)                                        (r×d)
+//
+// attend reads K⁽ʰ⁾ as c keeps it, Kᵀ⁽ʰ⁾, in place (attend.forwardT).
 //
 // Contract:
 //   - Extend is Forward a few rows at a time: from an empty c, Extend of the t
@@ -117,8 +130,8 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 		panic(fmt.Sprintf("nn: Attention.Extend: x has shape %v, want r×%d with r ≥ 1", x.Shape, d))
 	}
 	r, dh := x.Shape[0], d/a.Heads
-	if len(c.k) != a.Heads || c.dh != dh {
-		panic(fmt.Sprintf("nn: Attention.Extend: a cache of %d heads of %d columns, want %d heads of %d", len(c.k), c.dh, a.Heads, dh))
+	if len(c.kT) != a.Heads || c.dh != dh {
+		panic(fmt.Sprintf("nn: Attention.Extend: a cache of %d heads of %d columns, want %d heads of %d", len(c.kT), c.dh, a.Heads, dh))
 	}
 	if c.n+r > c.capacity {
 		panic(fmt.Sprintf("nn: Attention.Extend: %d rows after the %d of a cache of capacity %d", r, c.n, c.capacity))
@@ -132,7 +145,7 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 	a.eachHead(a.Heads, a.Heads*r*c.n, func(_, h int) {
 		col, head := h*dh, &heads[h]
 		head.cq = cut(head.cq, z, 0, col, r, dh)
-		paste(o, 0, col, head.forward(head.cq, c.k[h], c.v[h]))
+		paste(o, 0, col, head.forwardT(head.cq, c.kT[h], c.v[h]))
 	})
 	return a.Out.Forward(o)
 }

@@ -10,7 +10,7 @@ import (
 // matmulKernel is a matmul kernel and its name in test and benchmark names.
 type matmulKernel struct {
 	name string
-	f    func(c, a, b []float32, m, k, n int)
+	f    func(c, a, b []float32, m, k, n, ldb int)
 }
 
 // matmulKernels lists every matmul kernel (decision D5); BenchmarkMatMul
@@ -29,19 +29,18 @@ var matmulKernels = slices.Concat([]matmulKernel{
 // matmulTiledBy with tiles of 1 (one element per block) and 3 (a clipped
 // last block along most dimensions of matmulTestShapes), and matmulParallelBy
 // with 1 worker (the caller alone) and 3 (fewer than the blocks of some shapes,
-// more than those of others). Naive comes first: TestMatMulKernelsBitForBit
-// compares the others with it.
+// more than those of others).
 var matmulTestKernels = slices.Concat(matmulKernels,
 	kernelsBy("tiled", matmulTiledBy, 1, 3), kernelsBy("parallel", matmulParallelBy, 1, 3))
 
 // kernelsBy returns one kernel for each of the values x: f with its last
 // argument set to x, named name followed by x. For matmulTiledBy x is the
 // tile size, for matmulParallelBy the number of workers.
-func kernelsBy(name string, f func(c, a, b []float32, m, k, n, x int), xs ...int) []matmulKernel {
+func kernelsBy(name string, f func(c, a, b []float32, m, k, n, ldb, x int), xs ...int) []matmulKernel {
 	kernels := make([]matmulKernel, len(xs))
 	for i, x := range xs {
-		kernels[i] = matmulKernel{fmt.Sprintf("%s%d", name, x), func(c, a, b []float32, m, k, n int) {
-			f(c, a, b, m, k, n, x)
+		kernels[i] = matmulKernel{fmt.Sprintf("%s%d", name, x), func(c, a, b []float32, m, k, n, ldb int) {
+			f(c, a, b, m, k, n, ldb, x)
 		}}
 	}
 	return kernels
@@ -58,6 +57,25 @@ func (s matmulShape) String() string { return fmt.Sprintf("%dx%dx%d", s.m, s.k, 
 func (s matmulShape) inputs() (a, b []float32) {
 	r := NewRNG(1)
 	return Randn(r, s.m, s.k).Data, Randn(r, s.k, s.n).Data
+}
+
+// rowGaps are the gaps that the tests leave between the rows of B: none, as in
+// a contiguous B, and 3, as in the first n columns of a matrix of n + 3, the
+// way a cache keeps Kᵀ (step 7 of tasks/09-inference.md).
+var rowGaps = []int{0, 3}
+
+// spaced returns B (k×n, row-major in b) with its rows n + gap apart, and that
+// stride. The gaps hold sentinel, a NaN, so a kernel that reads one gives a
+// NaN, and the buffer ends with the last row, span(k, n, n+gap) elements, as a
+// view of the first columns of a wider matrix may.
+func spaced(b []float32, k, n, gap int) (bs []float32, ldb int) {
+	for p := range k {
+		if p > 0 {
+			bs = append(bs, slices.Repeat([]float32{sentinel}, gap)...)
+		}
+		bs = append(bs, b[p*n:(p+1)*n]...)
+	}
+	return bs, n + gap
 }
 
 // matmulRef returns C = A·B and |A|·|B| for row-major A (m×k) and B (k×n),
@@ -148,7 +166,7 @@ func TestCheckMatMul(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := make([]float32, m*n)
-			matmulNaive(c, a, b, m, k, n)
+			matmulNaive(c, a, b, m, k, n, n)
 			tt.mutate(c)
 			if err := checkMatMul(c, a, b, m, k, n); (err != nil) != tt.wantErr {
 				t.Errorf("checkMatMul = %v; want an error: %v", err, tt.wantErr)
@@ -190,7 +208,7 @@ func TestMatMulKernels(t *testing.T) {
 					a, b := s.inputs()
 					a0, b0 := slices.Clone(a), slices.Clone(b)
 					c := slices.Repeat([]float32{float32(math.NaN())}, s.m*s.n)
-					kr.f(c, a, b, s.m, s.k, s.n)
+					kr.f(c, a, b, s.m, s.k, s.n, s.n)
 					if !slices.Equal(a, a0) || !slices.Equal(b, b0) {
 						t.Error("the kernel changed its inputs")
 					}
@@ -208,17 +226,24 @@ func TestMatMulKernels(t *testing.T) {
 // from 0, and the compiler treats each x*y + z the same way (on arm64 it
 // fuses it into one FMADDS), so every kernel gives naive's result bit for
 // bit. Correctness rests on TestMatMulKernels: a kernel that fails only here
-// sums in another order or rounds differently.
+// sums in another order or rounds differently. Each kernel runs with B's rows
+// apart by each of rowGaps, and must give naive's result with B contiguous:
+// a gap moves where the numbers are, not what is added. Naive runs too, which
+// at no gap is the reference itself.
 func TestMatMulKernelsBitForBit(t *testing.T) {
-	for _, kr := range matmulTestKernels[1:] { // all but naive, the first
+	for _, kr := range matmulTestKernels {
 		t.Run(kr.name, func(t *testing.T) {
 			for _, s := range matmulTestShapes {
 				a, b := s.inputs()
-				want, got := make([]float32, s.m*s.n), make([]float32, s.m*s.n)
-				matmulNaive(want, a, b, s.m, s.k, s.n)
-				kr.f(got, a, b, s.m, s.k, s.n)
-				if differ := bitDiffs(got, want); differ > 0 {
-					t.Errorf("%v: %d of %d elements differ from naive", s, differ, len(got))
+				want := make([]float32, s.m*s.n)
+				matmulNaive(want, a, b, s.m, s.k, s.n, s.n)
+				for _, gap := range rowGaps {
+					bs, ldb := spaced(b, s.k, s.n, gap)
+					got := make([]float32, s.m*s.n)
+					kr.f(got, a, bs, s.m, s.k, s.n, ldb)
+					if differ := bitDiffs(got, want); differ > 0 {
+						t.Errorf("%v, B's rows %d apart: %d of %d elements differ from naive", s, ldb, differ, len(got))
+					}
 				}
 			}
 		})
@@ -279,21 +304,23 @@ func edgeShapes() []matmulShape {
 
 // TestMatMulBlockedFrom checks the part of matmulBlocked that matmulNEON
 // calls: from every column j0 that is a multiple of 4, it gives
-// matmulBlocked's bits everywhere but the block of rows [0, m−m%4) and columns
-// [0, j0), which it leaves as it was. An element that matmulNEON wrote twice,
-// once in its assembly and once here, would get the same bits both times, so
-// only C filled with the sentinel shows it.
+// matmulBlocked's bits in the columns [j0, n), and leaves the columns [0, j0)
+// as they were, with B's rows apart by each of rowGaps. An element that
+// matmulNEON wrote twice, once in its assembly and once here, would get the
+// same bits both times, so only C filled with the sentinel shows it.
 func TestMatMulBlockedFrom(t *testing.T) {
 	for _, s := range edgeShapes() {
 		a, b := s.inputs()
 		want := make([]float32, s.m*s.n)
-		matmulBlocked(want, a, b, s.m, s.k, s.n)
-		m4 := s.m - s.m%4
-		for j0 := 0; j0 <= s.n-s.n%4; j0 += 4 {
-			got := slices.Repeat([]float32{sentinel}, s.m*s.n)
-			matmulBlockedFrom(got, a, b, s.m, s.k, s.n, j0)
-			if err := checkWritten(got, want, s.m, s.n, func(i, j int) bool { return i >= m4 || j >= j0 }); err != nil {
-				t.Errorf("%v from column %d: %v", s, j0, err)
+		matmulBlocked(want, a, b, s.m, s.k, s.n, s.n)
+		for _, gap := range rowGaps {
+			bs, ldb := spaced(b, s.k, s.n, gap)
+			for j0 := 0; j0 <= s.n-s.n%4; j0 += 4 {
+				got := slices.Repeat([]float32{sentinel}, s.m*s.n)
+				matmulBlockedFrom(got, a, bs, s.m, s.k, s.n, ldb, j0)
+				if err := checkWritten(got, want, s.m, s.n, func(_, j int) bool { return j >= j0 }); err != nil {
+					t.Errorf("%v from column %d, B's rows %d apart: %v", s, j0, ldb, err)
+				}
 			}
 		}
 	}
@@ -310,7 +337,7 @@ func TestMatMulDispatch(t *testing.T) {
 		t.Run(s.String(), func(t *testing.T) {
 			a, b := s.inputs()
 			want := make([]float32, s.m*s.n)
-			matmulNaive(want, a, b, s.m, s.k, s.n)
+			matmulNaive(want, a, b, s.m, s.k, s.n, s.n)
 			got := MatMul(FromSlice(a, s.m, s.k), FromSlice(b, s.k, s.n))
 			if differ := bitDiffs(got.Data, want); differ > 0 {
 				t.Errorf("%d of %d elements differ from naive", differ, len(want))
@@ -320,8 +347,11 @@ func TestMatMulDispatch(t *testing.T) {
 }
 
 // TestMatMul checks the wrapper: shapes, views as inputs, and empty
-// dimensions. The values are small integers, so float32 holds every product
-// and sum exactly.
+// dimensions. A view as A, and one as B whose rows are not contiguous, are
+// copied; a B whose rows are, the first columns of a wider matrix or a row
+// broadcast down, is read in place, with its rows further apart than n or 0
+// apart. The values are small integers, so float32 holds every product and sum
+// exactly.
 func TestMatMul(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -334,6 +364,14 @@ func TestMatMul(t *testing.T) {
 			[]int{2, 2}, []float32{22, 24, -49, -54}},
 		// [[0 3] [1 4] [2 5]] · [[1] [10]]: the strided view is copied first.
 		{"strided (3,2)·(2,1)", transposedView(), FromSlice([]float32{1, 10}, 2, 1), []int{3, 1}, []float32{30, 41, 52}},
+		// [[1 10 100]] · [[0 3] [1 4] [2 5]]: B's rows are not contiguous, so it is copied too.
+		{"(1,3)·strided (3,2)", FromSlice([]float32{1, 10, 100}, 1, 3), transposedView(), []int{1, 2}, []float32{210, 543}},
+		// [[1 2] [3 4]] · the first two columns of [[5 6 −1] [7 8 −1]].
+		{"(2,2)·the first columns of (2,3)", FromSlice([]float32{1, 2, 3, 4}, 2, 2),
+			&Tensor{Data: []float32{5, 6, -1, 7, 8, -1}, Shape: []int{2, 2}, Strides: []int{3, 1}}, []int{2, 2}, []float32{19, 22, 43, 50}},
+		// [[1 2 3]] · [[1 10] [1 10] [1 10]], one row broadcast down.
+		{"(1,3)·a broadcast (3,2)", FromSlice([]float32{1, 2, 3}, 1, 3), FromSlice([]float32{1, 10}, 2).BroadcastTo(3, 2),
+			[]int{1, 2}, []float32{6, 60}},
 		{"(1,1)·(1,1)", FromSlice([]float32{3}, 1, 1), FromSlice([]float32{-2}, 1, 1), []int{1, 1}, []float32{-6}},
 		{"k = 0", New(2, 0), New(0, 3), []int{2, 3}, []float32{0, 0, 0, 0, 0, 0}},
 		{"m = 0", New(0, 3), New(3, 2), []int{0, 2}, nil},
@@ -355,10 +393,10 @@ func TestMatMulPanics(t *testing.T) {
 		{"scalars", func() { MatMul(New(), New()) }},
 		// With m > 0 either would loop forever, as i₀ += t never reaches m. With
 		// m = 0 a missing check fails fast instead: there is no panic.
-		{"tile size 0", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, 0) }},
-		{"negative tile size", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, -1) }},
+		{"tile size 0", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, 0, 0) }},
+		{"negative tile size", func() { matmulTiledBy(nil, nil, nil, 0, 0, 0, 0, -1) }},
 		// Without the check, the caller would do all the work alone.
-		{"0 workers", func() { matmulParallelBy(nil, nil, nil, 0, 0, 0, 0) }},
+		{"0 workers", func() { matmulParallelBy(nil, nil, nil, 0, 0, 0, 0, 0) }},
 	})
 }
 
@@ -394,6 +432,25 @@ func BenchmarkWorkers(b *testing.B) {
 	benchmarkKernels(b, kernels, slices.Concat([]matmulShape{{32, 32, 32}, {48, 48, 48}}, benchmarkShapes))
 }
 
+// rowShapes are the products of one row in a cached step of generation (step 7
+// of tasks/09-inference.md): Proj, Out, Fc₁, Fc₂ and the head, then a head's
+// Q·Kᵀ and A·V at the full window, at phase 8's wider M (d = 256, d_h = 32,
+// T = 256, V = 4096) and at GPT-2's shape (d = 768, d_h = 64, T = 1024,
+// V = 50,257).
+var rowShapes = []matmulShape{
+	{1, 256, 768}, {1, 256, 256}, {1, 256, 1024}, {1, 1024, 256}, {1, 256, 4096}, {1, 32, 256}, {1, 256, 32},
+	{1, 768, 2304}, {1, 768, 768}, {1, 768, 3072}, {1, 3072, 768}, {1, 768, 50257}, {1, 64, 1024}, {1, 1024, 64},
+}
+
+// BenchmarkOneRow runs the kernels of a product of one row on rowShapes: the
+// Go kernel's, matmulBlocked's leftover rows, and matmulFast, which is
+// matmulNEON on arm64. Like BenchmarkTileSize, the benchmark protocol skips it:
+//
+//	go test -run '^$' -bench OneRow ./internal/tensor
+func BenchmarkOneRow(b *testing.B) {
+	benchmarkKernels(b, []matmulKernel{{"blocked", matmulBlocked}, {"fast", matmulFast}}, rowShapes)
+}
+
 // benchmarkKernels runs each kernel on each of the shapes. Besides ns/op it
 // reports GFLOPS, 2·m·k·n per product (derivation 5); after the loop, b.N
 // holds the total number of iterations.
@@ -405,7 +462,7 @@ func benchmarkKernels(b *testing.B, kernels []matmulKernel, shapes []matmulShape
 					x, y := s.inputs() // not a, b: b is the benchmark
 					c := make([]float32, s.m*s.n)
 					for b.Loop() {
-						kr.f(c, x, y, s.m, s.k, s.n)
+						kr.f(c, x, y, s.m, s.k, s.n, s.n)
 					}
 					flops := 2 * float64(s.m) * float64(s.k) * float64(s.n)
 					b.ReportMetric(flops*float64(b.N)/b.Elapsed().Seconds()/1e9, "GFLOPS")

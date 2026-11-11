@@ -6,16 +6,21 @@ import (
 )
 
 // Matrix multiplication (derivations 5 and 6). MatMul checks shapes and makes
-// its inputs contiguous; the kernels work on contiguous row-major buffers with
-// explicit dimensions (decision D1), so their loops index plain slices. Every
-// kernel stays in the code with its own test and benchmark (decision D5).
+// A contiguous, and B unless the entries of each of its rows are adjacent; the
+// kernels work on row-major buffers with explicit dimensions (decision D1), and
+// B's row stride (step 7 of tasks/09-inference.md), so their loops index plain
+// slices. Every kernel stays in the code with its own test and benchmark
+// (decision D5).
 
 // MatMul returns the matrix product C = A·B of a 2-D tensor a (m×k) and a 2-D
 // tensor b (k×n), as a new contiguous m×n tensor (derivation 5):
 //
 //	cᵢⱼ = Σₚ aᵢₚ·bₚⱼ,  p = 0 … k−1
 //
-// Inputs may be views; non-contiguous ones are copied first (decision D1).
+// Inputs may be views. A is copied first unless it is contiguous (decision
+// D1). B is read where it is if the entries of each of its rows are adjacent,
+// its last stride 1, as in the first columns of a wider matrix, the Kᵀ that a
+// cache keeps (step 7 of tasks/09-inference.md); otherwise it is copied too.
 // The sum is accumulated in float32 (decision D4); derivation 6 bounds its
 // error. For k = 0 every sum is empty, so C is all zeros.
 //
@@ -40,10 +45,10 @@ func MatMulSerial(a, b *Tensor) *Tensor { return matmul(nil, a, b, false) }
 // MatMulInto is MatMul into Reuse(c, m, n), which it returns: the same kernel
 // and the same bits, in a buffer that a layer keeps (D10 of
 // tasks/08-tinystories.md). Every entry is written, so c's old numbers do not
-// matter. Views are read through Contiguous, which copies them; a layer copies
-// a transposed operand into a buffer of its own with TransposeInto instead,
-// and so allocates nothing. c must not share memory with a or b. Panics as
-// MatMul does.
+// matter. Views are read as MatMul reads them, and one that it copies goes
+// through Contiguous, which allocates; a layer copies a transposed operand into
+// a buffer of its own with TransposeInto instead, and so allocates nothing. c
+// must not share memory with a or b. Panics as MatMul does.
 func MatMulInto(c, a, b *Tensor) *Tensor { return matmul(c, a, b, true) }
 
 // MatMulSerialInto is MatMulSerial into Reuse(c, m, n), as MatMulInto is
@@ -62,9 +67,33 @@ func matmul(c, a, b *Tensor, parallel bool) *Tensor {
 	if parallel && m*k*n >= parallelMin {
 		kernel = matmulParallel
 	}
+	bd, ldb := rowStrided(b)
 	// A contiguous tensor's elements are Data[:Size()]; Data itself may be longer.
-	kernel(c.Data, a.Contiguous().Data[:m*k], b.Contiguous().Data[:k*n], m, k, n)
+	kernel(c.Data, a.Contiguous().Data[:m*k], bd, m, k, n, ldb)
 	return c
+}
+
+// rowStrided returns a matrix t (k×n) as a kernel reads B: row p is
+// data[p·ld : p·ld+n]. That is t's own memory if the entries of each row are
+// adjacent, its last stride 1, as in a contiguous matrix, the first columns of
+// a wider one, whose rows are further apart than n, or a row broadcast down,
+// whose rows are 0 apart. Otherwise it is the memory of Contiguous(t), a copy
+// whose rows are n apart.
+func rowStrided(t *Tensor) (data []float32, ld int) {
+	if t.Strides[1] != 1 {
+		t = t.Contiguous() // t itself if contiguous, with n ≤ 1 or no entries: Strides[0] still steps a row
+	}
+	return t.Data, t.Strides[0]
+}
+
+// span returns how many elements a matrix of rows×cols, whose rows are ld
+// apart, takes from its first to its last, (rows−1)·ld + cols: a buffer's least
+// length for it. 0 if the matrix is empty.
+func span(rows, cols, ld int) int {
+	if rows == 0 || cols == 0 {
+		return 0
+	}
+	return (rows-1)*ld + cols
 }
 
 // parallelMin is the size m·k·n from which MatMul runs on every core: 64³,
@@ -79,23 +108,26 @@ func matmul(c, a, b *Tensor, parallel bool) *Tensor {
 const parallelMin = 64 * 64 * 64
 
 // matmulNaive computes C = A·B on row-major buffers: a holds A (m×k), b holds
-// B (k×n) and c receives C (m×n), so len(a) = m·k, len(b) = k·n and
-// len(c) = m·n. The lengths are not checked; MatMul guarantees them. c is
-// overwritten, and must not overlap a or b.
+// B (k×n) with its rows ldb apart, and c receives C (m×n), so len(a) = m·k,
+// len(b) ≥ span(k, n, ldb) and len(c) = m·n. Row p of B is
+// b[p·ldb : p·ldb+n]: ldb is n for a contiguous B, and more for the first n
+// columns of a wider matrix, such as the Kᵀ of a cache (step 7 of
+// tasks/09-inference.md). The lengths are not checked; MatMul guarantees them.
+// c is overwritten, and must not overlap a or b.
 //
 // Loop order i-j-k: the inner loop is the dot product of row i of A and
-// column j of B, with offsets from strides (k,1) and (n,1) (derivation 1):
+// column j of B, with offsets from strides (k,1) and (ldb,1) (derivation 1):
 //
-//	c[i·n+j] = Σₚ a[i·k+p]·b[p·n+j]
+//	c[i·n+j] = Σₚ a[i·k+p]·b[p·ldb+j]
 //
-// It walks B down a column, 4n bytes per step (derivation 5). The sum is
+// It walks B down a column, 4·ldb bytes per step (derivation 5). The sum is
 // accumulated in float32, in the order p = 0, 1, …, k−1.
-func matmulNaive(c, a, b []float32, m, k, n int) {
+func matmulNaive(c, a, b []float32, m, k, n, ldb int) {
 	for i := range m {
 		for j := range n {
 			var s float32
 			for p := range k {
-				s += a[i*k+p] * b[p*n+j]
+				s += a[i*k+p] * b[p*ldb+j]
 			}
 			c[i*n+j] = s
 		}
@@ -112,8 +144,8 @@ func matmulNaive(c, a, b []float32, m, k, n int) {
 // iterations are independent: no chain through one accumulator. Each cᵢⱼ
 // still gets its terms in the order p = 0, 1, …, k−1, starting from 0, as in
 // matmulNaive. It is matmulIKJBlock with the whole of C as the block.
-func matmulIKJ(c, a, b []float32, m, k, n int) {
-	matmulIKJBlock(c, a, b, k, n, 0, m, 0, n)
+func matmulIKJ(c, a, b []float32, m, k, n, ldb int) {
+	matmulIKJBlock(c, a, b, k, n, ldb, 0, m, 0, n)
 }
 
 // matmulIKJBlock computes the block C[I,J] of C = A·B, for I = [i0, i1) and
@@ -129,7 +161,7 @@ func matmulIKJ(c, a, b []float32, m, k, n int) {
 //
 // The rows are subslices, so the inner loop indexes them by j alone, with no
 // i·n + j to compute, and ranging over ci needs no bounds check on ci[j].
-func matmulIKJBlock(c, a, b []float32, k, n, i0, i1, j0, j1 int) {
+func matmulIKJBlock(c, a, b []float32, k, n, ldb, i0, i1, j0, j1 int) {
 	if j0 == j1 {
 		return // the loops below would still run (i1−i0)·k times, on empty rows
 	}
@@ -137,7 +169,7 @@ func matmulIKJBlock(c, a, b []float32, k, n, i0, i1, j0, j1 int) {
 		ci := c[i*n+j0 : i*n+j1] // c[i,J]
 		clear(ci)
 		for p, aip := range a[i*k : i*k+k] { // aip = A[i,p]
-			bp := b[p*n+j0 : p*n+j1] // b[p,J]
+			bp := b[p*ldb+j0 : p*ldb+j1] // b[p,J]
 			// bp and ci both have length j1−j0, but the compiler cannot
 			// prove it. This reslice tells it, and drops the bounds check on
 			// bp[j].
@@ -158,8 +190,8 @@ const tileSize = 64
 // matmulTiled computes C = A·B like matmulNaive (same buffers, lengths and
 // overlap rule): it is matmulTiledBy with blocks of tileSize. On the M3 it is
 // slower than matmulIKJ, which is not memory-bound (Results, step 8).
-func matmulTiled(c, a, b []float32, m, k, n int) {
-	matmulTiledBy(c, a, b, m, k, n, tileSize)
+func matmulTiled(c, a, b []float32, m, k, n, ldb int) {
+	matmulTiledBy(c, a, b, m, k, n, ldb, tileSize)
 }
 
 // matmulTiledBy computes C = A·B like matmulNaive, with the loops of
@@ -179,7 +211,7 @@ func matmulTiled(c, a, b []float32, m, k, n int) {
 // the order p = 0, 1, …, k−1, starting from 0, as in matmulNaive.
 //
 // Panics if t < 1.
-func matmulTiledBy(c, a, b []float32, m, k, n, t int) {
+func matmulTiledBy(c, a, b []float32, m, k, n, ldb, t int) {
 	if t < 1 {
 		panic(fmt.Sprintf("tensor: tile size %d, want at least 1", t))
 	}
@@ -194,8 +226,8 @@ func matmulTiledBy(c, a, b []float32, m, k, n, t int) {
 					ci := c[i*n+j0 : i*n+j1] // c[i,J]
 					for p := p0; p < p1; p++ {
 						aip := a[i*k+p]
-						bp := b[p*n+j0 : p*n+j1] // b[p,J]
-						bp = bp[:len(ci)]        // as in matmulIKJBlock: no bounds check on bp[j]
+						bp := b[p*ldb+j0 : p*ldb+j1] // b[p,J]
+						bp = bp[:len(ci)]            // as in matmulIKJBlock: no bounds check on bp[j]
 						for j := range ci {
 							ci[j] += aip * bp[j]
 						}
@@ -221,14 +253,16 @@ func matmulTiledBy(c, a, b []float32, m, k, n, t int) {
 //
 // When m or n is not a multiple of 4, the rows and columns left over go to
 // matmulIKJBlock.
-func matmulBlocked(c, a, b []float32, m, k, n int) { matmulBlockedFrom(c, a, b, m, k, n, 0) }
+func matmulBlocked(c, a, b []float32, m, k, n, ldb int) {
+	matmulBlockedFrom(c, a, b, m, k, n, ldb, 0)
+}
 
-// matmulBlockedFrom is matmulBlocked on all of C but the block in rows
-// [0, m−m%4) and columns [0, j0), which matmulNEON's assembly has computed: the
-// 4×4 blocks from column j0 on, then the columns and the rows left over. The
-// block is left unchanged. j0 is a multiple of 4, at most n−n%4; this is not
+// matmulBlockedFrom is matmulBlocked on the columns [j0, n) of C: the 4×4
+// blocks from column j0 on, then the columns left over, and the rows left over
+// from column j0 on. The columns [0, j0) are left unchanged: matmulNEON's
+// assembly has computed them. j0 is a multiple of 4, at most n−n%4; this is not
 // checked. At j0 = 0 it is matmulBlocked.
-func matmulBlockedFrom(c, a, b []float32, m, k, n, j0 int) {
+func matmulBlockedFrom(c, a, b []float32, m, k, n, ldb, j0 int) {
 	m4, n4 := m-m%4, n-n%4
 	for i := 0; i < m4; i += 4 {
 		// Rows i…i+3 of A, all of length k, so a0[p] … a3[p] for p < k need
@@ -247,7 +281,7 @@ func matmulBlockedFrom(c, a, b []float32, m, k, n, j0 int) {
 				// With the end given, the compiler knows the slice is not
 				// empty, and skips 4 instructions that keep the pointer of an
 				// empty slice from pointing past the end of b.
-				bp := (*[4]float32)(b[p*n+j : p*n+j+4]) // b[p, j…j+3]
+				bp := (*[4]float32)(b[p*ldb+j : p*ldb+j+4]) // b[p, j…j+3]
 				y0, y1, y2, y3 := bp[0], bp[1], bp[2], bp[3]
 				c00, c01, c02, c03 = c00+x0*y0, c01+x0*y1, c02+x0*y2, c03+x0*y3
 				c10, c11, c12, c13 = c10+x1*y0, c11+x1*y1, c12+x1*y2, c13+x1*y3
@@ -260,8 +294,8 @@ func matmulBlockedFrom(c, a, b []float32, m, k, n, j0 int) {
 			*(*[4]float32)(c[(i+3)*n+j:]) = [4]float32{c30, c31, c32, c33}
 		}
 	}
-	matmulIKJBlock(c, a, b, k, n, 0, m4, n4, n) // the columns left over
-	matmulIKJBlock(c, a, b, k, n, m4, m, 0, n)  // the rows left over
+	matmulIKJBlock(c, a, b, k, n, ldb, 0, m4, n4, n) // the columns left over
+	matmulIKJBlock(c, a, b, k, n, ldb, m4, m, j0, n) // the rows left over
 }
 
 // parallelRows is the number of rows of C in each block of matmulParallelBy:
@@ -275,8 +309,8 @@ const parallelRows = 4
 // matmulParallel computes C = A·B like matmulNaive (same buffers, lengths and
 // overlap rule): it is matmulParallelBy with one worker for each thread the
 // Go scheduler runs at once, runtime.GOMAXPROCS(0), 8 on the M3.
-func matmulParallel(c, a, b []float32, m, k, n int) {
-	matmulParallelBy(c, a, b, m, k, n, runtime.GOMAXPROCS(0))
+func matmulParallel(c, a, b []float32, m, k, n, ldb int) {
+	matmulParallelBy(c, a, b, m, k, n, ldb, runtime.GOMAXPROCS(0))
 }
 
 // matmulParallelBy computes C = A·B like matmulNaive, with up to w workers
@@ -297,11 +331,11 @@ func matmulParallel(c, a, b []float32, m, k, n int) {
 // p = 0, 1, …, k−1, starting from 0, as in matmulNaive.
 //
 // Panics if w < 1.
-func matmulParallelBy(c, a, b []float32, m, k, n, w int) {
+func matmulParallelBy(c, a, b []float32, m, k, n, ldb, w int) {
 	blocks := (m + parallelRows - 1) / parallelRows
 	parallelForBy(blocks, w, func(i int) {
 		i0 := i * parallelRows
 		i1 := min(i0+parallelRows, m)
-		matmulFast(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n)
+		matmulFast(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n, ldb)
 	})
 }

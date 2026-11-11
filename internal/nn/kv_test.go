@@ -26,22 +26,43 @@ func rowsOf(x *tensor.Tensor, lo, hi int) *tensor.Tensor {
 	return tensor.FromSlice(x.Data[lo*d:hi*d], hi-lo, d)
 }
 
+// keyOf returns the key of position i in head h of c: column i of its Kᵀ.
+func keyOf(c *KV, h, i int) []float32 {
+	key := make([]float32, c.dh)
+	for p := range key {
+		key[p] = c.kT[h].At(p, i)
+	}
+	return key
+}
+
 // TestAttendAtAnOffset is attend's contract at n₀ = n − r > 0 (derivation 6):
 // the r queries of the last positions give the last r rows of O and of A of
 // all n queries, to the bit, a zero's sign included, at every r from 1 to n.
 // The keys and values are those of all n positions, so each row adds the same
 // terms in the same order. V has a column of +0 and one of −0, so O has zeros,
-// whose signs must match too.
+// whose signs must match too. forwardT gives forward's O and A to the bit, from
+// Kᵀ as a cache keeps it: the first n columns of a wider buffer, whose rows are
+// further apart than n (step 7 of tasks/09-inference.md).
 func TestAttendAtAnOffset(t *testing.T) {
-	const n, dh = 9, 4
+	const n, dh, wider = 9, 4, 14
 	q, k, v, _ := attendInputs(21, n, dh)
 	for i := range n {
 		v.Set(0, i, 1) // a column of +0
 		v.Set(float32(math.Copysign(0, -1)), i, 2)
 	}
-	var whole, last attend
+	kT := &tensor.Tensor{Data: make([]float32, dh*wider), Shape: []int{dh, n}, Strides: []int{wider, 1}}
+	for i := range n {
+		for p := range dh {
+			kT.Set(k.At(i, p), p, i)
+		}
+	}
+	var whole, last, cached attend
 	wantO, wantA := clone(whole.forward(q, k, v)), clone(whole.a)
 	for r := 1; r <= n; r++ {
+		if o := cached.forwardT(rowsOf(q, n-r, n), kT, v); !sameBits(o.Data, wantO.Data[(n-r)*dh:]) ||
+			!sameBits(cached.a.Data, wantA.Data[(n-r)*n:]) {
+			t.Errorf("r = %d: forwardT from Kᵀ gives O = %v and A = %v, want the last rows of %v and %v", r, o, cached.a, wantO, wantA)
+		}
 		o := last.forward(rowsOf(q, n-r, n), k, v)
 		if !slices.Equal(o.Shape, []int{r, dh}) || !slices.Equal(last.a.Shape, []int{r, n}) {
 			t.Errorf("r = %d: O has shape %v and A %v, want %d×%d and %d×%d", r, o.Shape, last.a.Shape, r, dh, r, n)
@@ -58,7 +79,8 @@ func TestAttendAtAnOffset(t *testing.T) {
 
 // TestAttendBackwardAfterAnOffset: backward runs only after a forward at n₀ = 0.
 // After one at an offset, a dO of O's shape panics, and so does one of V's, as
-// a dO of another shape than O does. A forward at 0 then makes backward run
+// a dO of another shape than O does. After a forwardT, which keeps no K, it
+// panics too, even at the offset 0. A forward at 0 then makes backward run
 // again, as on a fresh attend.
 func TestAttendBackwardAfterAnOffset(t *testing.T) {
 	const n, dh = 5, 3
@@ -70,6 +92,10 @@ func TestAttendBackwardAfterAnOffset(t *testing.T) {
 	})
 	testutil.MustPanicWith(t, "backward with dO of V's shape after an offset", "nn: attend.Backward: dy has shape [5 3], want [3 3]", func() {
 		h.backward(tensor.New(n, dh))
+	})
+	h.forwardT(q, tensor.TransposeInto(nil, k), v)
+	testutil.MustPanicWith(t, "backward after forwardT", "nn: attend.backward: after a forward from Kᵀ, want one from K", func() {
+		h.backward(r)
 	})
 	h.forward(q, k, v)
 	fresh.forward(q, k, v)
@@ -116,9 +142,11 @@ func chunkings(t int, rng *tensor.RNG) [][]int {
 // TestExtendIsForward is D5's contract (derivation 6): the rows of a window of t
 // rows built by Extend in chunks, from an empty cache, are Forward's rows of the
 // window, to the bit, with +0 and −0 as one value, and the cache then holds
-// Forward's K and V, to the bit. At t = 64 the full pass's products of Proj and
-// Out run on every core and its heads' on the NEON kernel's blocks of 4 rows,
-// while a chunk of one row runs on the Go kernel on one core.
+// Forward's K, as the columns of Kᵀ, and V, to the bit. At t = 64 the full
+// pass's products of Proj and Out run on every core and its heads' on the NEON
+// kernel's blocks of 4 rows, while a chunk of one row runs on one core, on
+// NEON's path of one row (step 7 of tasks/09-inference.md) and the Go kernel's
+// columns left over, with Kᵀ read in place from the cache.
 func TestExtendIsForward(t *testing.T) {
 	for _, heads := range []int{1, 2, 4} {
 		for _, n := range []int{1, 7, 64} {
@@ -143,7 +171,7 @@ func TestExtendIsForward(t *testing.T) {
 				for h := range heads {
 					for i := range n {
 						row := z.Data[i*3*extendD:]
-						if !sameBits(c.k[h].Data[i*dh:(i+1)*dh], row[extendD+h*dh:extendD+(h+1)*dh]) ||
+						if !sameBits(keyOf(c, h, i), row[extendD+h*dh:extendD+(h+1)*dh]) ||
 							!sameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
 							t.Errorf("%s: head %d holds another K or V at position %d", name, h, i)
 						}
@@ -154,19 +182,19 @@ func TestExtendIsForward(t *testing.T) {
 	}
 }
 
-// TestKV: a new cache is empty, Len 0 and each head's K and V of no rows, each
-// Extend adds its rows, a cache at capacity refuses another row and changes
-// nothing, and Reset empties it and keeps its memory: the next sequence is
-// what a new cache gives.
+// TestKV: a new cache is empty, Len 0, each head's Kᵀ of no columns and V of no
+// rows, each Extend adds its rows, a cache at capacity refuses another row and
+// changes nothing, and Reset empties it and keeps its memory: the next
+// sequence is what a new cache gives.
 func TestKV(t *testing.T) {
 	const n, heads, capacity = 6, 2, 5
 	a, x, _ := newTestAttention(31, 1, n, extendD, heads, extendStd)
 	c := NewKV(extendD, heads, capacity)
 	empty := func(when string) {
 		for h := range heads {
-			if c.Len() != 0 || c.k[h].Shape[0] != 0 || c.v[h].Shape[0] != 0 || len(c.k[h].Data) != 0 || len(c.v[h].Data) != 0 {
-				t.Errorf("%s: Len = %d, and head %d's K has %d rows and %d numbers, V %d and %d",
-					when, c.Len(), h, c.k[h].Shape[0], len(c.k[h].Data), c.v[h].Shape[0], len(c.v[h].Data))
+			if c.Len() != 0 || c.kT[h].Size() != 0 || c.v[h].Shape[0] != 0 || len(c.v[h].Data) != 0 {
+				t.Errorf("%s: Len = %d, and head %d's Kᵀ has shape %v, V %d rows and %d numbers",
+					when, c.Len(), h, c.kT[h].Shape, c.v[h].Shape[0], len(c.v[h].Data))
 			}
 		}
 	}
@@ -176,19 +204,19 @@ func TestKV(t *testing.T) {
 	if c.Len() != capacity {
 		t.Fatalf("Len = %d after 5 rows", c.Len())
 	}
-	k, v := slices.Clone(c.k[1].Data), slices.Clone(c.v[1].Data)
+	kT, v := slices.Clone(c.kT[1].Data), slices.Clone(c.v[1].Data)
 	testutil.MustPanicWith(t, "a row past the capacity", "nn: Attention.Extend: 1 rows after the 5 of a cache of capacity 5", func() {
 		a.Extend(rowsOf(x, 5, 6), c)
 	})
-	if c.Len() != capacity || !sameBits(c.k[1].Data, k) || !sameBits(c.v[1].Data, v) {
+	if c.Len() != capacity || !sameBits(c.kT[1].Data, kT) || !sameBits(c.v[1].Data, v) {
 		t.Errorf("a refused Extend changed the cache: Len %d", c.Len())
 	}
 
-	memory := &c.k[0].Data[:1][0]
+	memory := &c.kT[0].Data[0]
 	c.Reset()
 	empty("after Reset")
 	got := clone(a.Extend(rowsOf(x, 2, 6), c))
-	if &c.k[0].Data[0] != memory {
+	if &c.kT[0].Data[0] != memory {
 		t.Error("Reset gave the cache new memory")
 	}
 	if want := a.Extend(rowsOf(x, 2, 6), NewKV(extendD, heads, capacity)); !sameBits(got.Data, want.Data) {

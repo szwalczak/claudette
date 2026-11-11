@@ -203,10 +203,12 @@ func TestAmdahl(t *testing.T) {
 //	go test -v -run 'TestSample(Cost|Parts)' ./internal/gpt
 
 // sampleParts sort the functions of a profile of Sample into the parts of
-// derivation 7, by the function whose code ran. The products' two kernels are
-// apart: NEON's takes the rows in blocks of 4, and the Go kernel the rest, so
-// a window of one row runs on the Go kernel alone (matmulIKJBlock, in
-// matmulBlockedFrom's leftover rows). The softmaxes are attention's, over the
+// derivation 7, by the function whose code ran. The products' kernels are
+// apart: NEON's takes the rows in blocks of 4 (neonBlocks), and since step 7 of
+// tasks/09-inference.md the rows left over in blocks of 16 columns (neonRows),
+// so a window of one row runs on neonRows; the Go kernel has the columns left
+// over, and before step 7 it had the rows left over too (matmulIKJBlock, in
+// matmulBlockedFrom). The softmaxes are attention's, over the
 // window, and the sampler's, over V: nn.Sampler's since step 3 of
 // tasks/09-inference.md, and nn.Softmax's before. GELU is a tanh per entry of
 // Fc₁'s output. The pages are the heap's: the runtime takes back from the OS,
@@ -225,6 +227,7 @@ var sampleParts = []struct {
 }{
 	{"transposes (Hᵀ, Kᵀ)", []string{"llm/internal/tensor.TransposeInto"}},
 	{"products, NEON", []string{"llm/internal/tensor.neonBlocks"}},
+	{"products, NEON of one row", []string{"llm/internal/tensor.neonRows"}},
 	{"products, Go kernel", []string{"llm/internal/tensor.matmulIKJBlock", "llm/internal/tensor.matmulBlockedFrom"}},
 	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
 	{"GELU", []string{"math.tanh", "llm/internal/nn.(*GELU).Forward.func1"}},

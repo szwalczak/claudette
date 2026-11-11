@@ -58,9 +58,11 @@ func against(mem, x []float32, atEnd bool) []float32 {
 // fails the test; the result must still be naive's, bit for bit. The shapes
 // are matmulTestShapes and edgeShapes. Only the latter have m mod 4 = 0 with
 // k mod 4 ≠ 0 and n ≥ 16, where the last row of A ends in the assembly's
-// single steps. matmulBlocked runs too, as the control that the pages are
-// where they should be: it touches nothing outside its slices, or its bounds
-// checks would panic.
+// single steps. B's rows are apart by each of rowGaps, and B ends with its last
+// row, so a kernel that steps a row of B too far, or reads B as k rows of ldb,
+// touches the page after it. matmulBlocked runs too, as the control that the
+// pages are where they should be: it touches nothing outside its slices, or its
+// bounds checks would panic.
 //
 // The fault must happen on the test's goroutine, which debug.SetPanicOnFault
 // covers. On a worker of matmulParallel it would end the test binary before any
@@ -70,7 +72,7 @@ func TestMatMulKernelsInBounds(t *testing.T) {
 	shapes := slices.Concat(matmulTestShapes, edgeShapes())
 	most := 0 // elements of the largest operand
 	for _, s := range shapes {
-		most = max(most, s.m*s.k, s.k*s.n, s.m*s.n)
+		most = max(most, s.m*s.k, s.k*(s.n+slices.Max(rowGaps)), s.m*s.n)
 	}
 	for _, kr := range slices.Concat([]matmulKernel{{"blocked", matmulBlocked}}, archKernels) {
 		for _, atEnd := range []bool{true, false} {
@@ -80,19 +82,22 @@ func TestMatMulKernelsInBounds(t *testing.T) {
 				for _, s := range shapes {
 					a0, b0 := s.inputs()
 					want := make([]float32, s.m*s.n)
-					matmulNaive(want, a0, b0, s.m, s.k, s.n)
-					a, b := against(memA, a0, atEnd), against(memB, b0, atEnd)
-					c := against(memC, make([]float32, s.m*s.n), atEnd)
-					func() {
-						defer func() {
-							if r := recover(); r != nil {
-								t.Fatalf("%v: the kernel touched memory outside its slices: %v", s, r)
-							}
+					matmulNaive(want, a0, b0, s.m, s.k, s.n, s.n)
+					for _, gap := range rowGaps {
+						bs, ldb := spaced(b0, s.k, s.n, gap)
+						a, b := against(memA, a0, atEnd), against(memB, bs, atEnd)
+						c := against(memC, make([]float32, s.m*s.n), atEnd)
+						func() {
+							defer func() {
+								if r := recover(); r != nil {
+									t.Fatalf("%v, B's rows %d apart: the kernel touched memory outside its slices: %v", s, ldb, r)
+								}
+							}()
+							kr.f(c, a, b, s.m, s.k, s.n, ldb)
 						}()
-						kr.f(c, a, b, s.m, s.k, s.n)
-					}()
-					if differ := bitDiffs(c, want); differ > 0 {
-						t.Errorf("%v: %d of %d elements differ from naive", s, differ, len(want))
+						if differ := bitDiffs(c, want); differ > 0 {
+							t.Errorf("%v, B's rows %d apart: %d of %d elements differ from naive", s, ldb, differ, len(want))
+						}
 					}
 				}
 			})
