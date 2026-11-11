@@ -214,7 +214,8 @@ func (m *Model) LossesAt(ids []uint16, pos []int, s int) []float64 {
 // tasks/07-gpt.md, D3 of tasks/09-inference.md), and returns them without the
 // prompt. Each id is drawn by s from the logits of the last row of the window
 // of the last min(T, length so far) ids, and then joins them. Only that row
-// goes through the head. A prompt shorter than T needs no padding, since the
+// goes through the head, whose Hᵀ the sample makes once, at its start (D6 of
+// tasks/09-inference.md). A prompt shorter than T needs no padding, since the
 // positions run from 0 in every pass. A nil s is plain sampling: s.Draw is then
 // nn.Draw of nn.Softmax, to the bit, so a nil s draws phase 7's ids.
 //
@@ -244,19 +245,38 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) [
 }
 
 // Generate continues the text prompt by ids drawn from the model by s, one at
-// a time, for as long as the caller ranges (D3 of tasks/09-inference.md): its
-// first n ids are Sample's, from the same seed, and each range of the sequence
-// starts again after prompt, drawing from rng where it stands. Until the cache
-// of step 5 of tasks/09-inference.md, it is Sample's loop, which computes the
-// window again for every id.
+// a time, for as long as the caller ranges (D3 of tasks/09-inference.md),
+// through a cache of the keys and values of every block (D5–D7 there). Each
+// range starts again after prompt, drawing from rng where it stands:
+//   - the prefill: the last T ids of prompt run through every block's Extend as
+//     one chunk, and the first id is drawn from the logits of its last row
+//   - a step: each id drawn runs through them as one row, at the next position
+//     of the window, and the next id is drawn from its logits
+//   - a shift: when an id is drawn from a full window of T ids, the window
+//     becomes its last T − S ids and that id, S = T/2 (1 at T = 1), and a
+//     prefill of those T − S + 1 ids fills the cache again. A learned table of
+//     positions leaves nothing of the cache valid when the window moves
+//     (derivation 8), so past T an id's context is T − S + 1 to T ids, where
+//     Sample's is T (D7)
 //
 // Contract:
+//   - the logits of each id are the last row of Forward over its window, to the
+//     bit (derivation 6). So while the text fits in T Generate is Sample: for a
+//     prompt of l ids its first max(T − l, 0) + 1 ids are Sample's from the
+//     same seed, and after them it draws as Sample's loop over the shifted
+//     windows would
+//   - H is transposed once, at the start of each range, which then reads the
+//     weights as they were when it started
 //   - prompt is copied when Generate is called, so the caller may change it
 //   - each id yielded has consumed one value of rng.Float64, and the range
 //     draws none after the id at which the caller stops
-//   - while a range runs, it holds the model's buffers: a pass of any kind, or
-//     a change to the weights, in between two ids makes the rest of the
-//     sample undefined
+//   - while a range runs, it holds the model's buffers and its caches: a pass
+//     of any kind, or a change to the weights, in between two ids makes the
+//     rest of the sample undefined. A Backward after a range panics until the
+//     next Forward
+//   - once a range has filled its window and shifted once, a step and a shift
+//     allocate no tensor: what is left is the closures of the parallel loops
+//     (D10 of tasks/08-tinystories.md)
 //
 // Panics unless prompt holds at least one id, or if s fails Check, when it is
 // called; and in the range as Sample does.
@@ -267,14 +287,85 @@ func (m *Model) Generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.S
 	if err := s.Check(); err != nil {
 		panic("gpt: Generate: " + err.Error())
 	}
-	return m.windows(rng, prompt, s)
+	return m.generate(rng, prompt, s, max(m.Config.T/2, 1))
+}
+
+// generate is the loop of Generate, for a prompt of at least one id and an s
+// that passes Check, whose window moves by shift ids, 1 ≤ shift ≤ T, each time
+// it is full (D7 of tasks/09-inference.md). At shift = 1 every window past T is
+// Sample's, so its ids are Sample's at any length. It copies the last T ids of
+// prompt, and draws through one nn.Plain for a nil s, as windows does. The
+// window of ids is each range's own: the ids whose keys and values the caches
+// hold.
+func (m *Model) generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler, shift int) iter.Seq[uint16] {
+	t := m.Config.T
+	start := slices.Clone(prompt[max(len(prompt)-t, 0):])
+	if s == nil {
+		s = nn.Plain()
+	}
+	return func(yield func(uint16) bool) {
+		window := append(make([]uint16, 0, t), start...)
+		m.transposeHead()
+		m.restart()
+		z := m.next(m.extend(window)) // the prefill
+		for {
+			id := uint16(s.Draw(z.Data, rng.Float64())) // an id below V ≤ dataset.MaxVocab
+			if !yield(id) {
+				return
+			}
+			if len(window) < t { // a step
+				window = append(window, id)
+				z = m.next(m.extend(window[len(window)-1:]))
+				continue
+			}
+			window = append(append(window[:0], window[shift:]...), id) // a shift
+			m.restart()
+			z = m.next(m.extend(window))
+		}
+	}
+}
+
+// restart empties the caches for a new window. The model's first sample makes
+// them, one per block, of capacity T.
+func (m *Model) restart() {
+	if m.kv == nil {
+		c := m.Config
+		for range m.Blocks {
+			m.kv = append(m.kv, nn.NewKV(c.D, c.Heads, c.T))
+		}
+	}
+	for _, c := range m.kv {
+		c.Reset()
+	}
+}
+
+// extend runs r ids of one sequence through the model at the positions
+// n₀ … n₀+r−1 after the n₀ whose keys and values the caches hold, n₀ + r ≤ T,
+// and returns their Y (r×d), LN_f's tensor (D6 of tasks/09-inference.md): stream
+// a few rows at a time, with every block's Extend and without masks. The
+// embedding adds P[n₀ …], the rows' places in the window. It leaves no Forward
+// to go back through, as Attention.Extend does, so Backward panics until the
+// next Forward.
+func (m *Model) extend(ids []uint16) *tensor.Tensor {
+	n0 := m.kv[0].Len()
+	m.pos = m.pos[:0]
+	for k := range ids {
+		m.pos = append(m.pos, n0+k)
+	}
+	x := m.embed(m.ints(ids), m.pos)
+	for l, b := range m.Blocks {
+		x = b.Extend(x, m.kv[l])
+	}
+	m.y = nil
+	return m.Norm.Forward(x, true) // LayerNorm ignores the mode
 }
 
 // windows is the loop of Sample, for a prompt of at least one id and an s that
 // passes Check: the window of the last min(T, length so far) ids, all of it
-// through forward and its last row through the head, for every id. It copies
-// the last T ids of prompt, and draws through one nn.Plain for a nil s, so
-// that a plain sample does not allocate the sampler's scratch at every id.
+// through stream and its last row through the head, for every id. H is
+// transposed once, at the start of each range (D6 of tasks/09-inference.md). It
+// copies the last T ids of prompt, and draws through one nn.Plain for a nil s,
+// so that a plain sample does not allocate the sampler's scratch at every id.
 func (m *Model) windows(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16] {
 	t := m.Config.T
 	start := slices.Clone(prompt[max(len(prompt)-t, 0):])
@@ -283,8 +374,9 @@ func (m *Model) windows(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Se
 	}
 	return func(yield func(uint16) bool) {
 		window := append(make([]uint16, 0, t), start...)
+		m.transposeHead()
 		for {
-			z := m.logits(m.stream(m.ints(window), len(window), nil, nil), []int{len(window) - 1})
+			z := m.next(m.stream(m.ints(window), len(window), nil, nil))
 			id := uint16(s.Draw(z.Data, rng.Float64())) // an id below V ≤ dataset.MaxVocab
 			if !yield(id) {
 				return

@@ -670,6 +670,16 @@ func TestBadInputPanics(t *testing.T) {
 		noGradient(name, m)
 	}
 
+	g := newModel()
+	g.Forward(make([]uint16, 5), 5)
+	nn.Take(g.Generate(tensor.NewRNG(1), []uint16{1}, nil), 3)
+	testutil.MustPanicWith(t, "Backward after a sample", "gpt: Backward: no Forward before it, or a sample of Generate since", func() {
+		g.Backward(tensor.New(5, c.V))
+	})
+	noGradient("Backward after a sample", g)
+	g.Forward(make([]uint16, 5), 5)
+	g.Backward(tensor.New(5, c.V)) // a Forward makes it whole again
+
 	ids := testutil.RandomText(tensor.NewRNG(2), 12, c.V)
 	for _, tt := range []struct {
 		name, prefix string

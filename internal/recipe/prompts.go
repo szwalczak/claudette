@@ -107,7 +107,7 @@ type continuation struct {
 // cut at the first <|endoftext|>. By causality that is what a sampler that
 // stopped there would give: no later draw changes an earlier one. It is
 // Sample's and not Continue's, so that the report stays phase 8's to the byte:
-// past T, Generate will shift its window (D3 and D7 of tasks/09-inference.md).
+// past T, Generate shifts its window (D3 and D7 of tasks/09-inference.md).
 // Each is printed as its number, its ids and whether it ended, then the
 // prompt, "▸" and the continuation. A word is what words finds, and the words
 // that train never contains (unseen) are listed once each, sorted. A model

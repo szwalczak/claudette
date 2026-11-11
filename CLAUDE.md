@@ -109,6 +109,7 @@ go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1,
 go test -run '^$' -bench Sample ./internal/gpt  # one id of Sample against the window's length at S and M (phase 9); GPT-2's shape with LLM_LONG=1
 go test -run '^$' -bench SamplerDraw ./internal/nn  # one draw of the sampler at V = 4096 and 50,257, for each kind of setting (phase 9)
 go test -v -run 'TestSample(Cost|Parts)' ./internal/gpt  # where an id's time goes, and the parts of a cached id (about 10 s)
+LLM_LONG=1 go test -v -run TestGenerateOnCheckpoints ./internal/recipe  # the cache against Sample on phase 8's checkpoints (about 3 min)
 go test -tags purego ./internal/tensor          # the Go kernel in place of the NEON assembly (phase 8 step 13)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
@@ -137,7 +138,7 @@ internal/         # library code, importable only from inside this module
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6, into ranges of positions from phase 8), the token file (phase 6), mapped (phase 8), a text as uint16 (phase 8), the stories of TinyStories and PolishStories and their split (phase 8), batching (phases 3–4, 6, 8)
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6), replacing one by a rename (phase 8)
   parquet/        # one column of strings from a Parquet file: the Thrift compact protocol, Snappy, the hybrid of run-length and bit-packed runs, dictionary pages (phase 8)
-  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on (phase 9)
+  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints (phase 9)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

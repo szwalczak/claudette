@@ -120,7 +120,9 @@ func (c Config) branchStd() float32 {
 // Every layer keeps its results from one pass to the next, and so does the model
 // (D10 of tasks/08-tinystories.md): a training step allocates no tensor after its
 // first, nor an evaluation after its first. The logits that Forward returns are
-// the model's own, valid until its next pass.
+// the model's own, valid until its next pass. Generate keeps the keys and values
+// of its sample in a cache for each block, which it makes at its first sample
+// (D6 of tasks/09-inference.md).
 type Model struct {
 	Config   Config
 	Tok, Pos *nn.Embedding // C: V×d, P: T×d
@@ -129,19 +131,20 @@ type Model struct {
 	Norm     *nn.LayerNorm // LN_f
 	Head     *nn.Param     // H: V×d, Tok.Table itself unless Untied
 
-	y    *tensor.Tensor // Y of the last Forward, for Backward
+	y    *tensor.Tensor // Y of the last Forward, for Backward; nil before one, and after a sample of Generate
 	drop *tensor.RNG    // the masks of every R (D11); nil at p = 0
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
 	inputs, targets []int          // the ids and targets of a batch's windows, as ints (cut, scored, ints)
 	pos, rows       []int          // the place of each row in its window; the rows an evaluation scores
 	e               *tensor.Tensor // E = C[x] + P[…]
-	picked          *tensor.Tensor // the rows of Y that an evaluation scores
-	hT              *tensor.Tensor // Hᵀ (d×V), the copy that the logits read
+	picked          *tensor.Tensor // the rows of Y that an evaluation scores, or the one that a sample draws from
+	hT              *tensor.Tensor // Hᵀ (d×V), the copy that the logits read (transposeHead)
 	z, dz           *tensor.Tensor // the logits and ∂L/∂Z
 	dzT             *tensor.Tensor // dZᵀ, the copy that dH reads
 	dh, dy          *tensor.Tensor // dZᵀ·Y before it is added into Head.Grad, and dY = dZ·H
 	ce              nn.CrossEntropy
+	kv              []*nn.KV // Generate's cache: one per block, of capacity T (D6 of tasks/09-inference.md)
 }
 
 // New returns a model of the shape c, initialized from rng by D6: C and then P
@@ -243,20 +246,35 @@ func (m *Model) ints(ids []uint16) []int {
 // forward is Forward on the ints of the windows, with the masks of drop, filling
 // in trace as stream does.
 func (m *Model) forward(ids []int, t int, drop *tensor.RNG, trace []Trace) *tensor.Tensor {
-	return m.head(m.stream(ids, t, drop, trace))
+	y := m.stream(ids, t, drop, trace)
+	m.transposeHead()
+	return m.head(y)
 }
 
-// head returns Z = Y·Hᵀ for the rows of y, in the model's buffer of the logits:
-// the last line of forward, and of logits.
+// transposeHead makes Hᵀ (d×V), the copy of the head that the logits read,
+// from H as it is now. A pass of training or of an evaluation makes it again,
+// since the weights change between steps. A sample makes it once, at its
+// start, since they do not change during it (D6 of tasks/09-inference.md).
+func (m *Model) transposeHead() { m.hT = tensor.TransposeInto(m.hT, m.Head.W) }
+
+// head returns Z = Y·Hᵀ for the rows of y, in the model's buffer of the logits,
+// through the Hᵀ of the last transposeHead: the last line of forward, of logits
+// and of next.
 func (m *Model) head(y *tensor.Tensor) *tensor.Tensor {
-	m.hT = tensor.TransposeInto(m.hT, m.Head.W)
 	m.z = tensor.MatMulInto(m.z, y, m.hT)
 	return m.z
 }
 
+// embed returns E = C[x] + P[p] (r×d) for r ids x at the positions p, in the
+// model's buffer: the first line of every pass.
+func (m *Model) embed(ids, pos []int) *tensor.Tensor {
+	m.e = tensor.AddInto(m.e, m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1))
+	return m.e
+}
+
 // stream returns Y ((B·t)×d) of the B windows of t ids in ids, and keeps it for
 // Backward: all of forward but the head, which an evaluation and a sample run
-// only on the rows they read (logits). The embedding keeps ids, not a copy, for
+// only on the rows they read (logits, next). The embedding keeps ids, not a copy, for
 // Backward: they are the model's buffer of inputs. The masks come from drop, R's
 // and then each block's, and a nil drop means evaluation. When trace is not nil,
 // one Trace per block, it fills in their streams. Panics as Forward does.
@@ -268,8 +286,7 @@ func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tenso
 	for k := range ids {
 		m.pos = append(m.pos, k%t)
 	}
-	m.e = tensor.AddInto(m.e, m.Tok.Forward(ids, 1), m.Pos.Forward(m.pos, 1))
-	x := m.R.Forward(m.e, drop)
+	x := m.R.Forward(m.embed(ids, m.pos), drop)
 	for l, b := range m.Blocks {
 		x = b.Forward(x, t, drop)
 		if trace != nil {
@@ -282,14 +299,28 @@ func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tenso
 
 // logits returns Z of the given rows of y, a len(rows)×V tensor, the model's
 // own until its next pass: row k is y[rows[k]]·Hᵀ. Forward's last line on fewer
-// rows, whose logits are the same (D8).
+// rows, whose logits are the same (D8). It transposes H first, as forward does.
 func (m *Model) logits(y *tensor.Tensor, rows []int) *tensor.Tensor {
+	m.transposeHead()
+	return m.head(m.pick(y, rows))
+}
+
+// next returns the logits of the last row of y (1×V), the model's own until
+// its next pass, through the Hᵀ that a sample made at its start (D6 of
+// tasks/09-inference.md): the logits that a sample draws its next id from.
+func (m *Model) next(y *tensor.Tensor) *tensor.Tensor {
+	return m.head(m.pick(y, []int{y.Shape[0] - 1}))
+}
+
+// pick returns the given rows of y (LayerNorm's, contiguous), a len(rows)×d
+// tensor, in the model's buffer until its next pass.
+func (m *Model) pick(y *tensor.Tensor, rows []int) *tensor.Tensor {
 	d := m.Config.D
 	m.picked = tensor.Reuse(m.picked, len(rows), d)
 	for k, r := range rows {
-		copy(m.picked.Data[k*d:(k+1)*d], y.Data[r*d:(r+1)*d]) // LayerNorm's, contiguous
+		copy(m.picked.Data[k*d:(k+1)*d], y.Data[r*d:(r+1)*d])
 	}
-	return m.head(m.picked)
+	return m.picked
 }
 
 // Backward takes dZ = ∂L/∂Z ((B·t)×V) for the last Forward and adds the gradient
@@ -303,15 +334,15 @@ func (m *Model) logits(y *tensor.Tensor, rows []int) *tensor.Tensor {
 //	dC += the scatter-add of dE over x
 //	dP += the scatter-add of dE over the positions
 //
-// Panics if no Forward came before, or unless dz is (B·t)×V for that Forward;
-// both are checked before anything is added.
+// Panics if no Forward came before, or a sample of Generate since, or unless dz
+// is (B·t)×V for that Forward; both are checked before anything is added.
 func (m *Model) Backward(dz *tensor.Tensor) { m.backward(dz, nil) }
 
 // backward is Backward, and when trace is not nil, one Trace per block, it fills
 // in their gradients.
 func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 	if m.y == nil {
-		panic("gpt: Backward: no Forward before it")
+		panic("gpt: Backward: no Forward before it, or a sample of Generate since")
 	}
 	if !slices.Equal(dz.Shape, []int{m.y.Shape[0], m.Config.V}) {
 		panic(fmt.Sprintf("gpt: Backward: dz has shape %v, want %d×%d", dz.Shape, m.y.Shape[0], m.Config.V))

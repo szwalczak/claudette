@@ -337,11 +337,12 @@ func TestContinueScripted(t *testing.T) {
 
 // TestContinue (D4 of tasks/09-inference.md): on a corpus of stories, and a
 // model trained so that some continuations end and some do not, the ids of
-// Continue are those of Sample, at every setting, up to the first
+// Continue are Generate's first n, at every setting, up to the first
 // <|endoftext|>, and it says whether that came within n. It draws one number
 // per id it reads, the <|endoftext|> included, and none after. On a corpus of
-// other text, Continue is Sample. A bad sampler panics as Generate does, at
-// n = 0 too.
+// other text, Continue is Generate's first n. A bad sampler panics as Generate
+// does, at n = 0 too. The model's T is 8, so most continuations pass it, where
+// Generate's window shifts (D7 there).
 func TestContinue(t *testing.T) {
 	dir := t.TempDir()
 	tokentest.Stories(t, dir, "polishstories", namedStories(400), storiesV)
@@ -362,7 +363,7 @@ func TestContinue(t *testing.T) {
 			}
 			for seed := range uint64(4) {
 				for _, n := range []int{0, 1, 30} {
-					sample := x.Model.Sample(tensor.NewRNG(seed), start, n, s)
+					sample := nn.Take(x.Model.Generate(tensor.NewRNG(seed), start, s), n)
 					want, wantEnded := sample, false
 					if i := slices.Index(sample, uint16(c.end)); i >= 0 {
 						want, wantEnded = sample[:i], true
@@ -398,8 +399,8 @@ func TestContinue(t *testing.T) {
 	}
 	m := New(rc, cc).Model
 	start := []uint16{0, 1}
-	if ids, ended := cc.Continue(m, tensor.NewRNG(1), start, 40, nil); !slices.Equal(ids, m.Sample(tensor.NewRNG(1), start, 40, nil)) || ended {
-		t.Errorf("%s: %v, ended %v; want Sample's 40 ids, not ended", cc.Name, ids, ended)
+	if ids, ended := cc.Continue(m, tensor.NewRNG(1), start, 40, nil); !slices.Equal(ids, nn.Take(m.Generate(tensor.NewRNG(1), start, nil), 40)) || ended {
+		t.Errorf("%s: %v, ended %v; want Generate's 40 ids, not ended", cc.Name, ids, ended)
 	}
 	testutil.MustPanicWith(t, "the zero sampler, n = 0", "gpt: Generate: topp = 0,", func() {
 		c.Continue(x.Model, tensor.NewRNG(1), start, 0, &nn.Sampler{})

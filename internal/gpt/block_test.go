@@ -179,3 +179,43 @@ func TestBlockBadInputPanics(t *testing.T) {
 		}
 	}
 }
+
+// TestBlockExtend is Block.Extend's contract (D6 of tasks/09-inference.md): a
+// window of T = 5 rows run through Extend in chunks of any sizes, from an empty
+// cache, gives Forward's rows of the window, to the bit, with +0 and −0 as one
+// value, since every layer but attention works on each row alone. A Backward
+// after an Extend panics in attention, and a row past the cache's capacity
+// panics as attention's Extend does, with the cache as it was.
+func TestBlockExtend(t *testing.T) {
+	c := small(2)
+	rng := tensor.NewRNG(5)
+	block := NewBlock(c, rng)
+	x := tensor.Randn(rng, c.T, c.D)
+	want := slices.Clone(block.Forward(x, c.T, nil).Data)
+	rows := func(lo, hi int) *tensor.Tensor { return tensor.FromSlice(x.Data[lo*c.D:hi*c.D], hi-lo, c.D) }
+	for _, chunks := range [][]int{{5}, {1, 1, 1, 1, 1}, {2, 3}, {4, 1}} {
+		kv := nn.NewKV(c.D, c.Heads, c.T)
+		lo := 0
+		for _, r := range chunks {
+			if y := block.Extend(rows(lo, lo+r), kv); !slices.Equal(y.Data, want[lo*c.D:(lo+r)*c.D]) {
+				t.Errorf("chunks %v: rows %d … %d differ from Forward's", chunks, lo, lo+r-1)
+			}
+			lo += r
+		}
+		if kv.Len() != c.T {
+			t.Errorf("chunks %v: the cache holds %d rows, want %d", chunks, kv.Len(), c.T)
+		}
+	}
+
+	kv := nn.NewKV(c.D, c.Heads, c.T)
+	block.Extend(x, kv)
+	testutil.MustPanicWith(t, "Backward after Extend", "nn: Attention.Backward: no Forward before it, or an Extend since", func() {
+		block.Backward(tensor.New(c.T, c.D))
+	})
+	testutil.MustPanicWith(t, "a row past the capacity", "nn: Attention.Extend: 1 rows after the 5 of a cache of capacity 5", func() {
+		block.Extend(rows(0, 1), kv)
+	})
+	if kv.Len() != c.T {
+		t.Errorf("a refused Extend left the cache at %d rows, want %d", kv.Len(), c.T)
+	}
+}

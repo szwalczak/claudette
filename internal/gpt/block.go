@@ -55,12 +55,37 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 }
 
 // Forward returns Y ((B·t)×d) for x ((B·t)×d), B windows of t rows, the block's own
-// tensor until the next Forward. The masks come from drop, R₁'s and then R₂'s, and a
-// nil drop means evaluation (D11).
+// tensor until the next Forward or Extend. The masks come from drop, R₁'s and then
+// R₂'s, and a nil drop means evaluation (D11).
 //
 // Panics as nn.Attention.Forward does.
 func (b *Block) Forward(x *tensor.Tensor, t int, drop *tensor.RNG) *tensor.Tensor {
-	b.u = tensor.AddInto(b.u, x, b.R1.Forward(b.Attn.Forward(b.LN1.Forward(x, true), t), drop)) // LayerNorm ignores the mode
+	return b.rest(x, b.Attn.Forward(b.LN1.Forward(x, true), t), drop) // LayerNorm ignores the mode
+}
+
+// Extend is Forward on r new rows x (r×d) of one sequence, the positions
+// n₀ … n₀+r−1 after the n₀ = c.Len() whose keys and values c holds for this
+// block's attention (D6 of tasks/09-inference.md): the same layers, with
+// Attn.Extend in the place of Attn.Forward, and without masks, since a sample
+// is evaluation. It appends the new rows' keys and values to c, and returns Y
+// (r×d), the block's own tensor until the next Forward or Extend. Every layer
+// but attention works on each row alone, so Extend of a window in chunks gives
+// Forward's rows, as Attn.Extend does (derivation 6).
+//
+// Panics as nn.Attention.Extend does, with c as it was.
+func (b *Block) Extend(x *tensor.Tensor, c *nn.KV) *tensor.Tensor {
+	return b.rest(x, b.Attn.Extend(b.LN1.Forward(x, true), c), nil)
+}
+
+// rest is the block after its attention, a = Attn(LN₁(X)): the two skips and the
+// MLP, with the masks of drop,
+//
+//	U = X + R₁(a)
+//	Y = U + R₂(Fc₂(GELU(Fc₁(LN₂(U)))))
+//
+// into the block's buffers.
+func (b *Block) rest(x, a *tensor.Tensor, drop *tensor.RNG) *tensor.Tensor {
+	b.u = tensor.AddInto(b.u, x, b.R1.Forward(a, drop))
 	b.y = tensor.AddInto(b.y, b.u, b.R2.Forward(b.Fc2.Forward(b.act.Forward(b.Fc1.Forward(b.LN2.Forward(b.u, true)))), drop))
 	return b.y
 }
@@ -70,7 +95,9 @@ func (b *Block) Forward(x *tensor.Tensor, t int, drop *tensor.RNG) *tensor.Tenso
 // own tensor until the next Backward. Gradients accumulate.
 //
 // Panics, in R₂, with nothing added, if no Forward came before, or unless dy has
-// the shape of Y.
+// the shape of Y. After an Extend it panics in Attn, as nn.Attention.Backward
+// does, once the layers after attention have added into their gradients: a
+// sample never runs between a pass and its Backward.
 func (b *Block) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	b.du = tensor.AddInto(b.du, dy, b.LN2.Backward(b.Fc1.Backward(b.act.Backward(b.Fc2.Backward(b.R2.Backward(dy))))))
 	b.dx = tensor.AddInto(b.dx, b.du, b.LN1.Backward(b.Attn.Backward(b.R1.Backward(b.du))))

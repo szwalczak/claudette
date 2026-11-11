@@ -553,27 +553,58 @@ func TestWindowsAndRunsPanics(t *testing.T) {
 	testutil.MustPanicWith(t, "a run to position 0", "gpt: Runs", func() { Runs(dataset.RangesOf([]int{3, 9}), 4, 1, 1) })
 }
 
-// sampleByHand is Sample through Forward and every row of the head, from the
+// byHand is a sample through Forward and every row of the head, from the
 // definition of D14 of tasks/07-gpt.md: each id drawn by s from the logits of
-// the window's last row, and for a nil s by nn.Draw of nn.Softmax, the draw of
-// phase 7.
-func sampleByHand(m *Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) []uint16 {
-	v := m.Config.V
-	text := slices.Clone(prompt)
+// the last row of its window, and for a nil s by nn.Draw of nn.Softmax, the
+// draw of phase 7. The window starts as the last T ids of prompt, and each id
+// drawn joins it, after a full window has dropped its first shift ids (D7 of
+// tasks/09-inference.md). At shift = 1 the window is the last T ids of the text,
+// Sample's definition. It returns the ids, and a copy of each row of logits
+// that they were drawn from.
+func byHand(m *Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler, shift int) (ids []uint16, logits [][]float32) {
+	v, t := m.Config.V, m.Config.T
+	window := slices.Clone(prompt[max(len(prompt)-t, 0):])
 	for range n {
-		start := max(len(text)-m.Config.T, 0)
-		x := text[start:]
-		z := m.Forward(x, len(x))
-		last := tensor.FromSlice(z.Data[(len(x)-1)*v:], 1, v)
+		z := m.Forward(window, len(window))
+		last := tensor.FromSlice(slices.Clone(z.Data[(len(window)-1)*v:]), 1, v)
 		var id int
 		if s == nil {
 			id = nn.Draw(nn.Softmax(last).Data, rng.Float64())
 		} else {
 			id = s.Draw(last.Data, rng.Float64())
 		}
-		text = append(text, uint16(id))
+		ids, logits = append(ids, uint16(id)), append(logits, last.Data)
+		if len(window) == t {
+			window = window[shift:]
+		}
+		window = append(window, uint16(id))
 	}
-	return text[len(prompt):]
+	return ids, logits
+}
+
+// sameBits says whether a and b hold the same float32s, bit for bit: the sign
+// of a zero counts, and a NaN equals a NaN of the same bits.
+func sameBits(a, b []float32) bool {
+	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
+}
+
+// drawsAsByHand fails t, at the first id that differs, unless the first
+// len(want) ids of gen are want, each drawn from logits[k] to the bit. The
+// logits of an id are m's buffer as it stands when gen yields the id, read in
+// the loop's body, before the next id. The range is stopped after them.
+func drawsAsByHand(t *testing.T, what string, m *Model, gen iter.Seq[uint16], want []uint16, logits [][]float32) {
+	t.Helper()
+	k := 0
+	for id := range gen {
+		if !sameBits(m.z.Data, logits[k]) || id != want[k] {
+			t.Errorf("%s: id %d is %d from %v, want %d from %v", what, k, id, m.z.Data, want[k], logits[k])
+			return
+		}
+		if k++; k == len(want) {
+			return
+		}
+	}
+	t.Errorf("%s: the range ended after %d ids, want %d", what, k, len(want))
 }
 
 // settings returns new samplers of every kind (D2 of tasks/09-inference.md),
@@ -607,13 +638,13 @@ func TestSampleByHand(t *testing.T) {
 		ref := settings()
 		for k, s := range settings() {
 			for _, l := range []int{1, 2, c.T, 2 * c.T} {
-				rng, byHand := tensor.NewRNG(3), tensor.NewRNG(3)
+				rng, other := tensor.NewRNG(3), tensor.NewRNG(3)
 				got := m.Sample(rng, text[:l], 3*c.T, s)
-				want := sampleByHand(m, byHand, text[:l], 3*c.T, ref[k])
+				want, _ := byHand(m, other, text[:l], 3*c.T, ref[k], 1)
 				if !slices.Equal(got, want) {
 					t.Errorf("%v, a prompt of %d: %v, by hand %v", s, l, got, want)
 				}
-				if rng.Float64() != byHand.Float64() {
+				if rng.Float64() != other.Float64() {
 					t.Errorf("%v, a prompt of %d: the generator is not where the definition's is", s, l)
 				}
 			}
@@ -621,24 +652,42 @@ func TestSampleByHand(t *testing.T) {
 	}
 }
 
-// TestGenerate: until the cache of step 5 of tasks/09-inference.md, the first n
-// ids of Generate are Sample's at every setting, past T. A caller that stops
-// after k ids leaves the generator k draws on; the prompt was copied when
-// Generate was called; a second range starts again after the prompt, drawing
-// from the generator where the first left it; and the sampler allocates
-// nothing at an id, nil included: once the window is full, an id allocates
-// what a pass of the window does, the closures of the parallel loops.
+// TestGenerate: at every setting, Generate draws what full passes over its
+// windows draw, which shift by T/2 past T (D7 of tasks/09-inference.md), and at
+// a shift of 1 it is Sample, for 3T ids from prompts shorter than T, of T and
+// longer. Each draws one number per id, so the generator stands where the
+// definition's does. A caller that stops after k ids leaves the generator k
+// draws on; the prompt was copied when Generate was called; and a second range
+// starts again after the prompt, drawing from the generator where the first
+// left it.
 func TestGenerate(t *testing.T) {
 	c := sharp(2)
 	m := New(c, tensor.NewRNG(1))
 	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
-	for _, s := range settings() {
+	ref := settings()
+	for k, s := range settings() {
 		for _, l := range []int{1, c.T, 2 * c.T} {
-			want := m.Sample(tensor.NewRNG(3), text[:l], 3*c.T, s)
-			if got := nn.Take(m.Generate(tensor.NewRNG(3), text[:l], s), 3*c.T); !slices.Equal(got, want) {
-				t.Errorf("%v, a prompt of %d: Generate %v, Sample %v", s, l, got, want)
+			rng, other := tensor.NewRNG(3), tensor.NewRNG(3)
+			want, _ := byHand(m, other, text[:l], 3*c.T, ref[k], c.T/2)
+			if got := nn.Take(m.Generate(rng, text[:l], s), 3*c.T); !slices.Equal(got, want) {
+				t.Errorf("%v, a prompt of %d: Generate %v, by hand %v", s, l, got, want)
+			}
+			if rng.Float64() != other.Float64() {
+				t.Errorf("%v, a prompt of %d: the generator is not where the definition's is", s, l)
+			}
+			want = m.Sample(tensor.NewRNG(3), text[:l], 3*c.T, s)
+			if got := nn.Take(m.generate(tensor.NewRNG(3), text[:l], s, 1), 3*c.T); !slices.Equal(got, want) {
+				t.Errorf("%v, a prompt of %d, a shift of 1: %v, Sample %v", s, l, got, want)
 			}
 		}
+	}
+
+	// At T = 1 the window is one id, and so is the shift: every id is a prefill
+	// of one row, Sample's window.
+	one := New(Config{V: c.V, T: 1, D: 12, Heads: 3, L: 2, Std: 1}, tensor.NewRNG(1))
+	want := one.Sample(tensor.NewRNG(3), text[:2], 3*c.T, nil)
+	if got := nn.Take(one.Generate(tensor.NewRNG(3), text[:2], nil), 3*c.T); !slices.Equal(got, want) {
+		t.Errorf("T = 1: Generate %v, Sample %v", got, want)
 	}
 
 	const k = 4
@@ -652,26 +701,69 @@ func TestGenerate(t *testing.T) {
 			break
 		}
 	}
-	if want := m.Sample(tensor.NewRNG(5), text[:3], k, nil); !slices.Equal(got, want) {
-		t.Errorf("the first %d ids: %v, want Sample's %v of the prompt as it was", k, got, want)
+	if want, _ := byHand(m, tensor.NewRNG(5), text[:3], k, nil, c.T/2); !slices.Equal(got, want) {
+		t.Errorf("the first %d ids: %v, want %v of the prompt as it was", k, got, want)
 	}
 	if a, b := rng.Float64(), testutil.RNGAfter(5, k).Float64(); a != b {
 		t.Errorf("after a break at %d ids the generator gives %v, want %v", k, a, b)
 	}
-	again := nn.Take(gen, k) // the generator k + 1 draws on: k, and the one just read
-	if want := m.Sample(testutil.RNGAfter(5, k+1), text[:3], k, nil); !slices.Equal(again, want) {
+	again := nn.Take(gen, 2*c.T) // the generator k + 1 draws on: k, and the one just read
+	if want, _ := byHand(m, testutil.RNGAfter(5, k+1), text[:3], 2*c.T, nil, c.T/2); !slices.Equal(again, want) {
 		t.Errorf("a second range: %v, want %v", again, want)
 	}
+}
 
-	window := text[:c.T]
-	pass, _ := testutil.Allocated(20, func() { m.logits(m.stream(m.ints(window), c.T, nil, nil), []int{c.T - 1}) })
-	for _, s := range settings() {
-		next, stop := iter.Pull(m.Generate(tensor.NewRNG(6), window, s))
-		next() // the window is full from the first id on, and the first grows the buffers
-		if allocs, _ := testutil.Allocated(20, func() { next() }); allocs > pass {
-			t.Errorf("%v: an id allocates %.1f times, a pass of its window %.1f", s, allocs, pass)
+// TestGenerateIsForward is done-when 2 of tasks/09-inference.md: the logits
+// that each id of Generate is drawn from are the last row of Forward over its
+// window, to the bit, the sign of zero included (derivation 6), so its ids are
+// those of full passes over the same windows. That holds while the text fits
+// in T, where the window grows by one id a step, and past it, where it shifts
+// by T/2 (D7) or by 1. Models of L = 1 to 3 blocks and 1 to 4 heads, tied and
+// untied, at σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T
+// ids. The reference is a second model of the same seed: a pass of the model
+// itself in between two ids would leave the range undefined.
+func TestGenerateIsForward(t *testing.T) {
+	for l := 1; l <= 3; l++ {
+		for heads := 1; heads <= 4; heads++ {
+			for _, untie := range []bool{false, true} {
+				c := Config{V: 7, T: 8, D: 12, Heads: heads, L: l, Untied: untie, Std: 1}
+				m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
+				text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
+				for _, p := range []int{1, c.T - 1, c.T + 3} {
+					for _, shift := range []int{c.T / 2, 1} {
+						want, logits := byHand(ref, tensor.NewRNG(3), text[:p], 3*c.T, nil, shift)
+						drawsAsByHand(t, fmt.Sprintf("L = %d, %d heads, untied %v, a prompt of %d, shift %d", l, heads, untie, p, shift),
+							m, m.generate(tensor.NewRNG(3), text[:p], nil, shift), want, logits)
+					}
+				}
+			}
 		}
-		stop()
+	}
+}
+
+// TestGenerateAfterAStep: a range reads the weights as they are when it starts.
+// A range fills the caches and makes Hᵀ, a training step moves every weight,
+// the head's too, and the next range of the same sequence draws from the
+// logits of full passes of the new weights, to the bit: it made Hᵀ again and
+// emptied the caches. The reference takes the same step from the same seed.
+func TestGenerateAfterAStep(t *testing.T) {
+	for _, c := range []Config{sharp(2), untied(sharp(2))} {
+		m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
+		prompt := testutil.RandomText(tensor.NewRNG(2), 3, c.V)
+		gen := m.Generate(tensor.NewRNG(3), prompt, nil)
+		nn.Take(gen, 2*c.T) // past T, so the caches have shifted too
+		_, before := byHand(ref, tensor.NewRNG(3), prompt, 1, nil, c.T/2)
+		ids, ends := batch(4, c, 2)
+		for _, x := range []*Model{m, ref} {
+			x.ZeroGrad()
+			x.LossGrad(ids, ends)
+			optim.NewAdamW(x.Params(), optim.AdamBeta1, optim.AdamBeta2, 0).Step(0.01)
+		}
+		want, logits := byHand(ref, testutil.RNGAfter(3, 2*c.T), prompt, 2*c.T, nil, c.T/2)
+		if sameBits(before[0], logits[0]) {
+			t.Fatalf("untied %v: the step left the first logits as they were", c.Untied)
+		}
+		drawsAsByHand(t, fmt.Sprintf("untied %v, after the step", c.Untied), m, gen, want, logits)
 	}
 }
 

@@ -42,6 +42,11 @@ import (
 // cmd/<prog>. It is not in git, so tests that need it skip when it is missing.
 const DataDir = "../../data"
 
+// CheckpointDir is the directory of the checkpoints that phase 8's runs saved
+// (cmd/train -save), seen from a test as DataDir is. It is not in git either,
+// so tests that read a checkpoint skip without it.
+const CheckpointDir = "../../checkpoints"
+
 // Experiment skips t under go test -short. Experiments take seconds; they log
 // the numbers for the Results of a phase plan and check what its derivations
 // predict.
