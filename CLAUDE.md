@@ -115,6 +115,7 @@ go test -v -run 'TestSample(Cost|Parts)' ./internal/gpt  # where an id's time go
 go test -run '^$' -bench Generate ./internal/gpt  # a cached step after 32 others, the prefill and the window against n at S and M (phase 9, about 7 min); GPT-2's shape with LLM_LONG=1
 go test -v -run TestGenerateCost ./internal/gpt  # where a cached step's time goes, at M (about 9 s); GPT-2's shape with LLM_LONG=1
 LLM_LONG=1 go test -v -run TestGenerateOnCheckpoints ./internal/recipe  # the cache against Sample on phase 8's checkpoints (about 3 min)
+LLM_LONG=1 LLM_CHARTS=tasks/09-inference go test -v -run 'TestDistribution$' ./internal/recipe  # what S, M and the Polish M's distributions say on val (about 5 min)
 go test -tags purego ./internal/tensor          # the Go kernel in place of the NEON assembly (phase 8 step 13)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
