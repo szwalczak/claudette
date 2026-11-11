@@ -4,8 +4,9 @@
 // an experiment's table and the writer of its chart, one-hot matrices,
 // comparisons of numbers, a mean over the standard normal by quadrature, the
 // gradient check of float32 parameters (gradcheck.go), a reader of CPU
-// profiles (pprof.go), and the check that an op gives the same bits at any
-// number of workers (parallel.go). Only tests import it.
+// profiles, of all their samples or of those of one label (pprof.go), and the
+// check that an op gives the same bits at any number of workers (parallel.go).
+// Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
@@ -17,7 +18,7 @@
 // tasks/07-gpt.md for FormatRow, from the tests of mlp too, and in
 // tasks/08-tinystories.md for ReadProfile, SameAtWorkers, and Stories, from the
 // tests of dataset, and in tasks/09-inference.md for MustPanicWith, from the
-// tests of gpt, and RNGAfter.
+// tests of gpt, for RNGAfter, and for ReadLabeledProfile.
 package testutil
 
 import (

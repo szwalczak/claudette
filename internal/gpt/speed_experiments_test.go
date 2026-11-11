@@ -4,6 +4,7 @@ package gpt
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
@@ -107,6 +109,16 @@ func (c stepCost) share(fs ...string) float64 {
 	return float64(d) / float64(c.prof.Total)
 }
 
+// top returns the k functions of the profile with the most flat time, each
+// after its share, as a line of a log: go tool pprof -top's first k lines.
+func (c stepCost) top(k int) string {
+	var top []string
+	for _, f := range c.prof.Top(k) {
+		top = append(top, fmt.Sprintf("%.1f%% %s", 100*c.share(f), f))
+	}
+	return strings.Join(top, ", ")
+}
+
 // amdahl returns the serial share s of derivation 1, the part of the one-core
 // time that runs on one core when the rest scales by f, from the ratio r =
 // T₈/T₁ of the times on all cores and on one: s = (r − 1/f)/(1 − 1/f).
@@ -153,11 +165,7 @@ func TestStepCost(t *testing.T) {
 			t.Logf("  samples %.3f s, getrusage %.3f s (user %.3f, system %.3f): samples/CPU %.3f, system %.1f%%, CPU/wall %.0f%%, waits %.1f%% of the samples",
 				samples.Seconds(), m.cpu().Seconds(), m.user.Seconds(), m.sys.Seconds(), float64(samples)/float64(m.cpu()),
 				100*float64(m.sys)/float64(m.cpu()), 100*float64(m.cpu())/float64(m.wall), 100*m.share(waits...))
-			var top []string
-			for _, f := range m.prof.Top(8) {
-				top = append(top, fmt.Sprintf("%.1f%% %s", 100*m.share(f), f))
-			}
-			t.Logf("  top: %s", strings.Join(top, ", "))
+			t.Logf("  top: %s", m.top(8))
 		}
 		one := costs[0]
 		for i, m := range costs[1:] {
@@ -209,8 +217,8 @@ func TestAmdahl(t *testing.T) {
 // lead there, takes 26 µs, and the parts of an id timed without the profiler
 // add up to Sample's time with nothing left for it (step 1 of
 // tasks/09-inference.md). A function in no part counts as "other", and
-// TestSampleCost fails if that is more than maxOther of a profile: a function
-// of a part was renamed, or a new one runs.
+// TestSampleCost and TestGenerateCost fail if that is more than maxOther of a
+// profile (logParts): a function of a part was renamed, or a new one runs.
 var sampleParts = []struct {
 	name  string
 	funcs []string
@@ -223,9 +231,9 @@ var sampleParts = []struct {
 	{"the heap's pages", []string{"runtime.madvise", "runtime.mmap", "runtime.memclrNoHeapPointers"}},
 }
 
-// maxOther is the most of a profile of Sample that may fall in no part of
-// sampleParts. Step 1 measured 2–7% at n = 1 and 10–12% at 256, LayerNorm the
-// most. A rename of a function of the large parts moves more than that: the
+// maxOther is the most of a profile of Sample, or of Generate's steps, that may
+// fall in no part of sampleParts. Step 1 measured 2–7% at n = 1 and 10–12% at
+// 256, LayerNorm the most, and step 6 1–7% in a cached step. A rename of a function of the large parts moves more than that: the
 // Go kernel's 33–46% or the transposes' 24% at n = 1, and NEON's 42–47% or
 // GELU's 28% at 256 (step 1 of tasks/09-inference.md).
 const maxOther = 0.2
@@ -249,23 +257,119 @@ func TestSampleCost(t *testing.T) {
 		cost := measure(t, func() { m.Sample(rng, prompt, 1, nil) }, 3*time.Second)
 		t.Logf("M (d=%d h=%d L=%d V=%d), n = %d, one core, %d ids: %.3f ms per id; per id %.0f bytes, %.1f allocations",
 			c.D, c.Heads, c.L, c.V, n, cost.steps, cost.wall.Seconds()*1000, cost.bytes, cost.allocs)
-		var parts []string
-		rest := 1.0
-		for _, p := range sampleParts {
-			f := cost.share(p.funcs...)
-			rest -= f
-			parts = append(parts, fmt.Sprintf("%s %.1f%%", p.name, 100*f))
-		}
-		t.Logf("  %s, other %.1f%%", strings.Join(parts, ", "), 100*rest)
-		var top []string
-		for _, f := range cost.prof.Top(10) {
-			top = append(top, fmt.Sprintf("%.1f%% %s", 100*cost.share(f), f))
-		}
-		t.Logf("  top: %s", strings.Join(top, ", "))
-		if rest > maxOther {
-			t.Errorf("n = %d: %.1f%% of the profile is in no part of sampleParts, above %.0f%%: was a function renamed?",
-				n, 100*rest, 100*maxOther)
-		}
+		logParts(t, n, cost)
+	}
+}
+
+// logParts logs the share of each part of sampleParts in the profile of cost,
+// and its top 10 lines, and fails t if more than maxOther of the profile is in
+// no part: a function of a part was renamed, or a new one runs. n is the
+// window, for the message.
+func logParts(t *testing.T, n int, cost stepCost) {
+	t.Helper()
+	var parts []string
+	rest := 1.0
+	for _, p := range sampleParts {
+		f := cost.share(p.funcs...)
+		rest -= f
+		parts = append(parts, fmt.Sprintf("%s %.1f%%", p.name, 100*f))
+	}
+	t.Logf("  the profile, %.2f s: %s, other %.1f%%", cost.prof.Total.Seconds(), strings.Join(parts, ", "), 100*rest)
+	t.Logf("  top: %s", cost.top(10))
+	if rest > maxOther {
+		t.Errorf("n = %d: %.1f%% of the profile is in no part of sampleParts, above %.0f%%: was a function renamed?",
+			n, 100*rest, 100*maxOther)
+	}
+}
+
+// costSteps is the number of steps of a round of TestGenerateCost.
+const costSteps = 32
+
+// TestGenerateCost: where the time of a cached step of Generate goes (step 6 of
+// tasks/09-inference.md), at the wider M (wideM), and at GPT-2's shape under
+// LLM_LONG, on one core, under the CPU profiler, as TestSampleCost profiles an
+// id of Sample. A step is one id of a range: one row through every block's
+// Extend, the head and the draw, plain. The caches cannot go back, so a round
+// fills them by a prefill and then takes costSteps steps, at windows of
+// n − 31 … n, for n = 32 and T. Only the steps carry the label part = step,
+// which the goroutine wears while they run (pprof.SetGoroutineLabels), and
+// only their samples are read (testutil.ReadLabeledProfile): the prefills are
+// left out. H is transposed once, before the rounds, as a range does, so the
+// transposes are Kᵀ's alone. Rounds run until the steps have taken 3 s, and
+// at least two.
+//
+// It logs ms per step, the bytes and allocations of a step, the share of each
+// part of sampleParts in the steps' profile, and its top lines, and fails as
+// TestSampleCost does (logParts) if more than maxOther of it is in no part.
+// About 9 s at M; GPT-2's shape adds about 25 s, most of it its prefills on
+// one core.
+func TestGenerateCost(t *testing.T) {
+	testutil.Experiment(t)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	step := pprof.WithLabels(context.Background(), pprof.Labels("part", "step"))
+	for _, s := range []struct {
+		name string
+		c    Config
+		long bool
+	}{{"M", wideM, false}, {"GPT-2", gpt2Shape, true}} {
+		t.Run(s.name, func(t *testing.T) {
+			if s.long {
+				testutil.LongExperiment(t)
+			}
+			c := s.c
+			m := New(c, tensor.NewRNG(1))
+			m.transposeHead()
+			sampler, rng := nn.Plain(), tensor.NewRNG(3)
+			for _, n := range []int{costSteps, c.T} {
+				lo := n - costSteps // the ids of the prefill
+				prompt := testutil.RandomText(tensor.NewRNG(2), lo+1, c.V)
+				one := make([]uint16, 1)
+				var took time.Duration // these three are the steps', without the prefills'
+				var bytesTaken, allocs uint64
+				round := func() {
+					m.restart()
+					if lo > 0 {
+						m.extend(prompt[:lo])
+					}
+					one[0] = prompt[lo]
+					var m0, m1 runtime.MemStats
+					runtime.ReadMemStats(&m0)
+					start := time.Now()
+					pprof.SetGoroutineLabels(step)
+					for range costSteps {
+						one[0] = uint16(sampler.Draw(m.next(m.extend(one)).Data, rng.Float64()))
+					}
+					pprof.SetGoroutineLabels(context.Background())
+					took += time.Since(start)
+					runtime.ReadMemStats(&m1)
+					bytesTaken += m1.TotalAlloc - m0.TotalAlloc
+					allocs += m1.Mallocs - m0.Mallocs
+				}
+				round() // it grows the buffers
+				took, bytesTaken, allocs = 0, 0, 0
+				runtime.GC()
+				var b bytes.Buffer
+				if err := pprof.StartCPUProfile(&b); err != nil {
+					t.Skip(err)
+				}
+				rounds := 0
+				for rounds < 2 || took < 3*time.Second {
+					round()
+					rounds++
+				}
+				pprof.StopCPUProfile()
+				prof, err := testutil.ReadLabeledProfile(&b, "part", "step")
+				if err != nil {
+					t.Fatal(err)
+				}
+				steps := rounds * costSteps
+				cost := stepCost{steps: steps, wall: took / time.Duration(steps), prof: prof,
+					bytes: float64(bytesTaken) / float64(steps), allocs: float64(allocs) / float64(steps)}
+				t.Logf("%s (d=%d h=%d L=%d V=%d), steps at windows of %d–%d, one core, %d steps: %.3f ms per step; per step %.0f bytes, %.1f allocations",
+					s.name, c.D, c.Heads, c.L, c.V, lo+1, n, cost.steps, cost.wall.Seconds()*1000, cost.bytes, cost.allocs)
+				logParts(t, n, cost)
+			}
+		})
 	}
 }
 

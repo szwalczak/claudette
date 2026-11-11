@@ -39,7 +39,9 @@ func (p Profile) Top(n int) []string {
 // What it reads of the message, by field number:
 //
 //	Profile   1 sample_type: ValueType {1 type, 2 unit}, string indices
-//	          2 sample: Sample {1 location_id, 2 value}, repeated varints
+//	          2 sample: Sample {1 location_id, 2 value}, repeated varints,
+//	                    and {3 label: Label {1 key, 2 str}}, string indices
+//	                    that ReadLabeledProfile reads
 //	          4 location: Location {1 id, 4 line: Line {1 function_id}}
 //	          5 function: Function {1 id, 2 name}, a string index
 //	          6 string_table: strings, of which index 0 is ""
@@ -63,7 +65,25 @@ func (p Profile) Top(n int) []string {
 //     a sample with too few values are errors, never a panic
 //   - a single varint of the wrong wire type, such as a function's name, is
 //     skipped, as if it were not there (pbLast)
-func ReadProfile(r io.Reader) (Profile, error) {
+func ReadProfile(r io.Reader) (Profile, error) { return readProfile(r, nil) }
+
+// ReadLabeledProfile is ReadProfile of the samples that carry the label
+// key = value alone: those taken while a function that pprof.Do labeled so
+// was running, on its goroutine or on one that it started (step 6 of
+// tasks/09-inference.md). The rest of the work is then left out, such as what
+// a test runs to set a step up.
+//
+// A sample's labels are its fields 3: Label {1 key, 2 str}, string indices,
+// which ReadProfile skips. A label of a number, whose str is 0, the empty
+// string, matches only an empty value. A label that is not a message, or
+// whose key or str is outside the string table, is an error, never a panic.
+func ReadLabeledProfile(r io.Reader, key, value string) (Profile, error) {
+	return readProfile(r, &[2]string{key, value})
+}
+
+// readProfile is ReadProfile of every sample for a nil label, and of the
+// samples that carry the label {key, value} otherwise.
+func readProfile(r io.Reader, label *[2]string) (Profile, error) {
 	z, err := gzip.NewReader(r)
 	if err != nil {
 		return Profile{}, err
@@ -76,7 +96,10 @@ func ReadProfile(r io.Reader) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
-	type sample struct{ locs, values []uint64 }
+	type sample struct {
+		locs, values []uint64
+		labels       [][2]uint64 // the string indices of each label's key and str
+	}
 	var (
 		types   [][2]uint64 // the string indices of each sample type and its unit
 		samples []sample
@@ -109,6 +132,16 @@ func ReadProfile(r io.Reader) (Profile, error) {
 			}
 			if s.values, err = pbRepeated(sub, 2); err != nil {
 				return Profile{}, err
+			}
+			for _, l := range sub {
+				if l.num != 3 || label == nil {
+					continue
+				}
+				lab, err := pbMessage(l)
+				if err != nil {
+					return Profile{}, err
+				}
+				s.labels = append(s.labels, [2]uint64{pbLast(lab, 1), pbLast(lab, 2)})
 			}
 			samples = append(samples, s)
 		case 4:
@@ -154,6 +187,15 @@ func ReadProfile(r io.Reader) (Profile, error) {
 		if cpu >= len(s.values) {
 			return Profile{}, fmt.Errorf("pprof: a sample has %d values, want %d", len(s.values), len(types))
 		}
+		if label != nil {
+			ok, err := labeled(s.labels, *label, str)
+			if err != nil {
+				return Profile{}, err
+			}
+			if !ok {
+				continue
+			}
+		}
 		fn := "?"
 		if len(s.locs) > 0 {
 			if f, ok := leaf[s.locs[0]]; ok {
@@ -169,6 +211,25 @@ func ReadProfile(r io.Reader) (Profile, error) {
 		p.Flat[fn] += d
 	}
 	return p, nil
+}
+
+// labeled reports whether one of a sample's labels, their key's and str's
+// indices, is want, a key and a value; str turns an index into its string.
+func labeled(labels [][2]uint64, want [2]string, str func(uint64) (string, error)) (bool, error) {
+	for _, l := range labels {
+		key, err := str(l[0])
+		if err != nil {
+			return false, err
+		}
+		value, err := str(l[1])
+		if err != nil {
+			return false, err
+		}
+		if key == want[0] && value == want[1] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // pbField is one field of a protobuf message: its number, its wire type, and

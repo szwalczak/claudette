@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -956,6 +957,10 @@ func BenchmarkLoss(b *testing.B) {
 // M, which is the deeper one.
 var wideM = Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4}
 
+// gpt2Shape is the shape of GPT-2's small model, which phase 10 loads, at its
+// T = 1024 (D1 of tasks/09-inference.md).
+var gpt2Shape = Config{V: 50257, T: 1024, D: 768, Heads: 12, L: 12}
+
 // sampleShapes are the models whose sampling phase 9 times (D1 of
 // tasks/09-inference.md), with random weights, since the time of an id does not
 // depend on them: phase 8's S and its wider M, and the shape of GPT-2's small
@@ -970,7 +975,7 @@ var sampleShapes = []struct {
 }{
 	{"S", Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4}, []int{1, 16, 64, 128, 256}, false},
 	{"M", wideM, []int{1, 16, 64, 128, 256}, false},
-	{"GPT-2", Config{V: 50257, T: 1024, D: 768, Heads: 12, L: 12}, []int{1, 64, 256, 512, 1024}, true},
+	{"GPT-2", gpt2Shape, []int{1, 64, 256, 512, 1024}, true},
 }
 
 // BenchmarkSample times one id of Sample after a prompt of n random ids, for
@@ -997,7 +1002,94 @@ func BenchmarkSample(b *testing.B) {
 					for b.Loop() {
 						m.Sample(rng, prompt, 1, nil)
 					}
-					b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/id")
+					b.ReportMetric(msPerOp(b), "ms/id")
+				})
+			}
+		})
+	}
+}
+
+// msPerOp returns the time of one iteration of b's loop in ms, the unit of the
+// tables of tasks/09-inference.md: ns/op in a custom metric.
+func msPerOp(b *testing.B) float64 { return b.Elapsed().Seconds() * 1000 / float64(b.N) }
+
+// BenchmarkGenerate times the work of Generate against the window's length n,
+// for each shape and n of sampleShapes, beside BenchmarkSample (step 6 and
+// derivation 7 of tasks/09-inference.md). H is transposed once, before them
+// all, as a range transposes it once at its start (D6), so no line counts it:
+//   - step: one id of Generate from a window of n ids, whose n − 1 before it
+//     the caches hold: one row through every block's Extend, the head and the
+//     draw, in ms/id. The prefill of the n − 1 runs with the timer stopped,
+//     so the time and the allocations are the step's alone. These lines also
+//     report the caches' memory, 2·L·T·d float32s, as the heap counted it when
+//     the model's first range made them (cache-MB)
+//   - prefill: the first id of a range after a prompt of n ids: the n rows
+//     through every block's Extend as one chunk, on every core, the last one
+//     through the head, and the draw, in ms/op and µs per row
+//   - window: one id of Sample from a window of n ids, all of it through
+//     stream: BenchmarkSample's id without the head's transpose, which a
+//     sample of many ids makes once. It is the work that the step replaces,
+//     so window over step is the cache's gain at n (done-when 3)
+//
+// The draws are plain, through one nn.Plain, and one call before each loop
+// grows the buffers. GPT-2's shape runs only under LLM_LONG:
+//
+//	go test -run '^$' -bench Generate ./internal/gpt
+func BenchmarkGenerate(b *testing.B) {
+	for _, s := range sampleShapes {
+		b.Run(s.name, func(b *testing.B) {
+			if s.long {
+				testutil.LongExperiment(b)
+			}
+			m := New(s.c, tensor.NewRNG(1))
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			m.restart() // the model's first range makes the caches
+			runtime.ReadMemStats(&after)
+			cacheMB := float64(after.TotalAlloc-before.TotalAlloc) / 1e6
+			m.transposeHead()
+			sampler, rng := nn.Plain(), tensor.NewRNG(3)
+			draw := func(y *tensor.Tensor) { sampler.Draw(m.next(y).Data, rng.Float64()) }
+			for _, n := range s.ns {
+				prompt := testutil.RandomText(tensor.NewRNG(2), n, s.c.V)
+				b.Run(fmt.Sprintf("n=%d/step", n), func(b *testing.B) {
+					fill := func() { // the caches hold the first n − 1 ids
+						m.restart()
+						if n > 1 {
+							m.extend(prompt[:n-1])
+						}
+					}
+					fill()
+					draw(m.extend(prompt[n-1:]))
+					b.ReportAllocs()
+					for b.Loop() {
+						b.StopTimer()
+						fill()
+						b.StartTimer()
+						draw(m.extend(prompt[n-1:]))
+					}
+					b.ReportMetric(msPerOp(b), "ms/id")
+					b.ReportMetric(cacheMB, "cache-MB")
+				})
+				b.Run(fmt.Sprintf("n=%d/prefill", n), func(b *testing.B) {
+					prefill := func() {
+						m.restart()
+						draw(m.extend(prompt))
+					}
+					prefill()
+					for b.Loop() {
+						prefill()
+					}
+					b.ReportMetric(msPerOp(b), "ms/op")
+					b.ReportMetric(msPerOp(b)*1000/float64(n), "µs/row")
+				})
+				b.Run(fmt.Sprintf("n=%d/window", n), func(b *testing.B) {
+					window := func() { draw(m.stream(m.ints(prompt), n, nil, nil)) }
+					window()
+					for b.Loop() {
+						window()
+					}
+					b.ReportMetric(msPerOp(b), "ms/id")
 				})
 			}
 		})

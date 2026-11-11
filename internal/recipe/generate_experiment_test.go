@@ -42,9 +42,12 @@ func resumed(t *testing.T, name string) (*Run, *Corpus) {
 //
 // It logs how many continuations pass T, which Reference values left to this
 // step: those whose last draw, the <|endoftext|> or the last id, had more than
-// T ids before it. Their ids after T are Generate's own (D7). Each checkpoint
-// skips without its file or its corpus. Sample computes its window again for
-// every id, so the test takes about 3 minutes, under LLM_LONG:
+// T ids before it. Their ids after T are Generate's own (D7). It also logs the
+// time of the continuations alone, the ids that Continue drew and the time of
+// one (step 6 there), against the 9.9 and 12.2 ms an id of phase 8's reports
+// (step 1). Each checkpoint skips without its file or its corpus. Sample
+// computes its window again for every id, so the test takes about 3 minutes,
+// under LLM_LONG:
 //
 //	LLM_LONG=1 go test -v -run TestGenerateOnCheckpoints ./internal/recipe
 func TestGenerateOnCheckpoints(t *testing.T) {
@@ -58,17 +61,21 @@ func TestGenerateOnCheckpoints(t *testing.T) {
 			}
 			m, tt := x.Model, x.Recipe.Context
 			start := time.Now()
-			past, compared := 0, 0
+			past, compared, draws := 0, 0, 0
+			var continuing time.Duration // the time of Continue alone
 			for k, prompt := range prompts {
 				ids, err := c.Prompt(prompt, x.Recipe.Pad())
 				if err != nil {
 					t.Fatal(err)
 				}
+				began := time.Now()
 				cont, ended := c.Continue(m, tensor.NewRNG(ContinueSeed), ids, ContinueIDs, nil)
+				continuing += time.Since(began)
 				drawn := len(cont) // the draws that the continuation read
 				if ended {
 					drawn++
 				}
+				draws += drawn
 				fit := max(tt-len(ids), 0) + 1 // the draws from windows of at most T ids
 				if drawn > fit {
 					past++
@@ -82,6 +89,8 @@ func TestGenerateOnCheckpoints(t *testing.T) {
 			}
 			t.Logf("%s, T = %d: %d of %d continuations pass T; %d ids compared with Sample, in %v",
 				name, tt, past, len(prompts), compared, time.Since(start).Round(time.Second))
+			t.Logf("  Continue drew %d ids in %.2f s, %.3f ms an id",
+				draws, continuing.Seconds(), continuing.Seconds()*1000/float64(draws))
 		})
 	}
 }

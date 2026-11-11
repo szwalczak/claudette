@@ -3,6 +3,7 @@ package testutil
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"maps"
 	"runtime/pprof"
@@ -71,15 +72,20 @@ func stringTable(ss ...string) pb {
 // which the last overrides, and comes before a field 2 of bytes, which is no
 // name and is skipped, and so are three unknown fields of wire types 0, 1 and
 // 5, the last at the very end.
+//
+// The labels, strings 9 to 11 of the table (labelStrings), are part = a on
+// main.f; part = b on main.g; b = a and part = a on location 3; part = 7, a
+// number, on the sample without a location; and none on location 9's.
 func testProfile() pb {
 	ms := uint64(time.Millisecond)
 	var p pb
 	p = p.bytes(1, pb{}.varint(1, 1).varint(2, 2))
 	p = p.bytes(1, pb{}.varint(1, 3).varint(2, 4))
-	p = p.bytes(2, pb{}.varint(1, 1).varint(2, 1).varint(2, 10*ms))
-	p = p.bytes(2, pb{}.bytes(1, packed(2, 1)).bytes(2, packed(2, 20*ms)))
-	p = p.bytes(2, pb{}.varint(1, 3).varint(2, 1).varint(2, 5*ms))
-	p = p.bytes(2, pb{}.varint(2, 1).varint(2, 1*ms))
+	label := func(key, str uint64) []byte { return pb{}.varint(1, key).varint(2, str) }
+	p = p.bytes(2, pb{}.varint(1, 1).varint(2, 1).varint(2, 10*ms).bytes(3, label(9, 10)))
+	p = p.bytes(2, pb{}.bytes(1, packed(2, 1)).bytes(3, label(9, 11)).bytes(2, packed(2, 20*ms)))
+	p = p.bytes(2, pb{}.varint(1, 3).varint(2, 1).varint(2, 5*ms).bytes(3, label(11, 10)).bytes(3, label(9, 10)))
+	p = p.bytes(2, pb{}.varint(2, 1).varint(2, 1*ms).bytes(3, pb{}.varint(1, 9).varint(3, 7)))
 	p = p.bytes(2, pb{}.varint(1, 9).varint(2, 1).varint(2, 2*ms))
 	p = p.bytes(4, pb{}.varint(1, 1).bytes(4, pb{}.varint(1, 1).varint(2, 12)))
 	p = p.bytes(4, pb{}.varint(1, 2).bytes(4, pb{}.varint(1, 2)).bytes(4, pb{}.varint(1, 3)))
@@ -89,9 +95,13 @@ func testProfile() pb {
 	}
 	p = p.varint(12, 10*ms)
 	p = binary.LittleEndian.AppendUint64(p.key(99, 1), 7)
-	p = append(p, stringTable(profileStrings...)...)
+	p = append(p, stringTable(slices.Concat(profileStrings, labelStrings)...)...)
 	return binary.LittleEndian.AppendUint32(p.key(98, 5), 7)
 }
+
+// labelStrings are the keys and values of testProfile's labels, after
+// profileStrings in its table.
+var labelStrings = []string{"part", "a", "b"}
 
 // TestReadProfile: the total and the flat time of every function of
 // testProfile, which add up.
@@ -106,8 +116,35 @@ func TestReadProfile(t *testing.T) {
 	}
 }
 
+// TestReadLabeledProfile: the samples of each label of testProfile, by any of
+// a sample's labels; a number matches only an empty value, and a label that
+// no sample carries gives an empty profile.
+func TestReadLabeledProfile(t *testing.T) {
+	ms := time.Millisecond
+	for _, tt := range []struct {
+		key, value string
+		total      time.Duration
+		flat       map[string]time.Duration
+	}{
+		{"part", "a", 15 * ms, map[string]time.Duration{"main.f": 10 * ms, "?": 5 * ms}},
+		{"part", "b", 20 * ms, map[string]time.Duration{"main.g": 20 * ms}},
+		{"part", "", 1 * ms, map[string]time.Duration{"?": 1 * ms}},
+		{"b", "a", 5 * ms, map[string]time.Duration{"?": 5 * ms}},
+		{"a", "part", 0, map[string]time.Duration{}},
+	} {
+		p, err := ReadLabeledProfile(bytes.NewReader(gzipped(t, testProfile())), tt.key, tt.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Total != tt.total || !maps.Equal(p.Flat, tt.flat) {
+			t.Errorf("ReadLabeledProfile(%s = %q) = %v, %v; want %v, %v", tt.key, tt.value, p.Total, p.Flat, tt.total, tt.flat)
+		}
+	}
+}
+
 // TestReadProfileErrors: each broken input is an error that says what broke,
-// and none panics.
+// and none panics. A broken label is an error only where labels are read, so
+// ReadProfile reads those inputs.
 func TestReadProfileErrors(t *testing.T) {
 	cpu := pb{}.bytes(1, pb{}.varint(1, 3).varint(2, 4))
 	table := stringTable(profileStrings...)
@@ -148,6 +185,23 @@ func TestReadProfileErrors(t *testing.T) {
 			t.Errorf("%s: ReadProfile error %v, want one with %q", tt.name, err, tt.want)
 		}
 	}
+	for _, tt := range []struct {
+		name, want string
+		sample     pb // a sample of one value, cpu's, and a broken label
+	}{
+		{"a label that is a varint", "field 3 has wire type 0, want a message", pb{}.varint(2, 1).varint(3, 1)},
+		{"a key outside the strings", "string index 30 in a table of 9", pb{}.varint(2, 1).bytes(3, pb{}.varint(1, 30).varint(2, 1))},
+		{"a value outside the strings", "string index 40 in a table of 9", pb{}.varint(2, 1).bytes(3, pb{}.varint(1, 1).varint(2, 40))},
+	} {
+		data := gzipped(t, slices.Concat(cpu, pb{}.bytes(2, tt.sample), table))
+		if _, err := ReadProfile(bytes.NewReader(data)); err != nil {
+			t.Errorf("%s: ReadProfile error %v, want none: it skips labels", tt.name, err)
+		}
+		_, err := ReadLabeledProfile(bytes.NewReader(data), "part", "a")
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: ReadLabeledProfile error %v, want one with %q", tt.name, err, tt.want)
+		}
+	}
 }
 
 // spin returns the n-th number of a linear congruential sequence: a function
@@ -185,6 +239,33 @@ func TestReadProfileOfRuntime(t *testing.T) {
 	t.Logf("total %v, spin %v (x = %d)", p.Total, own, x)
 	if !(p.Total >= 50*time.Millisecond) || sum != p.Total || !(own >= p.Total/2) {
 		t.Errorf("total %v, flat %v in all and %v in spin; want ≥ 50ms, the total, and at least half", p.Total, sum, own)
+	}
+}
+
+// TestReadLabeledProfileOfRuntime: spin ran under pprof.Do with a label, and
+// then as long again without it. The labeled profile has at least 50 ms less
+// than the whole, and spin has most of it.
+func TestReadLabeledProfileOfRuntime(t *testing.T) {
+	var b bytes.Buffer
+	if err := pprof.StartCPUProfile(&b); err != nil {
+		t.Skip(err) // go test -cpuprofile holds the profiler
+	}
+	var x uint64
+	pprof.Do(context.Background(), pprof.Labels("part", "a"), func(context.Context) { x = spin(3e8) })
+	x += spin(3e8)
+	pprof.StopCPUProfile()
+	whole, err := ReadProfile(bytes.NewReader(b.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ReadLabeledProfile(bytes.NewReader(b.Bytes()), "part", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := p.Flat["llm/internal/testutil.spin"]
+	t.Logf("whole %v, labeled %v, spin in it %v (x = %d)", whole.Total, p.Total, own, x)
+	if !(p.Total >= 50*time.Millisecond) || !(p.Total <= whole.Total-50*time.Millisecond) || !(own >= p.Total/2) {
+		t.Errorf("labeled %v of %v, spin %v; want ≥ 50ms, at least 50ms less than the whole, and spin at least half", p.Total, whole.Total, own)
 	}
 }
 
