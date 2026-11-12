@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"llm/internal/bigram"
+	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/mlp"
 	"llm/internal/optim"
@@ -448,32 +449,29 @@ func TestRunTrainFrac(t *testing.T) {
 	}
 }
 
-// TestRunTest: -test adds the test loss of the trained model right after the
-// val loss, in the same units. Without it, TestRun's report has no test line.
-// The text has random lines: every chunk of abText is the same text, and its
-// val and test losses agree.
+// TestRunTest: -test adds recipe.PrintTest's lines of the trained model, scored
+// by its Losses, right after the val loss and before the sample. Without it,
+// TestRun's report has no test line. The text has random lines in 30 chunks,
+// so that val and test differ and each has 3 chunks to spread over: every chunk
+// of abText is the same text, and its val and test losses agree.
 func TestRunTest(t *testing.T) {
-	text := randomLines(12000, 1)
+	text := randomLines(30000, 1)
 	cfg := smallConfig(testutil.CorpusDir(t, text))
 	cfg.test = true
 	out := output(t, cfg)
 	ids, s := abSplit(t, text, 0)
 	m, log := trainByHand(t, cfg)
-	val, test := log[len(log)-1].Val, m.Loss(dataset.Uint16s(ids), s.Test.List())
-	if fmt.Sprintf("%.4f", val) == fmt.Sprintf("%.4f", test) {
-		t.Fatalf("val and test losses %v and %v agree to 4 decimals: the report cannot tell them apart", val, test)
+	c, err := recipe.Load(cfg.data, cfg.recipe())
+	if err != nil {
+		t.Fatal(err)
 	}
-	var want strings.Builder
-	for _, part := range []struct {
-		name string
-		nats float64
-		pos  []int
-	}{{"val  ", val, s.Val.List()}, {"test ", test, s.Test.List()}} {
-		fmt.Fprintf(&want, "%s loss %.4f nats = %.3f bits per character = %.3f bits per byte\n",
-			part.name, part.nats, part.nats/math.Ln2, bitsPerByte(part.nats, ids, part.pos))
-	}
-	if !strings.Contains(out, want.String()+"\nsample of") {
-		t.Errorf("output lacks %q before the sample:\n%s", want.String(), out)
+	val := log[len(log)-1].Val
+	var test strings.Builder
+	c.PrintTest(cli.NewPrinter(&test), func(pos []int) []float64 { return m.Losses(dataset.Uint16s(ids), pos) }, "")
+	want := fmt.Sprintf("\nval   loss %.4f nats = %.3f bits per character = %.3f bits per byte\n%s\nsample of",
+		val, val/math.Ln2, bitsPerByte(val, ids, s.Val.List()), test.String())
+	if !strings.Contains(out, want) || strings.Contains(test.String(), "NaN") {
+		t.Errorf("output lacks %q before the sample:\n%s", want, out)
 	}
 }
 
@@ -502,7 +500,8 @@ func TestRunBytesOfEachPart(t *testing.T) {
 	end, nats := log[len(log)-1], m.Loss(dataset.Uint16s(ids), s.Test.List())
 	for _, line := range []string{
 		fmt.Sprintf("val   loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", end.Val, end.Val/math.Ln2),
-		fmt.Sprintf("test  loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte\n", nats, nats/math.Ln2),
+		fmt.Sprintf("test  loss %.4f nats = %.3[2]f bits per character = %.3[2]f bits per byte, perplexity %.3[3]f per character = %.3[3]f per byte\n",
+			nats, nats/math.Ln2, math.Exp(nats)),
 		fmt.Sprintf("train loss %.4f nats = %.3f bits per character = %.3f bits per byte (a sample of %d positions)\n", end.Train, end.Train/math.Ln2,
 			bitsPerByte(end.Train, ids, sampleOf(cfg, s.Train, s.Val.List())), s.Val.Len()),
 	} {

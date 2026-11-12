@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"slices"
 	"testing"
 	"time"
 
@@ -30,18 +29,12 @@ func storyLosses(m *gpt.Model, c *Corpus) (map[int]storyLoss, []float64) {
 	losses := m.LossesAt(c.IDs, val, m.Config.LogStride())
 	stories := map[int]storyLoss{}
 	for k, p := range val {
-		s := storyOf(c.Starts, p)
+		s := segmentOf(c.Starts, p)
 		st := stories[s]
 		st.l, st.n = st.l+losses[k], st.n+1
 		stories[s] = st
 	}
 	return stories, losses
-}
-
-// storyOf returns the number of the segment of starts that holds position p.
-func storyOf(starts []int, p int) int {
-	s, _ := slices.BinarySearch(starts, p+1)
-	return s - 1
 }
 
 // sampleLoss returns the mean loss of the positions of sample, a sample of
@@ -51,7 +44,7 @@ func sampleLoss(stories map[int]storyLoss, starts []int, sample dataset.Ranges) 
 	var l float64
 	var n int
 	for _, run := range sample.Runs() {
-		for s := storyOf(starts, run.Lo); s <= storyOf(starts, run.Hi-1); s++ {
+		for s := segmentOf(starts, run.Lo); s <= segmentOf(starts, run.Hi-1); s++ {
 			l, n, m = l+stories[s].l, n+stories[s].n, m+1
 		}
 	}

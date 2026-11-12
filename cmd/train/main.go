@@ -54,14 +54,18 @@
 // the end it prints the train and val loss of the last point, and at -eval 0 val again
 // at a stride of 1, which reads every position from T ids and costs T passes over val,
 // or at -eval > 0 all of val at T/2, which on TinyStories takes minutes where a stride
-// of 1 would take days; then -n ids sampled with the seed -seed + 2 after -prompt, in
-// which \n stands for a newline (D14); a model that diverged gets neither val nor a
-// sample. -csv
-// writes the log, as cmd/mlp's, and -svg draws its losses. The test split stays closed
-// until phase 9. -cpuprofile writes a CPU profile of the run, from the model's
-// initialization to the end, and -memprofile, at the end, a profile of the
-// allocations since the program started, a sample of about one per 512 KB; both
-// are runtime/pprof's, for go tool pprof (D1 of tasks/08-tinystories.md).
+// of 1 would take days. -test then reads the test split, once, for a model chosen on
+// val (D10 of tasks/09-inference.md): the loss of all of test at the stride of that
+// last line of val, with its perplexity per id and per byte (D9); the counted bigram
+// of the baseline on test; and test − val of both, each with its standard error by
+// chunks or stories and that of test alone (derivation 10), for which val is scored
+// once more. Then come -n ids sampled with the seed -seed + 2 after -prompt, in which
+// \n stands for a newline (D14); a model that diverged gets neither val, test nor a
+// sample. -csv writes the log, as cmd/mlp's, and -svg draws its losses. -cpuprofile
+// writes a CPU profile of the run, from the model's initialization to the end, and
+// -memprofile, at the end, a profile of the allocations since the program started, a
+// sample of about one per 512 KB; both are runtime/pprof's, for go tool pprof (D1 of
+// tasks/08-tinystories.md).
 // The val at a stride of 1 takes about 3 minutes, most of a short run, so a profile of
 // training wants a run of thousands of steps. pprof's -focus on a caller cannot leave
 // it out, since the goroutines of a parallel product do not have their caller on
@@ -92,6 +96,7 @@
 //	go run ./cmd/train -accum 2 -eval 20000
 //	go run ./cmd/train -save run.ckpt && go run ./cmd/train -resume run.ckpt -save run.ckpt -csv loss.csv
 //	go run ./cmd/train -resume s.ckpt -prompts -n 0   # the continuations of a run that saved its last point in s.ckpt
+//	go run ./cmd/train -resume s.ckpt -test -n 0      # its test split
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -119,6 +124,7 @@ type config struct {
 	n                      int              // the length of the sample
 	prompt                 string           // the text the sample continues, with \n for a newline
 	prompts                bool             // continue the corpus's evaluation prompts after the sample
+	test                   bool             // read the test split once, at the end
 	csv, svg               string           // files for the log and its chart; "" for none
 	cpuprofile, memprofile string           // files for the profiles of the run; "" for none
 	save, resume           string           // the checkpoint to write at every point, and the one to resume; "" for none
@@ -127,7 +133,7 @@ type config struct {
 
 // own are the flags that do not fix a run, cmd/train's own: every other flag is a
 // field of the recipe, which -resume takes from its checkpoint.
-var own = map[string]bool{"data": true, "n": true, "prompt": true, "prompts": true, "csv": true, "svg": true,
+var own = map[string]bool{"data": true, "n": true, "prompt": true, "prompts": true, "test": true, "csv": true, "svg": true,
 	"cpuprofile": true, "memprofile": true, "save": true, "resume": true}
 
 func main() {
@@ -207,6 +213,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
 	fs.BoolVar(&cfg.prompts, "prompts", false, "after the sample, continue the corpus's evaluation prompts: the 44 of the TinyStories paper on tinystories, the openings of 20 val stories on polishstories")
+	fs.BoolVar(&cfg.test, "test", false, "also read the test split, once, for a model chosen on val: its loss and perplexity, the bigram's, and test - val")
 	fs.StringVar(&cfg.csv, "csv", "", "write the training log to this CSV file")
 	fs.StringVar(&cfg.svg, "svg", "", "draw the training log as an SVG chart into this file")
 	fs.StringVar(&cfg.cpuprofile, "cpuprofile", "", "write a CPU profile of the run to this file, for go tool pprof")
@@ -218,8 +225,9 @@ func newFlags(cfg *config) *flag.FlagSet {
 
 // run trains the GPT of cfg's recipe on its corpus, or with -resume continues the
 // run of a checkpoint, and writes the report to w, the progress lines as training
-// goes, timed by cfg.clock if it is not nil, val at a stride of 1 at -eval 0, a
-// sample at the end, and with -prompts the continuations of the evaluation
+// goes, timed by cfg.clock if it is not nil, val at a stride of 1 at -eval 0, with
+// -test the lines of test (recipe.PrintTest) at the stride of the last line of
+// val, a sample at the end, and with -prompts the continuations of the evaluation
 // prompts (recipe.PrintPrompts); with -save it writes the run's checkpoint at
 // every point, with -csv and -svg the log and its chart, and with -cpuprofile
 // and -memprofile the profiles. It returns an error for a recipe that fails
@@ -282,9 +290,17 @@ func run(w io.Writer, cfg config) (err error) {
 		return errors.Join(fmt.Errorf("checkpoint: %w", saved), out.Err())
 	}
 	last := log[len(log)-1]
+	g := x.Model.(*gpt.Model)
 	if !last.Diverged() && r.Eval == 0 {
 		val := c.Split.Val.List()
-		c.PrintPart(out, recipe.Part{Name: "val", Nats: x.Model.(*gpt.Model).LossAt(c.IDs, val, 1), Pos: val, Note: " (S = 1)"})
+		c.PrintPart(out, recipe.Part{Name: "val", Nats: g.LossAt(c.IDs, val, 1), Pos: val, Note: " (S = 1)"})
+	}
+	if !last.Diverged() && cfg.test {
+		s := 1 // the stride of the last line of val
+		if r.Eval > 0 {
+			s = g.Config.LogStride()
+		}
+		c.PrintTest(out, func(pos []int) []float64 { return g.LossesAt(c.IDs, pos, s) }, fmt.Sprintf(" (S = %d)", s))
 	}
 	if err := x.PrintSample(out, c, last, start, prompt, cfg.n); err != nil {
 		return err

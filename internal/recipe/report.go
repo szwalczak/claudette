@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"llm/internal/bigram"
 	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/plot"
@@ -16,20 +17,138 @@ import (
 )
 
 // Part is a line of the losses that end a report: the mean loss Nats of the
-// positions Pos, in the part of the text called Name, with Note after it.
+// positions Pos, in the part of the text called Name, with Note after it. The
+// line of test also gives its Perplexity (D9 of tasks/09-inference.md).
 type Part struct {
-	Name string
-	Nats float64
-	Pos  []int
-	Note string
+	Name       string
+	Nats       float64
+	Pos        []int
+	Note       string
+	Perplexity bool
 }
 
 // PrintPart writes p to out, in nats, in bits per id and in bits per byte of
 // UTF-8, the latter over the bytes of the positions p scored (D16 of
-// tasks/06-bpe.md).
+// tasks/06-bpe.md). With p.Perplexity it also gives the perplexity per id,
+// e^nats, and per byte, 2^(bits per byte): the number of equally likely
+// choices that would leave the model as unsure (derivation 9 of
+// tasks/09-inference.md). Only the second compares across tokenizers.
 func (c *Corpus) PrintPart(out *cli.Printer, p Part) {
-	out.Printf("%-5s loss %.4f nats = %.3f bits per %s = %.3f bits per byte%s\n",
-		p.Name, p.Nats, p.Nats/math.Ln2, c.Unit, p.Nats*c.BitsPerNat(p.Pos), p.Note)
+	bpb, ppl := p.Nats*c.BitsPerNat(p.Pos), ""
+	if p.Perplexity {
+		ppl = fmt.Sprintf(", perplexity %.3f per %s = %.3f per byte", math.Exp(p.Nats), c.Unit, math.Exp2(bpb))
+	}
+	out.Printf("%-5s loss %.4f nats = %.3f bits per %s = %.3f bits per byte%s%s\n",
+		p.Name, p.Nats, p.Nats/math.Ln2, c.Unit, bpb, ppl, p.Note)
+}
+
+// PrintTest writes to out the lines that -test adds to a report, which read
+// c's test split once, for a model chosen without it (D9 and D10 of
+// tasks/09-inference.md):
+//   - the model's loss on all of test, as PrintPart gives val's, with its
+//     perplexity and note after it;
+//   - the counted bigram of the report's baseline, at its α, on test, as the
+//     line of the baseline gives val's;
+//   - test − val of the model and of the bigram, each with its standard error
+//     by segments, chunks or stories, √(SE_val² + SE_test²) since the two
+//     splits share none (derivation 10), how many standard errors it is, and
+//     the standard error of test alone.
+//
+// losses scores the positions of a part, as the report's last line of val
+// scored them: an MLP's Losses, a GPT's LossesAt at that line's stride. It is
+// called on all of val, whose spread the line's mean does not keep, and then
+// on all of test. A model that diverged gives NaN or +Inf, and so does a
+// standard error over one segment (meanError).
+func (c *Corpus) PrintTest(out *cli.Printer, losses func(pos []int) []float64, note string) {
+	val, test := c.Split.Val.List(), c.Split.Test.List()
+	_, alpha := c.Baseline()
+	p := bigram.CountRanges(c.IDs, c.Train, c.Tok.Size()).Probs(alpha)
+	model := c.gapOf(val, test, losses)
+	counted := c.gapOf(val, test, func(pos []int) []float64 { return bigram.Losses(p, c.IDs, pos) })
+	c.PrintPart(out, Part{Name: "test", Nats: model.test, Pos: test, Note: note, Perplexity: true})
+	out.Printf("baseline: the counted bigram, alpha = %v: test %.4f\n", alpha, counted.test)
+	for _, g := range []struct {
+		name string
+		gap
+	}{{"model:", model}, {"bigram:", counted}} {
+		out.Printf("test - val of the %-7s %+.4f nats, standard error %.4f by %s (%+.1f SE), of test alone %.4f\n",
+			g.name, g.diff, g.se, c.segments(), g.diff/g.se, g.seTest)
+	}
+}
+
+// gap is what PrintTest says of one model: its mean loss on test and that
+// mean's standard error, test − val, and the standard error of that difference.
+type gap struct{ test, seTest, diff, se float64 }
+
+// gapOf returns the gap of the model whose losses scores the positions val and
+// test of c, each split's error by c's segments (meanError).
+func (c *Corpus) gapOf(val, test []int, losses func(pos []int) []float64) gap {
+	mv, sv := meanError(c.Starts, val, losses(val))
+	mt, st := meanError(c.Starts, test, losses(test))
+	return gap{mt, st, mt - mv, math.Hypot(sv, st)}
+}
+
+// meanError returns the mean of losses, the losses of the positions pos, and
+// its standard error when the positions of a segment, one of those that starts
+// begins, move together (derivation 10 of tasks/09-inference.md, as derivation
+// 7 of tasks/04-mlp.md computed it on chunks). With Sₛ the sum of the nₛ
+// losses in segment s, N = Σ nₛ, μ = Σ Sₛ / N and K the segments that pos
+// touches,
+//
+//	SE² = K/(K−1) · Σₛ (Sₛ − nₛ·μ)² / N²
+//
+// the variance of a mean of K independent segments, each weighed by its
+// positions, read from how far their sums stray from their share of the mean.
+// Independent positions give about s/√N, and positions of a segment that move
+// together give more.
+//
+// Contract:
+//   - the mean is the sum of losses, in order, over N
+//   - one segment gives an SE of NaN: it says nothing of how segments spread
+//   - a loss that is not finite gives a NaN or infinite mean and a NaN SE
+//
+// Panics unless there are as many losses as positions, at least one, and the
+// positions ascend, as a split's List gives them.
+func meanError(starts, pos []int, losses []float64) (mean, se float64) {
+	if len(pos) == 0 || len(losses) != len(pos) {
+		panic(fmt.Sprintf("recipe: meanError: %d losses of %d positions, want as many, at least one", len(losses), len(pos)))
+	}
+	for _, l := range losses {
+		mean += l
+	}
+	n := float64(len(pos))
+	mean /= n
+	k, seg := 1, segmentOf(starts, pos[0])
+	var sum, dev float64 // Σ (Sₛ − nₛ·μ)² of the segments before seg, and Sₛ − nₛ·μ of seg so far
+	for i, p := range pos {
+		if i > 0 && p <= pos[i-1] {
+			panic(fmt.Sprintf("recipe: meanError: position %d after %d, want ascending positions", p, pos[i-1]))
+		}
+		if s := segmentOf(starts, p); s != seg {
+			sum, dev, seg, k = sum+dev*dev, 0, s, k+1
+		}
+		dev += losses[i] - mean
+	}
+	if k == 1 {
+		return mean, math.NaN()
+	}
+	return mean, math.Sqrt(float64(k)/float64(k-1)*(sum+dev*dev)) / n
+}
+
+// segmentOf returns the number of the segment that holds position p: the last
+// of starts, ascending, that is at most p, or −1 if none is.
+func segmentOf(starts []int, p int) int {
+	s, _ := slices.BinarySearch(starts, p+1)
+	return s - 1
+}
+
+// segments names, in the plural, the segments that c's split deals: "stories"
+// on a corpus of stories, "chunks" on the others.
+func (c *Corpus) segments() string {
+	if c.Stories {
+		return "stories"
+	}
+	return "chunks"
 }
 
 // named returns the optimizer's name as a line and a chart's title join it: with
@@ -66,14 +185,14 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	r, s, v := x.Recipe, c.Split, c.Tok.Size()
 	out.Printf("%s: %d %ss in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
 		c.Name, len(c.IDs), c.Unit, c.Bytes, v, math.Log(float64(v)))
-	segments, whole := fmt.Sprintf("chunks of %d", dataset.Chunk), "chunks" // what the split deals
-	if c.Stories {
-		segments, whole = "stories", "stories"
+	split := c.segments() // what the split deals
+	if !c.Stories {
+		split = fmt.Sprintf("chunks of %d", dataset.Chunk)
 	}
 	out.Printf("split by %s from position %d: train %d, val %d, test %d positions\n",
-		segments, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
+		split, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
 	if r.TrainFrac < 1 {
-		out.Printf("train-frac %v: %d of the %d train positions, in whole %s\n", r.TrainFrac, c.Train.Len(), s.Train.Len(), whole)
+		out.Printf("train-frac %v: %d of the %d train positions, in whole %s\n", r.TrainFrac, c.Train.Len(), s.Train.Len(), c.segments())
 	}
 	baseline, alpha := c.Baseline()
 	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
@@ -97,7 +216,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	sample := x.TC.Sample(x.Train, x.Val)
 	if r.Eval > 0 {
 		out.Printf("log: samples of whole %s, at least %d positions each: val %d of %d, seed %d; train %d, seed %d\n",
-			whole, r.Eval, len(x.Val), s.Val.Len(), r.Seed+3, len(sample), r.Seed+4)
+			c.segments(), r.Eval, len(x.Val), s.Val.Len(), r.Seed+3, len(sample), r.Seed+4)
 	}
 	first := 0 // the step training starts from
 	if x.TC.From != nil {
@@ -124,15 +243,15 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	if len(sample) == c.Train.Len() { // the sample is all of train (D7 of tasks/04-mlp.md)
 		note = fmt.Sprintf(" (all %d positions)", c.Train.Len())
 	}
-	c.PrintPart(out, Part{"train", last.Train, sample, note})
+	c.PrintPart(out, Part{Name: "train", Nats: last.Train, Pos: sample, Note: note})
 	if r.Eval == 0 {
-		c.PrintPart(out, Part{"val", last.Val, x.Val, aside(stride)})
+		c.PrintPart(out, Part{Name: "val", Nats: last.Val, Pos: x.Val, Note: aside(stride)})
 		return log
 	}
-	c.PrintPart(out, Part{"val", last.Val, x.Val, aside(fmt.Sprintf("a sample of %d positions", len(x.Val)), stride)})
+	c.PrintPart(out, Part{Name: "val", Nats: last.Val, Pos: x.Val, Note: aside(fmt.Sprintf("a sample of %d positions", len(x.Val)), stride)})
 	if !last.Diverged() && last.Step == r.Steps {
 		all := s.Val.List()
-		c.PrintPart(out, Part{"val", x.Model.Loss(c.IDs, all), all, aside(fmt.Sprintf("all %d positions", len(all)), stride)})
+		c.PrintPart(out, Part{Name: "val", Nats: x.Model.Loss(c.IDs, all), Pos: all, Note: aside(fmt.Sprintf("all %d positions", len(all)), stride)})
 	}
 	return log
 }

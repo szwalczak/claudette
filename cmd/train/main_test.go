@@ -372,6 +372,50 @@ func TestRunEval(t *testing.T) {
 	}
 }
 
+// TestRunTest (D10 of tasks/09-inference.md): -test adds recipe.PrintTest's lines of
+// the model that recipe.New trains, scored by LossesAt at the stride of the last
+// line of val: right after val at S = 1 on characters, and after all of val at T/2
+// on stories with -eval, each before the sample. TestRun's report, without it, has
+// no test line, and TestRunDiverges none for a model that diverged.
+func TestRunTest(t *testing.T) {
+	dir := t.TempDir()
+	stories := make([]string, 400)
+	for k := range stories {
+		stories[k] = fmt.Sprintf("Story %d. Ala ma kota, a kot ma Alę.", k)
+	}
+	tokentest.Stories(t, dir, "polishstories", stories, 300)
+	for _, tt := range []struct {
+		name   string
+		dir    string
+		change func(r *recipe.Recipe)
+		stride int
+		val    string // the end of the last line of val
+	}{
+		{"characters", testutil.CorpusDir(t, abText), func(*recipe.Recipe) {}, 1, " (S = 1)\n"},
+		{"stories", dir, func(r *recipe.Recipe) { r.Corpus, r.Vocab, r.Eval = "polishstories", 300, 100 }, 4, ", S = 4)\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := smallConfig(tt.dir)
+			tt.change(&cfg.recipe)
+			cfg.test = true
+			out := output(t, cfg)
+			c, err := recipe.Load(tt.dir, cfg.recipe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := recipe.New(cfg.recipe, c)
+			trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+			var test strings.Builder
+			c.PrintTest(cli.NewPrinter(&test), func(pos []int) []float64 {
+				return x.Model.(*gpt.Model).LossesAt(c.IDs, pos, tt.stride)
+			}, fmt.Sprintf(" (S = %d)", tt.stride))
+			if want := tt.val + test.String() + "\nsample of 20 "; !strings.Contains(out, want) {
+				t.Errorf("no %q in\n%s", want, out)
+			}
+		})
+	}
+}
+
 // TestRunPrompts (D15 of tasks/08-tinystories.md): -prompts ends the report, after
 // the sample, with recipe.PrintPrompts of the prompts' file on the model that
 // recipe.New trains; -resume from the last point continues them the same, which
@@ -627,13 +671,14 @@ func TestRunErrors(t *testing.T) {
 }
 
 // TestRunDiverges: a model that diverged gets no val at S = 1, whose T passes over val
-// would give NaN, and no sample; the log is still written.
+// would give NaN, no test, even with -test, and no sample; the log is still written.
 func TestRunDiverges(t *testing.T) {
 	cfg := smallConfig(testutil.CorpusDir(t, abText))
 	cfg.recipe.LR = 1e30
 	cfg.csv = filepath.Join(t.TempDir(), "loss.csv")
+	cfg.test = true
 	out := output(t, cfg)
-	if !strings.Contains(out, "training stopped at step") || strings.Contains(out, "(S = 1)") ||
+	if !strings.Contains(out, "training stopped at step") || strings.Contains(out, "(S = 1)") || strings.Contains(out, "test  loss") ||
 		!strings.HasSuffix(out, "\nno sample from a model that diverged\n") {
 		t.Errorf("the report of a run that diverged:\n%s", out)
 	}

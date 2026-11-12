@@ -9,7 +9,8 @@
 // here, to internal/nn. tasks/08-tinystories.md added CountRanges, NLLRanges and
 // BaselineRanges, which read a text as a model reads it, at positions held as
 // runs, so that a corpus of 550 million tokens is counted without a copy or a
-// list.
+// list; and tasks/09-inference.md Losses, the loss of each position, from
+// which a report reads the standard error of the baseline's test.
 //
 // Conventions:
 //   - A text is a []int of token ids in [0, V) (internal/tokenizer), or the
@@ -233,6 +234,34 @@ func NLLRanges(p *tensor.Tensor, text []uint16, pos dataset.Ranges) float64 {
 		}
 	}
 	return sum / float64(pos.Len())
+}
+
+// Losses returns the loss of every position of pos, in order, under the
+// transition matrix p: the terms of NLLAt, one per position, of a text as a
+// model reads it,
+//
+//	ℓₜ = −ln P[text[t−1], text[t]]   (nats)
+//
+// so that a test number's standard error can be read from how they spread over
+// the segments of a text (derivation 10 of tasks/09-inference.md).
+//
+// Contract:
+//   - their sum in order, over len(pos), is NLLAt(p, dataset.Ints(text), pos),
+//     bit for bit
+//   - +Inf for a pair with P = 0; no positions give none
+//
+// A p that is a view is read through Contiguous.
+//
+// Panics as NLLAt does.
+func Losses(p *tensor.Tensor, text []uint16, pos []int) []float64 {
+	v := vocabSize("Losses", p)
+	p = p.Contiguous()
+	losses := make([]float64, len(pos))
+	for k, t := range pos {
+		i, j := pairAt("Losses", text, t, v)
+		losses[k] = -math.Log(float64(p.Data[i*v+j]))
+	}
+	return losses
 }
 
 // BaselineRanges is Baseline of a text as a model reads it, its train and val

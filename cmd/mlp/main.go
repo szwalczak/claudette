@@ -59,8 +59,11 @@
 // whose val loss is not finite, gives no sample. -csv writes the log as
 // step,batch,train,val,norm,max_norm,clipped, whatever -clip, and -svg draws
 // its losses (cmd/plot -cols draws the other columns). The test split is read
-// only with -test, which also prints the test loss: once, for a model chosen
-// without it (D1). For example:
+// only with -test, once, for a model chosen without it (D1): after val, the test
+// loss with its perplexity per character and per byte, the counted bigram's
+// test loss, and test − val of both, each with its standard error by chunks and
+// that of test alone (D9, D10 and derivation 10 of tasks/09-inference.md). For
+// example:
 //
 //	go run ./cmd/mlp
 //	go run ./cmd/mlp -corpus pan-tadeusz -act gelu -csv loss.csv -svg loss.svg
@@ -154,7 +157,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.corpus, "corpus", def.Corpus, "corpus: shakespeare or pan-tadeusz")
 	fs.IntVar(&cfg.cut, "cut", def.Cut, "keep only the first cut characters of the corpus; 0: all")
 	fs.Float64Var(&cfg.trainFrac, "train-frac", def.TrainFrac, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
-	fs.BoolVar(&cfg.test, "test", false, "also print the test loss: read the test split once, for the model chosen on val")
+	fs.BoolVar(&cfg.test, "test", false, "also read the test split, once, for a model chosen on val: its loss and perplexity, the bigram's, and test - val")
 	fs.IntVar(&cfg.context, "context", def.Context, fmt.Sprintf("characters of context n, 1 to %d", mlp.MaxContext))
 	fs.IntVar(&cfg.emb, "emb", def.Emb, "numbers per embedding d")
 	fs.IntVar(&cfg.hidden, "hidden", def.Hidden, "hidden units H per layer")
@@ -262,8 +265,7 @@ func run(w io.Writer, cfg config) error {
 	out := cli.NewPrinter(w)
 	log := x.TrainAndReport(out, c)
 	if cfg.test {
-		test := c.Split.Test.List()
-		c.PrintPart(out, recipe.Part{Name: "test", Nats: x.Model.Loss(c.IDs, test), Pos: test})
+		c.PrintTest(out, func(pos []int) []float64 { return x.Model.Losses(c.IDs, pos) }, "")
 	}
 	if err := x.PrintSample(out, c, log[len(log)-1], start, prompt, cfg.n); err != nil {
 		return err

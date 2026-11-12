@@ -5,11 +5,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"llm/internal/bigram"
 	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/plot"
@@ -335,5 +337,172 @@ func TestWriteFiles(t *testing.T) {
 	}
 	if err := x.WriteFiles("", bad, c, log); err == nil {
 		t.Error("a chart in a missing directory: no error")
+	}
+}
+
+// TestPrintPartPerplexity (derivation 9 of tasks/09-inference.md): a loss of
+// ln 4 nats is 2 bits per character, as uncertain as a fair choice among 4, and
+// over letters of two bytes it is 1 bit per byte, a choice among 2 per byte. A
+// line without Perplexity says none.
+func TestPrintPartPerplexity(t *testing.T) {
+	c, err := Load(testutil.CorpusDir(t, abText), small())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		pos  []int
+		ppl  bool
+		want string
+	}{
+		{[]int{1, 2}, true, "test  loss 1.3863 nats = 2.000 bits per character = 2.000 bits per byte, perplexity 4.000 per character = 4.000 per byte (note)\n"},
+		{[]int{0, 3}, true, "test  loss 1.3863 nats = 2.000 bits per character = 1.000 bits per byte, perplexity 4.000 per character = 2.000 per byte (note)\n"},
+		{[]int{1, 2}, false, "test  loss 1.3863 nats = 2.000 bits per character = 2.000 bits per byte (note)\n"},
+	} {
+		var b strings.Builder
+		c.PrintPart(cli.NewPrinter(&b), Part{Name: "test", Nats: math.Log(4), Pos: tt.pos, Note: " (note)", Perplexity: tt.ppl})
+		if b.String() != tt.want {
+			t.Errorf("positions %v, perplexity %v:\n%q\nwant\n%q", tt.pos, tt.ppl, b.String(), tt.want)
+		}
+	}
+}
+
+// TestMeanError (derivation 10 of tasks/09-inference.md), by hand: the losses 1,
+// 1, 3, 3 have μ = 2 and s = 1. In two segments of two the error is that of two
+// positions, √(2/1 · (2² + 2²)/4²) = 1; in four segments of one it is √(4/3 ·
+// 4/16); two segments of the same mean have none. Segments are told by starts,
+// of any length, and a position on a start is in the segment it starts. One
+// segment gives NaN, and a loss of +Inf an infinite mean.
+func TestMeanError(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		starts, pos  []int
+		losses       []float64
+		mean, wantSE float64
+	}{
+		{"two segments, each of one loss", []int{0, 10}, []int{0, 1, 10, 11}, []float64{1, 1, 3, 3}, 2, 1},
+		{"two segments of the same mean", []int{0, 10}, []int{0, 1, 10, 11}, []float64{1, 3, 1, 3}, 2, 0},
+		{"four segments", []int{0, 5, 10, 15}, []int{0, 6, 10, 16}, []float64{1, 1, 3, 3}, 2, math.Sqrt(1.0 / 3)},
+		// Segments 0, 0, 1, 2: −2, 1, 1, so 3/2 · 6/16.
+		{"three segments of different sizes", []int{0, 3, 6}, []int{0, 1, 3, 7}, []float64{1, 1, 3, 3}, 2, 0.75},
+		// Positions 3 and 4 open segments 1 and 2, and 8 is in 2: S − nμ = 2 and −2, so 2/1 · 8/9.
+		{"positions on the starts", []int{0, 3, 4, 9}, []int{3, 4, 8}, []float64{4, 1, 1}, 2, 4.0 / 3},
+		// The segments that pos touches, 0 and 2, not the 3 of starts: −½ and ½, so 2/1 · ½/2².
+		{"a segment with no position", []int{0, 2, 4}, []int{0, 4}, []float64{1, 2}, 1.5, 0.5},
+		// Their deviations add up to 5.6e-17 in float64, not 0, so K/(K−1) = 1/0 alone would give +Inf.
+		{"one segment", []int{0, 10}, []int{1, 2, 3}, []float64{0.1, 0.2, 0.7}, 1.0 / 3, math.NaN()},
+		{"a loss of +Inf", []int{0, 10}, []int{1, 11}, []float64{1, math.Inf(1)}, math.Inf(1), math.NaN()},
+	} {
+		mean, se := meanError(tt.starts, tt.pos, tt.losses)
+		if !testutil.Same(mean, tt.mean) || !(math.Abs(se-tt.wantSE) <= 1e-15) && !(math.IsNaN(se) && math.IsNaN(tt.wantSE)) {
+			t.Errorf("%s: meanError = %v, %v, want %v, %v", tt.name, mean, se, tt.mean, tt.wantSE)
+		}
+	}
+	for _, tt := range []struct {
+		name   string
+		pos    []int
+		losses []float64
+		want   string
+	}{
+		{"no position", nil, nil, "recipe: meanError: 0 losses of 0 positions"},
+		{"a loss short", []int{1, 2}, []float64{1}, "recipe: meanError: 1 losses of 2 positions"},
+		{"a position twice", []int{1, 2, 2}, []float64{1, 1, 1}, "recipe: meanError: position 2 after 2"},
+		{"descending", []int{2, 1}, []float64{1, 1}, "recipe: meanError: position 1 after 2"},
+	} {
+		testutil.MustPanicWith(t, tt.name, tt.want, func() { meanError([]int{0}, tt.pos, tt.losses) })
+	}
+}
+
+// TestPrintTest (D9, D10 and derivation 10 of tasks/09-inference.md): on a random
+// text of 30 chunks, 3 in val, 3 in test and half of the rest kept for train, the
+// lines of test are the model's loss on all of test, the mean of what losses gives
+// there, in bits per byte over test's bytes (ą takes two), with its perplexity and
+// the note; the counted bigram of the baseline, counted on the kept chunks at its
+// α, on test; and test − val of both, with the standard error of each split by
+// chunks of 1000 characters, as chunkSE of tasks/04-mlp.md computed it, and that
+// of test alone. losses is called on val, then on test. On a corpus of stories the
+// error is by stories.
+func TestPrintTest(t *testing.T) {
+	var text strings.Builder
+	for _, id := range testutil.RandomText(tensor.NewRNG(1), 30000, 3) {
+		text.WriteString([]string{"\n", "b", "ą"}[id]) // the ids of tokenizer.NewChar
+	}
+	r := small()
+	r.TrainFrac = 0.5 // the bigram is counted on the train chunks that the run keeps, as the baseline's line has it
+	c, err := Load(testutil.CorpusDir(t, text.String()), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, test := c.Split.Val.List(), c.Split.Test.List()
+	scores := func(pos []int) []float64 { // a model whose loss changes from chunk to chunk and within one
+		l := make([]float64, len(pos))
+		for k, p := range pos {
+			l[k] = float64(c.IDs[p]) + float64(p%1000)/1000
+		}
+		return l
+	}
+	_, alpha := c.Baseline()
+	p := bigram.CountAt(dataset.Ints(c.IDs), c.Train.List(), 3).Probs(alpha)
+	counted := func(pos []int) []float64 {
+		l := make([]float64, len(pos))
+		for k, t := range pos {
+			l[k] = -math.Log(float64(p.Data[int(c.IDs[t-1])*3+int(c.IDs[t])]))
+		}
+		return l
+	}
+	byChunks := func(pos []int, losses func([]int) []float64) (mean, se float64) {
+		l, dev := losses(pos), map[int]float64{}
+		for _, x := range l {
+			mean += x
+		}
+		mean /= float64(len(l))
+		for k, p := range pos {
+			dev[p/1000] += l[k] - mean
+		}
+		var sum float64
+		for _, d := range dev {
+			sum += d * d
+		}
+		n, k := float64(len(l)), float64(len(dev))
+		return mean, math.Sqrt(k/(k-1)*sum) / n
+	}
+	bytes := len(test)
+	for _, p := range test {
+		if c.IDs[p] == 2 {
+			bytes++
+		}
+	}
+	mv, sv := byChunks(val, scores)
+	mt, st := byChunks(test, scores)
+	bv, bsv := byChunks(val, counted)
+	bt, bst := byChunks(test, counted)
+	if !(math.Abs(mt-mv) >= 1e-4 && math.Abs(bt-bv) >= 1e-4) { // printed to 4 decimals, so a swap shows
+		t.Fatalf("test − val %v and %v: the lines cannot tell val from test", mt-mv, bt-bv)
+	}
+	bpb := mt / math.Ln2 * float64(len(test)) / float64(bytes)
+	gm, gb := math.Hypot(sv, st), math.Hypot(bsv, bst)
+	want := fmt.Sprintf("test  loss %.4f nats = %.3f bits per character = %.3f bits per byte, perplexity %.3f per character = %.3f per byte (S = 3)\n",
+		mt, mt/math.Ln2, bpb, math.Exp(mt), math.Exp2(bpb)) +
+		fmt.Sprintf("baseline: the counted bigram, alpha = %v: test %.4f\n", alpha, bt) +
+		fmt.Sprintf("test - val of the model:  %+.4f nats, standard error %.4f by chunks (%+.1f SE), of test alone %.4f\n", mt-mv, gm, (mt-mv)/gm, st) +
+		fmt.Sprintf("test - val of the bigram: %+.4f nats, standard error %.4f by chunks (%+.1f SE), of test alone %.4f\n", bt-bv, gb, (bt-bv)/gb, bst)
+	var calls [][]int
+	var b strings.Builder
+	c.PrintTest(cli.NewPrinter(&b), func(pos []int) []float64 { calls = append(calls, pos); return scores(pos) }, " (S = 3)")
+	if b.String() != want {
+		t.Errorf("PrintTest:\n%s\nwant\n%s", b.String(), want)
+	}
+	if len(calls) != 2 || !slices.Equal(calls[0], val) || !slices.Equal(calls[1], test) {
+		t.Errorf("losses was called on %d parts, want val and then test", len(calls))
+	}
+
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	if c, err = Load(dir, smallStories("polishstories")); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	c.PrintTest(cli.NewPrinter(&b), func(pos []int) []float64 { return make([]float64, len(pos)) }, "")
+	if got := b.String(); strings.Count(got, " by stories (") != 2 {
+		t.Errorf("on stories:\n%s\nwant both errors by stories", got)
 	}
 }

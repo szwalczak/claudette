@@ -90,8 +90,8 @@ func readFile(t *testing.T, path string) []byte {
 // not parse is the flag package's error, as without -resume.
 func TestParseResume(t *testing.T) {
 	cfg, err := parse([]string{"-resume", "run.ckpt", "-save", "next.ckpt", "-data", "d", "-n", "5", "-prompt", "a", "-prompts",
-		"-csv", "c", "-svg", "s", "-cpuprofile", "p", "-memprofile", "m"})
-	if err != nil || cfg.resume != "run.ckpt" || cfg.save != "next.ckpt" || !cfg.prompts || cfg.recipe != recipe.Phase7() {
+		"-test", "-csv", "c", "-svg", "s", "-cpuprofile", "p", "-memprofile", "m"})
+	if err != nil || cfg.resume != "run.ckpt" || cfg.save != "next.ckpt" || !cfg.prompts || !cfg.test || cfg.recipe != recipe.Phase7() {
 		t.Errorf("-resume with the program's own flags: %+v, %v", cfg, err)
 	}
 	for _, tt := range []struct {

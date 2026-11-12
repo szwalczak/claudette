@@ -462,7 +462,10 @@ func TestBaseline(t *testing.T) {
 // NLLAt and Baseline give on the same text as ints at the list of the same
 // positions, bit for bit: over runs with gaps, over runs of one position, from
 // position 1, with no train position, where every row is uniform, and with a val
-// pair that train never had, which is +Inf at α = 0.
+// pair that train never had, which is +Inf at α = 0. Losses are NLLAt of each
+// position alone, and their mean in order is NLLAt's, bit for bit; a pair that
+// train never had is +Inf there too, the positions need not ascend, and a view
+// of P, Pᵀ, is read as the matrix it shows.
 func TestRanges(t *testing.T) {
 	const v = 5
 	text := testutil.RandomText(tensor.NewRNG(1), 300, v)
@@ -492,6 +495,17 @@ func TestRanges(t *testing.T) {
 				if math.Float64bits(got) != math.Float64bits(want) {
 					t.Errorf("α %v: NLLRanges = %v, NLLAt = %v", alpha, got, want)
 				}
+				losses := Losses(p, text, tt.val.List())
+				var sum float64
+				for k, l := range losses {
+					sum += l
+					if pos := tt.val.List()[k]; l != NLLAt(p, ids, []int{pos}) {
+						t.Errorf("α %v: Losses at position %d = %v, NLLAt of it alone %v", alpha, pos, l, NLLAt(p, ids, []int{pos}))
+					}
+				}
+				if mean := sum / float64(len(losses)); len(losses) != tt.val.Len() || math.Float64bits(mean) != math.Float64bits(want) {
+					t.Errorf("α %v: %d Losses of mean %v, want %d of NLLAt's %v", alpha, len(losses), mean, tt.val.Len(), want)
+				}
 			}
 			loss, alpha := BaselineRanges(text, tt.train, tt.val, v)
 			wantLoss, wantAlpha := Baseline(ids, tt.train.List(), tt.val.List(), v)
@@ -506,6 +520,20 @@ func TestRanges(t *testing.T) {
 	if got := NLLRanges(Count(ids, v).Probs(1), text, dataset.Ranges{}); !math.IsNaN(got) {
 		t.Errorf("no val position: NLLRanges = %v, want NaN", got)
 	}
+	p := CountRanges(text, ranges(1, 250), v).Probs(0)
+	if got := Losses(p, text, []int{252, 251}); !math.IsInf(got[0], 1) || math.IsInf(got[1], 0) {
+		t.Errorf("Losses of a pair that train never had, then of one it had = %v, want +Inf and a number", got)
+	}
+	if got := Losses(p, text, nil); len(got) != 0 {
+		t.Errorf("no position: Losses = %v, want none", got)
+	}
+	p = CountRanges(text, ranges(1, 300), v).Probs(1)
+	for k, l := range Losses(p.Transpose(0, 1), text, []int{5, 6}) { // Pᵀ[i, j] = P[j, i]
+		at := []int{5, 6}[k]
+		if want := -math.Log(float64(p.Data[int(text[at])*v+int(text[at-1])])); l != want {
+			t.Errorf("Losses of Pᵀ at position %d = %v, want −ln P[%d, %d] = %v", at, l, text[at], text[at-1], want)
+		}
+	}
 }
 
 // ranges returns the runs [bounds[0], bounds[1]), [bounds[2], bounds[3]), ….
@@ -519,7 +547,7 @@ func ranges(bounds ...int) dataset.Ranges {
 
 // TestRangesBadInputPanics: a position outside [1, len(text)), an id outside
 // [0, v) and a matrix that is not square panic with the message of the
-// function that was called.
+// function that was called, of the runs or of Losses.
 func TestRangesBadInputPanics(t *testing.T) {
 	text := []uint16{0, 1, 2, 0}
 	p := Count(dataset.Ints(text), 3).Probs(0)
@@ -535,6 +563,10 @@ func TestRangesBadInputPanics(t *testing.T) {
 		{"NLLRanges past the text", func() { NLLRanges(p, text, ranges(3, 5)) }, "bigram: NLLRanges: position 4 is outside [1, 4)"},
 		{"NLLRanges of an id outside V", func() { NLLRanges(p, []uint16{3, 0}, ranges(1, 2)) }, "bigram: NLLRanges: pair (3, 0) at position 1 is outside [0, 3)"},
 		{"NLLRanges of a matrix that is not square", func() { NLLRanges(tensor.New(3, 4), text, ranges(1, 2)) }, "bigram: NLLRanges: P has shape [3 4]"},
+		{"Losses at position 0", func() { Losses(p, text, []int{1, 0}) }, "bigram: Losses: position 0 is outside [1, 4)"},
+		{"Losses past the text", func() { Losses(p, text, []int{4}) }, "bigram: Losses: position 4 is outside [1, 4)"},
+		{"Losses of an id outside V", func() { Losses(p, []uint16{3, 0}, []int{1}) }, "bigram: Losses: pair (3, 0) at position 1 is outside [0, 3)"},
+		{"Losses of a matrix that is not square", func() { Losses(tensor.New(3, 4), text, []int{1}) }, "bigram: Losses: P has shape [3 4]"},
 	} {
 		func() {
 			defer func() {

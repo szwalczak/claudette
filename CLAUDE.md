@@ -103,6 +103,7 @@ go run ./cmd/train -corpus pan-tadeusz -dropout 0.2 -prompt '🙂\n'  # the poem
 go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -beta2 0.95 -wd 0.1 \
   -warmup 330 -steps 3300 -accum 4 -every 250 -eval 524288 -save s.ckpt  # phase 8's S on 27M tokens of the stories (about 40 min)
 go run ./cmd/train -resume s.ckpt -prompts -n 0  # all of val again, then the continuations of the TinyStories paper's 44 prompts, to grade by hand (about 4 min)
+go run ./cmd/train -resume checkpoints/mw85.ckpt -test -n 0  # the test split, once: its loss and perplexity, the bigram's, test − val and its standard error (phase 9, 13 min); cmd/mlp has -test too
 LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
 go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once upon a time' -temp 0.8 -topp 0.95  # stream a sample of a checkpoint (phase 9)
 go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompts -temp 0.7 -seeds 10  # the evaluation prompts, seeds 1 to 10; -cache=false draws by Sample
@@ -133,13 +134,13 @@ internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8)
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8); NEON's path for a product of one row, and a B read in place by its row stride (phase 9)
   micrograd/      # scalar autograd (phase 2)
-  bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8)
+  bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8); the loss of each position (phase 9)
   nn/             # layers with Forward/Backward; softmax + cross-entropy, sampling (phase 4); LayerNorm, BatchNorm (phase 5); Attention, Dropout (phase 7); the sampler: temperature, top-k, top-p, its order by a radix sort, and the first n ids of a generator; the KV cache, which keeps Kᵀ, and Attention.Extend (phase 9)
   mlp/            # the MLP language model of Bengio 2003 (phase 4), and its deep form (phase 5); generation one id at a time (phase 9)
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5); their state as bytes, for a checkpoint (phase 8)
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7); gradient accumulation, and the state of a run that resumes it (phase 8)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
-  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories, checkpoints and the evaluation prompts (phase 8); a continuation that stops at the end of a story, and the prompts' continuations at several seeds (phase 9)
+  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories, checkpoints and the evaluation prompts (phase 8); a continuation that stops at the end of a story, the prompts' continuations at several seeds, and the report's lines of test with their standard error (phase 9)
   studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7); the page's two tabs, its help, its look and logo (phase 7b)
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7); stories encoded on all cores (phase 8)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6, into ranges of positions from phase 8), the token file (phase 6), mapped (phase 8), a text as uint16 (phase 8), the stories of TinyStories and PolishStories and their split (phase 8), batching (phases 3–4, 6, 8)
