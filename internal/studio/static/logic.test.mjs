@@ -167,10 +167,25 @@ test("recipe parses each field as its kind, and names the field whose text is no
 });
 
 test("a sample's body", () => {
-  assert.deepEqual(sampleBody({prompt: "<b>\n", n: "500", seed: "1"}), {prompt: "<b>\n", n: 500, seed: 1});
-  assert.deepEqual(sampleBody({prompt: "", n: "0", seed: "0"}), {prompt: "", n: 0, seed: 0});
-  assert.throws(() => sampleBody({prompt: "", n: "-1", seed: "1"}), {message: /^n: want a whole number/});
-  assert.throws(() => sampleBody({prompt: "", n: "1", seed: "1.5"}), {message: /^seed: want a whole number/});
+  const plain = {temp: "1", topk: "0", topp: "1"};
+  assert.deepEqual(sampleBody({prompt: "<b>\n", n: "500", seed: "1", ...plain}),
+    {prompt: "<b>\n", n: 500, seed: 1, temp: 1, topk: 0, topp: 1});
+  assert.deepEqual(sampleBody({prompt: "", n: "0", seed: "0", temp: " 0.7", topk: "40 ", topp: ".95"}),
+    {prompt: "", n: 0, seed: 0, temp: 0.7, topk: 40, topp: 0.95});
+  // Out of the sampler's ranges, but numbers: Check is the server's.
+  assert.deepEqual(sampleBody({prompt: "", n: "1", seed: "1", temp: "-1", topk: "0", topp: "2e0"}),
+    {prompt: "", n: 1, seed: 1, temp: -1, topk: 0, topp: 2});
+  for (const [key, text, message] of [
+    ["n", "-1", /^n: want a whole number/],
+    ["seed", "1.5", /^seed: want a whole number/],
+    ["temp", "", /^temp: want a number, not ""/],
+    ["temp", "0,7", /^temp: want a number/],
+    ["topk", "1.5", /^topk: want a whole number/],
+    ["topk", "-1", /^topk: want a whole number/],
+    ["topp", "Infinity", /^topp: want a number/],
+  ]) {
+    assert.throws(() => sampleBody({prompt: "", n: "1", seed: "1", ...plain, [key]: text}), {message}, `${key} ${text}`);
+  }
 });
 
 // The buttons of the page, which the elements' test below finds in index.html.

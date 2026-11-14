@@ -429,8 +429,8 @@ button.close {
   margin-top: 1.5rem;
 }
 
-/* The sample's length and seed, and its button, on one row under the
-   prompt. */
+/* The sample's length, sampler and seed, and its button, on one row under
+   the prompt. */
 .row {
   align-items: end;
   gap: 0.75rem;
@@ -439,6 +439,11 @@ button.close {
 
 .row label {
   width: 8rem;
+}
+
+/* Five numbers and Sample fit the card's 45rem at 6.5rem each. */
+#sample-part .row label {
+  width: 6.5rem;
 }
 
 /* The checkpoints' row, under its legend, across its group's grid. */

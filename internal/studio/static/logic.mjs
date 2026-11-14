@@ -133,11 +133,15 @@ export function float(name, text) {
 }
 
 // sampleBody returns the body of /api/sample for the sample form's values
-// {prompt, n, seed}: the prompt as it is, and n and the seed as whole
-// numbers (whole), which it throws for. The bounds of n and of the prompt
-// are the server's (D10).
+// {prompt, n, seed, temp, topk, topp}: the prompt as it is, n, the seed and
+// top-k as whole numbers (whole), and the temperature and top-p as numbers
+// (float), which it throws for. The bounds of n and of the prompt, and the
+// sampler's, are the server's (D10, and D14 of tasks/09-inference.md).
 export function sampleBody(values) {
-  return {prompt: values.prompt, n: whole("n", values.n), seed: whole("seed", values.seed)};
+  return {
+    prompt: values.prompt, n: whole("n", values.n), seed: whole("seed", values.seed),
+    temp: float("temp", values.temp), topk: whole("topk", values.topk), topp: float("topp", values.topp),
+  };
 }
 
 // allowed maps each state of a session to the actions that it allows (D3,

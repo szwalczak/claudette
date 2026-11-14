@@ -167,6 +167,9 @@
       <textarea name="prompt" rows="2" placeholder="empty: from the start of a line"></textarea></label>
     <div class="row">
       <label>length <input name="n" value="500" inputmode="numeric"></label>
+      <label>temp τ <input name="temp" value="1" inputmode="decimal"></label>
+      <label>top-k <input name="topk" value="0" inputmode="numeric"></label>
+      <label>top-p <input name="topp" value="1" inputmode="decimal"></label>
       <label>seed <input name="seed" value="1" inputmode="numeric"></label>
       <button data-action="sample" disabled>Sample</button>
     </div>
@@ -682,9 +685,10 @@
       and draws again. It continues the prompt; it does not answer it. A question is only more text to it, and
       what follows is more of the play or the poem. A model that answers is trained further on dialogues, in
       phase 12 (<a href="https://en.wikipedia.org/wiki/Fine-tuning_(deep_learning)" target="_blank">fine-tuning</a>).
-      A sample can be drawn during a run, between two steps, and changes no number of the run.
-      Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of <code>tasks/04-mlp.md</code>, D14 of
-      <code>tasks/07-gpt.md</code>.</p>
+      A sample can be drawn during a run, between two steps, and changes no number of the run. Temperature,
+      top-k and top-p change how each id is drawn: the first reshapes the probabilities, and the other two cut
+      off their tail. Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of <code>tasks/04-mlp.md</code>, D14 of
+      <code>tasks/07-gpt.md</code>, D14 of <code>tasks/09-inference.md</code>.</p>
     <dl>
       <dt>prompt</dt>
       <dd data-explains="sample.prompt">The text to continue, up to 10,000 characters; empty starts a line. An
@@ -693,11 +697,34 @@
         takes any text, through its <a href="https://en.wikipedia.org/wiki/UTF-8" target="_blank">UTF-8</a>
         bytes.</dd>
       <dt>length</dt>
-      <dd data-explains="sample.n">The ids to draw, from 0 to 10,000: characters, or tokens. A token can be half
-        a character, which shows as �, the
+      <dd data-explains="sample.n">The most ids to draw, from 0 to 10,000: characters, or tokens. On a corpus of
+        stories the sample ends sooner if the model ends its story, with <code>&lt;|endoftext|&gt;</code>, which is
+        not shown and after which nothing is drawn. A token can be half a character, which shows as �, the
         <a href="https://en.wikipedia.org/wiki/Specials_(Unicode_block)#Replacement_character" target="_blank">replacement
-        character</a>. A GPT reads its whole window for each id, so a long sample holds up its
-        run: 10,000 take phase 7's GPT about 21 seconds.</dd>
+        character</a>. A GPT keeps the keys and values of the ids it has read in a cache, so each new id is one row
+        through the network: 10,000 take phase 7's GPT 0.6 seconds, which a run waits for.</dd>
+      <dt>temp τ</dt>
+      <dd data-explains="sample.temp">The <a href="https://en.wikipedia.org/wiki/Softmax_function" target="_blank">temperature</a>,
+        which divides the logits z before the softmax, so that p grows as e<sup>z/τ</sup>. 1 is the model's own
+        distribution, as training made it. Below 1 the likely ids gain and the others lose, so the text holds
+        together better and repeats itself more. Above 1 the distribution flattens toward a uniform guess, and the
+        text falls apart. 0 is the limit: the most probable id every time, greedy decoding. It draws the same text
+        for every seed, and on phase 8's model of the stories it repeats runs of four words 12 times as often as
+        real stories do. Derivation 2 and step 10 of <code>tasks/09-inference.md</code>.</dd>
+      <dt>top-k</dt>
+      <dd data-explains="sample.topk">Keeps the k most probable ids and draws among them, each in proportion to
+        its probability: <a href="https://en.wikipedia.org/wiki/Top-p_sampling#Top-k_sampling" target="_blank">top-k
+        sampling</a>. It cuts off the tail of unlikely ids, which a sample of hundreds of ids would otherwise hit
+        now and then, and one such id can derail a story: a made-up word, or a name from nowhere. 0 keeps every
+        id. On phase 8's model of the stories, top-k 10 made 41 of the 44 prompts' continuations mostly
+        grammatical, against 18 by plain sampling (step 10 of <code>tasks/09-inference.md</code>).</dd>
+      <dt>top-p</dt>
+      <dd data-explains="sample.topp">Keeps the fewest most probable ids whose probabilities add up to at
+        least p of what top-k keeps, and draws among them:
+        <a href="https://en.wikipedia.org/wiki/Top-p_sampling" target="_blank">nucleus sampling</a>. Where the
+        model is sure, that is one id or two; where it hesitates, many. 1 keeps every id. On phase 8's Polish
+        model, top-p 0.8 drew a third of the made-up words of plain sampling (step 10 of
+        <code>tasks/09-inference.md</code>, derivation 3 there).</dd>
       <dt>seed</dt>
       <dd data-explains="sample.seed">Draws the sample. The same model, prompt and seed give the same text;
         another seed gives another text, from the same probabilities.</dd>

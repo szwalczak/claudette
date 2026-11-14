@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"llm/internal/dataset"
+	"llm/internal/nn"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -133,7 +134,8 @@ var statusRoutes = []string{"/api/status", "/api/build", "/api/train", "/api/sto
 // a chart that does not exist, and 400 for a recipe that fails Check, a corpus
 // not fetched, a body that is not one JSON value of the request's keys within
 // 1 MB, a sample out of bounds, a text to score that is empty or outside the
-// vocabulary (D18), a compare chart of runs that are not numbers or have not
+// vocabulary (D18), a sampler that fails nn.Sampler.Check (D14 of
+// tasks/09-inference.md), a compare chart of runs that are not numbers or have not
 // ended (D15), or a checkpoint's name that is not one, already taken, or of no
 // file (step 12 of tasks/08-tinystories.md). Every status answered is
 // consistent.
@@ -197,6 +199,8 @@ func TestRoutes(t *testing.T) {
 		{"a sample too long", "POST", "/api/sample", `{"n":10001}`, 400, "application/json", "a sample of 10001 ids", ""},
 		{"a prompt outside the vocabulary", "POST", "/api/sample", `{"prompt":"x","n":1}`, 400, "application/json", `'x' (U+0078) at byte 0 is not in the vocabulary`, ""},
 		{"the err of the last action", "GET", "/api/status", "", 200, "application/json", `is not in the vocabulary"`, ""},
+		{"a sampler that fails Check", "POST", "/api/sample", `{"n":1,"temp":0.8,"topp":0}`, 400, "application/json", "studio: sample: topp = 0, want 0 < p ≤ 1", ""},
+		{"a setting of the wrong type", "POST", "/api/sample", `{"n":1,"topk":0.5}`, 400, "application/json", "cannot unmarshal number 0.5", ""},
 		{"a score at step 0", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json",
 			`{"pieces":["ą","b"],"tokens":[1,1],"uniform":1.0986122886681096,"unit":"character","step":0,` +
 				`"loss":[1.0986122886681096,1.0986122886681096],"mean":1.0986122886681096}`, ""},
@@ -420,19 +424,48 @@ func TestCheckpointsRoute(t *testing.T) {
 	}
 }
 
-// TestSampleRoute: /api/sample answers what Sample draws for the prompt, n
-// and seed of its body, with the step it was drawn at, here those of a run
-// done. Two seeds draw two texts, so that the seed is seen to reach Sample.
+// TestSampleRoute: /api/sample answers what Sample draws for the prompt, n,
+// seed and sampler of its body, with the step it was drawn at. A setting left
+// out is plain sampling's (D14 of tasks/09-inference.md). On the untrained
+// model, each setting that the body names draws the most probable id, where
+// plain sampling would not, so that each is seen to reach Sample. Then, at the
+// steps of a run done, two seeds draw two texts, so that the seed is seen to
+// reach Sample.
 func TestSampleRoute(t *testing.T) {
 	s, _ := built(t, small())
 	srv := serve(t, s)
+	plain, _, err := s.Sample("ąb", 40, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		body string // after the prompt, n and seed
+		sp   *nn.Sampler
+	}{
+		{``, nil},
+		{`,"temp":1,"topk":0,"topp":1`, nil},
+		{`,"temp":0`, &nn.Sampler{Temp: 0, TopP: 1}},
+		{`,"topk":1`, &nn.Sampler{Temp: 1, TopK: 1, TopP: 1}},
+		{`,"topp":0.01`, &nn.Sampler{Temp: 1, TopP: 0.01}},
+		{`,"temp":0.5,"topk":2,"topp":0.01`, &nn.Sampler{Temp: 0.5, TopK: 2, TopP: 0.01}},
+	} {
+		text, _, err := s.Sample("ąb", 40, 1, tt.sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf(`{"text":%s,"step":0}`+"\n", jsonOf(t, text))
+		_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/sample", `{"prompt":"ąb","n":40,"seed":1`+tt.body+`}`)
+		if err != nil || body != want || (text == plain) != (tt.sp == nil) {
+			t.Errorf("%s: %q %v, want %q, which plain sampling draws: %v", tt.body, body, err, want, tt.sp == nil)
+		}
+	}
 	if err := s.Train(); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
 	var texts []string
 	for seed := range uint64(2) {
-		text, step, err := s.Sample("ąb", 40, seed)
+		text, step, err := s.Sample("ąb", 40, seed, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

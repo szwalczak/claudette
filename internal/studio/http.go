@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"llm/internal/dataset"
+	"llm/internal/nn"
 	"llm/internal/recipe"
 )
 
@@ -50,8 +51,10 @@ const eventGap = 250 * time.Millisecond
 //     checkpoint's; they answer with the status after the action.
 //   - GET /api/checkpoints is {"checkpoints"}: s.Checkpoints(), the names that
 //     /api/load takes.
-//   - POST /api/sample takes {"prompt", "n", "seed"} and answers {"text",
-//     "step"}, and POST /api/score takes {"text"} and answers s.Score of it.
+//   - POST /api/sample takes {"prompt", "n", "seed", "temp", "topk", "topp"},
+//     the last three a sampler's settings, 1, 0 and 1 if left out, and answers
+//     {"text", "step"}; POST /api/score takes {"text"} and answers s.Score of
+//     it.
 //   - GET /chart/{name}.svg is s.Chart(name), and GET
 //     /chart/compare.svg?runs=1,3 s.Compare of the runs 1 and 3 (D15).
 //   - GET /log.csv is s.WriteCSV.
@@ -114,16 +117,20 @@ func Handler(s *Session) http.Handler {
 		status(w, s, nil)
 	})
 	mux.HandleFunc("POST /api/sample", func(w http.ResponseWriter, r *http.Request) {
-		var q struct {
-			Prompt string `json:"prompt"`
-			N      int    `json:"n"`
-			Seed   uint64 `json:"seed"`
-		}
+		plain := nn.Plain() // a setting left out is plain sampling's
+		q := struct {
+			Prompt string  `json:"prompt"`
+			N      int     `json:"n"`
+			Seed   uint64  `json:"seed"`
+			Temp   float64 `json:"temp"`
+			TopK   int     `json:"topk"`
+			TopP   float64 `json:"topp"`
+		}{Temp: plain.Temp, TopK: plain.TopK, TopP: plain.TopP}
 		if err := decode(w, r, &q); err != nil {
 			fail(w, err)
 			return
 		}
-		text, step, err := s.Sample(q.Prompt, q.N, q.Seed)
+		text, step, err := s.Sample(q.Prompt, q.N, q.Seed, &nn.Sampler{Temp: q.Temp, TopK: q.TopK, TopP: q.TopP})
 		if err != nil {
 			fail(w, err)
 			return

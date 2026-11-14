@@ -10,7 +10,9 @@
 // different tokenizers compare. The page that http.go embeds has two tabs, Train
 // and Sample, and a dialog of help for each of its parts (tasks/07b-studio-ux.md).
 // A session saves its model as a checkpoint, loads one, and resumes a run that
-// was stopped (checkpoints.go, step 12 of tasks/08-tinystories.md).
+// was stopped (checkpoints.go, step 12 of tasks/08-tinystories.md). It samples
+// at a temperature, with top-k and top-p, through a GPT's cache, and a sample
+// on stories ends with its story (step 12 of tasks/09-inference.md).
 package studio
 
 import (
@@ -25,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"llm/internal/dataset"
+	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
@@ -94,13 +97,15 @@ var (
 )
 
 // The bounds of a sample and of a text to score (D10, D18), so that one
-// request cannot hold the owner for long: 10,000 characters take 0.18 s to
-// sample with phase 4's model and 0.63 s with phase 5's recipe, a forward
-// pass each, and 0.04 s and 0.19 s to score, in batches (BenchmarkScore). A
-// GPT reads T ids for each of them, so it holds the owner, and its run, for
-// longer: 21 s to sample and 17 s to score with recipe.Phase7Sweep, and 43 s and
-// 37 s at phase 7's d = 128, which is why the page's GPT is the first. A text to
-// score is bounded as a prompt is.
+// request cannot hold the owner for long: 10,000 characters take 0.06 s to
+// sample with phase 4's model and 0.25 s with phase 5's recipe, a forward
+// pass each, and 0.01 s and 0.04 s to score, in batches (BenchmarkScore, step
+// 12 of tasks/09-inference.md). A GPT samples through its cache, one row for
+// each id: 0.64 s with recipe.Phase7Sweep and 1.45 s at phase 7's d = 128,
+// where reading its whole window for each id took 15 s and 18 s. To score, it
+// still reads T ids for each, so it holds the owner, and its run, for longer:
+// 3.3 s and 6.6 s, which is why the page's GPT is the first. A text to score
+// is bounded as a prompt is.
 const maxPrompt, maxSample = 10000, 10000
 
 // Status is a copy of what the page shows of a session (D12), taken at one
@@ -582,19 +587,27 @@ func (s *Session) stopRun() {
 	}
 }
 
-// Sample draws n ids after prompt from the session's model (D9 of
-// tasks/04-mlp.md), with the RNG of seed, and returns them as text, with the
-// steps done when they were drawn. A token can be half a character, so what is
-// not UTF-8 shows as U+FFFD (D14 of tasks/07-gpt.md). The prompt is padded to
-// recipe.Recipe.Pad as recipe.Corpus.Prompt does. While Training it is served
-// between two steps, and changes no number of the run (design note 2). It
-// returns an error for n outside 0 … 10,000, a prompt of more than 10,000
-// characters or one that the vocabulary cannot encode, and an error wrapping
-// ErrState before the first Build or for a model that diverged.
-func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step int, err error) {
+// Sample draws at most n ids after prompt from the session's model (D9 of
+// tasks/04-mlp.md) by the sampler sp, nil for plain sampling, with the RNG of
+// seed, and returns them as text, with the steps done when they were drawn. It
+// draws through the model's Generate, which a GPT runs through its cache, and
+// on a corpus of stories it stops at the first <|endoftext|>, which it drops
+// (recipe.Corpus.Continue, D14 of tasks/09-inference.md). A token can be half a
+// character, so what is not UTF-8 shows as U+FFFD (D14 of tasks/07-gpt.md). The
+// prompt is padded to recipe.Recipe.Pad as recipe.Corpus.Prompt does. While
+// Training it is served between two steps, and changes no number of the run
+// (design note 2). It returns an error for n outside 0 … 10,000, a prompt of
+// more than 10,000 characters or one that the vocabulary cannot encode, or a
+// sampler that fails nn.Sampler.Check, and an error wrapping ErrState before
+// the first Build or for a model that diverged.
+func (s *Session) Sample(prompt string, n int, seed uint64, sp *nn.Sampler) (text string, step int, err error) {
 	if n < 0 || n > maxSample || utf8.RuneCountInString(prompt) > maxPrompt {
 		err = fmt.Errorf("studio: a sample of %d ids after a prompt of %d characters, want 0 to %d ids after at most %d characters",
 			n, utf8.RuneCountInString(prompt), maxSample, maxPrompt)
+	} else if bad := sp.Check(); bad != nil {
+		err = fmt.Errorf("studio: sample: %w", bad)
+	}
+	if err != nil {
 		s.record(err)
 		return "", 0, err
 	}
@@ -604,7 +617,7 @@ func (s *Session) Sample(prompt string, n int, seed uint64) (text string, step i
 		if err != nil {
 			return nil, err
 		}
-		out, err := drawSample(m.run.Model, tensor.NewRNG(seed), ids, n)
+		out, err := drawSample(m.corpus, m.run.Model, tensor.NewRNG(seed), ids, n, sp)
 		if err != nil {
 			return nil, err
 		}
@@ -624,18 +637,19 @@ func (s *Session) current() (m *model, step int) {
 	return s.m, s.m.step()
 }
 
-// drawSample is m.Sample, plain, with its one panic left as an error wrapping
-// ErrState: once the prompt and n are checked, it panics only for logits that
-// are not finite. A model may diverge before its run ends on a point that
-// shows it, in an update or in the step whose loss is not finite, and a panic
-// in the owner would end the program.
-func drawSample(m recipe.Model, rng *tensor.RNG, prompt []uint16, n int) (ids []uint16, err error) {
+// drawSample is c.Continue of m by s, with its one panic left as an error
+// wrapping ErrState: once the prompt, n and s are checked, it panics only for
+// logits that are not finite. A model may diverge before its run ends on a
+// point that shows it, in an update or in the step whose loss is not finite,
+// and a panic in the owner would end the program.
+func drawSample(c *recipe.Corpus, m recipe.Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) (ids []uint16, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("%w: sample: %v", ErrState, p)
 		}
 	}()
-	return m.Sample(rng, prompt, n, nil), nil
+	ids, _ = c.Continue(m, rng, prompt, n, s)
+	return ids, nil
 }
 
 // Score scores text with the session's model (Score): the loss of each of

@@ -138,7 +138,7 @@ func TestSaveLoadResume(t *testing.T) {
 				t.Fatalf("stopped at step %d of %d: not resumable", at, r.Steps)
 			}
 			t.Logf("stopped at step %d of %d, points every %d", at, r.Steps, r.Every)
-			if _, _, err := a.Sample("ąb", 5, 1); err != nil {
+			if _, _, err := a.Sample("ąb", 5, 1, nil); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := a.Score("ąb"); err != nil {
@@ -285,7 +285,7 @@ func TestLoadDiverged(t *testing.T) {
 	}{
 		{"save", func() error { return s.Save("again") }},
 		{"resume", s.Resume},
-		{"sample from", func() error { _, _, err := s.Sample("ąb", 5, 1); return err }},
+		{"sample from", func() error { _, _, err := s.Sample("ąb", 5, 1, nil); return err }},
 	} {
 		if err := a.do(); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), a.name+" a model that diverged at step 10") {
 			t.Errorf("%s = %v, want ErrState: it diverged at step 10", a.name, err)

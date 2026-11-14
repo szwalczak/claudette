@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"llm/internal/dataset"
+	"llm/internal/nn"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -261,7 +262,7 @@ func TestStates(t *testing.T) {
 		{"Build", true, func(s *Session) error { return s.Build(small()) }},
 		{"Train", true, (*Session).Train},
 		{"Stop", false, func(s *Session) error { s.Stop(); return nil }},
-		{"Sample", true, func(s *Session) error { _, _, err := s.Sample("ąb", 5, 1); return err }},
+		{"Sample", true, func(s *Session) error { _, _, err := s.Sample("ąb", 5, 1, nil); return err }},
 		{"Score", true, func(s *Session) error { _, err := s.Score("ąb"); return err }},
 		{"Chart", false, func(s *Session) error { return s.Chart(io.Discard, "loss") }},
 		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
@@ -421,7 +422,7 @@ func TestSessionIsTrain(t *testing.T) {
 					if st.State != Training {
 						continue
 					}
-					text, step, err := s.Sample("ąb", 20, 3)
+					text, step, err := s.Sample("ąb", 20, 3, nil)
 					if err != nil || r.Vocab == 0 && len([]rune(text)) != 20 {
 						t.Errorf("Sample = %q, %v; want 20 characters", text, err)
 					}
@@ -558,7 +559,7 @@ func TestDiverged(t *testing.T) {
 	if st.Last == nil || !st.Last.Stopped() || !strings.HasPrefix(st.Note, fmt.Sprintf("diverged at step %d:", st.Step)) {
 		t.Fatalf("status %+v, last %+v; want a run stopped by a loss that is not finite", st, st.Last)
 	}
-	_, _, err := s.Sample("ąb", 5, 1)
+	_, _, err := s.Sample("ąb", 5, 1, nil)
 	if want := fmt.Sprintf("diverged at step %d", st.Step); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) ||
 		s.Status().Err != err.Error() {
 		t.Errorf("Sample = %v, status error %q; want ErrState with %q in both", err, s.Status().Err, want)
@@ -608,7 +609,7 @@ func TestSampleNotFinite(t *testing.T) {
 					p.W.Data[i] = float32(math.NaN())
 				}
 			}
-			if _, _, err := s.Sample("ąb", 7, 1); !errors.Is(err, ErrState) {
+			if _, _, err := s.Sample("ąb", 7, 1, nil); !errors.Is(err, ErrState) {
 				t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
 			}
 			if sc, err := s.Score("ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
@@ -618,7 +619,7 @@ func TestSampleNotFinite(t *testing.T) {
 			if err := s.Build(r); err != nil {
 				t.Fatal(err)
 			}
-			if text, _, err := s.Sample("ąb", 7, 1); err != nil || len([]rune(text)) != 7 {
+			if text, _, err := s.Sample("ąb", 7, 1, nil); err != nil || len([]rune(text)) != 7 {
 				t.Errorf("then a model built afresh: Sample = %q, %v; want 7 characters", text, err)
 			}
 		})
@@ -659,7 +660,7 @@ func TestClose(t *testing.T) {
 	s, _ := training(t, long())
 	release := hold(t, s)
 	waiting := make(chan error, 1)
-	go func() { _, _, err := s.Sample("ąb", 5, 1); waiting <- err }()
+	go func() { _, _, err := s.Sample("ąb", 5, 1, nil); waiting <- err }()
 	time.Sleep(10 * time.Millisecond) // for the Sample to wait for the owner, which is held
 	closed := make(chan struct{})
 	go func() { s.Close(); close(closed) }()
@@ -694,7 +695,8 @@ func TestClose(t *testing.T) {
 }
 
 // TestSampleErrors: a sample of n outside 0 … 10,000, a prompt of more than
-// 10,000 characters, or one with a character outside the vocabulary, is an
+// 10,000 characters, or one with a character outside the vocabulary, or a
+// sampler that fails nn.Sampler.Check (D14 of tasks/09-inference.md), is an
 // error that is not ErrState's (400 in D10), which the status shows until an
 // action succeeds; the bounds themselves are allowed, and a sample is the
 // same for the same seed, with the steps done at 0 before training.
@@ -703,27 +705,123 @@ func TestSampleErrors(t *testing.T) {
 	for _, tt := range []struct {
 		prompt string
 		n      int
+		sp     *nn.Sampler
 		want   string // a substring of the error
 	}{
-		{"ąb", -1, "a sample of -1 ids"},
-		{"ąb", maxSample + 1, "a sample of 10001 ids"},
-		{strings.Repeat("a", maxPrompt+1), 1, "after a prompt of 10001 characters"},
-		{"abc", 1, `prompt "abc"`},
+		{"ąb", -1, nil, "a sample of -1 ids"},
+		{"ąb", maxSample + 1, nil, "a sample of 10001 ids"},
+		{strings.Repeat("a", maxPrompt+1), 1, nil, "after a prompt of 10001 characters"},
+		{"abc", 1, nil, `prompt "abc"`},
+		{"ąb", 1, &nn.Sampler{Temp: -0.5, TopP: 1}, "studio: sample: temp = -0.5, want a finite τ ≥ 0"},
+		{"ąb", 1, &nn.Sampler{Temp: math.NaN(), TopP: 1}, "studio: sample: temp = NaN"},
+		{"ąb", 1, &nn.Sampler{Temp: 1, TopK: -1, TopP: 1}, "studio: sample: topk = -1, want ≥ 0"},
+		{"ąb", 1, &nn.Sampler{Temp: 1}, "studio: sample: topp = 0, want 0 < p ≤ 1"},
+		{"ąb", 1, &nn.Sampler{Temp: 1, TopP: 1.5}, "studio: sample: topp = 1.5"},
 	} {
-		_, _, err := s.Sample(tt.prompt, tt.n, 1)
+		_, _, err := s.Sample(tt.prompt, tt.n, 1, tt.sp)
 		if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || s.Status().Err != err.Error() {
-			t.Errorf("Sample(%.10q…, %d) = %v, status error %q; want an error with %q in both", tt.prompt, tt.n, err, s.Status().Err, tt.want)
+			t.Errorf("Sample(%.10q…, %d, %v) = %v, status error %q; want an error with %q in both",
+				tt.prompt, tt.n, tt.sp, err, s.Status().Err, tt.want)
 		}
 	}
 	for _, tt := range []struct {
 		prompt string
 		n      int
 	}{{"ąb", 0}, {"ąb", maxSample}, {strings.Repeat("ąb", maxPrompt/2), 3}} {
-		text, step, err := s.Sample(tt.prompt, tt.n, 5)
-		again, _, _ := s.Sample(tt.prompt, tt.n, 5)
+		text, step, err := s.Sample(tt.prompt, tt.n, 5, nil)
+		again, _, _ := s.Sample(tt.prompt, tt.n, 5, nil)
 		if err != nil || len([]rune(text)) != tt.n || step != 0 || again != text || s.Status().Err != "" {
 			t.Errorf("Sample(%.10q…, %d) = %d characters, step %d, %v; status error %q", tt.prompt, tt.n, len([]rune(text)), step, err, s.Status().Err)
 		}
+	}
+}
+
+// TestSampleSettings (D14 of tasks/09-inference.md): a sample by a sampler is
+// the first n ids of the model's Generate by that sampler, decoded, at the
+// settings of each kind, greedy among them, on an MLP and on a GPT whose T of 8
+// the 40 ids pass. The models are untrained, so their logits are nearly flat.
+// Greedy, and every setting that cuts the tail, still draws another text than
+// plain sampling, which the test checks, so that the sampler is seen to reach
+// the model. A temperature alone may not: τ = 0.3 moves the GPT's draws and
+// none of the MLP's, whose logits are flatter still.
+func TestSampleSettings(t *testing.T) {
+	settings := []*nn.Sampler{nil, {Temp: 0, TopP: 1}, {Temp: 0.3, TopP: 1}, {Temp: 0.7, TopK: 2, TopP: 0.9}, {Temp: 1, TopP: 0.5}}
+	for _, r := range []recipe.Recipe{small(), smallGPT()} {
+		t.Run(r.Model, func(t *testing.T) {
+			s, dir := built(t, r)
+			c, err := recipe.Load(dir, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := recipe.New(r, c)
+			start, err := c.Prompt("ąb", r.Pad())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plain string
+			for _, sp := range settings {
+				text, _, err := s.Sample("ąb", 40, 7, sp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := c.Tok.Decode(dataset.Ints(nn.Take(x.Model.Generate(tensor.NewRNG(7), start, sp), 40)))
+				if err != nil || text != want {
+					t.Errorf("%v: Sample = %q, want Generate's %q (%v)", sp, text, want, err)
+				}
+				if sp == nil {
+					plain = text
+				} else if (sp.Temp == 0 || sp.TopK > 0 || sp.TopP < 1) && text == plain {
+					t.Errorf("%v draws plain sampling's %q: the sampler does not reach the model", sp, text)
+				}
+			}
+		})
+	}
+}
+
+// TestSampleStories (D4 and D14 of tasks/09-inference.md): on a corpus of
+// stories a sample is the first n ids of the model's Generate up to the first
+// <|endoftext|>, without it and without the ids after it, decoded: the sample
+// ends with its story. The model is untrained, so it draws <|endoftext|> about
+// once in its V = 300 ids, and of the ten seeds some end within the 200 ids and
+// some do not.
+func TestSampleStories(t *testing.T) {
+	dir := t.TempDir()
+	stories := make([]string, 400)
+	for k := range stories {
+		stories[k] = fmt.Sprintf("Ala ma kota nr %d.", k)
+	}
+	tokentest.Stories(t, dir, "polishstories", stories, 300)
+	r := smallTokens()
+	r.Corpus, r.Vocab, r.Eval = "polishstories", 300, 100
+	s := newSession(t, dir)
+	if err := s.Build(r); err != nil {
+		t.Fatal(err)
+	}
+	c, err := recipe.Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := recipe.New(r, c)
+	start, err := c.Prompt("Ala", r.Pad())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := map[bool]int{}
+	for seed := range uint64(10) {
+		text, _, err := s.Sample("Ala", 200, seed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, end := c.Cut(nn.Take(x.Model.Generate(tensor.NewRNG(seed), start, nil), 200))
+		ended[end]++
+		raw, err := c.Tok.Decode(dataset.Ints(ids))
+		if want := strings.ToValidUTF8(raw, "\uFFFD"); err != nil || text != want || strings.Contains(text, tokenizer.EndOfText) {
+			t.Errorf("seed %d: Sample = %q, want %q, Generate's %d ids up to its first %s, if any: %v (%v)",
+				seed, text, want, len(ids), tokenizer.EndOfText, end, err)
+		}
+	}
+	if ended[true] == 0 || ended[false] == 0 {
+		t.Errorf("%d samples ended and %d did not, want some of each", ended[true], ended[false])
 	}
 }
 
@@ -883,10 +981,13 @@ func TestCutPanics(t *testing.T) {
 	})
 }
 
-// TestSampleTokens: a sample on tokens is the model's ids decoded, with what is
-// not UTF-8 replaced (D14 of tasks/07-gpt.md), which an untrained model on bytes
-// draws at once. The prompt is padded by one line break and may hold a character
-// outside the corpus. The bits that the sample holds as they are stay as they are.
+// TestSampleTokens: a sample on tokens is the first n ids of the model's
+// Generate decoded, with what is not UTF-8 replaced (D14 of tasks/07-gpt.md),
+// which an untrained model on bytes draws at once. The model's T is 8, so the
+// 200 ids pass it, where Generate shifts its window and Sample does not (D7 of
+// tasks/09-inference.md). The prompt is padded by one line break and may hold a
+// character outside the corpus. The bits that the sample holds as they are stay
+// as they are.
 func TestSampleTokens(t *testing.T) {
 	r := smallTokens()
 	s, dir := built(t, r)
@@ -896,7 +997,7 @@ func TestSampleTokens(t *testing.T) {
 	}
 	x := recipe.New(r, c)
 	for _, prompt := range []string{"", "ł"} {
-		text, _, err := s.Sample(prompt, 200, 1)
+		text, _, err := s.Sample(prompt, 200, 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -904,7 +1005,7 @@ func TestSampleTokens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := c.Tok.Decode(dataset.Ints(x.Model.Sample(tensor.NewRNG(1), start, 200, nil)))
+		raw, err := c.Tok.Decode(dataset.Ints(nn.Take(x.Model.Generate(tensor.NewRNG(1), start, nil), 200)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1162,7 +1263,7 @@ func TestSubscribe(t *testing.T) {
 	}
 	changed, cancel := s.Subscribe()
 	defer cancel()
-	sample := func(prompt string) func() { return func() { s.Sample(prompt, 5, 1) } }
+	sample := func(prompt string) func() { return func() { s.Sample(prompt, 5, 1, nil) } }
 	for _, tt := range []struct {
 		action string
 		do     func()
@@ -1219,7 +1320,7 @@ func TestRace(t *testing.T) {
 					s.Stop()
 				case 3:
 					var step int
-					if _, step, err = s.Sample("ąb", 1+rng.IntN(50), uint64(g)); err == nil && step > 0 {
+					if _, step, err = s.Sample("ąb", 1+rng.IntN(50), uint64(g), nil); err == nil && step > 0 {
 						samples.Add(1)
 					}
 				case 4:
@@ -1302,7 +1403,7 @@ func BenchmarkScore(b *testing.B) {
 		})
 		b.Run(tt.name+"/sample", func(b *testing.B) {
 			for b.Loop() {
-				if _, _, err := s.Sample("", maxSample, 1); err != nil {
+				if _, _, err := s.Sample("", maxSample, 1, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
