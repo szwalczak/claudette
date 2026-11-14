@@ -79,3 +79,13 @@ func neonBlocks(c, a, b []float32, panels, blocks, k, n, ldb int)
 //
 //go:noescape
 func neonRows(c, a, b []float32, rows, blocks, k, n, ldb int)
+
+// span returns how many elements a matrix of rows×cols, whose rows are ld
+// apart, takes from its first to its last, (rows−1)·ld + cols: a buffer's least
+// length for it. 0 if the matrix is empty.
+func span(rows, cols, ld int) int {
+	if rows == 0 || cols == 0 {
+		return 0
+	}
+	return (rows-1)*ld + cols
+}

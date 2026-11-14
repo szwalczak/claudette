@@ -18,7 +18,8 @@
 // tasks/07-gpt.md for FormatRow, from the tests of mlp too, and in
 // tasks/08-tinystories.md for ReadProfile, SameAtWorkers, and Stories, from the
 // tests of dataset, and in tasks/09-inference.md for MustPanicWith, from the
-// tests of gpt, for RNGAfter, and for ReadLabeledProfile.
+// tests of gpt, for RNGAfter, for ReadLabeledProfile, for SameBits, from the
+// tests of diag, gpt and nn, and for LeastAllocated.
 package testutil
 
 import (
@@ -246,6 +247,14 @@ func IsZero(xs []float32) bool {
 // numbers that may be NaN on purpose, a log's missing values or a statistic of
 // a diverged layer.
 func Same(a, b float64) bool { return a == b || math.IsNaN(a) && math.IsNaN(b) }
+
+// SameBits reports whether a and b hold the same float32s, bit for bit: −0
+// differs from +0, and a NaN equals only a NaN of the same bits. It is the
+// equality of a result that must be another's to the bit, as a cache's is the
+// full pass's (derivation 6 of tasks/09-inference.md).
+func SameBits(a, b []float32) bool {
+	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
+}
 
 // Larger reports whether x takes the place of largest, the largest of a set
 // so far: x is above it, or x is the first NaN. So a NaN, once seen, stays the

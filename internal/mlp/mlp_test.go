@@ -1476,7 +1476,8 @@ func TestSampleByHand(t *testing.T) {
 // copied when Generate was called; a second range starts again after the
 // prompt, drawing from the generator where the first left it; and the sampler
 // allocates nothing at an id, nil included: an id allocates what a pass of its
-// context does, the closures of the layers' parallel loops.
+// context does, the closures of the layers' parallel loops, each the least of
+// three measurements (testutil.LeastAllocated).
 func TestGenerate(t *testing.T) {
 	m, ids, _ := newSmall(4, small("gelu"))
 	for _, s := range settings() {
@@ -1509,11 +1510,11 @@ func TestGenerate(t *testing.T) {
 	}
 
 	context := ids[len(ids)-m.Config.Context:]
-	pass, _ := testutil.Allocated(20, func() { m.forward(context, []int{len(context)}, false, nil) })
+	pass, _ := testutil.LeastAllocated(3, 20, func() { m.forward(context, []int{len(context)}, false, nil) })
 	for _, s := range settings() {
 		next, stop := iter.Pull(m.Generate(tensor.NewRNG(6), ids, s))
 		next() // the first id grows the buffers
-		if allocs, _ := testutil.Allocated(20, func() { next() }); allocs > pass {
+		if allocs, _ := testutil.LeastAllocated(3, 20, func() { next() }); allocs > pass {
 			t.Errorf("%v: an id allocates %.1f times, a pass of its context %.1f", s, allocs, pass)
 		}
 		stop()

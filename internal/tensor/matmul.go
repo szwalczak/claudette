@@ -86,16 +86,6 @@ func rowStrided(t *Tensor) (data []float32, ld int) {
 	return t.Data, t.Strides[0]
 }
 
-// span returns how many elements a matrix of rows×cols, whose rows are ld
-// apart, takes from its first to its last, (rows−1)·ld + cols: a buffer's least
-// length for it. 0 if the matrix is empty.
-func span(rows, cols, ld int) int {
-	if rows == 0 || cols == 0 {
-		return 0
-	}
-	return (rows-1)*ld + cols
-}
-
 // parallelMin is the size m·k·n from which MatMul runs on every core: 64³,
 // about 0.5 MFLOP, 18 µs on one core with matmulBlocked. For smaller products,
 // starting the workers and waking their threads costs more than they save
@@ -109,7 +99,7 @@ const parallelMin = 64 * 64 * 64
 
 // matmulNaive computes C = A·B on row-major buffers: a holds A (m×k), b holds
 // B (k×n) with its rows ldb apart, and c receives C (m×n), so len(a) = m·k,
-// len(b) ≥ span(k, n, ldb) and len(c) = m·n. Row p of B is
+// len(b) ≥ (k−1)·ldb + n and len(c) = m·n. Row p of B is
 // b[p·ldb : p·ldb+n]: ldb is n for a contiguous B, and more for the first n
 // columns of a wider matrix, such as the Kᵀ of a cache (step 7 of
 // tasks/09-inference.md). The lengths are not checked; MatMul guarantees them.

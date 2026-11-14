@@ -85,7 +85,7 @@ func TestUpdatesLeaveTheStep(t *testing.T) {
 			opt.Step(0.3)
 			through.Step(0.3)
 			for i, p := range bare {
-				if !sameBits(p.W.Data, wrapped[i].W.Data) || !sameBits(p.Grad.Data, wrapped[i].Grad.Data) {
+				if !testutil.SameBits(p.W.Data, wrapped[i].W.Data) || !testutil.SameBits(p.Grad.Data, wrapped[i].Grad.Data) {
 					t.Fatalf("every %d, step %d: parameter %d differs from the bare optimizer's", every, s, i)
 				}
 			}
@@ -97,11 +97,6 @@ func TestUpdatesLeaveTheStep(t *testing.T) {
 func params(seed uint64) []*nn.Param {
 	rng := tensor.NewRNG(seed)
 	return []*nn.Param{param(rng, 0.5, 0.2, 6, 5), param(rng, 0.5, 0.2, 5)}
-}
-
-// sameBits reports whether a and b are equal to the bit.
-func sameBits(a, b []float32) bool {
-	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
 }
 
 // TestUpdatesNotFinite: W before the step is 0 and the step moves it, so r is

@@ -9,7 +9,8 @@
 // tasks/05-deep.md; the layers are internal/nn's, the optimizers, the schedules
 // of the rate and the clipping of the gradient internal/optim's, and the loop
 // that trains it internal/trainer's (D9 of tasks/07-gpt.md). The loss of each
-// position (Losses) is phase 5b's, tasks/05b-studio.md.
+// position (Losses) is phase 5b's, tasks/05b-studio.md, and generation one id
+// at a time through a sampler (Generate) phase 9's, tasks/09-inference.md.
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of

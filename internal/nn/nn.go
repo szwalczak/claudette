@@ -5,10 +5,9 @@
 // BatchNorm (phase 5) in tasks/05-deep.md, those of attention and dropout
 // (phase 7) in tasks/07-gpt.md, and those of the sampler, with its
 // temperature, top-k and top-p, and of the KV cache (phase 9), in
-// tasks/09-inference.md. Softmax,
-// cross-entropy and the draw were written and derived for the bigram model of
-// phase 3 (tasks/03-bigram.md, derivations 4–6), and moved here when the MLP
-// became their second user.
+// tasks/09-inference.md. Softmax, cross-entropy and the draw were written and
+// derived for the bigram model of phase 3 (tasks/03-bigram.md, derivations
+// 4–6), and moved here when the MLP became their second user.
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in

@@ -14,6 +14,10 @@
 // micro-batches (Accum) and a log scored on a sample of whole stories or chunks
 // (Eval); a run's checkpoint and its resumption (checkpoint.go); and the
 // evaluation prompts, whose continuations are graded by hand (prompts.go).
+// tasks/09-inference.md added a continuation that stops at the end of a story
+// (Continue), the prompts' continuations at several seeds through any
+// Continuer (prompts.go), and the report's lines of test, read once, with
+// test − val and its standard error (PrintTest, report.go).
 package recipe
 
 import (

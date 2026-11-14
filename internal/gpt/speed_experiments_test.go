@@ -218,7 +218,12 @@ func TestAmdahl(t *testing.T) {
 // about 0.45 ms of an id, where Sample's softmax, with the allocations that
 // lead there, takes 26 µs, and the parts of an id timed without the profiler
 // add up to Sample's time with nothing left for it (step 1 of
-// tasks/09-inference.md). A function in no part counts as "other", and
+// tasks/09-inference.md). The preemptions are the profiler's too: the runtime
+// stops a goroutine that has run for 10 ms of the clock, by a signal, and on a
+// machine under load, whose threads wait for a core, that comes more often and
+// the profiler's signal lands there. With go test ./... beside it, they had 15%
+// of a profile of TestSampleCost at n = 256, and nothing there at n = 1 (step 13
+// of tasks/09-inference.md). A function in no part counts as "other", and
 // TestSampleCost and TestGenerateCost fail if that is more than maxOther of a
 // profile (logParts): a function of a part was renamed, or a new one runs.
 var sampleParts = []struct {
@@ -232,13 +237,15 @@ var sampleParts = []struct {
 	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
 	{"GELU", []string{"math.tanh", "llm/internal/nn.(*GELU).Forward.func1"}},
 	{"the heap's pages", []string{"runtime.madvise", "runtime.mmap", "runtime.memclrNoHeapPointers"}},
+	{"preemptions", []string{"runtime.asyncPreempt"}},
 }
 
 // maxOther is the most of a profile of Sample, or of Generate's steps, that may
 // fall in no part of sampleParts. Step 1 measured 2–7% at n = 1 and 10–12% at
-// 256, LayerNorm the most, and step 6 1–7% in a cached step. A rename of a function of the large parts moves more than that: the
-// Go kernel's 33–46% or the transposes' 24% at n = 1, and NEON's 42–47% or
-// GELU's 28% at 256 (step 1 of tasks/09-inference.md).
+// 256, LayerNorm the most, and step 6 1–7% in a cached step. A rename of a
+// function of the large parts moves more than that: the Go kernel's 33–46% or
+// the transposes' 24% at n = 1, and NEON's 42–47% or GELU's 28% at 256 (step 1
+// of tasks/09-inference.md).
 const maxOther = 0.2
 
 // TestSampleCost: where the time of one id of Sample goes, at the wider M

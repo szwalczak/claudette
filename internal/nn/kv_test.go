@@ -13,12 +13,6 @@ import (
 // The decisions and derivations these tests cite are those of
 // tasks/09-inference.md.
 
-// sameBits reports whether a and b hold the same float32 bits, so that −0
-// differs from +0 and a NaN equals the same NaN.
-func sameBits(a, b []float32) bool {
-	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
-}
-
 // rowsOf returns rows lo … hi−1 of x (contiguous, d columns), a matrix that
 // shares x's memory.
 func rowsOf(x *tensor.Tensor, lo, hi int) *tensor.Tensor {
@@ -59,8 +53,8 @@ func TestAttendAtAnOffset(t *testing.T) {
 	var whole, last, cached attend
 	wantO, wantA := clone(whole.forward(q, k, v)), clone(whole.a)
 	for r := 1; r <= n; r++ {
-		if o := cached.forwardT(rowsOf(q, n-r, n), kT, v); !sameBits(o.Data, wantO.Data[(n-r)*dh:]) ||
-			!sameBits(cached.a.Data, wantA.Data[(n-r)*n:]) {
+		if o := cached.forwardT(rowsOf(q, n-r, n), kT, v); !testutil.SameBits(o.Data, wantO.Data[(n-r)*dh:]) ||
+			!testutil.SameBits(cached.a.Data, wantA.Data[(n-r)*n:]) {
 			t.Errorf("r = %d: forwardT from Kᵀ gives O = %v and A = %v, want the last rows of %v and %v", r, o, cached.a, wantO, wantA)
 		}
 		o := last.forward(rowsOf(q, n-r, n), k, v)
@@ -68,10 +62,10 @@ func TestAttendAtAnOffset(t *testing.T) {
 			t.Errorf("r = %d: O has shape %v and A %v, want %d×%d and %d×%d", r, o.Shape, last.a.Shape, r, dh, r, n)
 			continue
 		}
-		if !sameBits(o.Data, wantO.Data[(n-r)*dh:]) {
+		if !testutil.SameBits(o.Data, wantO.Data[(n-r)*dh:]) {
 			t.Errorf("r = %d: O = %v, want the last rows of %v", r, o, wantO)
 		}
-		if !sameBits(last.a.Data, wantA.Data[(n-r)*n:]) {
+		if !testutil.SameBits(last.a.Data, wantA.Data[(n-r)*n:]) {
 			t.Errorf("r = %d: A = %v, want the last rows of %v", r, last.a, wantA)
 		}
 	}
@@ -171,8 +165,8 @@ func TestExtendIsForward(t *testing.T) {
 				for h := range heads {
 					for i := range n {
 						row := z.Data[i*3*extendD:]
-						if !sameBits(keyOf(c, h, i), row[extendD+h*dh:extendD+(h+1)*dh]) ||
-							!sameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
+						if !testutil.SameBits(keyOf(c, h, i), row[extendD+h*dh:extendD+(h+1)*dh]) ||
+							!testutil.SameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
 							t.Errorf("%s: head %d holds another K or V at position %d", name, h, i)
 						}
 					}
@@ -208,7 +202,7 @@ func TestKV(t *testing.T) {
 	testutil.MustPanicWith(t, "a row past the capacity", "nn: Attention.Extend: 1 rows after the 5 of a cache of capacity 5", func() {
 		a.Extend(rowsOf(x, 5, 6), c)
 	})
-	if c.Len() != capacity || !sameBits(c.kT[1].Data, kT) || !sameBits(c.v[1].Data, v) {
+	if c.Len() != capacity || !testutil.SameBits(c.kT[1].Data, kT) || !testutil.SameBits(c.v[1].Data, v) {
 		t.Errorf("a refused Extend changed the cache: Len %d", c.Len())
 	}
 
@@ -219,7 +213,7 @@ func TestKV(t *testing.T) {
 	if &c.kT[0].Data[0] != memory {
 		t.Error("Reset gave the cache new memory")
 	}
-	if want := a.Extend(rowsOf(x, 2, 6), NewKV(extendD, heads, capacity)); !sameBits(got.Data, want.Data) {
+	if want := a.Extend(rowsOf(x, 2, 6), NewKV(extendD, heads, capacity)); !testutil.SameBits(got.Data, want.Data) {
 		t.Errorf("after Reset Y = %v, want a new cache's %v", got, want)
 	}
 }
@@ -268,17 +262,19 @@ func TestExtendThenForward(t *testing.T) {
 // often as a Forward of one row, the same bytes at every length of the cache,
 // so no buffer grows with it, and fewer than one row of Y: what is left is the
 // closures of the parallel loops. The cache stands at its length n₀ before
-// each call, by resize, which keeps its rows.
+// each call, by resize, which keeps its rows. Each count is the least of three
+// measurements (testutil.LeastAllocated), so that what the runtime allocates
+// on its own under load does not count.
 func TestExtendAllocates(t *testing.T) {
 	const heads, capacity = 4, 64
 	a, x, _ := newTestAttention(51, 1, capacity, extendD, heads, extendStd)
 	one := rowsOf(x, 0, 1)
-	forward, _ := testutil.Allocated(10, func() { a.Forward(one, 1) })
+	forward, _ := testutil.LeastAllocated(3, 10, func() { a.Forward(one, 1) })
 	c := NewKV(extendD, heads, capacity)
 	a.Extend(rowsOf(x, 0, capacity), c) // the prefill: every buffer at its largest
 	first := -1.0
 	for _, n0 := range []int{0, 1, capacity / 2, capacity - 1} {
-		allocs, bytes := testutil.Allocated(10, func() {
+		allocs, bytes := testutil.LeastAllocated(3, 10, func() {
 			c.resize(n0)
 			a.Extend(one, c)
 		})

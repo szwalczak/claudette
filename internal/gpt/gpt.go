@@ -2,7 +2,9 @@
 // each id looked up and added to the vector of its place in the window, through
 // L blocks of masked self-attention and a small MLP, a last LayerNorm, and a
 // head that is the embedding table itself, to V logits per row. The plan and
-// derivations are in tasks/07-gpt.md. The layers are internal/nn's.
+// derivations are in tasks/07-gpt.md. The layers are internal/nn's. Phase 9
+// draws a sample through a sampler and, one id at a time, through a KV cache
+// of each block (Generate, eval.go, tasks/09-inference.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).

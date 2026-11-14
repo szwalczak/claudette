@@ -583,12 +583,6 @@ func byHand(m *Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler, sh
 	return ids, logits
 }
 
-// sameBits says whether a and b hold the same float32s, bit for bit: the sign
-// of a zero counts, and a NaN equals a NaN of the same bits.
-func sameBits(a, b []float32) bool {
-	return slices.EqualFunc(a, b, func(x, y float32) bool { return math.Float32bits(x) == math.Float32bits(y) })
-}
-
 // drawsAsByHand fails t, at the first id that differs, unless the first
 // len(want) ids of gen are want, each drawn from logits[k] to the bit. The
 // logits of an id are m's buffer as it stands when gen yields the id, read in
@@ -597,7 +591,7 @@ func drawsAsByHand(t *testing.T, what string, m *Model, gen iter.Seq[uint16], wa
 	t.Helper()
 	k := 0
 	for id := range gen {
-		if !sameBits(m.z.Data, logits[k]) || id != want[k] {
+		if !testutil.SameBits(m.z.Data, logits[k]) || id != want[k] {
 			t.Errorf("%s: id %d is %d from %v, want %d from %v", what, k, id, m.z.Data, want[k], logits[k])
 			return
 		}
@@ -761,7 +755,7 @@ func TestGenerateAfterAStep(t *testing.T) {
 			optim.NewAdamW(x.Params(), optim.AdamBeta1, optim.AdamBeta2, 0).Step(0.01)
 		}
 		want, logits := byHand(ref, testutil.RNGAfter(3, 2*c.T), prompt, 2*c.T, nil, c.T/2)
-		if sameBits(before[0], logits[0]) {
+		if testutil.SameBits(before[0], logits[0]) {
 			t.Fatalf("untied %v: the step left the first logits as they were", c.Untied)
 		}
 		drawsAsByHand(t, fmt.Sprintf("untied %v, after the step", c.Untied), m, gen, want, logits)

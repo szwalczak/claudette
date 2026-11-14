@@ -75,17 +75,21 @@ func TestTrainAndEvaluateAllocateNoTensor(t *testing.T) {
 // closures of the parallel loops (D10 of tasks/08-tinystories.md), and no
 // more bytes than that pass and one row of d float32s: no tensor. So it is at
 // the start of a window and at its end, which a buffer that grows with the
-// window would break, and at every setting. A shift allocates no tensor of its
-// rows either: at a shift of 1 every id past T is one, a prefill of T rows.
+// window would break, and at every setting. Each count of a step and of the
+// pass is the least of three measurements (testutil.LeastAllocated), so that
+// what the runtime allocates on its own under load does not count. A shift
+// allocates no tensor of its rows either: at a shift of 1 every id past T is
+// one, a prefill of T rows.
 func TestGenerateAllocatesNoTensor(t *testing.T) {
 	c := allocConfig(256, 2)
 	m := New(c, tensor.NewRNG(1))
 	prompt := testutil.RandomText(tensor.NewRNG(2), c.T, c.V)
-	passAllocs, passBytes := testutil.Allocated(20, func() { m.Forward(prompt[:1], 1) })
+	passAllocs, passBytes := testutil.LeastAllocated(3, 20, func() { m.Forward(prompt[:1], 1) })
 	t.Logf("a pass of one row: %.0f allocations, %.0f bytes", passAllocs, passBytes)
-	const runs = 20            // Allocated calls next runs + 1 times
-	steps := c.T/2 - 1         // in a window, from a shift to T/2 + 1 ids to the next shift
-	skip := steps - 2*(runs+1) // between the first runs + 1 steps and the last
+	const reps, runs = 3, 10 // LeastAllocated calls next reps·(runs + 1) times
+	calls := reps * (runs + 1)
+	steps := c.T/2 - 1      // in a window, from a shift to T/2 + 1 ids to the next shift
+	skip := steps - 2*calls // between the first calls steps and the last
 	for _, s := range settings() {
 		next, stop := iter.Pull(m.Generate(tensor.NewRNG(3), prompt, s))
 		next() // the prefill of a full window
@@ -96,7 +100,7 @@ func TestGenerateAllocatesNoTensor(t *testing.T) {
 					next()
 				}
 			}
-			allocs, bytes := testutil.Allocated(runs, func() { next() })
+			allocs, bytes := testutil.LeastAllocated(reps, runs, func() { next() })
 			t.Logf("%v, a step %s: %.0f allocations, %.0f bytes", s, at, allocs, bytes)
 			if allocs > passAllocs || !(bytes < passBytes+float64(4*c.D)) {
 				t.Errorf("%v, a step %s: %.0f allocations, %.0f bytes; a pass of one row %.0f, %.0f",

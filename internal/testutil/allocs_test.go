@@ -26,3 +26,22 @@ func TestAllocated(t *testing.T) {
 	}
 	MustPanic(t, "no runs", func() { Allocated(0, func() {}) })
 }
+
+// TestLeastAllocated: each count is the least of the measurements, so the
+// allocations that the first and the last add are not counted, and f is called
+// reps·(runs + 1) times.
+func TestLeastAllocated(t *testing.T) {
+	calls := 0
+	allocs, bytes := LeastAllocated(3, 2, func() {
+		calls++
+		sink = make([]byte, 1024)
+		if calls == 2 || calls == 8 { // within the first measurement, and the last
+			sink = make([]byte, 4096)
+		}
+	})
+	if allocs != 1 || bytes != 1024 || calls != 9 {
+		t.Errorf("LeastAllocated = %v allocations and %v bytes in %d calls, want 1, 1024 and 9", allocs, bytes, calls)
+	}
+	MustPanic(t, "no measurements", func() { LeastAllocated(0, 1, func() {}) })
+	MustPanic(t, "no runs", func() { LeastAllocated(1, 0, func() {}) })
+}

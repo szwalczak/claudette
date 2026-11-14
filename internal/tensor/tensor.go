@@ -2,7 +2,9 @@
 // seen through a shape and strides) and the linear algebra the model needs.
 // The plan and derivations are in tasks/01-tensors.md. Phase 8 ran every op on
 // all cores, let a layer keep its buffers, and gave arm64 a matrix product in
-// NEON assembly (parallel.go, matmul_arm64.s, tasks/08-tinystories.md).
+// NEON assembly (parallel.go, matmul_arm64.s, tasks/08-tinystories.md). Phase
+// 9 gave it a path for the rows left over, a product of one row among them,
+// and let a product read B in place by its row stride (tasks/09-inference.md).
 //
 // Conventions:
 //   - Row-major layout: the last index varies fastest.

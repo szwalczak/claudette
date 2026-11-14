@@ -219,6 +219,31 @@ func TestSame(t *testing.T) {
 	}
 }
 
+// TestSameBits: the same numbers are the same bits, NaN included; zeros of
+// either sign, NaNs of other bits, numbers apart and slices of other lengths
+// are not.
+func TestSameBits(t *testing.T) {
+	nan, other := math.Float32frombits(0x7fc00000), math.Float32frombits(0x7fc00001)
+	negZero := float32(math.Copysign(0, -1))
+	tests := []struct {
+		a, b []float32
+		want bool
+	}{
+		{nil, []float32{}, true},
+		{[]float32{1.5, -2, 0}, []float32{1.5, -2, 0}, true},
+		{[]float32{nan}, []float32{nan}, true},
+		{[]float32{0}, []float32{negZero}, false},
+		{[]float32{nan}, []float32{other}, false},
+		{[]float32{1}, []float32{math.Nextafter32(1, 2)}, false},
+		{[]float32{1, 2}, []float32{1}, false},
+	}
+	for _, tt := range tests {
+		if got := SameBits(tt.a, tt.b); got != tt.want {
+			t.Errorf("SameBits(%v, %v) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
+
 // TestLarger: a larger number or the first NaN takes the place of the
 // largest, and nothing takes the place of a NaN; and over a set, the largest
 // is NaN wherever the NaN comes.
