@@ -79,6 +79,7 @@ go test -bench . -benchmem ./internal/tensor   # benchmarks
 benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
 go vet ./...
 go run ./cmd/fetch                             # download every dataset into data/ and check its SHA-256; TinyStories' train is 2.2 GB
+go run ./cmd/fetch gpt2 gpt2-vocab gpt2-merges gpt2-config lambada  # only GPT-2's files (548 MB of weights) and LAMBADA (phase 10)
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
@@ -131,7 +132,7 @@ that are not libraries: programs in `cmd/`, all other code in `internal/`.
 ```
 cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7), sample (phase 9)
 internal/         # library code, importable only from inside this module
-  fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8)
+  fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8); GPT-2's files at a pinned revision, and LAMBADA (phase 10)
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8); NEON's path for a product of one row, and a B read in place by its row stride (phase 9)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8); the loss of each position (phase 9)

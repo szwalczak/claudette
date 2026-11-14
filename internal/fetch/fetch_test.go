@@ -133,6 +133,9 @@ func TestSources(t *testing.T) {
 			t.Errorf("Lookup(%q) = %v, %v", s.Name, got, ok)
 		}
 	}
+	if got, ok := Lookup("no such source"); ok {
+		t.Errorf("Lookup of an unknown name = %v, true; want false", got)
+	}
 }
 
 // TestStorySources: the four files of D3 of tasks/08-tinystories.md, under
@@ -147,6 +150,24 @@ func TestStorySources(t *testing.T) {
 		s, ok := Lookup(name)
 		if !ok || s.File != file || !strings.HasPrefix(s.URL, huggingFace) || strings.Contains(s.URL, " ") {
 			t.Errorf("Lookup(%q) = %+v, %v; want the file %s, from Hugging Face, with no space in its URL", name, s, ok, file)
+		}
+	}
+}
+
+// TestGPT2Sources: D2's table of tasks/10-gpt2.md, each name's file and URL,
+// written out in full: GPT-2's four files at the one revision D2 names, a
+// commit and not a branch, and LAMBADA from OpenAI.
+func TestGPT2Sources(t *testing.T) {
+	const repo = "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/"
+	for _, tt := range []struct{ name, file, url string }{
+		{"gpt2", "gpt2-124m.safetensors", repo + "model.safetensors"},
+		{"gpt2-vocab", "gpt2-vocab.json", repo + "vocab.json"},
+		{"gpt2-merges", "gpt2-merges.txt", repo + "merges.txt"},
+		{"gpt2-config", "gpt2-config.json", repo + "config.json"},
+		{"lambada", "lambada-test.jsonl", "https://openaipublic.blob.core.windows.net/gpt-2/data/lambada_test.jsonl"},
+	} {
+		if s, ok := Lookup(tt.name); !ok || s.File != tt.file || s.URL != tt.url {
+			t.Errorf("Lookup(%q) = %+v, %v; want the file %s from %s", tt.name, s, ok, tt.file, tt.url)
 		}
 	}
 }

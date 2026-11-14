@@ -1,8 +1,8 @@
-// Package fetch downloads datasets into a local directory and verifies every
-// file against a pinned SHA-256 checksum, so all experiments run on
-// byte-identical data. The plan is in tasks/00-foundation.md; the corpora of
+// Package fetch downloads datasets and weights into a local directory and
+// verifies every file against a pinned SHA-256 checksum, so all experiments run
+// on byte-identical data. The plan is in tasks/00-foundation.md; the corpora of
 // stories joined in tasks/08-tinystories.md (D3), and with them the progress of
-// a large download.
+// a large download; GPT-2's files and LAMBADA in tasks/10-gpt2.md (D2).
 package fetch
 
 import (
@@ -26,8 +26,9 @@ type Source struct {
 	SHA256 string // hex-encoded checksum of the exact bytes we expect
 }
 
-// Sources lists every dataset the project uses. Files are stored verbatim;
-// cleaning (license headers, CRLF line endings) happens when a corpus is loaded.
+// Sources lists every file of data the project uses, datasets and weights.
+// Files are stored verbatim; cleaning (license headers, CRLF line endings)
+// happens when a corpus is loaded.
 var Sources = []Source{
 	{
 		Name:   "shakespeare",
@@ -70,12 +71,57 @@ var Sources = []Source{
 		File:   "polishstories.parquet",
 		SHA256: "a4d1a0b787c9dcc9162eca9a5631a7543c7ee87cf3d66552d26fed25d247c247",
 	},
+	// GPT-2 (124M) as OpenAI published it on Hugging Face, at a pinned
+	// revision: its weights, its tokenizer's two files and its configuration
+	// (D2 of tasks/10-gpt2.md).
+	{
+		Name:   "gpt2",
+		URL:    gpt2Files + "model.safetensors",
+		File:   "gpt2-124m.safetensors",
+		SHA256: "248dfc3911869ec493c76e65bf2fcf7f615828b0254c12b473182f0f81d3a707",
+	},
+	{
+		Name:   "gpt2-vocab",
+		URL:    gpt2Files + "vocab.json",
+		File:   "gpt2-vocab.json",
+		SHA256: "196139668be63f3b5d6574427317ae82f612a97c5d1cdaf36ed2256dbf636783",
+	},
+	{
+		Name:   "gpt2-merges",
+		URL:    gpt2Files + "merges.txt",
+		File:   "gpt2-merges.txt",
+		SHA256: "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+	},
+	{
+		Name:   "gpt2-config",
+		URL:    gpt2Files + "config.json",
+		File:   "gpt2-config.json",
+		SHA256: "0daed7749b4f02b8f76240d5444551d7b08712dab4d0adb8239c56ba823bb7b4",
+	},
+	// LAMBADA's test split as OpenAI prepared it for GPT-2, the file that
+	// lm-eval's lambada_openai reads (D9 of tasks/10-gpt2.md).
+	{
+		Name:   "lambada",
+		URL:    "https://openaipublic.blob.core.windows.net/gpt-2/data/lambada_test.jsonl",
+		File:   "lambada-test.jsonl",
+		SHA256: "4aa8d02cd17c719165fc8a7887fddd641f43fcafa4b1c806ca8abc31fabdb226",
+	},
 }
 
 // huggingFace is the start of the URL of a file of a dataset on Hugging Face:
 // <repository>/resolve/<revision>/<file> follows, with a space in the file's
 // name written %20.
 const huggingFace = "https://huggingface.co/datasets/"
+
+// huggingFaceModels is the same for a file of a model, whose repository's
+// name follows the host directly.
+const huggingFaceModels = "https://huggingface.co/"
+
+// gpt2Files is the start of the URL of a file of GPT-2 (124M), at the revision
+// of its repository's main on 2026-11-14. A revision in the URL keeps the URL
+// valid when the repository changes, where main would serve the new bytes and
+// fail their checksum.
+const gpt2Files = huggingFaceModels + "openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/"
 
 // Lookup returns the source registered under name.
 func Lookup(name string) (Source, bool) {
