@@ -16,11 +16,14 @@ package gpt2
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"llm/internal/fetch"
 	"llm/internal/gpt"
@@ -293,6 +296,11 @@ func ourByteRows(w *tensor.Tensor) {
 	}
 }
 
+// sources are the names in fetch's registry of GPT-2's four files, in the
+// order in which Load opens them: config.json, vocab.json, merges.txt and the
+// weights.
+var sources = []string{"gpt2-config", "gpt2-vocab", "gpt2-merges", "gpt2"}
+
 // Load reads GPT-2 from its four files in dir, as cmd/fetch downloads them
 // (D2 of tasks/10-gpt2.md): config.json by ReadConfig, the tokenizer by
 // tokenizer.ReadGPT2, and the weights into a model that gpt.New builds (D6)
@@ -307,15 +315,19 @@ func ourByteRows(w *tensor.Tensor) {
 //   - the tokenizer has Config.V ids, <|endoftext|> the last
 //   - the weights are read one tensor at a time, never the whole file
 //
-// Errors, with a nil model and tokenizer: a file that cannot be opened, or
-// that its reader refuses, with that reader's error as it is, since each names
-// its package and function, and os's the path; a tokenizer whose Size() is not
-// vocab_size.
+// Errors, with a nil model and tokenizer: a file that cannot be opened, with
+// os's error, which names the path, and for a missing one the command that
+// fetches the four, as dataset's error of a missing corpus has; a file that
+// its reader refuses, with that reader's error as it is, since each names its
+// package and function; a tokenizer whose Size() is not vocab_size.
 func Load(dir string) (*gpt.Model, *tokenizer.BPE, error) {
 	files := map[string]*os.File{}
-	for _, name := range []string{"gpt2-config", "gpt2-vocab", "gpt2-merges", "gpt2"} {
+	for _, name := range sources {
 		src, _ := fetch.Lookup(name) // fetch's TestGPT2Sources pins the names
 		f, err := os.Open(filepath.Join(dir, src.File))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, fmt.Errorf("%w (run go run ./cmd/fetch %s)", err, strings.Join(sources, " "))
+		}
 		if err != nil {
 			return nil, nil, err
 		}

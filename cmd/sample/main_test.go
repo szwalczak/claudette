@@ -22,6 +22,7 @@ import (
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
+	"llm/internal/tokenizer"
 	"llm/internal/tokenizer/tokentest"
 	"llm/internal/trainer"
 )
@@ -102,10 +103,11 @@ func output(t *testing.T, cfg config) string {
 	return b.String()
 }
 
-// decoded returns the text of ids, with U+FFFD where it is not UTF-8.
-func decoded(t *testing.T, c *recipe.Corpus, ids []uint16) string {
+// decoded returns the text of ids in the vocabulary of tok, with U+FFFD where
+// it is not UTF-8.
+func decoded(t *testing.T, tok tokenizer.Tokenizer, ids []uint16) string {
 	t.Helper()
-	text, err := c.Tok.Decode(dataset.Ints(ids))
+	text, err := tok.Decode(dataset.Ints(ids))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,9 +138,9 @@ func parts(t *testing.T, out string) (text, last string) {
 // with the seed 1 after an empty prompt, plain, stopped at <|endoftext|>,
 // through the cache. -h gives flag.ErrHelp, and an unknown flag an error.
 func TestParse(t *testing.T) {
-	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-prompt", `Tom\n`, "-n", "7", "-seed", "9",
+	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-prompt", `Tom\n`, "-n", "7", "-seed", "9",
 		"-temp", "0.5", "-topk", "3", "-topp", "0.9", "-stop=false", "-cache=false", "-prompts", "-seeds", "4"})
-	want := config{ckpt: "a.ckpt", data: "d", prompt: `Tom\n`, n: 7, seed: 9, sampler: nn.Sampler{Temp: 0.5, TopK: 3, TopP: 0.9},
+	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, prompt: `Tom\n`, n: 7, seed: 9, sampler: nn.Sampler{Temp: 0.5, TopK: 3, TopP: 0.9},
 		prompts: true, seeds: 4}
 	if err != nil || fmt.Sprintf("%+v", cfg) != fmt.Sprintf("%+v", want) {
 		t.Errorf("parse = %+v, %v\nwant %+v", cfg, err, want)
@@ -215,7 +217,7 @@ func TestRun(t *testing.T) {
 				drawn, how = drawn+1, ", ended by <|endoftext|>"
 			}
 			want := header(ckpt, x, c) + fmt.Sprintf("%v, seed %d, at most %d tokens by Generate%s:\n%s▸%s\n%d tokens drawn by Generate%s\n",
-				&tt.s, tt.seed, tt.n, until, tt.prompt, decoded(t, c, ids), drawn, how)
+				&tt.s, tt.seed, tt.n, until, tt.prompt, decoded(t, c.Tok, ids), drawn, how)
 			if out != want {
 				t.Errorf("the output\n%s\nwant\n%s", out, want)
 			}
@@ -279,7 +281,7 @@ func TestRunCache(t *testing.T) {
 	}
 	ids, _ := c.Continue(x.Model, tensor.NewRNG(1), start, 60, &nn.Sampler{Temp: 2, TopP: 1})
 	want := header(mlpCkpt, x, c) + fmt.Sprintf("temp 2 topk 0 topp 1, seed 1, at most 60 characters by Generate:\ną▸%s\n60 characters drawn by Generate\n",
-		decoded(t, c, ids))
+		decoded(t, c.Tok, ids))
 	if cached != want || strings.Replace(sampled, "Sample", "Generate", 2) != want {
 		t.Errorf("an MLP: by Generate\n%s\nby Sample\n%s\nwant\n%s", cached, sampled, want)
 	}
@@ -327,8 +329,8 @@ func TestRunStream(t *testing.T) {
 	if cut == 0 {
 		t.Fatal("no first byte of a character after an ASCII one; the test needs one")
 	}
-	if text, _ := parts(t, output(t, parsed(t, ckpt, dir, "-n", fmt.Sprint(cut)))); text != decoded(t, c, ids[:cut]) || !strings.HasSuffix(text, "\uFFFD") {
-		t.Errorf("-n %d: the text %q, want %q, which ends with U+FFFD", cut, text, decoded(t, c, ids[:cut]))
+	if text, _ := parts(t, output(t, parsed(t, ckpt, dir, "-n", fmt.Sprint(cut)))); text != decoded(t, c.Tok, ids[:cut]) || !strings.HasSuffix(text, "\uFFFD") {
+		t.Errorf("-n %d: the text %q, want %q, which ends with U+FFFD", cut, text, decoded(t, c.Tok, ids[:cut]))
 	}
 	text, _ := parts(t, strings.Join(w, ""))
 	at := slices.IndexFunc(w, func(s string) bool { return strings.HasSuffix(s, "▸") })
@@ -337,7 +339,7 @@ func TestRunStream(t *testing.T) {
 			t.Errorf("a write of the text is not UTF-8: %q", s)
 		}
 	}
-	if want := decoded(t, c, ids); text != want || split == 0 || !strings.ContainsRune(text, utf8.RuneError) {
+	if want := decoded(t, c.Tok, ids); text != want || split == 0 || !strings.ContainsRune(text, utf8.RuneError) {
 		t.Errorf("the text\n%q\nwant\n%q\nwith %d characters drawn in two ids and a U+FFFD; the test needs both", text, want, split)
 	}
 }

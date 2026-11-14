@@ -4,6 +4,7 @@
 // Usage:
 //
 //	go run ./cmd/sample -ckpt file [flags]
+//	go run ./cmd/sample -gpt2 [flags]
 //
 // -ckpt is a checkpoint of either model, as cmd/train -save and the studio
 // write them. recipe.Resume loads it with the corpus and the tokenizer that its
@@ -28,6 +29,16 @@
 // any is printed and has no prefill, so its line gives the time an id of all
 // n, the ids after an <|endoftext|> included.
 //
+// With -gpt2 in place of -ckpt, the model is GPT-2 (124M), which gpt2.Load
+// reads from -data, where cmd/fetch downloads its four files (D10 of
+// tasks/10-gpt2.md). Its prompt is the text as GPT-2's tokenizer encodes it,
+// with no padding, since T = 1024, and nothing in front, as the prompt of
+// Hugging Face's post on generation has nothing; an empty prompt is
+// <|endoftext|> alone, the start of a document, from which GPT-2's
+// unconditional samples are drawn. With -stop, the first <|endoftext|> that it
+// writes ends the sample, as it ends a document. GPT-2 has no corpus, so it
+// takes no -prompts.
+//
 // -prompts continues the corpus's evaluation prompts instead: the 44 of the
 // TinyStories paper on tinystories, and the openings of 20 val stories on
 // polishstories (recipe.Prompts). Each is continued -seeds k times, with the
@@ -40,13 +51,14 @@
 // no -stop=false, and -seeds needs -prompts.
 //
 // Every flag is checked before anything loads; a bad one, a checkpoint that
-// Resume refuses, a model that diverged, a prompt that the vocabulary cannot
-// encode and a corpus without evaluation prompts are errors before anything is
-// printed. For example:
+// Resume refuses, GPT-2's files that gpt2.Load refuses, a model that diverged,
+// a prompt that the vocabulary cannot encode and a corpus without evaluation
+// prompts are errors before anything is printed. For example:
 //
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once upon a time' -temp 0.8 -topp 0.95
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompts -temp 0.7 -seeds 10   # the 44, as the sweep draws them
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once' -n 1000 -cache=false   # through Sample, to compare
+//	go run ./cmd/sample -gpt2 -prompt 'I enjoy walking with my cute dog' -temp 0 -n 40   # the post's greedy text
 package main
 
 import (
@@ -55,10 +67,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"llm/internal/cli"
+	"llm/internal/dataset"
+	"llm/internal/fetch"
+	"llm/internal/gpt2"
 	"llm/internal/nn"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
@@ -68,11 +84,12 @@ import (
 // config holds the flag values, and the clock of the last line.
 type config struct {
 	ckpt, data string
+	gpt2       bool             // sample GPT-2, read from data, in place of a checkpoint
 	prompt     string           // the text the sample continues, with \n for a newline
 	n          int              // the most ids that a sample draws
 	seed       uint64           // the seed of the one sample
 	sampler    nn.Sampler       // -temp, -topk and -topp
-	stop       bool             // on a corpus of stories, end a sample at its first <|endoftext|>
+	stop       bool             // on a corpus of stories and for GPT-2, end a sample at its first <|endoftext|>
 	cache      bool             // draw by Generate; false: by Sample
 	prompts    bool             // continue the corpus's evaluation prompts instead of -prompt
 	seeds      int              // with prompts, continue each with the seeds 1 … seeds
@@ -103,14 +120,15 @@ func parse(args []string) (config, error) {
 	s := &cfg.sampler
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
 	fs.StringVar(&cfg.ckpt, "ckpt", "", "the checkpoint of the model, as cmd/train -save and the studio write it")
-	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora, and the tokens of cmd/tokenize in its tokens/")
+	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora and GPT-2's files, and the tokens of cmd/tokenize in its tokens/")
+	fs.BoolVar(&cfg.gpt2, "gpt2", false, "sample GPT-2 (124M), read from -data as cmd/fetch downloads it, in place of -ckpt")
 	fs.StringVar(&cfg.prompt, "prompt", "", `the text that the sample continues; \n stands for a newline`)
 	fs.IntVar(&cfg.n, "n", recipe.ContinueIDs, "the most ids that a sample draws")
 	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed of the sample")
 	fs.Float64Var(&s.Temp, "temp", 1, "temperature τ ≥ 0, which divides the logits; 0 draws the most probable id")
 	fs.IntVar(&s.TopK, "topk", 0, "keep the k most probable ids; 0 keeps them all")
 	fs.Float64Var(&s.TopP, "topp", 1, "keep the fewest most probable ids whose mass reaches p of theirs, in (0, 1]; 1 keeps them all")
-	fs.BoolVar(&cfg.stop, "stop", true, "on a corpus of stories, end the sample at the first <|endoftext|> that the model writes")
+	fs.BoolVar(&cfg.stop, "stop", true, "on a corpus of stories and for GPT-2, end the sample at the first <|endoftext|> that the model writes")
 	fs.BoolVar(&cfg.cache, "cache", true, "draw through the cache; false: by Sample, which computes the window again for every id")
 	fs.BoolVar(&cfg.prompts, "prompts", false, "continue the corpus's evaluation prompts instead: the 44 of the TinyStories paper on tinystories, the openings of 20 val stories on polishstories")
 	fs.IntVar(&cfg.seeds, "seeds", 1, "with -prompts, continue each prompt with the seeds 1 to this")
@@ -118,13 +136,18 @@ func parse(args []string) (config, error) {
 }
 
 // check returns an error unless cfg is a sample that run can draw: a
-// checkpoint, a sampler that passes Check, which names the field by its flag,
-// n ≥ 0 and seeds ≥ 1; with -prompts no -prompt, no other -seed than 1 and no
+// checkpoint or GPT-2, not both, a sampler that passes Check, which names the
+// field by its flag, n ≥ 0 and seeds ≥ 1; with -prompts a checkpoint, whose
+// corpus has the prompts, no -prompt, no other -seed than 1 and no
 // -stop=false, which it would not read; and without it no other -seeds than 1.
 func (cfg config) check() error {
 	switch {
-	case cfg.ckpt == "":
-		return errors.New("no -ckpt: want the checkpoint of a model, as cmd/train -save writes it")
+	case cfg.ckpt == "" && !cfg.gpt2:
+		return errors.New("no -ckpt: want the checkpoint of a model, as cmd/train -save writes it, or -gpt2")
+	case cfg.ckpt != "" && cfg.gpt2:
+		return errors.New("-ckpt with -gpt2: want one model to sample")
+	case cfg.gpt2 && cfg.prompts:
+		return errors.New("-prompts with -gpt2: GPT-2 has no corpus, whose evaluation prompts -prompts continues")
 	case cfg.n < 0:
 		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
 	case cfg.seeds < 1:
@@ -142,55 +165,122 @@ func (cfg config) check() error {
 	return cfg.sampler.Check()
 }
 
-// run loads the checkpoint of cfg and writes to w its sample, or with -prompts
-// the continuations of its corpus's evaluation prompts. The first line names
-// the checkpoint, its model and its corpus, and the second the setting; then
-// the text, and the last line. It returns an error for flags that check
-// refuses, before anything loads; for a checkpoint that recipe.Resume refuses,
-// whose model diverged, a prompt that the vocabulary cannot encode, or -prompts
-// on a corpus whose evaluation prompts recipe.Prompts cannot give, before
-// anything is printed; and the first failed write.
+// run loads the model of cfg, from its checkpoint or GPT-2's files, and writes
+// to w its sample, or with -prompts the continuations of its corpus's
+// evaluation prompts. The first line names the model, and the second the
+// setting; then the text, and the last line. It returns an error for flags that
+// check refuses, before anything loads; for what fromCheckpoint or fromGPT2
+// refuses, before anything is printed; and the first failed write.
 func run(w io.Writer, cfg config) error {
 	if err := cfg.check(); err != nil {
 		return err
 	}
-	x, c, err := recipe.Resume(cfg.ckpt, cfg.data)
+	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
+	load := fromCheckpoint
+	if cfg.gpt2 {
+		load = fromGPT2
+	}
+	src, err := load(cfg, prompt)
 	if err != nil {
 		return err
 	}
-	log := x.TC.From.Log
-	last := log[len(log)-1] // State.Check refuses an empty log
-	if last.Diverged() {
-		return fmt.Errorf("%s: the model diverged at step %d, and its logits have no distribution to draw from", cfg.ckpt, last.Step)
-	}
-	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
-	var start []uint16
-	var prompts []string
+	out := cli.NewPrinter(w)
+	out.Printf("%s\n", src.about)
+	d := drawer{cfg: cfg, source: src}
 	if cfg.prompts {
-		if prompts, err = recipe.Prompts(cfg.data, c); err != nil {
-			return fmt.Errorf("-prompts: %w", err)
-		}
-	} else if start, err = c.Prompt(prompt, x.Recipe.Pad()); err != nil {
-		return err
-	}
-	r, out := x.Recipe, cli.NewPrinter(w)
-	out.Printf("%s: %s on %s at step %d, %s: %d parameters\n",
-		cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams())
-	d := drawer{cfg: cfg, m: x.Model, c: c}
-	if cfg.prompts {
-		err = d.continuations(out, prompts, r.Pad())
+		err = d.continuations(out)
 	} else {
-		d.sample(out, start, prompt)
+		d.sample(out, prompt)
 	}
 	return errors.Join(err, out.Err())
 }
 
-// drawer draws from the model m of a checkpoint, on its corpus c, by the flags
-// of cfg, and times the draws by cfg.clock.
+// source is what run draws from, as a checkpoint or GPT-2 gives it (D10 of
+// tasks/10-gpt2.md): the line that names the model, the model, its tokenizer,
+// what its ids are, the id that ends a sample, and the ids that the one sample
+// continues; or with -prompts the corpus whose evaluation prompts are
+// continued, the prompts, and the length to which each is padded.
+type source struct {
+	about   string               // the first line of the output, without its newline
+	m       recipe.Model         // the model
+	tok     tokenizer.Tokenizer  // its tokenizer
+	unit    string               // what an id is: "character" or "token"
+	ends    func(id uint16) bool // whether id ends a sample with -stop; nil if no id does
+	start   []uint16             // the ids of the prompt, which the one sample continues
+	c       *recipe.Corpus       // with -prompts, the corpus whose evaluation prompts are continued
+	prompts []string             // with -prompts, those prompts
+	pad     int                  // with -prompts, the length to which a prompt is padded (recipe.Recipe.Pad)
+}
+
+// fromCheckpoint returns the source of the checkpoint cfg.ckpt: its model,
+// resumed with its corpus from cfg.data by recipe.Resume, and the corpus's
+// conventions (D13 of tasks/09-inference.md). The prompt is padded as cmd/train
+// pads it, and on a corpus of stories it follows <|endoftext|>, which with
+// -stop ends a sample; with -prompts, the corpus's evaluation prompts in its
+// place. It returns an error for a checkpoint that Resume refuses, a model
+// that diverged, a prompt that the vocabulary cannot encode, and with -prompts
+// a corpus whose evaluation prompts recipe.Prompts cannot give.
+func fromCheckpoint(cfg config, prompt string) (source, error) {
+	x, c, err := recipe.Resume(cfg.ckpt, cfg.data)
+	if err != nil {
+		return source{}, err
+	}
+	log := x.TC.From.Log
+	last := log[len(log)-1] // State.Check refuses an empty log
+	if last.Diverged() {
+		return source{}, fmt.Errorf("%s: the model diverged at step %d, and its logits have no distribution to draw from", cfg.ckpt, last.Step)
+	}
+	r := x.Recipe
+	src := source{
+		about: fmt.Sprintf("%s: %s on %s at step %d, %s: %d parameters",
+			cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams()),
+		m: x.Model, tok: c.Tok, unit: c.Unit, c: c, pad: r.Pad(),
+	}
+	if c.Stories {
+		src.ends = c.Ends
+	}
+	if cfg.prompts {
+		if src.prompts, err = recipe.Prompts(cfg.data, c); err != nil {
+			return source{}, fmt.Errorf("-prompts: %w", err)
+		}
+	} else if src.start, err = c.Prompt(prompt, src.pad); err != nil {
+		return source{}, err
+	}
+	return src, nil
+}
+
+// fromGPT2 returns the source of GPT-2, which gpt2.Load reads from cfg.data
+// (D10 of tasks/10-gpt2.md). The prompt is the text as GPT-2's tokenizer
+// encodes it, with no padding and nothing in front; an empty prompt is
+// <|endoftext|> alone, the start of a document. With -stop the first
+// <|endoftext|> ends a sample, as it ends a document. It returns gpt2.Load's
+// error, which for a missing file names the command that fetches the four.
+func fromGPT2(cfg config, prompt string) (source, error) {
+	m, tok, err := gpt2.Load(cfg.data)
+	if err != nil {
+		return source{}, err
+	}
+	eot, _ := tok.Special(tokenizer.EndOfText) // ReadGPT2 gives it the last id
+	ids, _ := tok.Encode(prompt)               // a BPE encodes every string
+	if len(ids) == 0 {
+		ids = []int{eot}
+	}
+	weights, _ := fetch.Lookup("gpt2") // the file of the weights, which Load has read
+	c := m.Config
+	return source{
+		about: fmt.Sprintf("%s: GPT-2, T = %d, d = %d, h = %d, L = %d, V = %d: %d parameters",
+			filepath.Join(cfg.data, weights.File), c.T, c.D, c.Heads, c.L, c.V, m.NumParams()),
+		m: m, tok: tok, unit: "token",
+		ends:  func(id uint16) bool { return int(id) == eot },
+		start: dataset.Uint16s(ids),
+	}, nil
+}
+
+// drawer draws from the model of a source by the flags of cfg, and times the
+// draws by cfg.clock.
 type drawer struct {
 	cfg config
-	m   recipe.Model
-	c   *recipe.Corpus
+	source
 }
 
 // tally is what the last line says of the ids drawn.
@@ -212,7 +302,7 @@ func (d *drawer) now() time.Time {
 // piece returns the bytes of the token id, which the model drew: an id of the
 // vocabulary, which decodes.
 func (d *drawer) piece(id uint16) string {
-	s, _ := d.c.Tok.Decode([]int{int(id)})
+	s, _ := d.tok.Decode([]int{int(id)})
 	return s
 }
 
@@ -227,25 +317,26 @@ func (d *drawer) by() string {
 // drawn returns the start of the last line, which counts the ids of t:
 // "153 tokens drawn by Generate".
 func (d *drawer) drawn(t tally) string {
-	return fmt.Sprintf("%d %ss drawn by %s", t.drawn, d.c.Unit, d.by())
+	return fmt.Sprintf("%d %ss drawn by %s", t.drawn, d.unit, d.by())
 }
 
-// sample streams to out the sample after the ids start, which are the text
-// prompt padded: the setting, the prompt, "▸" and the text, each character once
-// its bytes are complete (stream), and then the last line.
-func (d *drawer) sample(out *cli.Printer, start []uint16, prompt string) {
-	cfg, c := &d.cfg, d.c
-	stops, until := cfg.stop && c.Stories, ""
+// sample streams to out the sample after the ids of the source's start, which
+// are the text prompt as the source encodes it: the setting, the prompt, "▸"
+// and the text, each character once its bytes are complete (stream), and then
+// the last line.
+func (d *drawer) sample(out *cli.Printer, prompt string) {
+	cfg := &d.cfg
+	stops, until := cfg.stop && d.ends != nil, ""
 	if stops {
 		until = ", to the first " + tokenizer.EndOfText
 	}
-	out.Printf("%v, seed %d, at most %d %ss by %s%s:\n%s▸", &cfg.sampler, cfg.seed, cfg.n, c.Unit, d.by(), until, prompt)
+	out.Printf("%v, seed %d, at most %d %ss by %s%s:\n%s▸", &cfg.sampler, cfg.seed, cfg.n, d.unit, d.by(), until, prompt)
 	text := &stream{out: out}
 	draw := d.generate
 	if !cfg.cache {
 		draw = d.sampled
 	}
-	t := draw(text, start, stops)
+	t := draw(text, d.start, stops)
 	text.end()
 	line := d.drawn(t)
 	if t.ended {
@@ -254,11 +345,11 @@ func (d *drawer) sample(out *cli.Printer, start []uint16, prompt string) {
 	switch {
 	case cfg.clock == nil || t.drawn == 0:
 	case !cfg.cache:
-		line += ": " + rate(t.spent, t.drawn, c.Unit)
+		line += ": " + rate(t.spent, t.drawn, d.unit)
 	case t.drawn == 1:
 		line += ": the prefill " + ms(t.prefill)
 	default:
-		line += ": the prefill " + ms(t.prefill) + ", then " + rate(t.spent-t.prefill, t.drawn-1, c.Unit)
+		line += ": the prefill " + ms(t.prefill) + ", then " + rate(t.spent-t.prefill, t.drawn-1, d.unit)
 	}
 	out.Printf("\n%s\n", line)
 }
@@ -280,7 +371,7 @@ func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 		}
 		t.spent += took
 		t.drawn++
-		if stops && d.c.Ends(id) {
+		if stops && d.ends(id) {
 			t.ended = true
 			break
 		}
@@ -293,28 +384,30 @@ func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 	return t
 }
 
-// sampled writes into text the n ids that Sample draws, cut at the first
-// <|endoftext|> if stops (recipe.Corpus.Cut), and returns their tally, which
-// counts all n.
+// sampled writes into text the n ids that Sample draws, up to the first
+// <|endoftext|> if stops, which ends the sample unwritten, as Generate's would
+// by causality, and returns their tally, which counts all n.
 func (d *drawer) sampled(text *stream, start []uint16, stops bool) tally {
 	began := d.now()
 	ids := d.m.Sample(tensor.NewRNG(d.cfg.seed), start, d.cfg.n, &d.cfg.sampler)
 	t := tally{drawn: len(ids), spent: d.now().Sub(began)}
-	if stops {
-		ids, t.ended = d.c.Cut(ids)
-	}
 	for _, id := range ids {
+		if stops && d.ends(id) {
+			t.ended = true
+			break
+		}
 		text.write(d.piece(id))
 	}
 	return t
 }
 
 // continuations writes to out the setting, then -seeds continuations of each
-// of prompts, as recipe.PrintContinuations prints them, each drawn by
-// Corpus.Continue through Generate, or by Sample and cut (Corpus.Cut); and then
-// the last line, the ids drawn and their time, the prefills included. Sample
-// draws n ids for each. It returns an error as PrintContinuations does.
-func (d *drawer) continuations(out *cli.Printer, prompts []string, pad int) error {
+// of the source's prompts on its corpus, as recipe.PrintContinuations prints
+// them, each drawn by Corpus.Continue through Generate, or by Sample and cut
+// (Corpus.Cut); and then the last line, the ids drawn and their time, the
+// prefills included. Sample draws n ids for each. It returns an error as
+// PrintContinuations does.
+func (d *drawer) continuations(out *cli.Printer) error {
 	cfg, c, s := &d.cfg, d.c, &d.cfg.sampler
 	out.Printf("%v, by %s\n", s, d.by())
 	var t tally
@@ -332,12 +425,12 @@ func (d *drawer) continuations(out *cli.Printer, prompts []string, pad int) erro
 		}
 		return ids, ended
 	}
-	if err := c.PrintContinuations(out, prompts, pad, cfg.n, cfg.seeds, cont); err != nil {
+	if err := c.PrintContinuations(out, d.prompts, d.pad, cfg.n, cfg.seeds, cont); err != nil {
 		return err
 	}
 	line := d.drawn(t)
 	if cfg.clock != nil && t.drawn > 0 {
-		line += fmt.Sprintf(" in %.2f s: %s", t.spent.Seconds(), rate(t.spent, t.drawn, c.Unit))
+		line += fmt.Sprintf(" in %.2f s: %s", t.spent.Seconds(), rate(t.spent, t.drawn, d.unit))
 	}
 	out.Printf("\n%s\n", line)
 	return nil

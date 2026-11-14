@@ -10,15 +10,13 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
 
-	"llm/internal/fetch"
 	"llm/internal/gpt"
-	"llm/internal/nn"
+	"llm/internal/gpt2/gpt2test"
 	"llm/internal/safetensors"
 	"llm/internal/safetensors/safetest"
 	"llm/internal/tensor"
@@ -30,187 +28,6 @@ import (
 // the 256 bytes, 43 merges and <|endoftext|>.
 var small = gpt.Config{V: 300, T: 16, D: 32, Heads: 4, L: 2}
 
-// randomModel returns a model of the shape c whose every number is drawn from
-// N(0, 1/4) by seed, the gains and biases of LayerNorm included. So no two
-// parameters hold the same numbers, and a tensor loaded into the wrong one
-// changes the logits.
-func randomModel(c gpt.Config, seed uint64) *gpt.Model {
-	rng := tensor.NewRNG(seed)
-	m := gpt.New(c, rng)
-	for _, p := range m.Params() {
-		for i := range p.W.Data {
-			p.W.Data[i] = float32(rng.Normal() / 2)
-		}
-	}
-	return m
-}
-
-// fileNames returns the name in GPT-2's file of each parameter of m, written
-// from the model's fields by derivation 3's table, so that it tests Names
-// rather than repeats it.
-func fileNames(m *gpt.Model) map[*nn.Param]string {
-	names := map[*nn.Param]string{
-		m.Tok.Table: "wte.weight", m.Pos.Table: "wpe.weight",
-		m.Norm.Gain: "ln_f.weight", m.Norm.Bias: "ln_f.bias",
-	}
-	for l, b := range m.Blocks {
-		for p, name := range map[*nn.Param]string{
-			b.LN1.Gain: "ln_1.weight", b.LN1.Bias: "ln_1.bias",
-			b.Attn.Proj.W: "attn.c_attn.weight", b.Attn.Proj.B: "attn.c_attn.bias",
-			b.Attn.Out.W: "attn.c_proj.weight", b.Attn.Out.B: "attn.c_proj.bias",
-			b.LN2.Gain: "ln_2.weight", b.LN2.Bias: "ln_2.bias",
-			b.Fc1.W: "mlp.c_fc.weight", b.Fc1.B: "mlp.c_fc.bias",
-			b.Fc2.W: "mlp.c_proj.weight", b.Fc2.B: "mlp.c_proj.bias",
-		} {
-			names[p] = fmt.Sprintf("h.%d.%s", l, name)
-		}
-	}
-	return names
-}
-
-// f32 returns a tensor of F32 named name, of the shape and the numbers given.
-func f32(name string, shape []int, xs []float32) safetest.Tensor {
-	data := make([]byte, 4*len(xs))
-	for i, x := range xs {
-		binary.LittleEndian.PutUint32(data[4*i:], math.Float32bits(x))
-	}
-	return safetest.Tensor{Name: name, DType: "F32", Shape: slices.Clone(shape), Data: data}
-}
-
-// gpt2Tensors returns the tensors of m as GPT-2's file holds them, sorted by
-// name, an order unlike the model's: each parameter under its name
-// (fileNames), wte with our row b at its row π(b), and each block's causal
-// mask.
-func gpt2Tensors(m *gpt.Model) []safetest.Tensor {
-	c := m.Config
-	var ts []safetest.Tensor
-	for p, name := range fileNames(m) {
-		w := p.W.Data
-		if p == m.Tok.Table {
-			w = slices.Clone(w)
-			for b, id := range tokenizer.GPT2ByteIDs() {
-				copy(w[id*c.D:(id+1)*c.D], p.W.Data[b*c.D:(b+1)*c.D])
-			}
-		}
-		ts = append(ts, f32(name, p.W.Shape, w))
-	}
-	for l := range c.L {
-		mask := make([]float32, c.T*c.T)
-		for i := range c.T {
-			for j := range i + 1 {
-				mask[i*c.T+j] = 1
-			}
-		}
-		ts = append(ts, f32(fmt.Sprintf("h.%d.attn.bias", l), []int{1, 1, c.T, c.T}, mask))
-	}
-	slices.SortFunc(ts, func(a, b safetest.Tensor) int { return strings.Compare(a.Name, b.Name) })
-	return ts
-}
-
-// configKeys returns the keys of config.json for the shape c: GPT-2's file,
-// with c's numbers in place of its own (TestGPT2Config holds that at GPT-2's
-// shape they are the file's).
-func configKeys(c gpt.Config) map[string]any {
-	return map[string]any{
-		"activation_function":    "gelu_new",
-		"architectures":          []any{"GPT2LMHeadModel"},
-		"attn_pdrop":             0.1,
-		"bos_token_id":           c.V - 1,
-		"embd_pdrop":             0.1,
-		"eos_token_id":           c.V - 1,
-		"initializer_range":      0.02,
-		"layer_norm_epsilon":     1e-05,
-		"model_type":             "gpt2",
-		"n_ctx":                  c.T,
-		"n_embd":                 c.D,
-		"n_head":                 c.Heads,
-		"n_layer":                c.L,
-		"n_positions":            c.T,
-		"resid_pdrop":            0.1,
-		"summary_activation":     nil,
-		"summary_first_dropout":  0.1,
-		"summary_proj_to_labels": true,
-		"summary_type":           "cls_index",
-		"summary_use_proj":       true,
-		"task_specific_params": map[string]any{
-			"text-generation": map[string]any{"do_sample": true, "max_length": 50},
-		},
-		"vocab_size": c.V,
-	}
-}
-
-// tokenizerFiles returns vocab.json and merges.txt of a tokenizer of v ids:
-// v − 257 merges, merge k joining "a" k + 1 times and "a", and <|endoftext|>
-// last. The bytes are spelled as bytes_to_unicode spells them, read off π: a
-// byte whose id is below 188 spells itself, and the others are U+0100 + n in
-// the order of their ids (derivation 2 of tasks/10-gpt2.md).
-func tokenizerFiles(v int) (vocab, merges []byte) {
-	ids := map[string]int{}
-	for b, id := range tokenizer.GPT2ByteIDs() {
-		r := rune(b)
-		if id >= 188 {
-			r = rune(0x100 + id - 188)
-		}
-		ids[string(r)] = id
-	}
-	m := []byte("#version: 0.2\n")
-	for k := range v - 257 {
-		a := strings.Repeat("a", k+1)
-		m = fmt.Appendf(m, "%s a\n", a)
-		ids[a+"a"] = 256 + k
-	}
-	ids[tokenizer.EndOfText] = v - 1
-	vocab, err := json.Marshal(ids)
-	if err != nil {
-		panic(err)
-	}
-	return vocab, m
-}
-
-// files are GPT-2's four files, as a test writes them.
-type files struct {
-	tensors       []safetest.Tensor
-	config        map[string]any
-	vocab, merges []byte
-}
-
-// gpt2Files returns m as GPT-2's files: its tensors (gpt2Tensors), the
-// config.json of its shape (configKeys) and a tokenizer of its V ids
-// (tokenizerFiles).
-func gpt2Files(m *gpt.Model) files {
-	vocab, merges := tokenizerFiles(m.Config.V)
-	return files{gpt2Tensors(m), configKeys(m.Config), vocab, merges}
-}
-
-// path returns the path in dir of the file of fetch's source name.
-func path(dir, name string) string {
-	src, _ := fetch.Lookup(name)
-	return filepath.Join(dir, src.File)
-}
-
-// write writes f into a new directory, each file under the name of its source
-// in fetch's registry, unpadded with GPT-2's metadata, and returns the
-// directory.
-func (f files) write(t *testing.T) string {
-	t.Helper()
-	config, err := json.Marshal(f.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	for name, data := range map[string][]byte{
-		"gpt2":        safetest.Encode(f.tensors, map[string]string{"format": "pt"}, 0),
-		"gpt2-config": config,
-		"gpt2-vocab":  f.vocab,
-		"gpt2-merges": f.merges,
-	} {
-		if err := os.WriteFile(path(dir, name), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dir
-}
-
 // TestNames: one name per parameter, the name of derivation 3's table at the
 // parameter's place in Params, at L = 1 to 3.
 func TestNames(t *testing.T) {
@@ -218,7 +35,7 @@ func TestNames(t *testing.T) {
 		c := small
 		c.L = l
 		m := gpt.New(c, tensor.NewRNG(1))
-		names, params, want := Names(c), m.Params(), fileNames(m)
+		names, params, want := Names(c), m.Params(), gpt2test.Names(m)
 		if len(names) != 2+12*l+2 || len(names) != len(params) {
 			t.Fatalf("L = %d: %d names for %d parameters, want 2 + 12L + 2 = %d", l, len(names), len(params), 2+12*l+2)
 		}
@@ -234,8 +51,8 @@ func TestNames(t *testing.T) {
 // parameter's bits, so its logits on a batch of windows are the source
 // model's to the bit; its tokenizer is the files'; and no file is left open.
 func TestLoad(t *testing.T) {
-	src := randomModel(small, 1)
-	dir := gpt2Files(src).write(t)
+	src := gpt2test.Random(small, 1)
+	dir := gpt2test.Of(src).Write(t)
 	files := testutil.OpenFiles()
 	m, tok, err := Load(dir)
 	if err != nil {
@@ -281,7 +98,7 @@ func (c *counter) ReadAt(p []byte, off int64) (int, error) {
 // TestReadWeightsOnce: ReadWeights reads each tensor of the file once, its
 // bytes and nothing else, masks included.
 func TestReadWeightsOnce(t *testing.T) {
-	data := safetest.Encode(gpt2Tensors(randomModel(small, 1)), nil, 0)
+	data := safetest.Encode(gpt2test.Tensors(gpt2test.Random(small, 1)), nil, 0)
 	c := &counter{r: bytes.NewReader(data), reads: map[[2]int64]int{}}
 	f, err := safetensors.Read(c, int64(len(data)))
 	if err != nil {
@@ -341,13 +158,13 @@ func TestReadWeightsErrors(t *testing.T) {
 		{"no bias of Fc₁", without("h.1.mlp.c_fc.bias"), "no h.1.mlp.c_fc.bias"},
 		{"no LN_f bias", without("ln_f.bias"), "no ln_f.bias"},
 		{"no mask", without("h.1.attn.bias"), "no h.1.attn.bias"},
-		{"an untied head", with(f32("lm_head.weight", []int{small.V, d}, make([]float32, small.V*d))),
+		{"an untied head", with(gpt2test.F32("lm_head.weight", []int{small.V, d}, make([]float32, small.V*d))),
 			"lm_head.weight is neither a parameter nor a mask of a model at L = 2"},
-		{"an older conversion's masked_bias", with(f32("h.0.attn.masked_bias", nil, []float32{-1e4})),
+		{"an older conversion's masked_bias", with(gpt2test.F32("h.0.attn.masked_bias", nil, []float32{-1e4})),
 			"h.0.attn.masked_bias is neither"},
 		{"an older conversion's prefix", edit("wte.weight", func(x *safetest.Tensor) { x.Name = "transformer.wte.weight" }),
 			"transformer.wte.weight is neither"},
-		{"a third block", with(f32("h.2.ln_1.weight", []int{d}, make([]float32, d))), "h.2.ln_1.weight is neither"},
+		{"a third block", with(gpt2test.F32("h.2.ln_1.weight", []int{d}, make([]float32, d))), "h.2.ln_1.weight is neither"},
 		{"c_attn as torch's Linear stores it", edit("h.0.attn.c_attn.weight", func(x *safetest.Tensor) { x.Shape = []int{3 * d, d} }),
 			"h.0.attn.c_attn.weight has the shape [96 32], want [32 96]"},
 		{"a bias as a row", edit("h.1.attn.c_proj.bias", func(x *safetest.Tensor) { x.Shape = []int{1, d} }),
@@ -364,7 +181,7 @@ func TestReadWeightsErrors(t *testing.T) {
 		{"a mask that hides the last id itself", entry("h.1.attn.bias", n-1, n-1, 0), "h.1.attn.bias[0, 0, 15, 15] = 0, want 1"},
 		{"a mask with a NaN", entry("h.0.attn.bias", 7, 9, float32(math.NaN())), "h.0.attn.bias[0, 0, 7, 9] = NaN, want 0"},
 	} {
-		data := safetest.Encode(tt.edit(gpt2Tensors(randomModel(small, 1))), nil, 0)
+		data := safetest.Encode(tt.edit(gpt2test.Tensors(gpt2test.Random(small, 1))), nil, 0)
 		f, err := safetensors.Read(bytes.NewReader(data), int64(len(data)))
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
@@ -380,7 +197,7 @@ func TestReadWeightsErrors(t *testing.T) {
 // with V < 256, is a programmer's error. V = 256 is not, and is refused by
 // the shape of wte.
 func TestReadWeightsPanics(t *testing.T) {
-	data := safetest.Encode(gpt2Tensors(randomModel(small, 1)), nil, 0)
+	data := safetest.Encode(gpt2test.Tensors(gpt2test.Random(small, 1)), nil, 0)
 	f, err := safetensors.Read(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		t.Fatal(err)
@@ -400,7 +217,7 @@ func TestReadWeightsPanics(t *testing.T) {
 
 // configWith returns config.json of small, after edit.
 func configWith(edit func(map[string]any)) string {
-	keys := configKeys(small)
+	keys := gpt2test.ConfigKeys(small)
 	edit(keys)
 	b, err := json.Marshal(keys)
 	if err != nil {
@@ -500,41 +317,56 @@ func TestReadConfigErrors(t *testing.T) {
 	}
 }
 
-// TestLoadErrors: a missing file, and a file that its reader refuses, with the
-// reader's error; a tokenizer of another size than vocab_size. Every file that
-// Load opened is closed, the error's too.
+// TestLoadErrors: a missing file, with os's error and the command that
+// fetches the four; a file that cannot be opened for another reason, with
+// os's error alone; a file that its reader refuses, with the reader's error; a
+// tokenizer of another size than vocab_size. Every file that Load opened is
+// closed, the error's too.
 func TestLoadErrors(t *testing.T) {
-	m := randomModel(small, 1)
+	const command = " (run go run ./cmd/fetch gpt2-config gpt2-vocab gpt2-merges gpt2)"
+	m := gpt2test.Random(small, 1)
 	for _, name := range []string{"gpt2-config", "gpt2-vocab", "gpt2-merges", "gpt2"} {
-		dir := gpt2Files(m).write(t)
-		if err := os.Remove(path(dir, name)); err != nil {
+		dir := gpt2test.Of(m).Write(t)
+		if err := os.Remove(gpt2test.Path(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 		files := testutil.OpenFiles()
 		got, tok, err := Load(dir)
-		if got != nil || tok != nil || !errors.Is(err, fs.ErrNotExist) || !strings.Contains(fmt.Sprint(err), path(dir, name)) {
-			t.Errorf("Load without %s = %v, %v, %v; want nil, nil and the error of opening it", name, got, tok, err)
+		if got != nil || tok != nil || !errors.Is(err, fs.ErrNotExist) ||
+			!strings.HasSuffix(fmt.Sprint(err), gpt2test.Path(dir, name)+": no such file or directory"+command) {
+			t.Errorf("Load without %s = %v, %v, %v; want nil, nil and the error of opening it, with the command", name, got, tok, err)
 		}
 		if n := testutil.OpenFiles(); n != files {
 			t.Errorf("Load without %s: %d files open after, %d before", name, n, files)
 		}
 	}
+	dir := gpt2test.Of(m).Write(t)
+	if err := os.Chmod(gpt2test.Path(dir, "gpt2-merges"), 0); err != nil {
+		t.Fatal(err)
+	}
+	files := testutil.OpenFiles()
+	if got, tok, err := Load(dir); got != nil || tok != nil || !errors.Is(err, fs.ErrPermission) || strings.Contains(fmt.Sprint(err), "cmd/fetch") {
+		t.Errorf("Load of an unreadable merges.txt = %v, %v, %v; want nil, nil and the error of opening it alone", got, tok, err)
+	}
+	if n := testutil.OpenFiles(); n != files {
+		t.Errorf("Load of an unreadable merges.txt: %d files open after, %d before", n, files)
+	}
 	for _, tt := range []struct {
 		name string
-		edit func(*files)
+		edit func(*gpt2test.Files)
 		want string
 	}{
-		{"config.json refused", func(f *files) { f.config["n_ctx"] = 8 }, "gpt2: ReadConfig: n_ctx = 8"},
-		{"merges.txt refused", func(f *files) { f.merges = nil }, "tokenizer: ReadGPT2: merges.txt"},
-		{"a tokenizer of V − 1 ids", func(f *files) { f.vocab, f.merges = tokenizerFiles(small.V - 1) },
+		{"config.json refused", func(f *gpt2test.Files) { f.Config["n_ctx"] = 8 }, "gpt2: ReadConfig: n_ctx = 8"},
+		{"merges.txt refused", func(f *gpt2test.Files) { f.Merges = nil }, "tokenizer: ReadGPT2: merges.txt"},
+		{"a tokenizer of V − 1 ids", func(f *gpt2test.Files) { f.Vocab, f.Merges = gpt2test.TokenizerFiles(small.V - 1) },
 			"gpt2: Load: a tokenizer of 299 ids, and vocab_size = 300"},
-		{"weights safetensors refuses", func(f *files) { f.tensors[0].DType = "F31" }, "safetensors: "},
-		{"weights of more blocks than config.json's", func(f *files) { f.config["n_layer"] = 1 },
+		{"weights safetensors refuses", func(f *gpt2test.Files) { f.Tensors[0].DType = "F31" }, "safetensors: "},
+		{"weights of more blocks than config.json's", func(f *gpt2test.Files) { f.Config["n_layer"] = 1 },
 			"gpt2: ReadWeights: h.1.attn.bias is neither a parameter nor a mask of a model at L = 1"},
 	} {
-		f := gpt2Files(m)
+		f := gpt2test.Of(m)
 		tt.edit(&f)
-		dir := f.write(t)
+		dir := f.Write(t)
 		files := testutil.OpenFiles()
 		got, tok, err := Load(dir)
 		if got != nil || tok != nil || err == nil || !strings.Contains(err.Error(), tt.want) {

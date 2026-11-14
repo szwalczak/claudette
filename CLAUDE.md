@@ -72,7 +72,7 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 
 ```sh
 go test ./...                          # all tests, with the experiments (about 2 minutes)
-go test -short ./...                   # skips the experiments (about 25 s)
+go test -short ./...                   # skips the experiments (about 35 s)
 go test -race -short ./...                     # the race detector over the fast tests (about 4.5 min)
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
@@ -81,6 +81,8 @@ go vet ./...
 go run ./cmd/fetch                             # download every dataset into data/ and check its SHA-256; TinyStories' train is 2.2 GB
 go run ./cmd/fetch gpt2 gpt2-vocab gpt2-merges gpt2-config lambada  # only GPT-2's files (548 MB of weights) and LAMBADA (phase 10)
 go test -run GPT2 -v ./internal/gpt2           # GPT-2 loaded from data/, and the greedy text of Hugging Face's post (about 6 s, 1.7 GB)
+go test -v -run TestGPT2SampleCost ./internal/gpt2  # GPT-2's start and the time of an id against n, beside gpt.New's random weights (about 17 s, 4.4 GB)
+go test -run TestGPT2Cache ./internal/gpt      # the cache against Forward on GPT-2's weights, to the bit (about 11 s, 3.1 GB; skips under -race)
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
 go run ./cmd/mlp -csv loss.csv -svg loss.svg   # MLP language model: train, report the losses (phase 4)
@@ -109,6 +111,7 @@ go run ./cmd/train -resume checkpoints/mw85.ckpt -test -n 0  # the test split, o
 LLM_LONG=1 LLM_CHARTS=tasks/07-gpt go test -v -timeout 0 -parallel 3 -run 'TestFinal$' ./internal/gpt  # phase 7's final runs (3 h 40 min); its other experiments run by name, as tasks/07-gpt.md says, about 11.5 h in all
 go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once upon a time' -temp 0.8 -topp 0.95  # stream a sample of a checkpoint (phase 9)
 go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompts -temp 0.7 -seeds 10  # the evaluation prompts, seeds 1 to 10; -cache=false draws by Sample
+go run ./cmd/sample -gpt2 -prompt 'I enjoy walking with my cute dog' -temp 0 -n 40  # GPT-2 from data/: the post's greedy text (phase 10, about 4 s)
 go test -run '^$' -bench Step -benchtime 10x ./internal/gpt  # a whole training step at two shapes: phase 8's baseline, before and after each change (about 15 s)
 go test -v -run TestStepCost ./internal/gpt    # where a step's time goes, on 1, 2, 4 and 8 cores; alone on the machine (about 40 s)
 go test -run '^$' -bench Sample ./internal/gpt  # one id of Sample against the window's length at S and M (phase 9); GPT-2's shape with LLM_LONG=1
@@ -131,7 +134,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7), sample (phase 9)
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7), sample (phase 9; GPT-2 in phase 10)
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8); GPT-2's files at a pinned revision, and LAMBADA (phase 10)
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8); NEON's path for a product of one row, and a B read in place by its row stride (phase 9)
@@ -149,9 +152,9 @@ internal/         # library code, importable only from inside this module
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6), replacing one by a rename (phase 8)
   parquet/        # one column of strings from a Parquet file: the Thrift compact protocol, Snappy, the hybrid of run-length and bit-packed runs, dictionary pages (phase 8)
   safetensors/    # a strict reader of the safetensors format, which copies one tensor at a time; safetest/, the files that tests write (phase 10)
-  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open (phase 10)
+  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs (phase 10)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9)
-  gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked (phase 10)
+  gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked (phase 10); gpt2test/, GPT-2's files of any model, which tests write
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
 assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)

@@ -1,0 +1,113 @@
+package gpt2test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"maps"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"llm/internal/gpt"
+	"llm/internal/safetensors"
+	"llm/internal/testutil"
+	"llm/internal/tokenizer"
+)
+
+// floats returns the numbers of x, a tensor of F32.
+func floats(x safetensors.Tensor, data []byte) []float32 {
+	xs := make([]float32, (x.End-x.Begin)/4)
+	for i := range xs {
+		xs[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[x.Begin+4*int64(i):]))
+	}
+	return xs
+}
+
+// TestOf: what Of(m).Write writes reads back as GPT-2's four files.
+//   - the weights: safetensors reads them with GPT-2's metadata from a header
+//     that ends at its "}", unpadded as GPT-2's is, and they hold one tensor of
+//     each parameter's name, shape and numbers, wte's row π(b) our row b, and
+//     each block's causal mask; nothing else
+//   - config.json is ConfigKeys of m's shape
+//   - vocab.json and merges.txt are a tokenizer of V ids that ReadGPT2 reads,
+//     whose merges join a's and whose <|endoftext|> is V − 1
+func TestOf(t *testing.T) {
+	c := gpt.Config{V: 260, T: 4, D: 8, Heads: 2, L: 2}
+	m := Random(c, 1)
+	dir := Of(m).Write(t)
+
+	b, err := os.ReadFile(Path(dir, "gpt2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := safetensors.Read(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(f.Metadata, map[string]string{"format": "pt"}) || len(f.Tensors) != 2+12*c.L+2+c.L {
+		t.Errorf("metadata %v and %d tensors, want GPT-2's and %d", f.Metadata, len(f.Tensors), 2+12*c.L+2+c.L)
+	}
+	n := binary.LittleEndian.Uint64(b)
+	if b[8+n-1] != '}' {
+		t.Errorf("the header ends with %q, want it unpadded", b[8+n-1])
+	}
+	data := b[8+n:]
+	names := Names(m)
+	for _, p := range m.Params() {
+		x, ok := f.Lookup(names[p])
+		want := p.W.Data
+		if p == m.Tok.Table {
+			want = slices.Clone(want)
+			for b, id := range tokenizer.GPT2ByteIDs() {
+				copy(want[id*c.D:(id+1)*c.D], p.W.Data[b*c.D:(b+1)*c.D])
+			}
+		}
+		if !ok || x.DType != "F32" || !slices.Equal(x.Shape, p.W.Shape) || !testutil.SameBits(floats(x, data), want) {
+			t.Errorf("%s: %+v, %v; want the parameter's shape %v and numbers", names[p], x, ok, p.W.Shape)
+		}
+	}
+	for _, name := range []string{"h.0.attn.bias", "h.1.attn.bias"} {
+		x, ok := f.Lookup(name)
+		if !ok || !slices.Equal(x.Shape, []int{1, 1, c.T, c.T}) ||
+			!slices.Equal(floats(x, data), []float32{1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1}) {
+			t.Errorf("%s: %+v, %v; want the causal mask of [1, 1, 4, 4]", name, x, ok)
+		}
+	}
+
+	b, err = os.ReadFile(Path(dir, "gpt2-config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(b, &config); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]float64{"vocab_size": 260, "n_positions": 4, "n_ctx": 4, "n_embd": 8, "n_head": 2, "n_layer": 2, "eos_token_id": 259} {
+		if config[key] != want {
+			t.Errorf("config.json: %s = %v, want %v", key, config[key], want)
+		}
+	}
+
+	vocab, err := os.ReadFile(Path(dir, "gpt2-vocab"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merges, err := os.ReadFile(Path(dir, "gpt2-merges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := tokenizer.ReadGPT2(bytes.NewReader(vocab), bytes.NewReader(merges))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, _ := tok.Encode("aaa a")
+	eot, _ := tok.Special(tokenizer.EndOfText)
+	if tok.Size() != c.V || eot != c.V-1 || !slices.Equal(ids, []int{257, ' ', 'a'}) ||
+		string(merges) != "#version: 0.2\na a\naa a\naaa a\n" || !strings.Contains(string(vocab), `"Ġ":220`) {
+		t.Errorf("a tokenizer of %d ids, <|endoftext|> at %d, \"aaa a\" = %v; merges.txt\n%s",
+			tok.Size(), eot, ids, merges)
+	}
+}

@@ -178,7 +178,7 @@ func TestPiecesLinear(t *testing.T) {
 			best = min(best, time.Since(start))
 		}
 		t.Logf("%-22s %7d pieces in %v", tt.name, n, best)
-		if !raceDetector && best > 50*time.Millisecond {
+		if !testutil.RaceDetector && best > 50*time.Millisecond {
 			t.Errorf("%s: %d bytes cut in %v, want under 50 ms", tt.name, len(tt.s), best)
 		}
 	}

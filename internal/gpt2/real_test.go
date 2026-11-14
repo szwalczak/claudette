@@ -13,6 +13,7 @@ import (
 
 	"llm/internal/dataset"
 	"llm/internal/gpt"
+	"llm/internal/gpt2/gpt2test"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -42,7 +43,7 @@ func realGPT2(t *testing.T) (*gpt.Model, *tokenizer.BPE) {
 		loaded.took = time.Since(start)
 	})
 	if errors.Is(loaded.err, fs.ErrNotExist) {
-		t.Skipf("%v (run go run ./cmd/fetch gpt2 gpt2-vocab gpt2-merges gpt2-config)", loaded.err)
+		t.Skip(loaded.err)
 	}
 	if loaded.err != nil {
 		t.Fatal(loaded.err)
@@ -51,10 +52,10 @@ func realGPT2(t *testing.T) (*gpt.Model, *tokenizer.BPE) {
 }
 
 // TestGPT2Config: GPT-2's config.json reads as its shape, and holds exactly
-// the keys and values that configKeys writes for the tests at that shape.
-// Skips without the file.
+// the keys and values that gpt2test.ConfigKeys writes for the tests at that
+// shape. Skips without the file.
 func TestGPT2Config(t *testing.T) {
-	b, err := os.ReadFile(path(testutil.DataDir, "gpt2-config"))
+	b, err := os.ReadFile(gpt2test.Path(testutil.DataDir, "gpt2-config"))
 	if errors.Is(err, fs.ErrNotExist) {
 		t.Skipf("%v (run go run ./cmd/fetch gpt2-config)", err)
 	}
@@ -64,7 +65,7 @@ func TestGPT2Config(t *testing.T) {
 	if c, err := ReadConfig(bytes.NewReader(b)); err != nil || c != gpt2Shape {
 		t.Errorf("ReadConfig = %+v, %v; want %+v", c, err, gpt2Shape)
 	}
-	keys, err := json.Marshal(configKeys(gpt2Shape))
+	keys, err := json.Marshal(gpt2test.ConfigKeys(gpt2Shape))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func TestGPT2Config(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("config.json holds %v,\nconfigKeys %v", got, want)
+		t.Errorf("config.json holds %v,\nConfigKeys %v", got, want)
 	}
 }
 
