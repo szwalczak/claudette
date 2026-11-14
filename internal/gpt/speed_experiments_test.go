@@ -9,11 +9,13 @@ import (
 	"math"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"llm/internal/dataset"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -226,10 +228,7 @@ func TestAmdahl(t *testing.T) {
 // of tasks/09-inference.md). A function in no part counts as "other", and
 // TestSampleCost and TestGenerateCost fail if that is more than maxOther of a
 // profile (logParts): a function of a part was renamed, or a new one runs.
-var sampleParts = []struct {
-	name  string
-	funcs []string
-}{
+var sampleParts = []part{
 	{"transposes (Hᵀ, Kᵀ)", []string{"llm/internal/tensor.TransposeInto"}},
 	{"products, NEON", []string{"llm/internal/tensor.neonBlocks"}},
 	{"products, NEON of one row", []string{"llm/internal/tensor.neonRows"}},
@@ -267,27 +266,34 @@ func TestSampleCost(t *testing.T) {
 		cost := measure(t, func() { m.Sample(rng, prompt, 1, nil) }, 3*time.Second)
 		t.Logf("M (d=%d h=%d L=%d V=%d), n = %d, one core, %d ids: %.3f ms per id; per id %.0f bytes, %.1f allocations",
 			c.D, c.Heads, c.L, c.V, n, cost.steps, cost.wall.Seconds()*1000, cost.bytes, cost.allocs)
-		logParts(t, n, cost)
+		logParts(t, n, cost, sampleParts)
 	}
 }
 
-// logParts logs the share of each part of sampleParts in the profile of cost,
-// and its top 10 lines, and fails t if more than maxOther of the profile is in
-// no part: a function of a part was renamed, or a new one runs. n is the
-// window, for the message.
-func logParts(t *testing.T, n int, cost stepCost) {
+// part is a part of a profile: its name, and the functions whose flat time is
+// its own.
+type part struct {
+	name  string
+	funcs []string
+}
+
+// logParts logs the share of each of parts in the profile of cost, and its top
+// 10 lines, and fails t if more than maxOther of the profile is in no part: a
+// function of a part was renamed, or a new one runs. n is the window, for the
+// message.
+func logParts(t *testing.T, n int, cost stepCost, parts []part) {
 	t.Helper()
-	var parts []string
+	var shares []string
 	rest := 1.0
-	for _, p := range sampleParts {
+	for _, p := range parts {
 		f := cost.share(p.funcs...)
 		rest -= f
-		parts = append(parts, fmt.Sprintf("%s %.1f%%", p.name, 100*f))
+		shares = append(shares, fmt.Sprintf("%s %.1f%%", p.name, 100*f))
 	}
-	t.Logf("  the profile, %.2f s: %s, other %.1f%%", cost.prof.Total.Seconds(), strings.Join(parts, ", "), 100*rest)
+	t.Logf("  the profile, %.2f s: %s, other %.1f%%", cost.prof.Total.Seconds(), strings.Join(shares, ", "), 100*rest)
 	t.Logf("  top: %s", cost.top(10))
 	if rest > maxOther {
-		t.Errorf("n = %d: %.1f%% of the profile is in no part of sampleParts, above %.0f%%: was a function renamed?",
+		t.Errorf("n = %d: %.1f%% of the profile is in no part, above %.0f%%: was a function renamed?",
 			n, 100*rest, 100*maxOther)
 	}
 }
@@ -377,7 +383,7 @@ func TestGenerateCost(t *testing.T) {
 					bytes: float64(bytesTaken) / float64(steps), allocs: float64(allocs) / float64(steps)}
 				t.Logf("%s (d=%d h=%d L=%d V=%d), steps at windows of %d–%d, one core, %d steps: %.3f ms per step; per step %.0f bytes, %.1f allocations",
 					s.name, c.D, c.Heads, c.L, c.V, lo+1, n, cost.steps, cost.wall.Seconds()*1000, cost.bytes, cost.allocs)
-				logParts(t, n, cost)
+				logParts(t, n, cost, sampleParts)
 			}
 		})
 	}
@@ -459,3 +465,120 @@ func TestSampleParts(t *testing.T) {
 			c.L, micros(linears), micros(head), micros(attention), (blocks+head+attention).Seconds()*1000)
 	}
 }
+
+// The experiment of step 6 of tasks/10-gpt2.md (open question 2, derivation 7):
+// where the time of an evaluation's window goes at GPT-2's shape. Its numbers
+// are run alone:
+//
+//	LLM_LONG=1 go test -v -run TestEvalCost ./internal/gpt
+
+// evalParts sort the functions of a profile of an evaluation: sampleParts, and
+// three parts that a window of T rows has and a sample's id hardly does.
+// LayerNorm is the three of every block's stream. The copies are cut's and
+// paste's of the heads, pick's of the scored rows and the embedding's. The
+// waits are the idle threads', which a profile on more cores than one counts
+// as work (D1 of tasks/08-tinystories.md).
+var evalParts = append(slices.Clone(sampleParts),
+	part{"LayerNorm", []string{"llm/internal/nn.(*LayerNorm).Forward.func1"}},
+	part{"copies", []string{"runtime.memmove"}},
+	part{"waits", waits},
+)
+
+// TestEvalCost: where the time of a window of an evaluation goes at GPT-2's
+// shape (open question 2 of tasks/10-gpt2.md), on all cores, and on random
+// weights, since the time does not depend on them (step 5). The window is one
+// after the first at S = T/2: 1024 rows through the blocks and the last 512
+// through the head. Each time is the best of 3 calls:
+//   - the window by LossAt and by LossesAt, and two windows by LossAt, one
+//     batch of evalWindows;
+//   - the parts of the window as scored runs them: the stream of 1024 rows
+//     through Forward's layers, which keep what a backward pass reads; Hᵀ; the
+//     pick and the head's product of 512 rows; and the cross-entropy, by
+//     nn.CrossEntropy as LossAt runs it and one row at a time as LossesAt does;
+//   - the same 1024 rows by Extend's prefill, whose time derivation 7 took for
+//     the stream (742 ms in phase 9);
+//   - the head's product again, on Hᵀ cut into tiles of headTile columns, each
+//     small enough to stay in the caches.
+//
+// Derivation 7 counted 742 + 80 + 90 + 150 ms, about 500 ids a second. Then
+// LossesAt runs windows for 5 s under the CPU profiler, its parts by
+// evalParts. About 45 s and 4.5 GB.
+func TestEvalCost(t *testing.T) {
+	testutil.LongExperiment(t)
+	const reps = 3
+	c := gpt2Shape
+	s := c.LogStride()
+	m := New(c, tensor.NewRNG(1))
+	ids := testutil.RandomText(tensor.NewRNG(2), c.T+1, c.V)
+	last := testutil.Span(c.T-s+1, c.T+1) // positions 513 … 1024: one window, its last 512 rows
+	byLoss := best(reps, func() { m.LossAt(ids, last, s) })
+	byLosses := best(reps, func() { m.LossesAt(ids, last, s) })
+	two := testutil.RandomText(tensor.NewRNG(3), c.T+s, c.V)
+	pair := testutil.Span(c.T-s+1, c.T+s) // 513 … 1535: the windows that end at 1024 and 1535
+	byPair := best(reps, func() { m.LossAt(two, pair, s) })
+	perSecond := func(n int, d time.Duration) float64 { return float64(n) / d.Seconds() }
+	t.Logf("GPT-2's shape on %d cores: a window by LossAt %.0f ms, %.0f ids a second; by LossesAt %.0f ms, %.0f ids a second; two windows in a batch of %d by LossAt %.0f ms, %.0f ids a second",
+		runtime.GOMAXPROCS(0), ms(byLoss), perSecond(len(last), byLoss), ms(byLosses), perSecond(len(last), byLosses),
+		c.evalWindows(c.T), ms(byPair), perSecond(len(pair), byPair))
+
+	x := dataset.AppendInts(nil, ids[:c.T])
+	var y, z *tensor.Tensor
+	stream := best(reps, func() { y = m.stream(x, c.T, nil, nil) })
+	transpose := best(reps, m.transposeHead)
+	rows := testutil.Span(c.T-s, c.T) // the rows of positions 513 … 1024
+	head := best(reps, func() { z = m.head(m.pick(y, rows)) })
+	targets := make([]int, s)
+	for k := range targets {
+		targets[k] = int(ids[c.T-s+1+k])
+	}
+	tiles := headTiles(m.hT, headTile)
+	outs := make([]*tensor.Tensor, len(tiles))
+	tiled := best(reps, func() {
+		for i, tile := range tiles {
+			outs[i] = tensor.MatMulInto(outs[i], m.picked, tile)
+		}
+	})
+	ce := best(reps, func() { m.ce.Loss(z, targets, nil, nil) })
+	ceRows := best(reps, func() {
+		for k, target := range targets {
+			nn.SoftmaxCrossEntropy(tensor.FromSlice(z.Data[k*c.V:(k+1)*c.V], 1, c.V), []int{target}, nil, nil)
+		}
+	})
+	prefill := best(reps, func() { m.restart(); m.extend(ids[:c.T]) })
+	flops := func(d time.Duration) float64 { return 2 * float64(s*c.D*c.V) / d.Seconds() / 1e9 }
+	t.Logf("  the parts: the stream %.0f ms (Extend's prefill %.0f), Hᵀ %.0f, the head's product of %d rows %.0f (%.0f GFLOPS; in %d tiles of %d columns of Hᵀ %.0f, %.0f GFLOPS), the cross-entropy %.0f by nn.CrossEntropy and %.0f a row at a time",
+		ms(stream), ms(prefill), ms(transpose), s, ms(head), flops(head), len(tiles), headTile, ms(tiled), flops(tiled), ms(ce), ms(ceRows))
+	t.Logf("  their sums: LossAt's %.0f ms, LossesAt's %.0f ms; derivation 7's 742 + 80 + 90 + 150 = 1062 ms",
+		ms(stream+transpose+head+ce), ms(stream+transpose+head+ceRows))
+
+	cost := measure(t, func() { m.LossesAt(ids, last, s) }, 5*time.Second)
+	t.Logf("  LossesAt under the profiler, %d windows: %.0f ms a window, CPU/wall %.0f%%; per window %.1f MB, %.0f allocations",
+		cost.steps, ms(cost.wall), 100*float64(cost.cpu())/float64(cost.wall), cost.bytes/1e6, cost.allocs)
+	logParts(t, c.T, cost, evalParts)
+}
+
+// headTile is the width of the tiles of headTiles: 1024 columns of Hᵀ at d =
+// 768 are 3.1 MB, which stay in the caches while the rows of Y pass. Hᵀ whole
+// is 154 MB. The product of 512 rows by tiles of 4096 columns ran at 268
+// GFLOPS, and of 8192, 25 MB, at 101: the cliff is the M3's L2 of 16 MB (step 6
+// of tasks/10-gpt2.md).
+const headTile = 1024
+
+// headTiles returns the columns of hT (d×V) cut into contiguous tiles of w
+// columns, the last one fewer: the B of the head's product, a tile at a time.
+func headTiles(hT *tensor.Tensor, w int) []*tensor.Tensor {
+	d, v := hT.Shape[0], hT.Shape[1]
+	var tiles []*tensor.Tensor
+	for j0 := 0; j0 < v; j0 += w {
+		n := min(w, v-j0)
+		tile := tensor.New(d, n)
+		for k := range d {
+			copy(tile.Data[k*n:(k+1)*n], hT.Data[k*v+j0:k*v+j0+n])
+		}
+		tiles = append(tiles, tile)
+	}
+	return tiles
+}
+
+// ms returns d in milliseconds.
+func ms(d time.Duration) float64 { return d.Seconds() * 1000 }

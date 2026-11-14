@@ -453,11 +453,11 @@ func TestLossDraws(t *testing.T) {
 }
 
 // fullHead is LossAt with every row through the head, tied or not, and the scored
-// rows picked out of Z afterwards.
+// rows picked out of Z afterwards: the same batches, so the same sums.
 func fullHead(m *Model, ids []uint16, pos []int, s int) float64 {
 	t, v := min(m.Config.T, len(ids)-1), m.Config.V
 	var sum float64
-	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
+	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.evalWindows(t)) {
 		var x []uint16
 		var y []int
 		for _, w := range batch {
@@ -487,6 +487,57 @@ func TestScoredRows(t *testing.T) {
 		for _, s := range []int{1, c.T / 2, c.T} {
 			if got, want := m.LossAt(ids, pos, s), fullHead(m, ids, pos, s); got != want {
 				t.Errorf("untied = %v, S = %d: %v with the scored rows, %v with all", c.Untied, s, got, want)
+			}
+		}
+	}
+}
+
+// evalShapes are the rows of D8's table of tasks/10-gpt2.md: a model, the
+// length t of its windows, and the windows of a batch that evalWindows gives.
+// The models of phases 7 to 9, each shape that a run or a checkpoint of theirs
+// has, are earlier, at their own T.
+var evalShapes = []struct {
+	name    string
+	c       Config
+	t, want int
+	earlier bool
+}{
+	{"phase 7", Config{V: 1024, T: 64, D: 128, Heads: 4, L: 4}, 64, 32, true},
+	{"phase 7's sweep", Config{V: 1024, T: 64, D: 64, Heads: 4, L: 4}, 64, 32, true},
+	{"S", Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4}, 256, 32, true},
+	{"Polish S", Config{V: 4096, T: 512, D: 128, Heads: 4, L: 4}, 512, 32, true},
+	{"M wider", wideM, 256, 32, true},
+	{"M deeper", Config{V: 4096, T: 256, D: 192, Heads: 6, L: 6}, 256, 32, true},
+	{"Polish M", Config{V: 4096, T: 512, D: 256, Heads: 8, L: 4}, 512, 32, true},
+	{"GPT-2", gpt2Shape, 1024, 2, false},
+	{"GPT-2 on LAMBADA's longest passage", gpt2Shape, 224, 13, false},
+	{"GPT-2 on one id", gpt2Shape, 1, 32, false},
+	{"GPT-2 large", Config{V: 50257, T: 1024, D: 1280, Heads: 20, L: 36}, 1024, 1, false},
+}
+
+// TestEvalWindows: D8's table of tasks/10-gpt2.md. Each row's windows are
+// evalWindows', and its kept memory is logged. Every model of phases 7 to 9
+// keeps lossBatch windows at every t up to its T, so their batches, and every
+// number they log, are those of before D8. GPT-2 runs 2 windows of 1024 a batch,
+// ⌊3.22/1.55⌋, and 13 of LAMBADA's longest passage, ⌊13.7⌋. A window of GPT-2's
+// large model is past the budget alone, and still runs, one a batch. GPT-2's
+// window is derivation 7's, by hand: 4·12·1024·(12·1024 + 25·768) bytes.
+func TestEvalWindows(t *testing.T) {
+	if got, want := gpt2Shape.windowBytes(1024), int64(49_152*31_488); got != want {
+		t.Errorf("GPT-2's window keeps %d bytes, want %d", got, want)
+	}
+	for _, s := range evalShapes {
+		c := s.c
+		kept := c.windowBytes(s.t)
+		got := c.evalWindows(s.t)
+		t.Logf("%s (L = %d, H = %d, d = %d), t = %d: %.1f MB a window, %d windows, %.2f GB",
+			s.name, c.L, c.Heads, c.D, s.t, float64(kept)/1e6, got, float64(int64(got)*kept)/1e9)
+		if got != s.want {
+			t.Errorf("%s: evalWindows(%d) = %d, want %d", s.name, s.t, got, s.want)
+		}
+		for tt := 1; s.earlier && tt <= c.T; tt++ {
+			if got := c.evalWindows(tt); got != lossBatch {
+				t.Errorf("%s: evalWindows(%d) = %d, want lossBatch = %d", s.name, tt, got, lossBatch)
 			}
 		}
 	}

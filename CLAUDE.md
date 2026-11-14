@@ -82,6 +82,8 @@ go run ./cmd/fetch                             # download every dataset into dat
 go run ./cmd/fetch gpt2 gpt2-vocab gpt2-merges gpt2-config lambada  # only GPT-2's files (548 MB of weights) and LAMBADA (phase 10)
 go test -run GPT2 -v ./internal/gpt2           # GPT-2 loaded from data/, and the greedy text of Hugging Face's post (about 6 s, 1.7 GB)
 go test -v -run TestGPT2SampleCost ./internal/gpt2  # GPT-2's start and the time of an id against n, beside gpt.New's random weights (about 17 s, 4.4 GB)
+LLM_LONG=1 go test -v -run TestGPT2EvalCost ./internal/gpt2  # GPT-2 scores Shakespeare's val in batches of evalWindows: ids/s and the peak (about 135 s, 4.5 GB)
+LLM_LONG=1 go test -v -run TestEvalCost ./internal/gpt  # where a window of an evaluation goes at GPT-2's shape: its parts and a profile (about 45 s, 4.5 GB)
 go test -run TestGPT2Cache ./internal/gpt      # the cache against Forward on GPT-2's weights, to the bit (about 11 s, 3.1 GB; skips under -race)
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
 go run ./cmd/bigram -model neural              # bigram model: losses, a sample (-model count, -csv)
@@ -152,8 +154,8 @@ internal/         # library code, importable only from inside this module
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6), replacing one by a rename (phase 8)
   parquet/        # one column of strings from a Parquet file: the Thrift compact protocol, Snappy, the hybrid of run-length and bit-packed runs, dictionary pages (phase 8)
   safetensors/    # a strict reader of the safetensors format, which copies one tensor at a time; safetest/, the files that tests write (phase 10)
-  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs (phase 10)
-  gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9)
+  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs, the process's peak resident size (phase 10)
+  gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9); an evaluation's batch bounded by the memory its blocks keep (phase 10)
   gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked (phase 10); gpt2test/, GPT-2's files of any model, which tests write
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans

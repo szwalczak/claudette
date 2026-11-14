@@ -8,10 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -118,20 +116,6 @@ func TestReplacedUnderTheMapping(t *testing.T) {
 // child process: "<how>:<path>".
 const memoryChild = "LLM_MEMORY_CHILD"
 
-// maxRSS returns the peak resident size of the process so far, in bytes:
-// getrusage(2)'s ru_maxrss, which darwin gives in bytes and linux in KiB.
-func maxRSS(t *testing.T) int64 {
-	t.Helper()
-	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS == "linux" {
-		return ru.Maxrss << 10
-	}
-	return int64(ru.Maxrss)
-}
-
 // TestMappedMemory is the experiment of step 5 of tasks/08-tinystories.md: what
 // a token file of 10⁸ ids (200 MB) costs in memory, read whole. Each way runs in
 // a process of its own, since ru_maxrss is a peak and never comes down. A child
@@ -196,7 +180,7 @@ func TestMappedMemory(t *testing.T) {
 // the way how names, reads every id, and prints its peak resident size before
 // and after, the sum of the ids and the time it took.
 func memoryOf(t *testing.T, how, path string) {
-	before := maxRSS(t)
+	before := testutil.MaxRSS(t)
 	start := time.Now()
 	var ids []uint16
 	switch how {
@@ -229,5 +213,5 @@ func memoryOf(t *testing.T, how, path string) {
 		sum += int(id)
 	}
 	took := time.Since(start)
-	fmt.Printf("memory %d %d %d %d\n", before, maxRSS(t), sum, took)
+	fmt.Printf("memory %d %d %d %d\n", before, testutil.MaxRSS(t), sum, took)
 }

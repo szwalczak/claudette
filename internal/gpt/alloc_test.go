@@ -2,6 +2,7 @@ package gpt
 
 import (
 	"iter"
+	"runtime"
 	"testing"
 
 	"llm/internal/optim"
@@ -48,8 +49,8 @@ func TestStepAllocatesNoTensor(t *testing.T) {
 
 // TestTrainAndEvaluateAllocateNoTensor (D10): training and evaluation alternate
 // without allocating after the first of each. A step runs 8 windows and an
-// evaluation up to lossBatch = 32 at a time, the last batch fewer, so a buffer
-// keeps the larger capacity and serves both.
+// evaluation up to evalWindows = lossBatch = 32 at a time, the last batch
+// fewer, so a buffer keeps the larger capacity and serves both.
 func TestTrainAndEvaluateAllocateNoTensor(t *testing.T) {
 	const b = 8
 	c := allocConfig(64, 2)
@@ -114,4 +115,56 @@ func TestGenerateAllocatesNoTensor(t *testing.T) {
 	allocs, bytes := testutil.Allocated(5, func() { next() })
 	noTensor(t, "a shift of T rows", allocs, bytes, c, 1, c.T)
 	stop()
+}
+
+// keptBy returns the bytes that f leaves on the heap: what is live after it less
+// what was live before, each counted after a collection. The heap is the
+// process's, so a test that calls it must not run in parallel with others.
+func keptBy(f func()) int64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
+}
+
+// TestKeptPerRow (derivation 7 of tasks/10-gpt2.md): what a block keeps for a
+// window of an evaluation is what evalWindows counts, each head's matrix A and
+// keptPerRow numbers of d for each row. At two shapes, one with more of a
+// window in its rows and one with more in A, a new block runs Forward on one
+// window and another on two. The heap that the second keeps beyond the first is
+// one window's, Δ bytes, and
+//
+//	k = (Δ/(4t) − H·t) / d
+//
+// is the numbers of d a row keeps besides A. It must be keptPerRow, to half a
+// number. What else a window keeps, each head's float64 row of a softmax,
+// LayerNorm's 1/σ of each row and the tensors' headers, is 0.00–0.09 and
+// 0.18–0.21 at these shapes (step 6 of tasks/10-gpt2.md, 8 runs), and a buffer
+// that a layer adds or drops moves k by 1 or more. At a smaller shape, d = 128
+// and t = 64, the heap's own noise moved k by up to 0.8.
+func TestKeptPerRow(t *testing.T) {
+	for _, s := range []struct{ d, heads, t int }{{256, 4, 128}, {128, 8, 512}} {
+		c := Config{V: 7, T: s.t, D: s.d, Heads: s.heads, L: 1}
+		x := tensor.Randn(tensor.NewRNG(1), 2*s.t, s.d)
+		kept := func(windows int) int64 {
+			b := NewBlock(c, tensor.NewRNG(2))
+			in := tensor.FromSlice(x.Data[:windows*s.t*s.d], windows*s.t, s.d)
+			n := keptBy(func() { b.Forward(in, s.t, nil) })
+			runtime.KeepAlive(b)
+			return n
+		}
+		kept(1) // anything that the first pass of a process keeps, once
+		window := kept(2) - kept(1)
+		runtime.KeepAlive(x) // no block keeps its input, so x would be freed within the last measurement
+		k := (float64(window)/float64(4*s.t) - float64(s.heads*s.t)) / float64(s.d)
+		t.Logf("d = %d, H = %d, t = %d: a block keeps %d bytes a window, %.3f numbers of d a row besides A; keptPerRow = %d",
+			s.d, s.heads, s.t, window, k, keptPerRow)
+		if !(k >= keptPerRow && k < keptPerRow+0.5) {
+			t.Errorf("d = %d, H = %d, t = %d: a row keeps %.3f numbers of d besides A, want keptPerRow = %d to half a number",
+				s.d, s.heads, s.t, k, keptPerRow)
+		}
+	}
 }

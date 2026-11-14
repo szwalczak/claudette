@@ -11,9 +11,62 @@ import (
 	"llm/internal/tensor"
 )
 
-// lossBatch is how many windows of an evaluation run at once (D8 of
-// tasks/07-gpt.md): as many as a training batch.
+// lossBatch is the most windows of an evaluation that run at once (D8 of
+// tasks/07-gpt.md): as many as a training batch. evalWindows gives fewer when
+// they would keep more than evalBudget.
 const lossBatch = 32
+
+// evalBudget is the most memory, in bytes, that the blocks may keep for one
+// batch of an evaluation (D8 of tasks/10-gpt2.md): 3 GiB, the smallest round
+// number that keeps every model of phases 7 to 9 at lossBatch windows. It is
+// an int64, so that the count fits on a platform of 32 bits.
+const evalBudget int64 = 3 << 30
+
+// keptPerRow is how many numbers of d a block keeps for each row of a pass,
+// besides attention's matrices A (derivation 7 of tasks/10-gpt2.md): the
+// buffers of D10 of tasks/08-tinystories.md that a Forward fills, each its
+// layer's own until the next one.
+//
+//	LN₁'s output and x̂                                      2
+//	Proj's output, and each head's copies of Q, K and V      3 + 3
+//	each head's Kᵀ and O, and the O that Out reads           3
+//	Out's output, and the first skip's sum U                 2
+//	LN₂'s output and x̂                                      2
+//	Fc₁'s output, and GELU's                                 4 + 4
+//	Fc₂'s output, and the second skip's sum Y                2
+//
+// An evaluation draws no masks, so the dropouts pass their input on and keep
+// nothing. TestKeptPerRow measures the count.
+const keptPerRow = 25
+
+// windowBytes returns the bytes that the blocks keep for one window of t rows
+// of an evaluation (derivation 7 of tasks/10-gpt2.md): in each of the L blocks,
+// the matrix A of each head, t×t, and keptPerRow numbers of d for each row, in
+// float32:
+//
+//	windowBytes = 4·L·t·(H·t + keptPerRow·d)
+//
+// The rest is not counted: the weights, their gradients and Hᵀ, which do not
+// grow with the batch, and the model's buffers of a batch, the embedding, LN_f
+// and the logits of the rows it scores. At GPT-2's shape those are 0.12 GB for
+// a window that scores 512 rows, a thirteenth of its blocks' 1.55 GB, most of
+// it the logits. It is an int64, as evalBudget is: a window of GPT-2's large
+// model is 7.7 GB.
+func (c Config) windowBytes(t int) int64 {
+	return 4 * int64(c.L) * int64(t) * int64(c.Heads*t+keptPerRow*c.D)
+}
+
+// evalWindows returns how many windows of t ids an evaluation runs at once
+// (D8 of tasks/10-gpt2.md): as many as keep what the blocks hold for a batch
+// within evalBudget, at least one and at most lossBatch,
+//
+//	windows = min(lossBatch, max(1, ⌊evalBudget / windowBytes(t)⌋)).
+//
+// So GPT-2 runs two windows a batch, and every model of phases 7 to 9 its 32.
+// t is the length of the windows, 1 ≤ t ≤ T.
+func (c Config) evalWindows(t int) int {
+	return int(min(lossBatch, max(1, evalBudget/c.windowBytes(t))))
+}
 
 // Windows returns the ends of the windows whose t targets are all in pos (D7 of
 // tasks/07-gpt.md): every e ≥ t with e−t+1 … e in pos. They are the positions of
@@ -103,12 +156,14 @@ func walk(pos []int, n, t, s int) []window {
 	return ws
 }
 
-// scored runs the windows of walk forward, lossBatch at a time, in evaluation
-// mode, and calls score with the logits z (R×V) of the R rows each batch scores
-// and their R targets, the positions in the order of pos. Only those rows go
-// through the head (D8). z and the targets are the model's buffers, valid until
-// the next batch. It panics as LossAt does, but on an empty pos it calls
-// nothing.
+// scored runs the windows of walk forward, evalWindows(t) at a time, in
+// evaluation mode, and calls score with the logits z (R×V) of the R rows each
+// batch scores and their R targets, the positions in the order of pos. Only
+// those rows go through the head (D8). z and the targets are the model's
+// buffers, valid until the next batch. A window's logits do not depend on the
+// other windows of its batch, to the bit, so the size of a batch changes no loss
+// of LossesAt, and only the rounding of LossAt's sum. It panics as LossAt does,
+// but on an empty pos it calls nothing.
 func (m *Model) scored(ids []uint16, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
 	if s < 1 || s > m.Config.T {
 		panic(fmt.Sprintf("gpt: evaluation: stride %d, want 1 ≤ S ≤ T = %d", s, m.Config.T))
@@ -121,7 +176,7 @@ func (m *Model) scored(ids []uint16, pos []int, s int, score func(z *tensor.Tens
 			pos[0], pos[len(pos)-1], len(ids), len(ids)))
 	}
 	t := min(m.Config.T, len(ids)-1)
-	for batch := range slices.Chunk(walk(pos, len(ids), t, s), lossBatch) {
+	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.evalWindows(t)) {
 		x, rows, y := m.inputs[:0], m.rows[:0], m.targets[:0]
 		for b, w := range batch {
 			x = dataset.AppendInts(x, ids[w.e-t:w.e])
