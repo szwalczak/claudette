@@ -38,6 +38,26 @@ func TestFailAfter(t *testing.T) {
 	}
 }
 
+// TestOpenFiles: opening a file counts one more, and closing it one fewer.
+// Skips where there is no /dev/fd.
+func TestOpenFiles(t *testing.T) {
+	before := OpenFiles()
+	if before == 0 {
+		t.Skip("no /dev/fd")
+	}
+	f, err := os.Create(filepath.Join(t.TempDir(), "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := OpenFiles()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closed := OpenFiles(); open != before+1 || closed != before {
+		t.Errorf("open files: %d before, %d with one open, %d after closing it", before, open, closed)
+	}
+}
+
 func TestRuneCounts(t *testing.T) {
 	tests := []struct {
 		name string

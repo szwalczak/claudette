@@ -1,6 +1,7 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora and a data directory with a small one, a writer that fails, a row of
+// corpora and a data directory with a small one, a writer that fails, the count
+// of the files the process has open, a row of
 // an experiment's table and the writer of its chart, one-hot matrices,
 // comparisons of numbers, a mean over the standard normal by quadrature, the
 // gradient check of float32 parameters (gradcheck.go), a reader of CPU
@@ -19,7 +20,8 @@
 // tasks/08-tinystories.md for ReadProfile, SameAtWorkers, and Stories, from the
 // tests of dataset, and in tasks/09-inference.md for MustPanicWith, from the
 // tests of gpt, for RNGAfter, for ReadLabeledProfile, for SameBits, from the
-// tests of diag, gpt and nn, and for LeastAllocated.
+// tests of diag, gpt and nn, and for LeastAllocated, and in tasks/10-gpt2.md
+// for OpenFiles, from the tests of cmd/train.
 package testutil
 
 import (
@@ -142,6 +144,15 @@ func (w *FailAfter) Write(b []byte) (int, error) {
 		return 0, ErrWrite
 	}
 	return len(b), nil
+}
+
+// OpenFiles returns the number of files the process has open, from /dev/fd,
+// which darwin and linux have; 0 where there is none, so a comparison of two
+// counts passes there. A test compares the counts before and after a call to
+// check that the call closes what it opens.
+func OpenFiles() int {
+	fds, _ := os.ReadDir("/dev/fd")
+	return len(fds)
 }
 
 // FormatRow returns xs as a row of a table an experiment logs, each in format.

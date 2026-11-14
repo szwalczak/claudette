@@ -56,14 +56,6 @@ func output(t *testing.T, cfg config) string {
 	return b.String()
 }
 
-// openFiles returns the number of files the process has open, from /dev/fd,
-// which darwin and linux have; 0 where there is none, so a comparison of two
-// counts passes there.
-func openFiles() int {
-	fds, _ := os.ReadDir("/dev/fd")
-	return len(fds)
-}
-
 // TestRun: the report of a small GPT, on characters and on tokens, ends as a report
 // should: val at the stride of 1, which is LossAt of the model trained as recipe.New
 // trains it, and the model's sample after the prompt, with the seed + 2. The same flags
@@ -224,11 +216,11 @@ func TestRunProfiles(t *testing.T) {
 	plain := output(t, cfg)
 	out := t.TempDir()
 	cfg.cpuprofile, cfg.memprofile = filepath.Join(out, "cpu.prof"), filepath.Join(out, "mem.prof")
-	files := openFiles()
+	files := testutil.OpenFiles()
 	if got := output(t, cfg); got != plain {
 		t.Errorf("with profiles the report is\n%s\nwant\n%s", got, plain)
 	}
-	if n := openFiles(); n != files {
+	if n := testutil.OpenFiles(); n != files {
 		t.Errorf("%d files open after a run with profiles, %d before", n, files)
 	}
 	f, err := os.Open(cfg.cpuprofile)
@@ -247,12 +239,12 @@ func TestRunProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pprof.StopCPUProfile()
-	files = openFiles()
+	files = testutil.OpenFiles()
 	var b strings.Builder
 	if err := run(&b, cfg); err == nil || !strings.Contains(err.Error(), "cpu profiling already in use") || b.Len() != 0 {
 		t.Errorf("a second CPU profile: run = %v, printed %q", err, b.String())
 	}
-	if n := openFiles(); n != files {
+	if n := testutil.OpenFiles(); n != files {
 		t.Errorf("%d files open after a second CPU profile, %d before", n, files)
 	}
 }
