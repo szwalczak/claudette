@@ -2,7 +2,8 @@
 // character-level tokenizer of phase 3 (tasks/03-bigram.md), is the first one;
 // BPE, the byte-level Byte Pair Encoding of GPT-2 (tasks/06-bpe.md), is the
 // second. Both are a Tokenizer. EncodeStories, which encodes a corpus of
-// stories on every core, is tasks/08-tinystories.md's.
+// stories on every core, is tasks/08-tinystories.md's. ReadGPT2, which reads
+// GPT-2's own tokenizer from its files into a BPE, is tasks/10-gpt2.md's.
 //
 // Conventions:
 //   - Ids are dense: a tokenizer with Size() = V decodes exactly the ids
