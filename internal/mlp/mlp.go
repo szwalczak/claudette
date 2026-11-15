@@ -481,7 +481,8 @@ func (m *Model) Loss(ids []uint16, pos []int) float64 {
 //
 // whose mean Loss returns. It runs forward as Loss does, in evaluation mode
 // and in batches of lossBatch positions, and each ℓ_t is
-// nn.SoftmaxCrossEntropy of its row alone.
+// nn.SoftmaxCrossEntropy of its row alone, to the bit, though a batch's rows
+// go through the model's nn.CrossEntropy in one call.
 //
 // Contract:
 //   - a position's loss does not depend on the others of pos: it is the same
@@ -497,13 +498,9 @@ func (m *Model) Loss(ids []uint16, pos []int) float64 {
 // Panics as Loss does, for a position outside n ≤ t < len(ids) or an id
 // outside [0, V).
 func (m *Model) Losses(ids []uint16, pos []int) []float64 {
-	v, losses := m.Config.V, make([]float64, 0, len(pos))
+	losses := make([]float64, 0, len(pos))
 	for batch := range slices.Chunk(pos, lossBatch) {
-		z := m.forward(ids, batch, false, nil) // Linear's, from MatMul: contiguous, so row k is z.Data[k·V : (k+1)·V]
-		for k, y := range m.targets(ids, batch) {
-			row := tensor.FromSlice(z.Data[k*v:(k+1)*v], 1, v)
-			losses = append(losses, nn.SoftmaxCrossEntropy(row, []int{y}, nil, nil))
-		}
+		losses = m.ce.AppendLosses(losses, m.forward(ids, batch, false, nil), m.targets(ids, batch))
 	}
 	return losses
 }

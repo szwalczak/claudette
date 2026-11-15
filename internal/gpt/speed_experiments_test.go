@@ -489,19 +489,20 @@ var evalParts = append(slices.Clone(sampleParts),
 // weights, since the time does not depend on them (step 5). The window is one
 // after the first at S = T/2: 1024 rows through the blocks and the last 512
 // through the head. Each time is the best of 3 calls:
-//   - the window by LossAt and by LossesAt, and two windows by LossAt, one
-//     batch of evalWindows;
+//   - the window by LossAt and by LossesAt, and two windows by LossAt, in
+//     batches of evalWindows: one window each since step 6c;
 //   - the parts of the window as scored runs them: the stream of 1024 rows
 //     through Forward's layers, which keep what a backward pass reads; Hᵀ; the
 //     pick and the head's product of 512 rows, which runs in tiles of Hᵀ's
-//     columns since step 6b; and the cross-entropy, by nn.CrossEntropy as
-//     LossAt runs it and one row at a time as LossesAt does;
+//     columns since step 6b; and the cross-entropy, by nn.CrossEntropy's Loss
+//     as LossAt runs it, by its AppendLosses as LossesAt runs it since step 6c,
+//     and one row at a time as LossesAt ran it before;
 //   - the same 1024 rows by Extend's prefill, whose time derivation 7 took for
 //     the stream (742 ms in phase 9).
 //
 // Derivation 7 counted 742 + 80 + 90 + 150 ms, about 500 ids a second. Then
 // LossesAt runs windows for 5 s under the CPU profiler, its parts by
-// evalParts. About 45 s and 4.5 GB.
+// evalParts. About 32 s and 2.6 GB (step 6c).
 func TestEvalCost(t *testing.T) {
 	testutil.LongExperiment(t)
 	const reps = 3
@@ -516,7 +517,7 @@ func TestEvalCost(t *testing.T) {
 	pair := testutil.Span(c.T-s+1, c.T+s) // 513 … 1535: the windows that end at 1024 and 1535
 	byPair := best(reps, func() { m.LossAt(two, pair, s) })
 	perSecond := func(n int, d time.Duration) float64 { return float64(n) / d.Seconds() }
-	t.Logf("GPT-2's shape on %d cores: a window by LossAt %.0f ms, %.0f ids a second; by LossesAt %.0f ms, %.0f ids a second; two windows in a batch of %d by LossAt %.0f ms, %.0f ids a second",
+	t.Logf("GPT-2's shape on %d cores: a window by LossAt %.0f ms, %.0f ids a second; by LossesAt %.0f ms, %.0f ids a second; two windows, %d a batch, by LossAt %.0f ms, %.0f ids a second",
 		runtime.GOMAXPROCS(0), ms(byLoss), perSecond(len(last), byLoss), ms(byLosses), perSecond(len(last), byLosses),
 		c.evalWindows(c.T), ms(byPair), perSecond(len(pair), byPair))
 
@@ -531,6 +532,8 @@ func TestEvalCost(t *testing.T) {
 		targets[k] = int(ids[c.T-s+1+k])
 	}
 	ce := best(reps, func() { m.ce.Loss(z, targets, nil, nil) })
+	losses := make([]float64, 0, s)
+	ceAppend := best(reps, func() { losses = m.ce.AppendLosses(losses[:0], z, targets) })
 	ceRows := best(reps, func() {
 		for k, target := range targets {
 			nn.SoftmaxCrossEntropy(tensor.FromSlice(z.Data[k*c.V:(k+1)*c.V], 1, c.V), []int{target}, nil, nil)
@@ -538,10 +541,10 @@ func TestEvalCost(t *testing.T) {
 	})
 	prefill := best(reps, func() { m.restart(); m.extend(ids[:c.T]) })
 	flops := func(d time.Duration) float64 { return 2 * float64(s*c.D*c.V) / d.Seconds() / 1e9 }
-	t.Logf("  the parts: the stream %.0f ms (Extend's prefill %.0f), Hᵀ %.0f, the head's product of %d rows %.0f (%.0f GFLOPS), the cross-entropy %.0f by nn.CrossEntropy and %.0f a row at a time",
-		ms(stream), ms(prefill), ms(transpose), s, ms(head), flops(head), ms(ce), ms(ceRows))
+	t.Logf("  the parts: the stream %.0f ms (Extend's prefill %.0f), Hᵀ %.0f, the head's product of %d rows %.0f (%.0f GFLOPS), the cross-entropy %.0f by Loss, %.0f by AppendLosses and %.0f a row at a time",
+		ms(stream), ms(prefill), ms(transpose), s, ms(head), flops(head), ms(ce), ms(ceAppend), ms(ceRows))
 	t.Logf("  their sums: LossAt's %.0f ms, LossesAt's %.0f ms; derivation 7's 742 + 80 + 90 + 150 = 1062 ms",
-		ms(stream+transpose+head+ce), ms(stream+transpose+head+ceRows))
+		ms(stream+transpose+head+ce), ms(stream+transpose+head+ceAppend))
 
 	cost := measure(t, func() { m.LossesAt(ids, last, s) }, 5*time.Second)
 	t.Logf("  LossesAt under the profiler, %d windows: %.0f ms a window, CPU/wall %.0f%%; per window %.1f MB, %.0f allocations",

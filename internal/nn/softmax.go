@@ -126,6 +126,26 @@ func (ce *CrossEntropy) Loss(logits *tensor.Tensor, y []int, w []float32, dz *te
 	return sum / total
 }
 
+// AppendLosses appends to dst the loss of every row of logits (B×V) whose
+// target is y[k], in the order of the rows, and returns the extended slice:
+//
+//	ℓₖ = LSE(zₖ) − zₖ,yₖ
+//
+// These are the terms that Loss averages, each of weight 1. Each ℓₖ is
+// SoftmaxCrossEntropy of its row alone, to the bit: a row's loss reads its own
+// logits alone, through the same sums, whichever block of rows and whichever
+// core computes it. So a batch's losses take one call, on every core for
+// large logits, not B calls on one (step 6c of tasks/10-gpt2.md).
+//
+// Contract: Loss's for each ℓₖ, logits that are not finite included. dst may
+// be nil.
+//
+// Panics as Loss does, B = 0 included.
+func (ce *CrossEntropy) AppendLosses(dst []float64, logits *tensor.Tensor, y []int) []float64 {
+	ce.Loss(logits, y, nil, nil)
+	return append(dst, ce.losses...)
+}
+
 // Softmax returns the softmax of every row of logits (B×V), a new B×V matrix
 // computed in float64 and rounded once to float32 (derivation 5 of
 // tasks/03-bigram.md):

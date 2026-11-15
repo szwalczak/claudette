@@ -378,10 +378,12 @@ func TestLosses(t *testing.T) {
 	}
 }
 
-// TestLossesAt: at every stride the losses of the positions are those of their
-// rows in LossAt's windows, so their mean is LossAt; at S = 1 they are Losses, to
-// the bit. A position's loss at S = T/2 depends on where its window starts, so
-// alone it may differ from among the others, and does for some.
+// TestLossesAt: at every stride the loss of each position is that of its row in
+// LossAt's window, nn.SoftmaxCrossEntropy of that row alone, to the bit, though a
+// batch's rows go through nn.CrossEntropy at once (step 6c of tasks/10-gpt2.md),
+// so their mean is LossAt; at S = 1 they are Losses, to the bit. A position's
+// loss at S = T/2 depends on where its window starts, so alone it may differ
+// from among the others, and does for some.
 func TestLossesAt(t *testing.T) {
 	c := small(2)
 	m := New(c, tensor.NewRNG(1))
@@ -392,12 +394,20 @@ func TestLossesAt(t *testing.T) {
 	}
 	for s := 1; s <= c.T; s++ {
 		losses := m.LossesAt(ids, pos, s)
-		var sum float64
-		for _, l := range losses {
-			sum += l
+		if len(losses) != len(pos) {
+			t.Fatalf("S = %d: %d losses for %d positions", s, len(losses), len(pos))
 		}
-		if got, want := sum/float64(len(losses)), m.LossAt(ids, pos, s); len(losses) != len(pos) || !(math.Abs(got-want) <= 1e-12) {
-			t.Errorf("S = %d: %d losses of mean %v for %d positions, LossAt %v", s, len(losses), got, len(pos), want)
+		var sum float64
+		for _, w := range walk(pos, len(ids), c.T, s) {
+			for k := w.from; k < w.to; k++ {
+				sum += losses[k]
+				if alone := oneRow(m, ids, pos[k], w.e, c.T); losses[k] != alone {
+					t.Errorf("S = %d: position %d has %v, and %v from its row alone", s, pos[k], losses[k], alone)
+				}
+			}
+		}
+		if got, want := sum/float64(len(losses)), m.LossAt(ids, pos, s); !(math.Abs(got-want) <= 1e-12) {
+			t.Errorf("S = %d: the losses' mean is %v, LossAt %v", s, got, want)
 		}
 	}
 	alone := 0 // the positions whose loss alone differs at S = T/2
@@ -509,8 +519,8 @@ var evalShapes = []struct {
 	{"M wider", wideM, 256, 32, true},
 	{"M deeper", Config{V: 4096, T: 256, D: 192, Heads: 6, L: 6}, 256, 32, true},
 	{"Polish M", Config{V: 4096, T: 512, D: 256, Heads: 8, L: 4}, 512, 32, true},
-	{"GPT-2", gpt2Shape, 1024, 2, false},
-	{"GPT-2 on LAMBADA's longest passage", gpt2Shape, 224, 13, false},
+	{"GPT-2", gpt2Shape, 1024, 1, false},
+	{"GPT-2 on LAMBADA's longest passage", gpt2Shape, 224, 12, false},
 	{"GPT-2 on one id", gpt2Shape, 1, 32, false},
 	{"GPT-2 large", Config{V: 50257, T: 1024, D: 1280, Heads: 20, L: 36}, 1024, 1, false},
 }
@@ -518,10 +528,11 @@ var evalShapes = []struct {
 // TestEvalWindows: D8's table of tasks/10-gpt2.md. Each row's windows are
 // evalWindows', and its kept memory is logged. Every model of phases 7 to 9
 // keeps lossBatch windows at every t up to its T, so their batches, and every
-// number they log, are those of before D8. GPT-2 runs 2 windows of 1024 a batch,
-// ⌊3.22/1.55⌋, and 13 of LAMBADA's longest passage, ⌊13.7⌋. A window of GPT-2's
-// large model is past the budget alone, and still runs, one a batch. GPT-2's
-// window is derivation 7's, by hand: 4·12·1024·(12·1024 + 25·768) bytes.
+// number they log, are those of before D8. GPT-2 runs one window of 1024 a
+// batch, ⌊2.95/1.55⌋ (step 6c), and 12 of LAMBADA's longest passage, ⌊12.5⌋.
+// A window of GPT-2's large model is past the budget alone, and still runs,
+// one a batch. GPT-2's window is derivation 7's, by hand:
+// 4·12·1024·(12·1024 + 25·768) bytes.
 func TestEvalWindows(t *testing.T) {
 	if got, want := gpt2Shape.windowBytes(1024), int64(49_152*31_488); got != want {
 		t.Errorf("GPT-2's window keeps %d bytes, want %d", got, want)

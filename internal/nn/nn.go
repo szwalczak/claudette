@@ -7,7 +7,9 @@
 // temperature, top-k and top-p, and of the KV cache (phase 9), in
 // tasks/09-inference.md. Softmax, cross-entropy and the draw were written and
 // derived for the bigram model of phase 3 (tasks/03-bigram.md, derivations
-// 4–6), and moved here when the MLP became their second user.
+// 4–6), and moved here when the MLP became their second user. The losses of
+// every row of a batch in one call came with GPT-2's evaluation (phase 10,
+// tasks/10-gpt2.md).
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in

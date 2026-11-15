@@ -358,6 +358,47 @@ func TestSoftmaxCrossEntropyReuse(t *testing.T) {
 	}
 }
 
+// TestCrossEntropyAppendLosses: AppendLosses appends the loss of every row
+// after what dst holds, each SoftmaxCrossEntropy of its row alone, to the bit
+// (step 6c of tasks/10-gpt2.md). It runs on one core and on every core, on 37
+// rows of 70 logits, which make 3 blocks of rowBlock. The logits are drawn from
+// N(0, 30²), so most terms of a row's sum are far below its largest, and the
+// non-finite rows of TestSoftmaxCrossEntropyNonFiniteLogits are among them. A
+// second call, on the CrossEntropy's kept buffer, gives the same bits. A bad
+// target and a batch of no rows panic as Loss does.
+func TestCrossEntropyAppendLosses(t *testing.T) {
+	defer func(w int) { tensor.ParallelWork = w }(tensor.ParallelWork)
+	inf, nan := float32(math.Inf(1)), float32(math.NaN())
+	logits, y := randomBatch(11, parRows, parCols, 30)
+	row := func(k int) []float32 { return logits.Data[k*parCols : (k+1)*parCols] }
+	row(3)[(y[3]+1)%parCols] = -inf // not the target: no effect
+	row(17)[y[17]] = -inf           // the target: +Inf
+	for j := range parCols {
+		row(22)[j] = -inf // a row of −Inf: NaN
+	}
+	row(30)[0] = nan
+	row(36)[5] = inf
+	var want []float64
+	for k := range parRows {
+		want = append(want, SoftmaxCrossEntropy(tensor.FromSlice(row(k), 1, parCols), y[k:k+1], nil, nil))
+	}
+	for _, work := range []int{0, math.MaxInt} {
+		tensor.ParallelWork = work
+		var ce CrossEntropy
+		for call := range 2 {
+			got := ce.AppendLosses([]float64{-1}, logits, y)
+			if len(got) != parRows+1 || got[0] != -1 || !slices.EqualFunc(got[1:], want, testutil.Same) {
+				t.Errorf("ParallelWork = %d, call %d: %v, want -1 and then %v", work, call, got, want)
+			}
+		}
+	}
+	var ce CrossEntropy
+	bad := slices.Clone(y)
+	bad[parRows-1] = parCols
+	testutil.MustPanicWith(t, "a target past V", "nn: SoftmaxCrossEntropy", func() { ce.AppendLosses(nil, logits, bad) })
+	testutil.MustPanicWith(t, "no rows", "nn: SoftmaxCrossEntropy", func() { ce.AppendLosses(nil, tensor.New(0, 3), []int{}) })
+}
+
 func TestSoftmaxCrossEntropyBadInputPanics(t *testing.T) {
 	logits := tensor.New(2, 3)
 	y := []int{0, 2}

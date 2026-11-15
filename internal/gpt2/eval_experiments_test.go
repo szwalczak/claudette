@@ -19,15 +19,16 @@ const evalStride = 512
 
 // TestGPT2EvalCost is step 6's measurement of done-when 4 of tasks/10-gpt2.md
 // (D8): GPT-2 scores the val of Tiny Shakespeare by LossesAt at S = 512, in
-// batches of evalWindows, two windows of 1024. The corpus is cut into phase 4's
-// chunks, each encoded alone by GPT-2's tokenizer, and val holds the positions
-// of the val chunks under SegmentSplit, as D11 will read them through
-// recipe.LoadTokens. It logs the ids, the positions and their runs, the loss in
-// nats and in bits a byte, the time, ids a second, the process's peak resident
-// size after the load and after the scoring, and the live heap after it,
-// against done-when 4: 340 ids a second or more under 4.5 GB. A run of val
-// shorter than S still costs a window of 1024 rows. The peak is the process's,
-// so it runs alone. Skips without GPT-2's files or the corpus. About 135 s:
+// batches of evalWindows, one window of 1024 since step 6c. The corpus is cut
+// into phase 4's chunks, each encoded alone by GPT-2's tokenizer, and val
+// holds the positions of the val chunks under SegmentSplit, as D11 will read
+// them through recipe.LoadTokens. It logs the ids, the positions and their
+// runs, the loss in nats and in bits a byte, the time, ids a second, the
+// process's peak resident size after the load and after the scoring, and the
+// live heap after it, against done-when 4: 340 ids a second or more under
+// 4.5 GB. A run of val shorter than S still costs a window of 1024 rows. The
+// peak is the process's, so it runs alone. Skips without GPT-2's files or the
+// corpus. About 100 s and 2.6 GB:
 //
 //	LLM_LONG=1 go test -v -run TestGPT2EvalCost ./internal/gpt2
 func TestGPT2EvalCost(t *testing.T) {

@@ -17,10 +17,12 @@ import (
 const lossBatch = 32
 
 // evalBudget is the most memory, in bytes, that the blocks may keep for one
-// batch of an evaluation (D8 of tasks/10-gpt2.md): 3 GiB, the smallest round
-// number that keeps every model of phases 7 to 9 at lossBatch windows. It is
-// an int64, so that the count fits on a platform of 32 bits.
-const evalBudget int64 = 3 << 30
+// batch of an evaluation (D8 of tasks/10-gpt2.md): 2.75 GiB. That keeps every
+// model of phases 7 to 9 at lossBatch windows, the Polish M's 32 at 2.56 GiB,
+// and GPT-2 at one window of 1024, since two keep 2.88 GiB. Step 6 set it at
+// 3 GiB, which gave GPT-2 two windows; step 6c lowered it. It is an int64, so
+// that the count fits on a platform of 32 bits.
+const evalBudget int64 = 11 << 28
 
 // keptPerRow is how many numbers of d a block keeps for each row of a pass,
 // besides attention's matrices A (derivation 7 of tasks/10-gpt2.md): the
@@ -62,7 +64,7 @@ func (c Config) windowBytes(t int) int64 {
 //
 //	windows = min(lossBatch, max(1, ⌊evalBudget / windowBytes(t)⌋)).
 //
-// So GPT-2 runs two windows a batch, and every model of phases 7 to 9 its 32.
+// So GPT-2 runs one window a batch, and every model of phases 7 to 9 its 32.
 // t is the length of the windows, 1 ≤ t ≤ T.
 func (c Config) evalWindows(t int) int {
 	return int(min(lossBatch, max(1, evalBudget/c.windowBytes(t))))
@@ -244,7 +246,9 @@ func (m *Model) Losses(ids []uint16, pos []int) []float64 { return m.LossesAt(id
 // of walk, whose context is T − s + 1 … T ids (D8 of tasks/07-gpt.md). A log's
 // losses by position say how the error of a point is made up, story by story
 // (derivation 6 of tasks/08-tinystories.md). Each ℓ_p is nn.SoftmaxCrossEntropy of
-// its row alone.
+// its row alone, to the bit, though each batch's rows go through the model's
+// nn.CrossEntropy in one call, on every core for large logits (step 6c of
+// tasks/10-gpt2.md).
 //
 // Contract:
 //   - the mean of the losses is LossAt at s, up to the order of the sums
@@ -255,12 +259,9 @@ func (m *Model) Losses(ids []uint16, pos []int) []float64 { return m.LossesAt(id
 //
 // Panics as LossAt does, but for an empty pos.
 func (m *Model) LossesAt(ids []uint16, pos []int, s int) []float64 {
-	v, losses := m.Config.V, make([]float64, 0, len(pos))
+	losses := make([]float64, 0, len(pos))
 	m.scored(ids, pos, s, func(z *tensor.Tensor, y []int) {
-		for k, target := range y { // z is MatMul's, contiguous
-			row := tensor.FromSlice(z.Data[k*v:(k+1)*v], 1, v)
-			losses = append(losses, nn.SoftmaxCrossEntropy(row, []int{target}, nil, nil))
-		}
+		losses = m.ce.AppendLosses(losses, z, y)
 	})
 	return losses
 }
