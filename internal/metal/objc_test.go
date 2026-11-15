@@ -17,7 +17,6 @@ import (
 var (
 	classNSObject = newClass("NSObject")
 
-	selNew                = newSel("new", aClass)
 	selRetain             = newSel("retain", anObject)
 	selAutorelease        = newSel("autorelease", anObject)
 	selRetainCount        = newSel("retainCount", anObject)
@@ -46,12 +45,44 @@ func TestRespondsToSelector(t *testing.T) {
 	defer pushPool().pop()
 	obj := newObject()
 	defer release(obj)
+	opts := id(send(classMTLCompileOptions.id, selNew))
+	defer release(opts)
+	buf := d.NewBuffer(4)
+	defer buf.Release()
+	l, err := testLibrary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := id(send(l.lib, selNewFunctionWithName, uintptr(nsString("add"))))
+	defer release(fn)
+	batch := d.Begin()
+	defer batch.End()
+	// An NSError, from a source that does not compile.
+	errp := new(id)
+	withPinned(errp, func(p uintptr) uintptr {
+		return send(d.dev, selNewLibraryWithSource, uintptr(nsString("not MSL")), uintptr(opts), p)
+	})
 	objects := map[receiver]id{
-		anObject:    obj,
-		aClass:      classNSObject.id,
-		stringClass: classNSString.id,
-		aString:     nsString("Zażółć gęślą jaźń 🙂"),
-		aDevice:     d.dev,
+		anObject:       obj,
+		aClass:         classNSObject.id,
+		stringClass:    classNSString.id,
+		aString:        nsString("Zażółć gęślą jaźń 🙂"),
+		aNumber:        id(send(batch.cb, selValueForKey, uintptr(nsString("status")))),
+		anError:        *errp,
+		aDevice:        d.dev,
+		aQueue:         d.queue,
+		aCommandBuffer: batch.cb,
+		anEncoder:      batch.enc,
+		compileOptions: opts,
+		aLibrary:       l.lib,
+		aFunction:      fn,
+		aPipeline:      kernel(t, "add").pso,
+		aBuffer:        buf.buf,
+	}
+	for r, o := range objects {
+		if o == 0 {
+			t.Fatalf("the object of receiver %d is nil", r)
+		}
 	}
 	unknown := func() (names []string) {
 		for _, s := range selectors {
@@ -281,15 +312,24 @@ func TestLeak(t *testing.T) {
 // Nothing may be logged, and TestLeak's leak must be: the check can fail. It
 // can miss the last object autoreleased on a thread, which the runtime holds
 // back (TestLeak) and gives to the thread's next pool.
+//
+// Two leaks are Metal's, on threads of its own (step 2's Results). Shader
+// validation's thread autoreleases at every dispatch, so the tests run
+// without MTL_SHADER_VALIDATION, and once more with it, the buffers' tests
+// alone, which dispatch nothing: shader validation autoreleases on our thread
+// too, when a buffer is made. And TestBatchKeepsBuffers's buffer, released in
+// the middle of its batch, is freed by Metal after it, so that test is left
+// out.
 func TestMissingPools(t *testing.T) {
 	device(t)
-	run := func(leak, pattern string) string {
-		args := []string{"-test.run=" + pattern, "-test.skip=^TestMissingPools$", "-test.count=1"}
+	run := func(pattern string, env ...string) string {
+		args := []string{"-test.run=" + pattern, "-test.skip=^(TestMissingPools|TestBatchKeepsBuffers)$", "-test.count=1"}
 		if testing.Short() {
 			args = append(args, "-test.short")
 		}
 		cmd := exec.Command(os.Args[0], args...)
-		cmd.Env = append(os.Environ(), "OBJC_DEBUG_MISSING_POOLS=YES", leakEnv+"="+leak)
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "MTL_SHADER_VALIDATION=") })
+		cmd.Env = append(cmd.Env, append(env, "OBJC_DEBUG_MISSING_POOLS=YES")...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("the tests %s again: %v\n%s", pattern, err, out)
@@ -297,10 +337,13 @@ func TestMissingPools(t *testing.T) {
 		return string(out)
 	}
 	const missing = "MISSING POOLS"
-	if out := run("0", "."); strings.Contains(out, missing) {
+	if out := run("."); strings.Contains(out, missing) {
 		t.Errorf("an object autoreleased with no pool in place:\n%s", out)
 	}
-	if out := run("1", "^TestLeak$"); !strings.Contains(out, missing) {
+	if out := run("^(TestBuffer|TestAllocated)$", "MTL_DEBUG_LAYER=1", "MTL_SHADER_VALIDATION=1"); strings.Contains(out, missing) {
+		t.Errorf("under shader validation, an object autoreleased with no pool in place:\n%s", out)
+	}
+	if out := run("^TestLeak$", leakEnv+"=1"); !strings.Contains(out, missing) {
 		t.Errorf("TestLeak's leak was not logged:\n%s", out)
 	}
 }

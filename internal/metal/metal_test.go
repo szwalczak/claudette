@@ -1,9 +1,11 @@
 package metal
 
 import (
+	_ "embed"
 	"errors"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -19,11 +21,43 @@ func device(t testing.TB) *Device {
 	return d
 }
 
+// kernelsSrc is the MSL of the tests' kernels.
+//
+//go:embed testdata/kernels.metal
+var kernelsSrc string
+
+// testLibrary is the tests' kernels, compiled once a process.
+var testLibrary = sync.OnceValues(func() (*Library, error) {
+	d, err := Default()
+	if err != nil {
+		return nil, err
+	}
+	return d.Compile(kernelsSrc)
+})
+
+// kernel returns the pipeline of the tests' kernel name, released at t's
+// end.
+func kernel(t testing.TB, name string) *Pipeline {
+	t.Helper()
+	l, err := testLibrary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := l.Pipeline(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Release)
+	return p
+}
+
 // TestDefault: on darwin/arm64 Default opens the GPU once a process. The GPU
 // is part of the chip and carries its name, which sysctl gives too. Its
 // working set is positive, and it holds memory of its own from the start
-// (81,920 bytes on the M3, Reference values), less than the working set.
-// Elsewhere, and under purego, Default returns ErrUnsupported (D3).
+// (81,920 bytes on the M3, Reference values), less than the working set. Its
+// longest buffer is shorter than the working set, and its threadgroups share
+// 32 KiB, as on every Apple GPU of Metal's feature set tables. Elsewhere, and
+// under purego, Default returns ErrUnsupported (D3).
 func TestDefault(t *testing.T) {
 	d, err := Default()
 	if !supported {
@@ -35,8 +69,9 @@ func TestDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws, a := d.MaxWorkingSet(), d.Allocated()
-	t.Logf("%s: recommendedMaxWorkingSetSize %d MiB, currentAllocatedSize %d bytes", d.Name(), ws>>20, a)
+	ws, a, mb, tg := d.MaxWorkingSet(), d.Allocated(), d.MaxBuffer(), d.MaxThreadgroupMemory()
+	t.Logf("%s: recommendedMaxWorkingSetSize %d MiB, currentAllocatedSize %d bytes, maxBufferLength %d MiB, maxThreadgroupMemoryLength %d bytes",
+		d.Name(), ws>>20, a, mb>>20, tg)
 	chip, err := exec.Command("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string").Output()
 	if err != nil {
 		t.Fatalf("sysctl: %v", err)
@@ -49,6 +84,12 @@ func TestDefault(t *testing.T) {
 	}
 	if !(0 < a && a < ws) {
 		t.Errorf("Allocated() = %d, want in (0, %d)", a, ws)
+	}
+	if !(0 < mb && mb < ws) {
+		t.Errorf("MaxBuffer() = %d, want in (0, %d)", mb, ws)
+	}
+	if tg != 32<<10 {
+		t.Errorf("MaxThreadgroupMemory() = %d, want 32 KiB", tg)
 	}
 	if d2, err := Default(); d2 != d || err != nil {
 		t.Errorf("Default() again = %p, %v, want the same %p", d2, err, d)

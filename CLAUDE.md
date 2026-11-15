@@ -133,9 +133,11 @@ LLM_LONG=1 go test -v -run TestGenerateOnCheckpoints ./internal/recipe  # the ca
 LLM_LONG=1 LLM_CHARTS=tasks/09-inference go test -v -run 'TestDistribution$' ./internal/recipe  # what S, M and the Polish M's distributions say on val (about 5 min)
 LLM_LONG=1 LLM_CHARTS=tasks/09-inference go test -v -timeout 0 -run 'TestSamplingSweep$' ./internal/recipe  # 13 sampling settings × 10 seeds on M and the Polish M, against real stories (about 9 min)
 go test -tags purego ./internal/tensor          # the Go kernel in place of the NEON assembly (phase 8 step 13)
-MTL_DEBUG_LAYER=1 go test ./internal/metal     # the GPU's tests under Metal's API validation, which aborts on any misuse (phase 10b)
+MTL_DEBUG_LAYER=1 go test ./internal/metal     # the GPU's tests under Metal's API validation, which aborts on any misuse (phase 10b); also with MTL_SHADER_VALIDATION=1
 go test -tags purego -v ./internal/metal       # the stub of every other platform: Default returns ErrUnsupported, the rest skips
 go test -run '^$' -bench Message ./internal/metal  # one message from Go to Objective-C, and a pool's scope (phase 10b)
+go test -run '^$' -bench Batch ./internal/metal  # a batch's round trip, and the cost of a dispatch in batches of 1 to 1,000
+go test -v -run TestRoofline ./internal/metal  # the GPU's peak, its bandwidth and the ridge between them (about 1 s)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```
@@ -167,7 +169,7 @@ internal/         # library code, importable only from inside this module
   testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs, the process's peak resident size, a file that cmd/fetch downloads or a skip that names its command (phase 10)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9); an evaluation's batch bounded by the memory its blocks keep, and the logits of chosen rows alone (phase 10)
   gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked; LAMBADA as lm-eval's lambada_openai, in batches padded on the right; the tokenizer alone, for cmd/tokenize -gpt2 (phase 10); gpt2test/, GPT-2's files of any model, which tests write
-  metal/          # the GPU from Go without cgo: C called through the runtime's syscall9 by dynamic imports and trampolines, Objective-C's runtime (classes, selectors, messages, autorelease pools, NSStrings), the device; a stub on every other platform and under purego (phase 10b)
+  metal/          # the GPU from Go without cgo: C called through the runtime's syscall9 by dynamic imports and trampolines, Objective-C's runtime (classes, selectors, messages, autorelease pools, NSStrings), the device; buffers over Go's own memory, MSL compiled at run time into pipelines, and batches of dispatches in one command buffer, every argument checked before Metal sees it; a stub on every other platform and under purego (phase 10b)
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
 assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)

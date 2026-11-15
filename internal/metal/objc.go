@@ -34,11 +34,21 @@ type id uintptr
 type receiver int
 
 const (
-	anObject    receiver = iota // any object
-	aClass                      // a class object, such as NSObject's
-	stringClass                 // the class NSString
-	aString                     // an NSString
-	aDevice                     // an MTLDevice
+	anObject       receiver = iota // any object
+	aClass                         // a class object, such as NSObject's
+	stringClass                    // the class NSString
+	aString                        // an NSString
+	aNumber                        // an NSNumber
+	anError                        // an NSError
+	aDevice                        // an MTLDevice
+	aQueue                         // an MTLCommandQueue
+	aCommandBuffer                 // an MTLCommandBuffer
+	anEncoder                      // an MTLComputeCommandEncoder
+	compileOptions                 // an MTLCompileOptions
+	aLibrary                       // an MTLLibrary
+	aFunction                      // an MTLFunction
+	aPipeline                      // an MTLComputePipelineState
+	aBuffer                        // an MTLBuffer
 )
 
 // selector is a selector of the binding: its name, the kind of object that
@@ -115,17 +125,19 @@ func missingClass(cs []*class) error {
 	return nil
 }
 
-// The binding: the classes the package sends messages to, and the selectors
-// it sends, each with the kind of object that receives it.
+// The binding of Objective-C's runtime and of Foundation: the classes the
+// package sends messages to, and the selectors it sends, each with the kind
+// of object that receives it. Metal's are beside the code that sends them.
 var (
 	classNSString = newClass("NSString")
 
-	selRelease                      = newSel("release", anObject)
-	selStringWithUTF8String         = newSel("stringWithUTF8String:", stringClass)
-	selUTF8String                   = newSel("UTF8String", aString)
-	selName                         = newSel("name", aDevice)
-	selRecommendedMaxWorkingSetSize = newSel("recommendedMaxWorkingSetSize", aDevice)
-	selCurrentAllocatedSize         = newSel("currentAllocatedSize", aDevice)
+	selNew                  = newSel("new", aClass)
+	selRelease              = newSel("release", anObject)
+	selStringWithUTF8String = newSel("stringWithUTF8String:", stringClass)
+	selUTF8String           = newSel("UTF8String", aString)
+	selLocalizedDescription = newSel("localizedDescription", anError)
+	selValueForKey          = newSel("valueForKey:", anObject)
+	selGetValueSize         = newSel("getValue:size:", aNumber)
 )
 
 // send sends the message s to obj with up to seven integer or pointer
@@ -156,8 +168,13 @@ func send(obj id, s *selector, args ...uintptr) uintptr {
 }
 
 // release gives up our reference (+1) to obj, which frees it if the
-// reference was the last. A Go handle calls it once (derivation 2).
-func release(obj id) { send(obj, selRelease) }
+// reference was the last. A Go handle calls it once (derivation 2). It runs
+// in a pool's scope of its own, since a dealloc may autorelease other
+// objects: an MTLBuffer's autoreleases its device (step 2's Results).
+func release(obj id) {
+	defer pushPool().pop()
+	send(obj, selRelease)
+}
 
 // pool is an autorelease pool's scope: the token that
 // objc_autoreleasePoolPush returned, which pop gives back.
@@ -225,14 +242,46 @@ func goString(ns id) string {
 
 // withCString calls f with the address of s as a C string, and returns f's
 // result. The C string is a copy of s in Go's heap with a byte 0 after it,
-// pinned (runtime.Pinner) while f runs, so that it neither moves nor is freed
-// while C reads it (derivation 1). C must not keep the address after f
-// returns.
+// pinned while f runs (withPinned).
 func withCString(s string, f func(p uintptr) uintptr) uintptr {
 	b := make([]byte, len(s)+1)
 	copy(b, s)
+	return withPinned(&b[0], f)
+}
+
+// withPinned calls f with the address of *v, and returns f's result. v must
+// point into Go's heap, never to a variable on the stack, which may move when
+// the stack grows (derivation 1). It is pinned (runtime.Pinner) while f runs,
+// so that it neither moves nor is freed while C reads or writes it. C must
+// not keep the address after f returns.
+func withPinned[T any](v *T, f func(p uintptr) uintptr) uintptr {
 	var pin runtime.Pinner
-	pin.Pin(&b[0])
+	pin.Pin(v)
 	defer pin.Unpin()
-	return f(uintptr(unsafe.Pointer(&b[0])))
+	return f(uintptr(unsafe.Pointer(v)))
+}
+
+// withError calls f with the address of an NSError pointer, for a method's
+// error: out-parameter, and returns f's result, an object. If f returns nil,
+// the error is "metal: what: " and the NSError's localizedDescription, copied
+// into Go. The NSError is autoreleased, so the caller must be inside a pool's
+// scope.
+func withError(what string, f func(errp uintptr) uintptr) (id, error) {
+	errp := new(id)
+	if obj := id(withPinned(errp, f)); obj != 0 {
+		return obj, nil
+	}
+	return 0, fmt.Errorf("metal: %s: %s", what, goString(id(send(*errp, selLocalizedDescription))))
+}
+
+// doubleForKey returns obj's property key, a double, by key-value coding
+// (D2): valueForKey: boxes it in an NSNumber, autoreleased, and
+// getValue:size: writes the double into Go's memory. A method that returns a
+// double returns it in d0, which call does not read (derivation 1). The
+// caller must be inside a pool's scope.
+func doubleForKey(obj id, key string) float64 {
+	num := id(send(obj, selValueForKey, uintptr(nsString(key))))
+	v := new(float64)
+	withPinned(v, func(p uintptr) uintptr { return send(num, selGetValueSize, p, 8) })
+	return *v
 }
