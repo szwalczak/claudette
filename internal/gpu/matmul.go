@@ -1,0 +1,223 @@
+package gpu
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
+
+	"llm/internal/metal"
+)
+
+// Mat is N1×N2 matrices of Rows×Cols float32s in a buffer, as MatMul reads
+// and writes them (D10). Entry (i1, i2, i, j) is the float32 at index
+//
+//	Off + i1·S1 + i2·S2 + i·LD + j
+//
+// of Buf: the entries of a row are adjacent, rows lie LD apart, and the two
+// batch indices step by S1 and S2. Every field counts float32s, not bytes.
+// So a matrix is read in place from a wider one. Attention's Q, for
+// instance, is the rows of window i1 and the columns of head i2 of Proj's
+// output Z, (B·t)×3d (derivation 7):
+//
+//	Mat{Buf: z, Off: 0, Rows: t, Cols: dh, LD: 3d, N1: B, S1: t·3d, N2: H, S2: dh}
+//
+// K and V are the same at Off d and 2d. A single matrix has N1 = N2 = 1, as
+// Dense makes it.
+type Mat struct {
+	Buf            *metal.Buffer
+	Off            int // the index of entry (0, 0, 0, 0) in Buf
+	Rows, Cols, LD int // each matrix's shape, and its row stride
+	N1, N2         int // the counts of the two batch indices, 1 or more
+	S1, S2         int // their strides
+}
+
+// Dense is the rows×cols matrix at index off of b, row after row: one
+// matrix, with LD = cols.
+func Dense(b *metal.Buffer, off, rows, cols int) Mat {
+	return Mat{Buf: b, Off: off, Rows: rows, Cols: cols, LD: cols, N1: 1, N2: 1}
+}
+
+// String is m's counts, shape, offset and strides, for a panic's message.
+func (m Mat) String() string {
+	return fmt.Sprintf("%d×%d matrices of %d×%d at %d (LD %d, S1 %d, S2 %d)",
+		m.N1, m.N2, m.Rows, m.Cols, m.Off, m.LD, m.S1, m.S2)
+}
+
+// dims are m's four indices as (count, stride) pairs: its columns, rows and
+// two batch indices.
+func (m Mat) dims() [4][2]int {
+	return [4][2]int{{m.Cols, 1}, {m.Rows, m.LD}, {m.N2, m.S2}, {m.N1, m.S1}}
+}
+
+// span checks m, and returns the float32s from its first entry to just past
+// its last, 1 + Σ (n−1)·s over its four indices, or 0 if it has no entry.
+// It panics, naming m as what:
+//   - at a nil buffer;
+//   - at a field below 0 or past 2³²−1: the kernel's are 32-bit;
+//   - at a batch count below 1;
+//   - at an entry past the buffer, or more than 2³² float32s from the first
+//     to just past the last: the kernel's indices count from the first entry
+//     in 32 bits, and a buffer may hold more on a Mac with more memory. Each
+//     index's (n−1)·s is checked against the room that the ones before it
+//     leave, so the sum cannot overflow.
+func (m Mat) span(what string) int {
+	if m.Buf == nil {
+		panic(fmt.Sprintf("gpu: %s has no buffer", what))
+	}
+	for _, f := range [...]int{m.Off, m.Rows, m.Cols, m.LD, m.N1, m.N2, m.S1, m.S2} {
+		if f < 0 || f > math.MaxUint32 {
+			panic(fmt.Sprintf("gpu: %s has a field below 0 or past 2³²−1: %v", what, m))
+		}
+	}
+	if m.N1 < 1 || m.N2 < 1 {
+		panic(fmt.Sprintf("gpu: %s has a batch count below 1: %v", what, m))
+	}
+	if m.Rows == 0 || m.Cols == 0 {
+		return 0
+	}
+	room := min(m.Buf.Len()/4-m.Off, 1<<32) // the float32s from Off to the buffer's end, or 2³²
+	span := 1
+	for _, d := range m.dims() {
+		if span > room || d[0] > 1 && d[1] > (room-span)/(d[0]-1) {
+			panic(fmt.Sprintf("gpu: %s lies past its buffer of %d float32s, or over more than 2³² of them: %v",
+				what, m.Buf.Len()/4, m))
+		}
+		span += (d[0] - 1) * d[1]
+	}
+	return span
+}
+
+// distinct says whether m's entries are distinct float32s, by a rule that
+// the layouts of D10 meet: taken in the order of their strides, every index
+// with more than one value steps past the reach of the ones before it. A
+// layout whose indices interleave in another way is refused, though its
+// entries may be distinct. m has passed span.
+func (m Mat) distinct() bool {
+	d := m.dims()
+	slices.SortFunc(d[:], func(x, y [2]int) int { return cmp.Compare(x[1], y[1]) })
+	reach := 1
+	for _, x := range d {
+		if x[0] > 1 {
+			if x[1] < reach {
+				return false
+			}
+			reach += (x[0] - 1) * x[1]
+		}
+	}
+	return true
+}
+
+// matmulParams is the MSL struct MatMulParams of matmul.metal, field for
+// field: the product's shape, whether each operand is transposed, the row
+// strides, the batch strides of A, B and C, and the scalars.
+type matmulParams struct {
+	M, N, K, N2                  uint32
+	TA, TB                       uint32
+	LDA, LDB, LDC                uint32
+	SA1, SA2, SB1, SB2, SC1, SC2 uint32
+	Alpha, Beta                  float32
+}
+
+// The plain kernel's threadgroup: 32 columns of C, one SIMD group, which
+// read 32 adjacent entries of a row of B and of C, by 8 rows.
+const plainCols, plainRows = 32, 8
+
+// MatMul records in the batch b the product (D10)
+//
+//	C ← α·op(A)·op(B) + β·C
+//
+// for each of the N1×N2 matrices of dst (C), a (A) and bm (B), where op(A)
+// is A, or Aᵀ if ta, and op(B) is B, or Bᵀ if tb. With op(A) m×k and op(B)
+// k×n, C is m×n:
+//
+//	c_ij ← α·Σ_p op(A)_ip·op(B)_pj + β·c_ij,  p = 0 … k−1
+//
+// At β = 0, C is not read, so it may hold anything, NaNs among it, as in
+// BLAS's GEMM. At k = 0 every sum is empty: C becomes β·C, or 0 at β = 0.
+// Gradients accumulate through β = 1, as Grad does on the CPU.
+//
+// The plain kernel computes one entry of C a thread. It sums p in order,
+// from 0, by fused multiply-adds, each rounded once. Then it multiplies by
+// α, rounded, and adds β·c_ij by a fused multiply-add. So each entry lies
+// within derivation 5's bound of the exact product,
+//
+//	γ_{k+2}·(|α|·Σ_p |op(A)_ip·op(B)_pj| + |β·c_ij|),  γ_n = n·u/(1 − n·u),  u = 2⁻²⁴
+//
+// and its bits depend only on its inputs, so two runs agree (D6).
+//
+// The product runs at the batch's End, after the dispatches recorded before
+// it, whose writes it reads (D9). Nothing is recorded for a C with no entry.
+//
+// It panics, before Metal sees them (D2):
+//   - at a Mat with no buffer, a field below 0 or past 2³²−1, or a batch
+//     count below 1;
+//   - at a Mat with an entry past its buffer, or over more than 2³² float32s
+//     from its first entry to its last;
+//   - at shapes that do not agree: C m×n, op(A) m×k, op(B) k×n, and the
+//     same N1 and N2 for all three;
+//   - at a C two of whose entries are the same float32 (distinct): threads
+//     would race to write it;
+//   - at a C that shares its buffer with A or B, and whose span (from its
+//     first entry to its last) meets theirs: a thread could read what another
+//     has written.
+func (c *Context) MatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+	sc, sa, sb := dst.span("dst"), a.span("a"), bm.span("b")
+	m, k := transposed(a.Rows, a.Cols, ta)
+	kb, n := transposed(bm.Rows, bm.Cols, tb)
+	if dst.Rows != m || dst.Cols != n || kb != k ||
+		a.N1 != dst.N1 || a.N2 != dst.N2 || bm.N1 != dst.N1 || bm.N2 != dst.N2 {
+		panic(fmt.Sprintf("gpu: MatMul's shapes do not agree: want C m×n, op(A) m×k and op(B) k×n, "+
+			"with the same batch counts: dst %v, a %v (transposed %v), b %v (transposed %v)", dst, a, ta, bm, tb))
+	}
+	if sc == 0 {
+		return
+	}
+	if !dst.distinct() {
+		panic(fmt.Sprintf("gpu: dst has two entries at the same float32: %v", dst))
+	}
+	for _, x := range [...]struct {
+		name string
+		m    Mat
+		span int
+	}{{"a", a, sa}, {"b", bm, sb}} {
+		if x.m.Buf == dst.Buf && x.span > 0 && x.m.Off < dst.Off+sc && dst.Off < x.m.Off+x.span {
+			panic(fmt.Sprintf("gpu: dst shares float32s with %s: dst %v, %s %v", x.name, dst, x.name, x.m))
+		}
+	}
+	arg := func(x Mat, span int) metal.Arg {
+		if span == 0 { // k = 0: the kernel reads no entry of x, and a Buf has a byte at least
+			x, span = dst, sc
+		}
+		return metal.Buf(x.Buf, 4*x.Off, 4*span)
+	}
+	p := matmulParams{
+		M: uint32(m), N: uint32(n), K: uint32(k), N2: uint32(dst.N2),
+		TA: flag(ta), TB: flag(tb),
+		LDA: uint32(a.LD), LDB: uint32(bm.LD), LDC: uint32(dst.LD),
+		SA1: uint32(a.S1), SA2: uint32(a.S2),
+		SB1: uint32(bm.S1), SB2: uint32(bm.S2),
+		SC1: uint32(dst.S1), SC2: uint32(dst.S2),
+		Alpha: alpha, Beta: beta,
+	}
+	groups := [3]int{(n + plainCols - 1) / plainCols, (m + plainRows - 1) / plainRows, dst.N1 * dst.N2}
+	b.Dispatch(c.plain, groups, [3]int{plainCols, plainRows, 1},
+		arg(a, sa), arg(bm, sb), metal.Buf(dst.Buf, 4*dst.Off, 4*sc), metal.Bytes(p))
+}
+
+// transposed is (r, c), or (c, r) if t: the shape of op(X) from X's as
+// stored, and back.
+func transposed(r, c int, t bool) (int, int) {
+	if t {
+		return c, r
+	}
+	return r, c
+}
+
+// flag is a bool as the kernel's uint: 1 or 0.
+func flag(b bool) uint32 {
+	if b {
+		return 1
+	}
+	return 0
+}
