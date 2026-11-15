@@ -3,9 +3,7 @@ package gpt2
 import (
 	"cmp"
 	"errors"
-	"io/fs"
 	"math"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -13,7 +11,6 @@ import (
 	"unicode"
 
 	"llm/internal/gpt"
-	"llm/internal/gpt2/gpt2test"
 	"llm/internal/nn"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -372,14 +369,7 @@ func TestMetrics(t *testing.T) {
 // from DataDir by ReadLAMBADA, or skips t without the files.
 func realLAMBADA(t *testing.T) (*gpt.Model, *tokenizer.BPE, []Passage) {
 	t.Helper()
-	f, err := os.Open(gpt2test.Path(testutil.DataDir, "lambada"))
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("%v (run go run ./cmd/fetch lambada)", err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
+	f := testutil.Fetched(t, "lambada")
 	m, tok := realGPT2(t)
 	ps, err := ReadLAMBADA(f, tok.Encode)
 	if err != nil {

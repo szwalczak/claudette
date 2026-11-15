@@ -11,6 +11,8 @@
 // that trains it internal/trainer's (D9 of tasks/07-gpt.md). The loss of each
 // position (Losses) is phase 5b's, tasks/05b-studio.md, and generation one id
 // at a time through a sampler (Generate) phase 9's, tasks/09-inference.md.
+// Since step 6c of tasks/10-gpt2.md, a batch's losses come from one call of
+// nn.CrossEntropy, to the bit of each row's alone.
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of

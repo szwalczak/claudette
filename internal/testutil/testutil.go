@@ -1,8 +1,8 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
-// corpora and a data directory with a small one, a writer that fails, the count
-// of the files the process has open, a row of
-// an experiment's table and the writer of its chart, one-hot matrices,
+// corpora and a data directory with a small one, a file that cmd/fetch
+// downloads, a writer that fails, the count of the files the process has open,
+// a row of an experiment's table and the writer of its chart, one-hot matrices,
 // comparisons of numbers, a mean over the standard normal by quadrature, the
 // gradient check of float32 parameters (gradcheck.go), a reader of CPU
 // profiles, of all their samples or of those of one label (pprof.go), and the
@@ -21,7 +21,8 @@
 // tests of dataset, and in tasks/09-inference.md for MustPanicWith, from the
 // tests of gpt, for RNGAfter, for ReadLabeledProfile, for SameBits, from the
 // tests of diag, gpt and nn, and for LeastAllocated, and in tasks/10-gpt2.md
-// for OpenFiles, from the tests of cmd/train.
+// for OpenFiles, from the tests of cmd/train, and for Fetched, from the tests
+// of parquet, safetensors, tokenizer and gpt2.
 package testutil
 
 import (
@@ -102,6 +103,27 @@ func Stories(t testing.TB, name string) []string {
 		t.Fatal(err)
 	}
 	return stories
+}
+
+// Fetched opens the file of the fetch source name in DataDir, as cmd/fetch
+// downloads it, and closes it when t ends; or skips t if it has not been
+// fetched, with the command that fetches it. Any other error fails t. It
+// panics for a name that is not in fetch's registry, a mistake of the test.
+func Fetched(t testing.TB, name string) *os.File {
+	t.Helper()
+	src, ok := fetch.Lookup(name)
+	if !ok {
+		panic(fmt.Sprintf("testutil: Fetched: no source %q in fetch's registry", name))
+	}
+	f, err := os.Open(filepath.Join(DataDir, src.File))
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("%v (run go run ./cmd/fetch %s)", err, name)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
 }
 
 // Chunks returns the real corpus name cut into its chunks of dataset.Chunk

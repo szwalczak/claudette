@@ -71,9 +71,9 @@ Plan and phase status: [tasks/ROADMAP.md](tasks/ROADMAP.md).
 ## Commands
 
 ```sh
-go test ./...                          # all tests, with the experiments (about 2 minutes)
-go test -short ./...                   # skips the experiments (about 35 s)
-go test -race -short ./...                     # the race detector over the fast tests (about 4.5 min)
+go test ./...                          # all tests, with the experiments (about 2.5 min)
+go test -short ./...                   # skips the experiments (about 40 s)
+go test -race -short ./...                     # the race detector over the fast tests (about 5 min)
 go test -run TestName ./internal/tensor        # a single test
 go test -bench . -benchmem ./internal/tensor   # benchmarks
 benchstat old.txt new.txt                      # compare benchmark runs (go install, not in go.mod)
@@ -161,7 +161,7 @@ internal/         # library code, importable only from inside this module
   cli/            # what the programs share: a printer that keeps its first error, writing a file (phase 6), replacing one by a rename (phase 8)
   parquet/        # one column of strings from a Parquet file: the Thrift compact protocol, Snappy, the hybrid of run-length and bit-packed runs, dictionary pages (phase 8)
   safetensors/    # a strict reader of the safetensors format, which copies one tensor at a time; safetest/, the files that tests write (phase 10)
-  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs, the process's peak resident size (phase 10)
+  testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs, the process's peak resident size, a file that cmd/fetch downloads or a skip that names its command (phase 10)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9); an evaluation's batch bounded by the memory its blocks keep, and the logits of chosen rows alone (phase 10)
   gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked; LAMBADA as lm-eval's lambada_openai, in batches padded on the right; the tokenizer alone, for cmd/tokenize -gpt2 (phase 10); gpt2test/, GPT-2's files of any model, which tests write
   plot/           # CSV → SVG charts (phase 4+)

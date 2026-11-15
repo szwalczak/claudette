@@ -224,18 +224,11 @@ func parseStderr(t *testing.T, args []string) (config, string, error) {
 
 // wideGPT2 returns vocab.json and merges.txt of a GPT-2 tokenizer of n merges,
 // and so of n + 257 ids: the merges of the first n pairs of bytes, in the
-// order of their values, spelled as gpt2test.TokenizerFiles spells the bytes.
+// order of their values, spelled as GPT-2 spells the bytes (gpt2test.Spelling).
 func wideGPT2(t *testing.T, n int) (vocab, merges []byte) {
 	t.Helper()
-	byteIDs := tokenizer.GPT2ByteIDs()
-	spell := make([]string, 256)
-	ids := map[string]int{}
-	for b, id := range byteIDs {
-		r := rune(b)
-		if id >= 188 {
-			r = rune(0x100 + id - 188)
-		}
-		spell[b] = string(r)
+	ids, spell := map[string]int{}, gpt2test.Spelling()
+	for b, id := range tokenizer.GPT2ByteIDs() {
 		ids[spell[b]] = id
 	}
 	merges = []byte("#version: 0.2\n")

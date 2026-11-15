@@ -1,16 +1,11 @@
 package safetensors
 
 import (
-	"errors"
-	"io/fs"
 	"maps"
 	"math"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"llm/internal/fetch"
 	"llm/internal/testutil"
 )
 
@@ -18,15 +13,7 @@ import (
 // tasks/10-gpt2.md describe it, and every number of it read by Float32s, all
 // finite, though its data starts at 3 mod 4. Skips without the file.
 func TestGPT2File(t *testing.T) {
-	src, _ := fetch.Lookup("gpt2")
-	file, err := os.Open(filepath.Join(testutil.DataDir, src.File))
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("%v (run go run ./cmd/fetch gpt2)", err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
+	file := testutil.Fetched(t, "gpt2")
 	st, err := file.Stat()
 	if err != nil {
 		t.Fatal(err)

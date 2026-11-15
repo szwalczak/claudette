@@ -1,7 +1,9 @@
 // Package tokentest writes the files of cmd/tokenize for the tests of the packages
 // that read them (phase 7, tasks/07-gpt.md), as net/http/httptest serves net/http's:
 // those of a text, and those of a corpus of stories (step 7 of
-// tasks/08-tinystories.md).
+// tasks/08-tinystories.md). Since step 9 of tasks/10-gpt2.md they may be in
+// the tokens of a tokenizer that the test gives, as cmd/tokenize -gpt2 writes
+// GPT-2's (Encoded).
 // It is not part of testutil because the tests of tokenizer import testutil, so
 // testutil cannot import tokenizer.
 package tokentest

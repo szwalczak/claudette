@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,7 +14,6 @@ import (
 	"time"
 	"unicode"
 
-	"llm/internal/fetch"
 	"llm/internal/testutil"
 )
 
@@ -282,11 +278,7 @@ func TestReadGPT2ReaderError(t *testing.T) {
 func realGPT2(t *testing.T) (*BPE, []byte) {
 	t.Helper()
 	read := func(name string) []byte {
-		src, _ := fetch.Lookup(name)
-		b, err := os.ReadFile(filepath.Join(testutil.DataDir, src.File))
-		if errors.Is(err, fs.ErrNotExist) {
-			t.Skipf("%v (run go run ./cmd/fetch gpt2-vocab gpt2-merges)", err)
-		}
+		b, err := io.ReadAll(testutil.Fetched(t, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -428,17 +420,8 @@ func corpusHead(t *testing.T, name string, n int) string {
 	t.Helper()
 	switch name {
 	case "tinystories":
-		src, _ := fetch.Lookup(name)
-		f, err := os.Open(filepath.Join(testutil.DataDir, src.File))
-		if errors.Is(err, fs.ErrNotExist) {
-			t.Skip(err)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
 		head := make([]byte, n)
-		if _, err := io.ReadFull(f, head); err != nil {
+		if _, err := io.ReadFull(testutil.Fetched(t, name), head); err != nil {
 			t.Fatal(err)
 		}
 		return string(head)

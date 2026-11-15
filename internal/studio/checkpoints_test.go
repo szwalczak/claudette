@@ -102,9 +102,15 @@ func logsOf(t *testing.T, s *Session) []string {
 // from its State, which never saw a file: a session saved and loaded continues as
 // one never saved. A samples and scores between its stop and its Save, as the
 // page lets it, which changes nothing that it saves. This holds for a GPT with
-// dropout in two micro-batches under
-// AdamW, and for an MLP with BatchNorm, whose running averages are state that
-// is not a parameter, under SGD with momentum.
+// dropout in two micro-batches under AdamW, and for an MLP with BatchNorm,
+// whose running averages are state that is not a parameter, under SGD with
+// momentum.
+//
+// The test holds each run, and each resumed run, between two of its steps
+// (hold), from a goroutine of its own. So a run must last longer than that
+// goroutine can wait for a core: each takes 70 to 80 ms here. At 60 steps of the
+// GPT and 20,000 of the MLP, about 10 ms each, a loaded go test ./... once saw
+// the GPT end before the hold (step 11 of tasks/10-gpt2.md).
 //
 // Loaded, B shows A's run at its step: the same log, last point, losses and
 // bits, a note that names the file before A's, a row among its runs, no time,
@@ -113,8 +119,8 @@ func logsOf(t *testing.T, s *Session) []string {
 // runs with its whole log, while the run loaded keeps the log it had.
 func TestSaveLoadResume(t *testing.T) {
 	gpt, mlp := smallGPT(), small()
-	gpt.Accum, gpt.Steps, gpt.Every = 2, 60, 20
-	mlp.Norm, mlp.Momentum, mlp.Steps, mlp.Every = "batch", 0.9, 20000, 5000
+	gpt.Accum, gpt.Steps, gpt.Every = 2, 3000, 1000
+	mlp.Norm, mlp.Momentum, mlp.Steps, mlp.Every = "batch", 0.9, 100000, 25000
 	for _, r := range []recipe.Recipe{gpt, mlp} {
 		t.Run(r.Model, func(t *testing.T) {
 			dir, ckpt := testutil.CorpusDir(t, abText), t.TempDir()

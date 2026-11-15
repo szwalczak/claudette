@@ -128,8 +128,9 @@ type Scored struct {
 // ScoreLAMBADA scores the passages ps on m (D9 of tasks/10-gpt2.md) and returns
 // each one's Scored, in the order of ps. The passages run in the batches of
 // lambadaBatches at m.Config.EvalWindows, in their order, each padded on the
-// right with pad up to the longest of its batch. Only the target rows go through the head, by
-// gpt.Model.LogitsAt, and through nn.CrossEntropy in one call a batch.
+// right with pad up to the longest of its batch. Only the target rows go
+// through the head, by gpt.Model.LogitsAt, and through nn.CrossEntropy in one
+// call a batch.
 //
 // Contract:
 //   - each passage scores as it would alone, to the bit, whatever its batch and

@@ -139,20 +139,30 @@ func ConfigKeys(c gpt.Config) map[string]any {
 	}
 }
 
-// TokenizerFiles returns vocab.json and merges.txt of a tokenizer of v ≥ 257
-// ids: v − 257 merges, merge k joining "a" k + 1 times and "a", and
-// <|endoftext|> last, at v − 1. The bytes are spelled as bytes_to_unicode
-// spells them, read off π: a byte whose id is below 188 spells itself, and the
-// others are U+0100 + n in the order of their ids (derivation 2 of
-// tasks/10-gpt2.md).
-func TokenizerFiles(v int) (vocab, merges []byte) {
-	ids := map[string]int{}
+// Spelling returns how GPT-2's vocab.json and merges.txt spell each byte b, as
+// bytes_to_unicode spells it, read off π (tokenizer.GPT2ByteIDs) rather than
+// taken from the tokenizer's own table: a byte whose id is below 188, one of
+// the printable ones, spells itself, and the others are U+0100 + n in the
+// order of their ids (derivation 2 of tasks/10-gpt2.md).
+func Spelling() [256]string {
+	var spell [256]string
 	for b, id := range tokenizer.GPT2ByteIDs() {
 		r := rune(b)
 		if id >= 188 {
 			r = rune(0x100 + id - 188)
 		}
-		ids[string(r)] = id
+		spell[b] = string(r)
+	}
+	return spell
+}
+
+// TokenizerFiles returns vocab.json and merges.txt of a tokenizer of v ≥ 257
+// ids: v − 257 merges, merge k joining "a" k + 1 times and "a", and
+// <|endoftext|> last, at v − 1. The bytes are spelled as Spelling spells them.
+func TokenizerFiles(v int) (vocab, merges []byte) {
+	ids, spell := map[string]int{}, Spelling()
+	for b, id := range tokenizer.GPT2ByteIDs() {
+		ids[spell[b]] = id
 	}
 	m := []byte("#version: 0.2\n")
 	for k := range v - 257 {

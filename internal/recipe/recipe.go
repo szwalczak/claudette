@@ -17,7 +17,11 @@
 // tasks/09-inference.md added a continuation that stops at the end of a story
 // (Continue), the prompts' continuations at several seeds through any
 // Continuer (prompts.go), and the report's lines of test, read once, with
-// test − val and its standard error (PrintTest, report.go).
+// test − val and its standard error (PrintTest, report.go). tasks/10-gpt2.md
+// added a corpus in the tokens of any tokenizer by its name, GPT-2's among them
+// (LoadTokens, GPT2Tokens), with the command that writes its files
+// (TokenizeCommand), and a part's mean loss with its standard error by segments
+// outside a report (Corpus.MeanError, report.go).
 package recipe
 
 import (

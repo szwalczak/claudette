@@ -3,15 +3,10 @@ package parquet_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/fetch"
 	"llm/internal/parquet"
 	"llm/internal/testutil"
 )
@@ -20,15 +15,7 @@ import (
 // tasks/08-tinystories.md), or skips t if it has not been fetched.
 func readReal(t *testing.T, column string) []string {
 	t.Helper()
-	src, _ := fetch.Lookup("polishstories")
-	f, err := os.Open(filepath.Join(testutil.DataDir, src.File))
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("%v (run go run ./cmd/fetch polishstories)", err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
+	f := testutil.Fetched(t, "polishstories")
 	st, err := f.Stat()
 	if err != nil {
 		t.Fatal(err)

@@ -1,16 +1,12 @@
 package gpt2
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
 	"llm/internal/gpt"
-	"llm/internal/gpt2/gpt2test"
 	"llm/internal/safetensors"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -51,15 +47,7 @@ func TestGPT2SampleCost(t *testing.T) {
 	began := time.Now()
 	files := map[string]*os.File{}
 	for _, name := range sources {
-		f, err := os.Open(gpt2test.Path(testutil.DataDir, name))
-		if errors.Is(err, fs.ErrNotExist) {
-			t.Skipf("%v (run go run ./cmd/fetch %s)", err, strings.Join(sources, " "))
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		files[name] = f
+		files[name] = testutil.Fetched(t, name)
 	}
 	part := func(name string) {
 		t.Logf("  %-28s %8.1f ms", name, float64(time.Since(began).Microseconds())/1000)

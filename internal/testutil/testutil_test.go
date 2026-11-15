@@ -84,6 +84,35 @@ func TestCorpus(t *testing.T) {
 	}
 }
 
+// TestFetched: the file of a source as cmd/fetch downloads it, the one that
+// Corpus reads by dataset.Load's path, open until the test that opened it
+// ends; a name outside fetch's registry panics. Skips without the file, as
+// Corpus does, so that Fetched is never let skip a file that is there.
+func TestFetched(t *testing.T) {
+	if _, err := os.Stat("/dev/fd"); err != nil {
+		t.Skip("no /dev/fd")
+	}
+	text := Corpus(t, "shakespeare") // which its cleaning leaves as it is
+	before, opened := OpenFiles(), false
+	t.Run("open", func(t *testing.T) {
+		b, err := io.ReadAll(Fetched(t, "shakespeare"))
+		opened = true
+		if err != nil || string(b) != text {
+			t.Errorf("%d bytes, %v; want Tiny Shakespeare's %d", len(b), err, len(text))
+		}
+		if n := OpenFiles(); n != before+1 {
+			t.Errorf("open files: %d before, %d with the file open", before, n)
+		}
+	})
+	if !opened {
+		t.Error("Fetched skipped, though Corpus read the file")
+	}
+	if n := OpenFiles(); n != before {
+		t.Errorf("open files: %d before, %d after the test that opened one", before, n)
+	}
+	MustPanicWith(t, "Fetched of an unknown name", "testutil: Fetched: no source", func() { Fetched(t, "nonesuch") })
+}
+
 // TestChunks: the chunks of a corpus and their parts are phase 4's split. The
 // characters of its train chunks, in order, are those of the train positions
 // of ChunkSplit with phase 4's values (chunks of 1,000, a tenth each in val

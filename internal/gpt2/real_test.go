@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
-	"os"
 	"reflect"
 	"sync"
 	"testing"
@@ -55,10 +55,7 @@ func realGPT2(t *testing.T) (*gpt.Model, *tokenizer.BPE) {
 // the keys and values that gpt2test.ConfigKeys writes for the tests at that
 // shape. Skips without the file.
 func TestGPT2Config(t *testing.T) {
-	b, err := os.ReadFile(gpt2test.Path(testutil.DataDir, "gpt2-config"))
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("%v (run go run ./cmd/fetch gpt2-config)", err)
-	}
+	b, err := io.ReadAll(testutil.Fetched(t, "gpt2-config"))
 	if err != nil {
 		t.Fatal(err)
 	}
