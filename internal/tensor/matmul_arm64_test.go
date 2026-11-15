@@ -48,7 +48,8 @@ func TestNEONBlocks(t *testing.T) {
 }
 
 // TestMatMulNEONPanics: a buffer one element too short for its product panics
-// before the assembly runs, which would read or write past its end. At
+// before the assembly runs, which would read or write past its end, and so do
+// columns outside [0, n) or reversed, which would move its start. At
 // 4×4×16 the product is one block of neonBlocks, and nothing is left for the Go
 // kernel, whose bounds checks would panic otherwise. B is too short twice: for
 // its rows n apart, and for its rows n + 4 apart though it would hold them n
@@ -66,5 +67,8 @@ func TestMatMulNEONPanics(t *testing.T) {
 			c, a, b := buffers(0, span(k, n, n+4)-1-k*n, 0)
 			matmulNEON(c, a, b, m, k, n, n+4)
 		}},
+		{"a column before 0", func() { c, a, b := buffers(0, 0, 0); matmulNEONCols(c, a, b, m, k, n, n, -1, n) }},
+		{"the columns reversed", func() { c, a, b := buffers(0, 0, 0); matmulNEONCols(c, a, b, m, k, n, n, 9, 8) }},
+		{"a column past n", func() { c, a, b := buffers(0, 0, 0); matmulNEONCols(c, a, b, m, k, n, n, 0, n+1) }},
 	})
 }

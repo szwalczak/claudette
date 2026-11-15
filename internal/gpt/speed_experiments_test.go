@@ -210,7 +210,7 @@ func TestAmdahl(t *testing.T) {
 // tasks/09-inference.md the rows left over in blocks of 16 columns (neonRows),
 // so a window of one row runs on neonRows; the Go kernel has the columns left
 // over, and before step 7 it had the rows left over too (matmulIKJBlock, in
-// matmulBlockedFrom). The softmaxes are attention's, over the
+// matmulBlockedCols). The softmaxes are attention's, over the
 // window, and the sampler's, over V: nn.Sampler's since step 3 of
 // tasks/09-inference.md, and nn.Softmax's before. GELU is a tanh per entry of
 // Fc₁'s output. The pages are the heap's: the runtime takes back from the OS,
@@ -232,7 +232,7 @@ var sampleParts = []part{
 	{"transposes (Hᵀ, Kᵀ)", []string{"llm/internal/tensor.TransposeInto"}},
 	{"products, NEON", []string{"llm/internal/tensor.neonBlocks"}},
 	{"products, NEON of one row", []string{"llm/internal/tensor.neonRows"}},
-	{"products, Go kernel", []string{"llm/internal/tensor.matmulIKJBlock", "llm/internal/tensor.matmulBlockedFrom"}},
+	{"products, Go kernel", []string{"llm/internal/tensor.matmulIKJBlock", "llm/internal/tensor.matmulBlockedCols"}},
 	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
 	{"GELU", []string{"math.tanh", "llm/internal/nn.(*GELU).Forward.func1"}},
 	{"the heap's pages", []string{"runtime.madvise", "runtime.mmap", "runtime.memclrNoHeapPointers"}},
@@ -493,12 +493,11 @@ var evalParts = append(slices.Clone(sampleParts),
 //     batch of evalWindows;
 //   - the parts of the window as scored runs them: the stream of 1024 rows
 //     through Forward's layers, which keep what a backward pass reads; Hᵀ; the
-//     pick and the head's product of 512 rows; and the cross-entropy, by
-//     nn.CrossEntropy as LossAt runs it and one row at a time as LossesAt does;
+//     pick and the head's product of 512 rows, which runs in tiles of Hᵀ's
+//     columns since step 6b; and the cross-entropy, by nn.CrossEntropy as
+//     LossAt runs it and one row at a time as LossesAt does;
 //   - the same 1024 rows by Extend's prefill, whose time derivation 7 took for
-//     the stream (742 ms in phase 9);
-//   - the head's product again, on Hᵀ cut into tiles of headTile columns, each
-//     small enough to stay in the caches.
+//     the stream (742 ms in phase 9).
 //
 // Derivation 7 counted 742 + 80 + 90 + 150 ms, about 500 ids a second. Then
 // LossesAt runs windows for 5 s under the CPU profiler, its parts by
@@ -531,13 +530,6 @@ func TestEvalCost(t *testing.T) {
 	for k := range targets {
 		targets[k] = int(ids[c.T-s+1+k])
 	}
-	tiles := headTiles(m.hT, headTile)
-	outs := make([]*tensor.Tensor, len(tiles))
-	tiled := best(reps, func() {
-		for i, tile := range tiles {
-			outs[i] = tensor.MatMulInto(outs[i], m.picked, tile)
-		}
-	})
 	ce := best(reps, func() { m.ce.Loss(z, targets, nil, nil) })
 	ceRows := best(reps, func() {
 		for k, target := range targets {
@@ -546,8 +538,8 @@ func TestEvalCost(t *testing.T) {
 	})
 	prefill := best(reps, func() { m.restart(); m.extend(ids[:c.T]) })
 	flops := func(d time.Duration) float64 { return 2 * float64(s*c.D*c.V) / d.Seconds() / 1e9 }
-	t.Logf("  the parts: the stream %.0f ms (Extend's prefill %.0f), Hᵀ %.0f, the head's product of %d rows %.0f (%.0f GFLOPS; in %d tiles of %d columns of Hᵀ %.0f, %.0f GFLOPS), the cross-entropy %.0f by nn.CrossEntropy and %.0f a row at a time",
-		ms(stream), ms(prefill), ms(transpose), s, ms(head), flops(head), len(tiles), headTile, ms(tiled), flops(tiled), ms(ce), ms(ceRows))
+	t.Logf("  the parts: the stream %.0f ms (Extend's prefill %.0f), Hᵀ %.0f, the head's product of %d rows %.0f (%.0f GFLOPS), the cross-entropy %.0f by nn.CrossEntropy and %.0f a row at a time",
+		ms(stream), ms(prefill), ms(transpose), s, ms(head), flops(head), ms(ce), ms(ceRows))
 	t.Logf("  their sums: LossAt's %.0f ms, LossesAt's %.0f ms; derivation 7's 742 + 80 + 90 + 150 = 1062 ms",
 		ms(stream+transpose+head+ce), ms(stream+transpose+head+ceRows))
 
@@ -555,29 +547,6 @@ func TestEvalCost(t *testing.T) {
 	t.Logf("  LossesAt under the profiler, %d windows: %.0f ms a window, CPU/wall %.0f%%; per window %.1f MB, %.0f allocations",
 		cost.steps, ms(cost.wall), 100*float64(cost.cpu())/float64(cost.wall), cost.bytes/1e6, cost.allocs)
 	logParts(t, c.T, cost, evalParts)
-}
-
-// headTile is the width of the tiles of headTiles: 1024 columns of Hᵀ at d =
-// 768 are 3.1 MB, which stay in the caches while the rows of Y pass. Hᵀ whole
-// is 154 MB. The product of 512 rows by tiles of 4096 columns ran at 268
-// GFLOPS, and of 8192, 25 MB, at 101: the cliff is the M3's L2 of 16 MB (step 6
-// of tasks/10-gpt2.md).
-const headTile = 1024
-
-// headTiles returns the columns of hT (d×V) cut into contiguous tiles of w
-// columns, the last one fewer: the B of the head's product, a tile at a time.
-func headTiles(hT *tensor.Tensor, w int) []*tensor.Tensor {
-	d, v := hT.Shape[0], hT.Shape[1]
-	var tiles []*tensor.Tensor
-	for j0 := 0; j0 < v; j0 += w {
-		n := min(w, v-j0)
-		tile := tensor.New(d, n)
-		for k := range d {
-			copy(tile.Data[k*n:(k+1)*n], hT.Data[k*v+j0:k*v+j0+n])
-		}
-		tiles = append(tiles, tile)
-	}
-	return tiles
 }
 
 // ms returns d in milliseconds.

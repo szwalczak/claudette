@@ -5,6 +5,8 @@
 // NEON assembly (parallel.go, matmul_arm64.s, tasks/08-tinystories.md). Phase
 // 9 gave it a path for the rows left over, a product of one row among them,
 // and let a product read B in place by its row stride (tasks/09-inference.md).
+// Phase 10 cut a B too wide for the caches into tiles of its columns
+// (tasks/10-gpt2.md).
 //
 // Conventions:
 //   - Row-major layout: the last index varies fastest.

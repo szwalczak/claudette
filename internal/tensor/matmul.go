@@ -244,16 +244,18 @@ func matmulTiledBy(c, a, b []float32, m, k, n, ldb, t int) {
 // When m or n is not a multiple of 4, the rows and columns left over go to
 // matmulIKJBlock.
 func matmulBlocked(c, a, b []float32, m, k, n, ldb int) {
-	matmulBlockedFrom(c, a, b, m, k, n, ldb, 0)
+	matmulBlockedCols(c, a, b, m, k, n, ldb, 0, n)
 }
 
-// matmulBlockedFrom is matmulBlocked on the columns [j0, n) of C: the 4×4
-// blocks from column j0 on, then the columns left over, and the rows left over
-// from column j0 on. The columns [0, j0) are left unchanged: matmulNEON's
-// assembly has computed them. j0 is a multiple of 4, at most n−n%4; this is not
-// checked. At j0 = 0 it is matmulBlocked.
-func matmulBlockedFrom(c, a, b []float32, m, k, n, ldb, j0 int) {
-	m4, n4 := m-m%4, n-n%4
+// matmulBlockedCols is matmulBlocked on the columns [j0, j1) of C, whose rows
+// are still n apart, as B's are ldb: the 4×4 blocks from column j0 on while 4
+// columns are left before j1, then the columns left over in the blocks of 4
+// rows, and the rows left over across [j0, j1). The other columns are left
+// unchanged: matmulNEON's assembly has computed them, or another tile of
+// matmulParallelTiled does (step 6b of tasks/10-gpt2.md). 0 ≤ j0 ≤ j1 ≤ n;
+// this is not checked. At j0 = 0 and j1 = n it is matmulBlocked.
+func matmulBlockedCols(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
+	m4, j4 := m-m%4, j1-(j1-j0)%4
 	for i := 0; i < m4; i += 4 {
 		// Rows i…i+3 of A, all of length k, so a0[p] … a3[p] for p < k need
 		// no bounds check.
@@ -261,7 +263,7 @@ func matmulBlockedFrom(c, a, b []float32, m, k, n, ldb, j0 int) {
 		a1 := a[(i+1)*k:][:k]
 		a2 := a[(i+2)*k:][:k]
 		a3 := a[(i+3)*k:][:k]
-		for j := j0; j < n4; j += 4 {
+		for j := j0; j < j4; j += 4 {
 			var c00, c01, c02, c03,
 				c10, c11, c12, c13,
 				c20, c21, c22, c23,
@@ -284,16 +286,16 @@ func matmulBlockedFrom(c, a, b []float32, m, k, n, ldb, j0 int) {
 			*(*[4]float32)(c[(i+3)*n+j:]) = [4]float32{c30, c31, c32, c33}
 		}
 	}
-	matmulIKJBlock(c, a, b, k, n, ldb, 0, m4, n4, n) // the columns left over
-	matmulIKJBlock(c, a, b, k, n, ldb, m4, m, j0, n) // the rows left over
+	matmulIKJBlock(c, a, b, k, n, ldb, 0, m4, j4, j1) // the columns left over
+	matmulIKJBlock(c, a, b, k, n, ldb, m4, m, j0, j1) // the rows left over
 }
 
-// parallelRows is the number of rows of C in each block of matmulParallelBy:
-// the height of matmulBlocked's 4×4 block and of matmulNEON's 4×16, so only
-// the last block has rows left over. Every 4 rows read all of B whatever the
-// block size, so smaller blocks cost only more steps of the counter, and leave
-// less work for the slowest core at the end (derivation 5). Of 4, 8, 16 and 32
-// rows, 4 was the fastest (step 10).
+// parallelRows is the number of rows of C in each block of
+// matmulParallelTiled: the height of matmulBlocked's 4×4 block and of
+// matmulNEON's 4×16, so only the last block has rows left over. Every 4 rows
+// read all of B's tile whatever the block size, so smaller blocks cost only
+// more steps of the counter, and leave less work for the slowest core at the
+// end (derivation 5). Of 4, 8, 16 and 32 rows, 4 was the fastest (step 10).
 const parallelRows = 4
 
 // matmulParallel computes C = A·B like matmulNaive (same buffers, lengths and
@@ -303,29 +305,76 @@ func matmulParallel(c, a, b []float32, m, k, n, ldb int) {
 	matmulParallelBy(c, a, b, m, k, n, ldb, runtime.GOMAXPROCS(0))
 }
 
-// matmulParallelBy computes C = A·B like matmulNaive, with up to w workers
-// running matmulFast at once, each on its own blocks of rows of C
-// (derivation 5). The rows I = [i₀, i₁) of C need only the same rows of A,
-// and all of B:
+// matmulParallelBy computes C = A·B like matmulNaive, with up to w workers:
+// matmulParallelTiled with the tiles of tileCols, so B whole while it has at
+// most wholeBytes (step 6b of tasks/10-gpt2.md).
 //
-//	c[I,:] = a[I,:]·B
+// Panics if w < 1.
+func matmulParallelBy(c, a, b []float32, m, k, n, ldb, w int) {
+	matmulParallelTiled(c, a, b, m, k, n, ldb, w, tileCols(k, n))
+}
+
+// matmulParallelTiled computes C = A·B like matmulNaive, with up to w workers
+// running matmulFastCols at once, each on its own blocks of C (derivation 5;
+// step 6b of tasks/10-gpt2.md). A block is the rows I = [i₀, i₁) of C, 4 of
+// them, and the columns J = [j₀, j₁) of one tile, cols of them, the last tile
+// fewer. It needs only the same rows of A and the same columns of B:
 //
-// In row-major order these rows are the subslices c[i₀n : i₁n] and
-// a[i₀k : i₁k], so matmulFast computes them unchanged. The workers write
-// disjoint rows of C and only read A and B, so they need no locks. A worker
+//	c[I,J] = a[I,:]·b[:,J]
+//
+// In row-major order the rows are the subslices c[i₀n : i₁n] and a[i₀k : i₁k],
+// and matmulFastCols computes the columns J of them. The workers write
+// disjoint blocks of C and only read A and B, so they need no locks. A worker
 // that finishes a block takes the next one from a shared counter, so faster
 // cores do more blocks (dynamic scheduling): parallelForBy, whose caller is one
 // of the workers, and returns when every block is done.
 //
-// Each cᵢⱼ is computed by matmulFast, so its terms come in the order
-// p = 0, 1, …, k−1, starting from 0, as in matmulNaive.
+// The blocks are counted tile by tile: every block of rows of the first tile,
+// then of the second. So the workers run on one tile of B, or two at its end,
+// which stays in the caches while every 4 rows of A pass over it. With B whole,
+// cols ≥ n, each 4 rows read all of B, from memory once B is past the L2. A
+// product of one row is one block of rows, so B whole leaves it to one
+// worker, and its tiles share it among all: GPT-2's head in a cached step.
 //
-// Panics if w < 1.
-func matmulParallelBy(c, a, b []float32, m, k, n, ldb, w int) {
+// Each cᵢⱼ is computed by matmulFastCols, so its terms come in the order
+// p = 0, 1, …, k−1, starting from 0, as in matmulNaive, whatever the tiles.
+//
+// Panics if w < 1. cols ≥ 1; this is not checked.
+func matmulParallelTiled(c, a, b []float32, m, k, n, ldb, w, cols int) {
 	blocks := (m + parallelRows - 1) / parallelRows
-	parallelForBy(blocks, w, func(i int) {
-		i0 := i * parallelRows
+	tiles := (n + cols - 1) / cols
+	parallelForBy(tiles*blocks, w, func(u int) {
+		j0 := u / blocks * cols
+		i0 := u % blocks * parallelRows
 		i1 := min(i0+parallelRows, m)
-		matmulFast(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n, ldb)
+		matmulFastCols(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n, ldb, j0, min(j0+cols, n))
 	})
+}
+
+// wholeBytes is the most bytes of B that matmulParallelBy multiplies whole: the
+// M3's L2 of 16 MiB (step 6b of tasks/10-gpt2.md). Past it, matmulParallelBy
+// cuts B into tiles of tileWidth columns. A B of 12.6 MB took as long whole as
+// in tiles, and one of 25 MB more than twice as long whole. The products of
+// BenchmarkStep's steps are within it, at most 6.3 MB, so their time does not
+// move. A training step of 8192 rows at d = 256, 16 windows of 512, has Fc₁'s
+// dY of 32 MB as the B of its weight's gradient, which runs in tiles.
+const wholeBytes = 16 << 20
+
+// tileWidth is the width, in columns, of the tiles of a B past wholeBytes
+// (step 6b of tasks/10-gpt2.md): a multiple of 16, so that every tile but the
+// last is all blocks of matmulNEON's assembly. Of 64, 128, 256, 512 and 1024,
+// 256 came within 3% of the fastest on every product of BenchmarkTiles: GPT-2's
+// head, whose tiles of 768 rows wanted them narrow, and a weight's gradient at
+// k = 8192, whose tall tiles wanted them wide. A tile's bytes are no rule: at
+// 1 MiB the tall tile was 32 columns, and slower than B whole.
+const tileWidth = 256
+
+// tileCols returns the width of matmulParallelBy's tiles of B (k×n): all n
+// columns while B has at most wholeBytes, so that its product runs as before,
+// and tileWidth past it. At least 1, for n = 0.
+func tileCols(k, n int) int {
+	if k*n > wholeBytes/4 {
+		return tileWidth
+	}
+	return max(n, 1)
 }

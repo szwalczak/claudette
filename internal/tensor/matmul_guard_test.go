@@ -62,7 +62,10 @@ func against(mem, x []float32, atEnd bool) []float32 {
 // row, so a kernel that steps a row of B too far, or reads B as k rows of ldb,
 // touches the page after it. matmulBlocked runs too, as the control that the
 // pages are where they should be: it touches nothing outside its slices, or its
-// bounds checks would panic.
+// bounds checks would panic. matmulFastCols runs over tiles of 20 columns
+// (inTiles), so the assembly starts at columns that are not multiples of 16 and
+// ends the last tile at the end of C and of B's last row (step 6b of
+// tasks/10-gpt2.md).
 //
 // The fault must happen on the test's goroutine, which debug.SetPanicOnFault
 // covers. On a worker of matmulParallel it would end the test binary before any
@@ -74,7 +77,8 @@ func TestMatMulKernelsInBounds(t *testing.T) {
 	for _, s := range shapes {
 		most = max(most, s.m*s.k, s.k*(s.n+slices.Max(rowGaps)), s.m*s.n)
 	}
-	for _, kr := range slices.Concat([]matmulKernel{{"blocked", matmulBlocked}}, archKernels) {
+	for _, kr := range slices.Concat([]matmulKernel{{"blocked", matmulBlocked}}, archKernels,
+		[]matmulKernel{{"fast in tiles of 20", inTiles(20)}}) {
 		for _, atEnd := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/end=%t", kr.name, atEnd), func(t *testing.T) {
 				memA, memB, memC := guarded(t, most), guarded(t, most), guarded(t, most)

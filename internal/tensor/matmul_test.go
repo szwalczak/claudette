@@ -3,6 +3,7 @@ package tensor
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -27,11 +28,18 @@ var matmulKernels = slices.Concat([]matmulKernel{
 
 // matmulTestKernels are the kernels the tests run: matmulKernels plus
 // matmulTiledBy with tiles of 1 (one element per block) and 3 (a clipped
-// last block along most dimensions of matmulTestShapes), and matmulParallelBy
+// last block along most dimensions of matmulTestShapes), matmulParallelBy
 // with 1 worker (the caller alone) and 3 (fewer than the blocks of some shapes,
-// more than those of others).
+// more than those of others), and matmulParallelTiled on 3 workers with tiles
+// of B of 1, 7, 16 and 20 columns (step 6b of tasks/10-gpt2.md): a column a
+// tile, tiles that leave columns over from the blocks of 4, one block of
+// matmulNEON's assembly, and one block and 4 columns, the last tile of most
+// shapes narrower than the others.
 var matmulTestKernels = slices.Concat(matmulKernels,
-	kernelsBy("tiled", matmulTiledBy, 1, 3), kernelsBy("parallel", matmulParallelBy, 1, 3))
+	kernelsBy("tiled", matmulTiledBy, 1, 3), kernelsBy("parallel", matmulParallelBy, 1, 3),
+	kernelsBy("tiles", func(c, a, b []float32, m, k, n, ldb, cols int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, 3, cols)
+	}, 1, 7, 16, 20))
 
 // kernelsBy returns one kernel for each of the values x: f with its last
 // argument set to x, named name followed by x. For matmulTiledBy x is the
@@ -302,27 +310,88 @@ func edgeShapes() []matmulShape {
 	return shapes
 }
 
-// TestMatMulBlockedFrom checks the part of matmulBlocked that matmulNEON
-// calls: from every column j0 that is a multiple of 4, it gives
-// matmulBlocked's bits in the columns [j0, n), and leaves the columns [0, j0)
-// as they were, with B's rows apart by each of rowGaps. An element that
-// matmulNEON wrote twice, once in its assembly and once here, would get the
-// same bits both times, so only C filled with the sentinel shows it.
-func TestMatMulBlockedFrom(t *testing.T) {
+// colsKernel is a kernel on the columns [j0, j1) of C, whose rows are n apart:
+// matmulBlockedCols, matmulNEONCols, or matmulFastCols, one of them.
+type colsKernel func(c, a, b []float32, m, k, n, ldb, j0, j1 int)
+
+// testCols checks f, a kernel on the columns [j0, j1) of C, at the shapes of
+// the edges (edgeShapes) and every 0 ≤ j0 ≤ j1 ≤ n, with B's rows apart by
+// each of rowGaps: it gives matmulBlocked's bits in the columns [j0, j1), and
+// leaves the other columns as they were. An element written twice, once by
+// matmulNEON's assembly and once by the Go kernel, or by two tiles of
+// matmulParallelTiled, would get the same bits both times, so only C filled
+// with the sentinel shows it.
+func testCols(t *testing.T, f colsKernel) {
+	t.Helper()
 	for _, s := range edgeShapes() {
 		a, b := s.inputs()
 		want := make([]float32, s.m*s.n)
 		matmulBlocked(want, a, b, s.m, s.k, s.n, s.n)
+		got := make([]float32, s.m*s.n)
 		for _, gap := range rowGaps {
 			bs, ldb := spaced(b, s.k, s.n, gap)
-			for j0 := 0; j0 <= s.n-s.n%4; j0 += 4 {
-				got := slices.Repeat([]float32{sentinel}, s.m*s.n)
-				matmulBlockedFrom(got, a, bs, s.m, s.k, s.n, ldb, j0)
-				if err := checkWritten(got, want, s.m, s.n, func(_, j int) bool { return j >= j0 }); err != nil {
-					t.Errorf("%v from column %d, B's rows %d apart: %v", s, j0, ldb, err)
+			for j0 := 0; j0 <= s.n; j0++ {
+				for j1 := j0; j1 <= s.n; j1++ {
+					for x := range got {
+						got[x] = sentinel
+					}
+					f(got, a, bs, s.m, s.k, s.n, ldb, j0, j1)
+					if err := checkWritten(got, want, s.m, s.n, func(_, j int) bool { return j0 <= j && j < j1 }); err != nil {
+						t.Errorf("%v, the columns [%d, %d), B's rows %d apart: %v", s, j0, j1, ldb, err)
+					}
 				}
 			}
 		}
+	}
+}
+
+// TestMatMulBlockedCols checks the part of matmulBlocked that matmulNEON calls
+// for the columns that do not fill a block of 16, and matmulParallelTiled for
+// each block of a tile on the Go kernel: testCols.
+func TestMatMulBlockedCols(t *testing.T) { testCols(t, matmulBlockedCols) }
+
+// TestMatMulFastCols checks matmulFastCols, which matmulParallelTiled runs on
+// each block of a tile (step 6b of tasks/10-gpt2.md): testCols. On arm64 it is
+// matmulNEONCols, whose assembly then starts at every column j0, not only at
+// multiples of 16, and runs on ⌊(j1−j0)/16⌋ blocks, with matmulBlockedCols on
+// the columns left over; under purego it is matmulBlockedCols. A matmulFastCols
+// that wrote all n columns would pass the tests of the tiled product, since
+// each tile would write C's own bits, and fails here.
+func TestMatMulFastCols(t *testing.T) { testCols(t, matmulFastCols) }
+
+// inTiles returns matmulFastCols run over the tiles of cols columns of C, one
+// after another on the calling goroutine, all the rows at once: the blocks of
+// matmulParallelTiled, but on the test's goroutine, for the tests that the
+// parallel kernels cannot run on (TestMatMulKernelsInBounds).
+func inTiles(cols int) func(c, a, b []float32, m, k, n, ldb int) {
+	return func(c, a, b []float32, m, k, n, ldb int) {
+		for j0 := 0; j0 < n; j0 += cols {
+			matmulFastCols(c, a, b, m, k, n, ldb, j0, min(j0+cols, n))
+		}
+	}
+}
+
+// TestTileCols: a B of at most wholeBytes is one tile of all n columns, and a
+// larger one is cut into tiles of tileWidth columns (step 6b of
+// tasks/10-gpt2.md).
+func TestTileCols(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		k, n int
+		want int
+	}{
+		{"16 MiB exactly", 1024, 4096, 4096},
+		{"a column more", 1024, 4097, tileWidth},
+		{"GPT-2's head", 768, 50257, tileWidth},
+		{"k = 0, no bytes", 0, 50257, 50257},
+		{"n = 0", 768, 0, 1},
+	} {
+		if got := tileCols(c.k, c.n); got != c.want {
+			t.Errorf("%s: tileCols(%d, %d) = %d, want %d", c.name, c.k, c.n, got, c.want)
+		}
+	}
+	if tileWidth%16 != 0 {
+		t.Errorf("tileWidth = %d, not a multiple of 16: every tile would leave columns to the Go kernel", tileWidth)
 	}
 }
 
@@ -430,6 +499,32 @@ func BenchmarkWorkers(b *testing.B) {
 	kernels := slices.Concat([]matmulKernel{{"fast", matmulFast}},
 		kernelsBy("parallel", matmulParallelBy, 1, 2, 4, 8))
 	benchmarkKernels(b, kernels, slices.Concat([]matmulShape{{32, 32, 32}, {48, 48, 48}}, benchmarkShapes))
+}
+
+// tileShapes are the products of BenchmarkTiles (step 6b of tasks/10-gpt2.md):
+// GPT-2's head on the 512 rows that a window of an evaluation scores, its B
+// 154 MB, and on the one row of a cached step, which B whole leaves to one
+// core and tiles share among all; products at d = 768 whose B is 12.6, 25 and
+// 50 MB, around the M3's L2 of 16 MB; and a weight's gradient Xᵀ·dY at
+// B·T = 8192 rows and 1024 outputs, whose B of 32 MB is tall, k = 8192.
+var tileShapes = []matmulShape{
+	{512, 768, 50257}, {1, 768, 50257}, {512, 768, 4096}, {512, 768, 8192}, {512, 768, 16384}, {256, 8192, 1024},
+}
+
+// BenchmarkTiles runs matmulParallelTiled on every core with B whole and in
+// tiles of 64 to 1024 columns, on tileShapes: where tileWidth goes. Like
+// BenchmarkTileSize, the benchmark protocol skips it:
+//
+//	go test -run '^$' -bench Tiles ./internal/tensor
+func BenchmarkTiles(b *testing.B) {
+	w := runtime.GOMAXPROCS(0)
+	whole := matmulKernel{"whole", func(c, a, b []float32, m, k, n, ldb int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, w, max(n, 1))
+	}}
+	tiled := kernelsBy("cols", func(c, a, b []float32, m, k, n, ldb, cols int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, w, cols)
+	}, 64, 128, 256, 512, 1024)
+	benchmarkKernels(b, slices.Concat([]matmulKernel{whole}, tiled), tileShapes)
 }
 
 // rowShapes are the products of one row in a cached step of generation (step 7
