@@ -84,6 +84,58 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+// TestLoadTokenizer: LoadTokenizer reads the tokenizer that Load reads, from
+// vocab.json and merges.txt alone, so it needs neither config.json nor the
+// weights. A missing file of the two gets the command that fetches them, and
+// merges.txt that ReadGPT2 refuses its error. No file is left open.
+func TestLoadTokenizer(t *testing.T) {
+	const command = " (run go run ./cmd/fetch gpt2-vocab gpt2-merges)"
+	m := gpt2test.Random(small, 1)
+	dir := gpt2test.Of(m).Write(t)
+	_, want, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"gpt2-config", "gpt2"} {
+		if err := os.Remove(gpt2test.Path(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := testutil.OpenFiles()
+	tok, err := LoadTokenizer(dir)
+	if err != nil || tokenizer.Hash(tok) != tokenizer.Hash(want) {
+		t.Errorf("LoadTokenizer = %v; want Load's tokenizer", err)
+	}
+	if n := testutil.OpenFiles(); n != files {
+		t.Errorf("%d files open after LoadTokenizer, %d before", n, files)
+	}
+	for _, name := range tokenizerSources {
+		dir := gpt2test.Of(m).Write(t)
+		if err := os.Remove(gpt2test.Path(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		files := testutil.OpenFiles()
+		tok, err := LoadTokenizer(dir)
+		if tok != nil || !errors.Is(err, fs.ErrNotExist) ||
+			!strings.HasSuffix(fmt.Sprint(err), gpt2test.Path(dir, name)+": no such file or directory"+command) {
+			t.Errorf("LoadTokenizer without %s = %v, %v; want nil and the error of opening it, with the command", name, tok, err)
+		}
+		if n := testutil.OpenFiles(); n != files {
+			t.Errorf("LoadTokenizer without %s: %d files open after, %d before", name, n, files)
+		}
+	}
+	f := gpt2test.Of(m)
+	f.Merges = nil
+	dir = f.Write(t)
+	files = testutil.OpenFiles()
+	if tok, err := LoadTokenizer(dir); tok != nil || err == nil || !strings.Contains(err.Error(), "tokenizer: ReadGPT2: merges.txt") {
+		t.Errorf("LoadTokenizer of an empty merges.txt = %v, %v; want nil and ReadGPT2's error", tok, err)
+	}
+	if n := testutil.OpenFiles(); n != files {
+		t.Errorf("LoadTokenizer of an empty merges.txt: %d files open after, %d before", n, files)
+	}
+}
+
 // counter is an io.ReaderAt that counts its reads by their offset and length.
 type counter struct {
 	r     *bytes.Reader

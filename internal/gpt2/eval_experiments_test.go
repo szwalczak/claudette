@@ -3,12 +3,17 @@
 package gpt2
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"math"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"llm/internal/dataset"
+	"llm/internal/recipe"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
 )
@@ -126,4 +131,80 @@ func TestLAMBADA(t *testing.T) {
 	if notPrefix > 0 || !(math.Abs(float64(correct-1678)) <= 3) || !(math.Abs(ppl-40.0554) <= 0.01) {
 		t.Errorf("want 1,678 ± 3 passages correct and a perplexity of 40.0554 ± 0.01 (derivation 6), every context a prefix")
 	}
+}
+
+// storySample is the positions of each part of a corpus of stories that
+// TestGPT2Corpora scores, whole stories drawn until they hold as many, and
+// storySeed the seed of the draw (D11 of tasks/10-gpt2.md).
+const (
+	storySample = 1 << 18
+	storySeed   = 1
+)
+
+// TestGPT2Corpora is step 8's measurement of done-when 5 of tasks/10-gpt2.md
+// (D11, derivation 8): GPT-2 scores the val and the test of our four corpora,
+// in its own tokens as cmd/tokenize -gpt2 writes them, by LossesAt at S = 512.
+// The two texts are scored whole; each part of the stories is a sample of
+// whole stories, storySample positions or a story more, drawn with storySeed
+// (dataset.SampleSegments), since all of TinyStories' val would take two
+// hours. Each part logs its positions and the segments they lie in, its bytes
+// a token, the mean loss with its standard error by segments
+// (recipe.Corpus.MeanError, derivation 10 of tasks/09-inference.md), in nats a
+// token and bits a byte, the perplexity a token and a byte, and the time; each
+// corpus then logs test − val in bits a byte, with the standard error of the
+// two parts together. The process's peak comes last. A corpus without its
+// files is skipped. About an hour and 4 GB:
+//
+//	LLM_LONG=1 go test -v -timeout 0 -run TestGPT2Corpora ./internal/gpt2
+func TestGPT2Corpora(t *testing.T) {
+	testutil.LongExperiment(t)
+	m, _ := realGPT2(t)
+	for _, corpus := range []string{"shakespeare", "pan-tadeusz", "tinystories", "polishstories"} {
+		t.Run(corpus, func(t *testing.T) {
+			c, err := recipe.LoadTokens(testutil.DataDir, corpus, recipe.GPT2Tokens)
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Skip(err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bpb, se [2]float64
+			for i, part := range []struct {
+				name string
+				pos  dataset.Ranges
+			}{{"val", c.Split.Val}, {"test", c.Split.Test}} {
+				pos, of, kind := part.pos, "", "chunks"
+				if c.Stories {
+					kind = "stories"
+					pos = dataset.SampleSegments(part.pos, c.Starts, storySample, storySeed)
+					of = fmt.Sprintf(" of %d", segments(c.Starts, part.pos.List()))
+				}
+				list := pos.List()
+				start := time.Now()
+				losses := m.LossesAt(c.IDs, list, evalStride)
+				took := time.Since(start)
+				nats, natsSE := c.MeanError(list, losses)
+				perNat := c.BitsPerNat(list)
+				bpb[i], se[i] = nats*perNat, natsSE*perNat
+				t.Logf("%s %s: %d positions in %d%s %s, %.3f bytes a token: %.4f nats a token (SE %.4f) = %.4f bits a byte (SE %.4f), perplexity %.2f a token = %.3f a byte; scored in %v, %.0f ids a second",
+					corpus, part.name, len(list), segments(c.Starts, list), of, kind, 1/(math.Ln2*perNat), nats, natsSE, bpb[i], se[i],
+					math.Exp(nats), math.Exp2(bpb[i]), took.Round(time.Second), float64(len(list))/took.Seconds())
+			}
+			diff, diffSE := bpb[1]-bpb[0], math.Hypot(se[0], se[1])
+			t.Logf("%s test − val: %+.4f bits a byte, SE %.4f (%+.1f SE)", corpus, diff, diffSE, diff/diffSE)
+		})
+	}
+	t.Logf("the process's peak %.2f GB", float64(testutil.MaxRSS(t))/1e9)
+}
+
+// segments returns how many of the segments that starts begins hold a
+// position of pos, which ascends.
+func segments(starts, pos []int) int {
+	n, last := 0, -1
+	for _, p := range pos {
+		if s, _ := slices.BinarySearch(starts, p+1); s != last {
+			n, last = n+1, s
+		}
+	}
+	return n
 }

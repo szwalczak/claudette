@@ -5,7 +5,8 @@
 // ReadWeights fills a gpt.Model from the safetensors file of the weights, and
 // tokenizer.ReadGPT2 reads vocab.json and merges.txt into a tokenizer.BPE. Load
 // does all of it from the files that cmd/fetch downloads into data/, by the
-// names of internal/fetch's registry (D2 and D5).
+// names of internal/fetch's registry (D2 and D5), and LoadTokenizer reads the
+// tokenizer alone, with which cmd/tokenize -gpt2 encodes our corpora (D11).
 //
 // Loading is naming (derivation 3): each tensor of the file fills one parameter
 // as it is stored, since GPT-2's Conv1D keeps W as in×out, as nn.Linear does.
@@ -306,6 +307,37 @@ func ourByteRows(w *tensor.Tensor) {
 // weights.
 var sources = []string{"gpt2-config", "gpt2-vocab", "gpt2-merges", "gpt2"}
 
+// tokenizerSources are the names of the tokenizer's two files, which
+// LoadTokenizer opens.
+var tokenizerSources = []string{"gpt2-vocab", "gpt2-merges"}
+
+// open opens the files of fetch's sources names in dir, all of them before any
+// is read, and returns them by name, with a function that closes them all. On
+// an error it has closed those it opened. The error is os's, which names the
+// path, and for a missing file it adds the command of cmd/fetch that downloads
+// names, as dataset's error of a missing corpus has one.
+func open(dir string, names []string) (map[string]*os.File, func(), error) {
+	files := map[string]*os.File{}
+	closeAll := func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}
+	for _, name := range names {
+		src, _ := fetch.Lookup(name) // fetch's TestGPT2Sources pins the names
+		f, err := os.Open(filepath.Join(dir, src.File))
+		if err != nil {
+			closeAll()
+			if errors.Is(err, fs.ErrNotExist) {
+				err = fmt.Errorf("%w (run go run ./cmd/fetch %s)", err, strings.Join(names, " "))
+			}
+			return nil, nil, err
+		}
+		files[name] = f
+	}
+	return files, closeAll, nil
+}
+
 // Load reads GPT-2 from its four files in dir, as cmd/fetch downloads them
 // (D2 of tasks/10-gpt2.md): config.json by ReadConfig, the tokenizer by
 // tokenizer.ReadGPT2, and the weights into a model that gpt.New builds (D6)
@@ -322,23 +354,15 @@ var sources = []string{"gpt2-config", "gpt2-vocab", "gpt2-merges", "gpt2"}
 //
 // Errors, with a nil model and tokenizer: a file that cannot be opened, with
 // os's error, which names the path, and for a missing one the command that
-// fetches the four, as dataset's error of a missing corpus has; a file that
-// its reader refuses, with that reader's error as it is, since each names its
-// package and function; a tokenizer whose Size() is not vocab_size.
+// fetches the four (open); a file that its reader refuses, with that reader's
+// error as it is, since each names its package and function; a tokenizer
+// whose Size() is not vocab_size.
 func Load(dir string) (*gpt.Model, *tokenizer.BPE, error) {
-	files := map[string]*os.File{}
-	for _, name := range sources {
-		src, _ := fetch.Lookup(name) // fetch's TestGPT2Sources pins the names
-		f, err := os.Open(filepath.Join(dir, src.File))
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, fmt.Errorf("%w (run go run ./cmd/fetch %s)", err, strings.Join(sources, " "))
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		defer f.Close()
-		files[name] = f
+	files, closeAll, err := open(dir, sources)
+	if err != nil {
+		return nil, nil, err
 	}
+	defer closeAll()
 	c, err := ReadConfig(files["gpt2-config"])
 	if err != nil {
 		return nil, nil, err
@@ -364,4 +388,21 @@ func Load(dir string) (*gpt.Model, *tokenizer.BPE, error) {
 		return nil, nil, err
 	}
 	return m, tok, nil
+}
+
+// LoadTokenizer reads GPT-2's tokenizer alone, from its vocab.json and
+// merges.txt in dir, by tokenizer.ReadGPT2 as Load reads it, without the
+// weights: the tokenizer with which cmd/tokenize -gpt2 encodes our corpora (D11
+// of tasks/10-gpt2.md). Both files are opened before either is read, and closed
+// before it returns.
+//
+// Errors, with a nil tokenizer: Load's for these two files, and for a missing
+// one the command that fetches the two.
+func LoadTokenizer(dir string) (*tokenizer.BPE, error) {
+	files, closeAll, err := open(dir, tokenizerSources)
+	if err != nil {
+		return nil, err
+	}
+	defer closeAll()
+	return tokenizer.ReadGPT2(files["gpt2-vocab"], files["gpt2-merges"])
 }

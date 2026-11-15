@@ -32,7 +32,7 @@ func lineConfig(dir string) config {
 	return config{data: dir, corpus: "shakespeare", vocab: 260, split: tokenizer.SplitGPT2}
 }
 
-var trainTime = regexp.MustCompile(`, trained in \S+\n`)
+var trainTime = regexp.MustCompile(`, (?:trained|read) in \S+\n`)
 
 // output returns what run prints under cfg, with the training time taken out,
 // since it is the one thing that changes from run to run.

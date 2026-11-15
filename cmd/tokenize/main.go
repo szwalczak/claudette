@@ -38,6 +38,14 @@
 // text, each as its id and its bytes. Bytes are Go-quoted, since a token can be
 // half a character: half of ł is "\xc5".
 //
+// With -gpt2 the program trains nothing: it reads GPT-2's tokenizer from -data,
+// vocab.json and merges.txt as go run ./cmd/fetch gpt2-vocab gpt2-merges
+// downloads them (gpt2.LoadTokenizer), and encodes the corpora with it, by the
+// same segments, a story with GPT-2's <|endoftext|> after it (D11 of
+// tasks/10-gpt2.md). Its 50,000 merges were counted on WebText, so -show prints
+// them without counts. -gpt2 excludes -vocab, -split and -balance, which only
+// training reads, and its files are named gpt2 in the place of the size.
+//
 // Without -out it writes nothing. With -out it writes, into that directory,
 // which it creates if it has to, the tokenizer's file <name>.bpe (D11) and one
 // token file <name>.<corpus>.tok per corpus (D13), which holds all its chunks or
@@ -52,9 +60,11 @@
 //	go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096
 //	go run ./cmd/tokenize -corpus pan-tadeusz -vocab 1024 -text 'Zażółć gęślą jaźń'
 //	go run ./cmd/tokenize -corpus tinystories -vocab 4096 -out data/tokens
+//	go run ./cmd/tokenize -corpus tinystories -gpt2 -out data/tokens
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -68,6 +78,7 @@ import (
 
 	"llm/internal/cli"
 	"llm/internal/dataset"
+	"llm/internal/gpt2"
 	"llm/internal/tokenizer"
 )
 
@@ -76,6 +87,7 @@ type config struct {
 	data    string // directory with the downloaded corpora
 	corpus  string // comma-separated fetch source names
 	balance bool   // weigh two corpora the same (D15)
+	gpt2    bool   // encode with GPT-2's tokenizer, read from data, in place of training one
 	vocab   int    // the size V of the tokenizer
 	split   string // tokenizer.SplitGPT2 or tokenizer.SplitNone
 	out     string // directory for the files; "" for none
@@ -84,20 +96,51 @@ type config struct {
 }
 
 func main() {
-	var cfg config
-	flag.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it)")
-	flag.StringVar(&cfg.corpus, "corpus", "shakespeare", "comma-separated corpora: shakespeare, pan-tadeusz; or tinystories, polishstories")
-	flag.BoolVar(&cfg.balance, "balance", false, "with two corpora, weigh each by the train bytes of the other")
-	flag.IntVar(&cfg.vocab, "vocab", 1024, "size V of the tokenizer: the 256 bytes and V − 256 merges; on stories V − 257 and <|endoftext|>")
-	flag.StringVar(&cfg.split, "split", tokenizer.SplitGPT2, "pre-tokenization: gpt2 or none")
-	flag.StringVar(&cfg.out, "out", "", "directory for the tokenizer's file and the token files; empty: write nothing")
-	flag.IntVar(&cfg.show, "show", 0, "number of merges to print, from the first")
-	flag.StringVar(&cfg.text, "text", "", "print the tokens of this text")
-	flag.Parse()
+	cfg, err := parse(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		os.Exit(2) // parse has printed the error
+	}
 	if err := run(os.Stdout, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "tokenize:", err)
 		os.Exit(2)
 	}
+}
+
+// trainingFlags are the flags that only training reads, which -gpt2 excludes.
+var trainingFlags = []string{"balance", "split", "vocab"}
+
+// parse returns the config of the command-line flags args. Its error is the
+// flag package's, which it has printed to stderr with the usage, or that of a
+// flag of training given with -gpt2, even at its default value, which it has
+// printed alone; -h gives flag.ErrHelp. Arguments after the flags are ignored.
+func parse(args []string) (config, error) {
+	var cfg config
+	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
+	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora and GPT-2's files (go run ./cmd/fetch fills it)")
+	fs.StringVar(&cfg.corpus, "corpus", "shakespeare", "comma-separated corpora: shakespeare, pan-tadeusz; or tinystories, polishstories")
+	fs.BoolVar(&cfg.balance, "balance", false, "with two corpora, weigh each by the train bytes of the other")
+	fs.BoolVar(&cfg.gpt2, "gpt2", false, "encode with GPT-2's tokenizer, read from -data, in place of training one")
+	fs.IntVar(&cfg.vocab, "vocab", 1024, "size V of the tokenizer: the 256 bytes and V − 256 merges; on stories V − 257 and <|endoftext|>")
+	fs.StringVar(&cfg.split, "split", tokenizer.SplitGPT2, "pre-tokenization: gpt2 or none")
+	fs.StringVar(&cfg.out, "out", "", "directory for the tokenizer's file and the token files; empty: write nothing")
+	fs.IntVar(&cfg.show, "show", 0, "number of merges to print, from the first")
+	fs.StringVar(&cfg.text, "text", "", "print the tokens of this text")
+	if err := fs.Parse(args); err != nil || !cfg.gpt2 {
+		return cfg, err
+	}
+	var err error
+	fs.Visit(func(f *flag.Flag) {
+		if err == nil && slices.Contains(trainingFlags, f.Name) {
+			err = fmt.Errorf("-%s with -gpt2: GPT-2's tokenizer is read from -data, not trained (D11 of tasks/10-gpt2.md)", f.Name)
+		}
+	})
+	if err != nil {
+		fmt.Fprintln(fs.Output(), err)
+	}
+	return cfg, err
 }
 
 // names returns the corpora that cfg names, in its order.
@@ -108,13 +151,17 @@ func names(cfg config) []string { return strings.Split(cfg.corpus, ",") }
 func onStories(cfg config) bool { return dataset.IsStoryCorpus(names(cfg)[0]) }
 
 // special returns the special tokens of cfg's tokenizer: <|endoftext|> on
-// stories (D4 of tasks/08-tinystories.md), none on texts.
+// stories (D4 of tasks/08-tinystories.md) and in GPT-2's, none on texts.
 func special(cfg config) []string {
-	if onStories(cfg) {
+	if onStories(cfg) || cfg.gpt2 {
 		return []string{tokenizer.EndOfText}
 	}
 	return nil
 }
+
+// merges returns the merges of t, cfg's tokenizer: the ids after the 256 bytes
+// and before its special tokens.
+func merges(cfg config, t *tokenizer.BPE) int { return t.Size() - 256 - len(special(cfg)) }
 
 // and returns the names of special tokens as the report and the errors write
 // them after the bytes or the merges: " and <|endoftext|>", or "" for none.
@@ -126,12 +173,19 @@ func and(specials []string) string {
 }
 
 // validate returns an error for flag values that cannot be run. A flag that
-// could only be ignored is an error too, as in cmd/mlp.
+// could only be ignored is an error too, as in cmd/mlp. With -gpt2 it checks
+// the corpora and -show alone: parse refuses the flags of training.
 func validate(cfg config) error {
 	list, stories, specials := names(cfg), onStories(cfg), special(cfg)
 	switch {
 	case slices.ContainsFunc(list, func(name string) bool { return dataset.IsStoryCorpus(name) != stories }):
 		return fmt.Errorf("corpus %q mixes texts and stories: a tokenizer of stories has %s, and one of texts has not", cfg.corpus, tokenizer.EndOfText)
+	case cfg.show < 0:
+		return fmt.Errorf("show = %d, want ≥ 0", cfg.show)
+	case len(slices.Compact(slices.Sorted(slices.Values(list)))) != len(list):
+		return fmt.Errorf("corpus %q names a corpus twice", cfg.corpus)
+	case cfg.gpt2:
+		return nil
 	case cfg.vocab < 256+len(specials):
 		return fmt.Errorf("vocab = %d, want at least the 256 bytes%s", cfg.vocab, and(specials))
 	case cfg.vocab > dataset.MaxVocab:
@@ -140,10 +194,6 @@ func validate(cfg config) error {
 		return fmt.Errorf("unknown split %q: want %s or %s", cfg.split, tokenizer.SplitGPT2, tokenizer.SplitNone)
 	case stories && cfg.split == tokenizer.SplitNone:
 		return fmt.Errorf("split %s on stories: each story would be one piece, and training would hold every byte of them as an int", cfg.split)
-	case cfg.show < 0:
-		return fmt.Errorf("show = %d, want ≥ 0", cfg.show)
-	case len(slices.Compact(slices.Sorted(slices.Values(list)))) != len(list):
-		return fmt.Errorf("corpus %q names a corpus twice", cfg.corpus)
 	case cfg.balance && len(list) != 2:
 		return fmt.Errorf("-balance weighs two corpora against each other, and %q names %d", cfg.corpus, len(list))
 	}
@@ -151,7 +201,11 @@ func validate(cfg config) error {
 }
 
 // fileName returns the name of cfg's files (D14): what fixes the tokenizer.
+// GPT-2's is named gpt2, as recipe.LoadTokens reads it.
 func fileName(cfg config) string {
+	if cfg.gpt2 {
+		return strings.Join(names(cfg), "+") + "-gpt2"
+	}
 	name := fmt.Sprintf("%s-%d", strings.Join(names(cfg), "+"), cfg.vocab)
 	if cfg.balance {
 		name += "-balanced"
@@ -242,7 +296,8 @@ func (c *corpus) bytesOf(part []int) int {
 
 // encode encodes c's segments with t: each chunk on its own (D12 of
 // tasks/06-bpe.md), or each story with <|endoftext|> after it, on every core
-// (tokenizer.EncodeStories). validate has made V fit a uint16.
+// (tokenizer.EncodeStories). validate, or readGPT2 for GPT-2's, has made V fit
+// a uint16.
 func (c *corpus) encode(t *tokenizer.BPE) (err error) {
 	if c.stories {
 		c.ids, c.starts, err = tokenizer.EncodeStories(t, c.segs)
@@ -318,10 +373,57 @@ func words(cs []*corpus, split string, weight []int64) *tokenizer.Words {
 	return w
 }
 
-// run trains the tokenizer of cfg and writes the report to w; with -out it also
-// writes the files. It returns an error for flags that validate refuses, a
-// corpus that cannot be loaded, a vocabulary larger than the pairs of the text
-// allow, or the first failed write.
+// trained trains the tokenizer of cfg on the train segments of cs, and returns
+// it, the count of each merge, and the line of the report that says what it
+// is. It returns an error if the sum of the weighted train bytes passes int64
+// (weights), or a vocabulary is larger than the pairs of the text allow.
+func trained(cfg config, cs []*corpus) (*tokenizer.BPE, []int64, string, error) {
+	bytes := make([]int, len(cs))
+	for i, c := range cs {
+		bytes[i] = c.bytesOf(c.train)
+	}
+	weight, err := weights(bytes, cfg.balance)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	pieces := words(cs, cfg.split, weight)
+	specials := special(cfg)
+	start := time.Now()
+	t, counts, err := tokenizer.TrainBPE(pieces, cfg.vocab-256-len(specials), specials...)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	took := time.Since(start)
+	balanced := ""
+	if cfg.balance {
+		balanced = ", balanced"
+	}
+	return t, counts, fmt.Sprintf("tokenizer: V = %d, %d merges%s, split %s%s, %d distinct pieces, trained in %v",
+		t.Size(), len(counts), and(specials), t.Split(), balanced, len(pieces.Count), took.Round(100*time.Microsecond)), nil
+}
+
+// readGPT2 returns GPT-2's tokenizer, read from cfg.data (gpt2.LoadTokenizer),
+// and the line of the report that says what it is. Its merges have no counts:
+// they were counted on WebText. It returns LoadTokenizer's errors, and an
+// error for a tokenizer of more ids than a token file holds.
+func readGPT2(cfg config) (*tokenizer.BPE, string, error) {
+	start := time.Now()
+	t, err := gpt2.LoadTokenizer(cfg.data)
+	if err != nil {
+		return nil, "", err
+	}
+	took := time.Since(start)
+	if t.Size() > dataset.MaxVocab {
+		return nil, "", fmt.Errorf("GPT-2's tokenizer has %d ids, but an id is a uint16, which holds at most %d", t.Size(), dataset.MaxVocab)
+	}
+	return t, fmt.Sprintf("tokenizer: GPT-2's, V = %d, %d merges%s, split %s, read in %v",
+		t.Size(), merges(cfg, t), and(special(cfg)), t.Split(), took.Round(100*time.Microsecond)), nil
+}
+
+// run trains the tokenizer of cfg, or with -gpt2 reads GPT-2's, and writes the
+// report to w; with -out it also writes the files. It returns an error for
+// flags that validate refuses, a corpus that cannot be loaded, an error of
+// trained or readGPT2, or the first failed write.
 func run(w io.Writer, cfg config) error {
 	if err := validate(cfg); err != nil {
 		return err
@@ -334,33 +436,26 @@ func run(w io.Writer, cfg config) error {
 		}
 		cs = append(cs, c)
 	}
-	train := make([]int, len(cs))
-	for i, c := range cs {
-		train[i] = c.bytesOf(c.train)
+	var (
+		t      *tokenizer.BPE
+		counts []int64 // none for GPT-2's
+		line   string
+		err    error
+	)
+	if cfg.gpt2 {
+		t, line, err = readGPT2(cfg)
+	} else {
+		t, counts, line, err = trained(cfg, cs)
 	}
-	weight, err := weights(train, cfg.balance)
 	if err != nil {
 		return err
 	}
-	pieces := words(cs, cfg.split, weight)
-	specials := special(cfg)
-	start := time.Now()
-	t, counts, err := tokenizer.TrainBPE(pieces, cfg.vocab-256-len(specials), specials...)
-	if err != nil {
-		return err
-	}
-	took := time.Since(start)
 
 	out := cli.NewPrinter(w)
 	for _, c := range cs {
 		out.Printf("%s\n", c.describe())
 	}
-	balanced := ""
-	if cfg.balance {
-		balanced = ", balanced"
-	}
-	out.Printf("tokenizer: V = %d, %d merges%s, split %s%s, %d distinct pieces, trained in %v\n",
-		t.Size(), len(counts), and(specials), t.Split(), balanced, len(pieces.Count), took.Round(100*time.Microsecond))
+	out.Printf("%s\n", line)
 	if len(counts) > 0 {
 		out.Printf("count of the last merge: %d\n", counts[len(counts)-1])
 	}
@@ -371,14 +466,22 @@ func run(w io.Writer, cfg config) error {
 		train, val := c.bytesPerToken()
 		out.Printf("%s: %.3f bytes per token on train, %.3f on val\n", c.name, train, val)
 	}
-	if n := min(cfg.show, len(counts)); n > 0 {
-		out.Printf("\nthe first %d merges: id, token, count\n", n)
+	if n := min(cfg.show, merges(cfg, t)); n > 0 {
+		columns := "id, token, count"
+		if counts == nil {
+			columns = "id, token"
+		}
+		out.Printf("\nthe first %d merges: %s\n", n, columns)
 		for k := range n {
 			token, err := t.Decode([]int{256 + k})
 			if err != nil {
 				return err
 			}
-			out.Printf("%6d %-16q %d\n", 256+k, token, counts[k])
+			if counts == nil {
+				out.Printf("%6d %q\n", 256+k, token)
+			} else {
+				out.Printf("%6d %-16q %d\n", 256+k, token, counts[k])
+			}
 		}
 	}
 	if cfg.text != "" {

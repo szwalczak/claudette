@@ -3,6 +3,7 @@ package recipe
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -136,6 +137,70 @@ func TestLoadTokens(t *testing.T) {
 		}
 		if got, want := len(textAt(t, c, c.Train)), len(textAt(t, cc, cc.Train)); got > want || want-got > 2*mlp.MaxContext {
 			t.Errorf("train-frac %v: %d train bytes on tokens, %d on characters: FirstTarget is all that may tell them apart", frac, got, want)
+		}
+	}
+
+	// LoadTokens reads the files of a tokenizer by its name, whatever made them:
+	// those of V = 258 under GPT-2's name are the corpus of Load at train-frac 1,
+	// and their val and test hold the bytes of the characters' (D11 of
+	// tasks/10-gpt2.md).
+	for _, ext := range []string{".bpe", ".shakespeare.tok"} {
+		data, err := os.ReadFile(filepath.Join(dir, "tokens", "shakespeare-258"+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "tokens", "shakespeare-gpt2"+ext), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := LoadTokens(dir, "shakespeare", GPT2Tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := Load(dir, smallTokens())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Name != "shakespeare" || c.Unit != "token" || c.Bytes != want.Bytes || tokenizer.Hash(c.Tok.(*tokenizer.BPE)) != tokenizer.Hash(want.Tok.(*tokenizer.BPE)) ||
+		!slices.Equal(c.IDs, want.IDs) || !reflect.DeepEqual(c.Split, want.Split) || !reflect.DeepEqual(c.Train, c.Split.Train) ||
+		!reflect.DeepEqual(c.Train, want.Train) || !slices.Equal(c.Starts, want.Starts) || c.Stories {
+		t.Errorf("LoadTokens under %q = %q, %q, %d bytes, %d ids, %d train positions; want Load's", GPT2Tokens, c.Name, c.Unit, c.Bytes, len(c.IDs), c.Train.Len())
+	}
+	cc, err := Load(dir, small())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []struct {
+		name         string
+		tokens, char dataset.Ranges
+	}{{"val", c.Split.Val, cc.Split.Val}, {"test", c.Split.Test, cc.Split.Test}} {
+		if got, want := textAt(t, c, part.tokens), textAt(t, cc, part.char); got != want {
+			t.Errorf("LoadTokens: %s on tokens holds %d bytes, on characters %d, or others", part.name, len(got), len(want))
+		}
+	}
+}
+
+// TestLoadTokensNames: LoadTokens takes GPT-2's name or a V in decimal, and
+// nothing else, since the name goes into a path and a command. A missing file
+// of either gets the command of cmd/tokenize that writes it.
+func TestLoadTokensNames(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	tokentest.Files(t, dir, abText, tokensV)
+	for _, name := range []string{"", "gpt3", "GPT2", "../258", "0", "-258", "+258", "0258", "258 ", "2.5e2"} {
+		if _, err := LoadTokens(dir, "shakespeare", name); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("unknown tokenizer %q: want gpt2 or a vocabulary size", name)) {
+			t.Errorf("LoadTokens(%q) = %v, want the error of an unknown tokenizer", name, err)
+		}
+	}
+	if _, err := LoadTokens(dir, "shakespeare", "258"); err != nil {
+		t.Errorf("LoadTokens(\"258\") = %v", err)
+	}
+	for name, command := range map[string]string{
+		GPT2Tokens: "go run ./cmd/tokenize -corpus shakespeare -gpt2 -out data/tokens",
+		"1024":     "go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens",
+	} {
+		_, err := LoadTokens(dir, "shakespeare", name)
+		if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "(run "+command+")") {
+			t.Errorf("LoadTokens(%q) without its files = %v, want a missing file and the hint %q", name, err, command)
 		}
 	}
 }
@@ -288,12 +353,12 @@ func TestLoadTokensErrors(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "tokens", "shakespeare-258.bpe"), data, 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}, nil, "the files of shakespeare-258 have V = 257 and 257, want vocab = 258", false},
+		}, nil, "the files of shakespeare-258 have V = 257, want vocab = 258 (run " + command, false},
 		{"a token file of another V", func(t *testing.T, dir string) {
 			toks := tokentest.Files(t, dir, abText, tokensV)
 			toks.V = 300
 			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
-		}, nil, "the files of shakespeare-258 have V = 258 and 300, want vocab = 258", false},
+		}, nil, "the files of shakespeare-258 have V = 258 and 300 (run " + command, false},
 		{"a tokenizer of another V", func(t *testing.T, dir string) {
 			toks := tokentest.Files(t, dir, abText, 257)
 			toks.V = tokensV
@@ -305,7 +370,7 @@ func TestLoadTokensErrors(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "tokens", "shakespeare-258.bpe"), data, 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}, nil, "the files of shakespeare-258 have V = 257 and 258, want vocab = 258", false},
+		}, nil, "the files of shakespeare-258 have V = 257 and 258 (run " + command, false},
 		{"no tokens at all", func(t *testing.T, dir string) {
 			toks := tokentest.Files(t, dir, abText, tokensV)
 			toks.Starts, toks.IDs = nil, nil
@@ -539,5 +604,54 @@ func TestRealTokens(t *testing.T) {
 		if got, want := textAt(t, few, few.Train), textAt(t, fewChars, fewChars.Train); got != want {
 			t.Errorf("%s: a fourth of train on tokens holds %d bytes, on characters %d, or others", tt.corpus, len(got), len(want))
 		}
+	}
+}
+
+// TestRealGPT2Tokens: the real corpora in GPT-2's tokens, as cmd/tokenize -gpt2
+// writes them (D11 of tasks/10-gpt2.md), have the split of our own: val and
+// test decode to the bytes of the characters' val and test on the two texts,
+// and of the tokens of V = 4096 on the stories, and each corpus holds the same
+// bytes. So GPT-2 and our models are scored on the same text, but in segment 0,
+// chunk or story, whose first FirstTarget ids no part holds: 16 of GPT-2's ids
+// are other bytes than 16 of ours. The test compares the parts without it, and
+// logs the bytes of each part whole. The texts take a second; the stories, an
+// experiment, about 3 s. Skipped without the files.
+func TestRealGPT2Tokens(t *testing.T) {
+	for _, corpus := range []string{"shakespeare", "pan-tadeusz", "polishstories", "tinystories"} {
+		t.Run(corpus, func(t *testing.T) {
+			r := Phase7()
+			r.Corpus, r.Vocab = corpus, 0
+			if dataset.IsStoryCorpus(corpus) {
+				testutil.Experiment(t)
+				r.Vocab, r.Context, r.Dropout = 4096, 256, 0
+			}
+			c, err := LoadTokens(testutil.DataDir, corpus, GPT2Tokens)
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Skip(err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			ours, err := Load(testutil.DataDir, r)
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Skip(err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Tok.Size() != 50257 || c.Bytes != ours.Bytes || len(c.Starts) != len(ours.Starts) || c.Stories != ours.Stories {
+				t.Errorf("GPT-2's: V = %d, %d bytes in %d segments; ours %d bytes in %d", c.Tok.Size(), c.Bytes, len(c.Starts), ours.Bytes, len(ours.Starts))
+			}
+			for _, part := range []struct {
+				name       string
+				gpt2, ours dataset.Ranges
+			}{{"val", c.Split.Val, ours.Split.Val}, {"test", c.Split.Test, ours.Split.Test}} {
+				if got, want := textAt(t, c, part.gpt2.From(c.Starts[1])), textAt(t, ours, part.ours.From(ours.Starts[1])); got != want {
+					t.Errorf("%s after segment 0 in GPT-2's tokens holds %d bytes, in ours %d, or others", part.name, len(got), len(want))
+				}
+				t.Logf("%s: %s holds %d of GPT-2's tokens, %d bytes; ours %d", corpus, part.name, part.gpt2.Len(),
+					len(textAt(t, c, part.gpt2)), len(textAt(t, ours, part.ours)))
+			}
+		})
 	}
 }

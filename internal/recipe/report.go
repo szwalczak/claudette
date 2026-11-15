@@ -58,7 +58,7 @@ func (c *Corpus) PrintPart(out *cli.Printer, p Part) {
 // scored them: an MLP's Losses, a GPT's LossesAt at that line's stride. It is
 // called on all of val, whose spread the line's mean does not keep, and then
 // on all of test. A model that diverged gives NaN or +Inf, and so does a
-// standard error over one segment (meanError).
+// standard error over one segment (MeanError).
 func (c *Corpus) PrintTest(out *cli.Printer, losses func(pos []int) []float64, note string) {
 	val, test := c.Split.Val.List(), c.Split.Test.List()
 	_, alpha := c.Baseline()
@@ -81,19 +81,21 @@ func (c *Corpus) PrintTest(out *cli.Printer, losses func(pos []int) []float64, n
 type gap struct{ test, seTest, diff, se float64 }
 
 // gapOf returns the gap of the model whose losses scores the positions val and
-// test of c, each split's error by c's segments (meanError).
+// test of c, each split's error by c's segments (MeanError).
 func (c *Corpus) gapOf(val, test []int, losses func(pos []int) []float64) gap {
-	mv, sv := meanError(c.Starts, val, losses(val))
-	mt, st := meanError(c.Starts, test, losses(test))
+	mv, sv := c.MeanError(val, losses(val))
+	mt, st := c.MeanError(test, losses(test))
 	return gap{mt, st, mt - mv, math.Hypot(sv, st)}
 }
 
-// meanError returns the mean of losses, the losses of the positions pos, and
-// its standard error when the positions of a segment, one of those that starts
-// begins, move together (derivation 10 of tasks/09-inference.md, as derivation
-// 7 of tasks/04-mlp.md computed it on chunks). With Sₛ the sum of the nₛ
-// losses in segment s, N = Σ nₛ, μ = Σ Sₛ / N and K the segments that pos
-// touches,
+// MeanError returns the mean of losses, the losses of the positions pos of c's
+// ids, and its standard error when the positions of a segment, one of c's
+// chunks or stories that c.Starts begins, move together (derivation 10 of
+// tasks/09-inference.md, as derivation 7 of tasks/04-mlp.md computed it on
+// chunks): what PrintTest says of a part, and of a model that no report
+// scores, such as GPT-2 on our corpora (D11 of tasks/10-gpt2.md). With Sₛ the
+// sum of the nₛ losses in segment s, N = Σ nₛ, μ = Σ Sₛ / N and K the
+// segments that pos touches,
 //
 //	SE² = K/(K−1) · Σₛ (Sₛ − nₛ·μ)² / N²
 //
@@ -109,22 +111,22 @@ func (c *Corpus) gapOf(val, test []int, losses func(pos []int) []float64) gap {
 //
 // Panics unless there are as many losses as positions, at least one, and the
 // positions ascend, as a split's List gives them.
-func meanError(starts, pos []int, losses []float64) (mean, se float64) {
+func (c *Corpus) MeanError(pos []int, losses []float64) (mean, se float64) {
 	if len(pos) == 0 || len(losses) != len(pos) {
-		panic(fmt.Sprintf("recipe: meanError: %d losses of %d positions, want as many, at least one", len(losses), len(pos)))
+		panic(fmt.Sprintf("recipe: MeanError: %d losses of %d positions, want as many, at least one", len(losses), len(pos)))
 	}
 	for _, l := range losses {
 		mean += l
 	}
 	n := float64(len(pos))
 	mean /= n
-	k, seg := 1, segmentOf(starts, pos[0])
+	k, seg := 1, segmentOf(c.Starts, pos[0])
 	var sum, dev float64 // Σ (Sₛ − nₛ·μ)² of the segments before seg, and Sₛ − nₛ·μ of seg so far
 	for i, p := range pos {
 		if i > 0 && p <= pos[i-1] {
-			panic(fmt.Sprintf("recipe: meanError: position %d after %d, want ascending positions", p, pos[i-1]))
+			panic(fmt.Sprintf("recipe: MeanError: position %d after %d, want ascending positions", p, pos[i-1]))
 		}
-		if s := segmentOf(starts, p); s != seg {
+		if s := segmentOf(c.Starts, p); s != seg {
 			sum, dev, seg, k = sum+dev*dev, 0, s, k+1
 		}
 		dev += losses[i] - mean

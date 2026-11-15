@@ -392,9 +392,9 @@ func TestMeanError(t *testing.T) {
 		{"one segment", []int{0, 10}, []int{1, 2, 3}, []float64{0.1, 0.2, 0.7}, 1.0 / 3, math.NaN()},
 		{"a loss of +Inf", []int{0, 10}, []int{1, 11}, []float64{1, math.Inf(1)}, math.Inf(1), math.NaN()},
 	} {
-		mean, se := meanError(tt.starts, tt.pos, tt.losses)
+		mean, se := (&Corpus{Starts: tt.starts}).MeanError(tt.pos, tt.losses)
 		if !testutil.Same(mean, tt.mean) || !(math.Abs(se-tt.wantSE) <= 1e-15) && !(math.IsNaN(se) && math.IsNaN(tt.wantSE)) {
-			t.Errorf("%s: meanError = %v, %v, want %v, %v", tt.name, mean, se, tt.mean, tt.wantSE)
+			t.Errorf("%s: MeanError = %v, %v, want %v, %v", tt.name, mean, se, tt.mean, tt.wantSE)
 		}
 	}
 	for _, tt := range []struct {
@@ -403,12 +403,12 @@ func TestMeanError(t *testing.T) {
 		losses []float64
 		want   string
 	}{
-		{"no position", nil, nil, "recipe: meanError: 0 losses of 0 positions"},
-		{"a loss short", []int{1, 2}, []float64{1}, "recipe: meanError: 1 losses of 2 positions"},
-		{"a position twice", []int{1, 2, 2}, []float64{1, 1, 1}, "recipe: meanError: position 2 after 2"},
-		{"descending", []int{2, 1}, []float64{1, 1}, "recipe: meanError: position 1 after 2"},
+		{"no position", nil, nil, "recipe: MeanError: 0 losses of 0 positions"},
+		{"a loss short", []int{1, 2}, []float64{1}, "recipe: MeanError: 1 losses of 2 positions"},
+		{"a position twice", []int{1, 2, 2}, []float64{1, 1, 1}, "recipe: MeanError: position 2 after 2"},
+		{"descending", []int{2, 1}, []float64{1, 1}, "recipe: MeanError: position 1 after 2"},
 	} {
-		testutil.MustPanicWith(t, tt.name, tt.want, func() { meanError([]int{0}, tt.pos, tt.losses) })
+		testutil.MustPanicWith(t, tt.name, tt.want, func() { (&Corpus{Starts: []int{0}}).MeanError(tt.pos, tt.losses) })
 	}
 }
 

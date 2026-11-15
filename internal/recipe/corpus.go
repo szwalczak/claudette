@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 
 	"llm/internal/bigram"
@@ -104,33 +105,65 @@ func readText(dir string, r Recipe) (*Corpus, error) {
 		Starts: dataset.ChunkStarts(len(ids), dataset.Chunk)}, nil
 }
 
-// readTokens returns r's corpus as tokens (D10 of tasks/07-gpt.md), from the
-// files of cmd/tokenize in dir/tokens: the tokenizer <corpus>-<V>.bpe and the
-// tokens <corpus>-<V>.<corpus>.tok, split by their segments. Segment c of a text
-// is the tokens of chunk c, so each part holds the bytes of the same chunks as on
-// characters, and so does Train. Segment c of a corpus of stories is story c and
-// its <|endoftext|>, and the split is dataset.StorySplit's (D4 of
-// tasks/08-tinystories.md). The ids are the token file's, mapped once for the
-// process (mapTokens), and Bytes is counted from them, token by token, without
-// decoding them (tokenBytes). An unknown corpus is an error, as dataset.Load's
-// is, since r.Corpus goes into a path and the command of a hint; a missing file, a
-// token file of another tokenizer, files of another V than r.Vocab, a token
-// file of tinystories with fewer segments than its valid file has stories and a
-// tokenizer of stories without <|endoftext|> are errors that name the command
-// which writes them.
+// readTokens returns r's corpus as tokens (D10 of tasks/07-gpt.md): LoadTokens
+// of the tokenizer of r.Vocab ids, named by that number, with the train
+// positions that r.TrainFrac keeps, whole segments drawn as on characters. Segment
+// c of a text is the tokens of chunk c, so each part holds the bytes of the same
+// chunks as on characters, and so does Train. Its errors are LoadTokens's, and
+// files of another V than r.Vocab, an error that names the command which writes
+// them.
 func readTokens(dir string, r Recipe) (*Corpus, error) {
-	corpora := append(dataset.Corpora(), dataset.StoryCorpora()...)
-	if !slices.Contains(corpora, r.Corpus) {
-		return nil, fmt.Errorf("unknown corpus %q: want one of %v", r.Corpus, corpora)
+	name := strconv.Itoa(r.Vocab)
+	c, err := LoadTokens(dir, r.Corpus, name)
+	if err != nil {
+		return nil, err
 	}
-	base := fmt.Sprintf("%s-%d", r.Corpus, r.Vocab)
+	if v := c.Tok.Size(); v != r.Vocab {
+		return nil, fmt.Errorf("the files of %s-%s have V = %d, want vocab = %d (run %s)", r.Corpus, name, v, r.Vocab, tokenizeCommand(r.Corpus, name))
+	}
+	c.Train = dataset.KeepSegments(c.Split.Train, c.Starts, r.TrainFrac, dataset.SplitSeed)
+	return c, nil
+}
+
+// GPT2Tokens is the name of GPT-2's tokenizer among cmd/tokenize's files, which
+// cmd/tokenize -gpt2 writes (D11 of tasks/10-gpt2.md).
+const GPT2Tokens = "gpt2"
+
+// LoadTokens returns the corpus as the tokenizer name cuts it, from the files of
+// cmd/tokenize in dir/tokens: the tokenizer <corpus>-<name>.bpe and the tokens
+// <corpus>-<name>.<corpus>.tok, split by their segments (D11 of
+// tasks/10-gpt2.md). The name is the V of a tokenizer that cmd/tokenize trained,
+// in decimal, or GPT2Tokens for GPT-2's. Segment c of a text is the tokens of
+// chunk c, and segment c of a corpus of stories is story c and its
+// <|endoftext|>, split by dataset.StorySplit (D4 of tasks/08-tinystories.md). So
+// every tokenizer's val and test hold the bytes of the same chunks or stories.
+// Train is all of the train segments. The ids are the token file's, mapped once
+// for the process (mapTokens), and Bytes is counted from them, token by token,
+// without decoding them (tokenBytes).
+//
+// Errors: an unknown corpus, as dataset.Load's is, and a name that is neither
+// GPT2Tokens nor a V, since both go into a path and the command of a hint; a
+// missing file, a token file of another tokenizer, a token file whose V is not
+// its tokenizer's, a token file of stories with fewer segments than the valid
+// file has stories and a tokenizer of stories without <|endoftext|>, which name
+// the command that writes the files; a file that does not read, which names
+// itself.
+func LoadTokens(dir, corpus, name string) (*Corpus, error) {
+	corpora := append(dataset.Corpora(), dataset.StoryCorpora()...)
+	if !slices.Contains(corpora, corpus) {
+		return nil, fmt.Errorf("unknown corpus %q: want one of %v", corpus, corpora)
+	}
+	if v, err := strconv.Atoi(name); name != GPT2Tokens && (err != nil || v < 1 || strconv.Itoa(v) != name) {
+		return nil, fmt.Errorf("unknown tokenizer %q: want %s or a vocabulary size", name, GPT2Tokens)
+	}
+	base := corpus + "-" + name
 	path := filepath.Join(dir, "tokens", base)
-	command := fmt.Sprintf("go run ./cmd/tokenize -corpus %s -vocab %d -out data/tokens", r.Corpus, r.Vocab)
+	command := tokenizeCommand(corpus, name)
 	tok, err := readBPE(path+".bpe", command)
 	if err != nil {
 		return nil, err
 	}
-	file, err := mapTokens(path + "." + r.Corpus + ".tok")
+	file, err := mapTokens(path + "." + corpus + ".tok")
 	if err != nil {
 		return nil, hint(err, command)
 	}
@@ -139,32 +172,41 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 		return nil, fmt.Errorf("the tokens of %s were made by the tokenizer %x, not by %x, which %s.bpe holds (run %s)",
 			base, toks.Tokenizer, hash, base, command)
 	}
-	if toks.V != r.Vocab || tok.Size() != r.Vocab {
-		return nil, fmt.Errorf("the files of %s have V = %d and %d, want vocab = %d (run %s)", base, tok.Size(), toks.V, r.Vocab, command)
+	if toks.V != tok.Size() {
+		return nil, fmt.Errorf("the files of %s have V = %d and %d (run %s)", base, tok.Size(), toks.V, command)
 	}
 	var split dataset.Positions
-	stories, end, ok := dataset.IsStoryCorpus(r.Corpus), 0, false
+	stories, end, ok := dataset.IsStoryCorpus(corpus), 0, false
 	if stories {
 		if end, ok = tok.Special(tokenizer.EndOfText); !ok {
 			return nil, fmt.Errorf("%s.bpe has no %s, which ends every story (run %s)", base, tokenizer.EndOfText, command)
 		}
-		if split, err = dataset.StorySplit(r.Corpus, toks.Starts, len(toks.IDs)); err != nil {
+		if split, err = dataset.StorySplit(corpus, toks.Starts, len(toks.IDs)); err != nil {
 			return nil, fmt.Errorf("the tokens of %s: %w (run %s)", base, err, command)
 		}
 	} else {
 		split = dataset.SegmentSplit(toks.Starts, len(toks.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
 	}
 	split = split.From(FirstTarget)
-	train := dataset.KeepSegments(split.Train, toks.Starts, r.TrainFrac, dataset.SplitSeed)
-	return &Corpus{Name: r.Corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: tokenBytes(tok, toks.IDs), Split: split, Train: train,
+	return &Corpus{Name: corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: tokenBytes(tok, toks.IDs), Split: split, Train: split.Train,
 		Starts: toks.Starts, Stories: stories, end: end}, nil
+}
+
+// tokenizeCommand returns the command of cmd/tokenize that writes the files of
+// the tokenizer name of corpus, as LoadTokens names them.
+func tokenizeCommand(corpus, name string) string {
+	flag := "-vocab " + name
+	if name == GPT2Tokens {
+		flag = "-gpt2"
+	}
+	return fmt.Sprintf("go run ./cmd/tokenize -corpus %s %s -out data/tokens", corpus, flag)
 }
 
 // tokenBytes returns the bytes that ids decode to under tok, the sum of each
 // id's bytes, from a table of V lengths: on TinyStories that is 550 million
 // lookups, where Decode would build 4.4 GB of ints and a string of 2.2 GB (step
 // 7 of tasks/08-tinystories.md). A special token counts the bytes of its name,
-// as Decode writes it. The ids are of tok's vocabulary, as readTokens has
+// as Decode writes it. The ids are of tok's vocabulary, as LoadTokens has
 // checked.
 func tokenBytes(tok tokenizer.Tokenizer, ids []uint16) int {
 	lengths := make([]int, tok.Size())

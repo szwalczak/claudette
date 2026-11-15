@@ -85,6 +85,7 @@ go test -v -run TestGPT2SampleCost ./internal/gpt2  # GPT-2's start and the time
 LLM_LONG=1 go test -v -run TestGPT2EvalCost ./internal/gpt2  # GPT-2 scores Shakespeare's val in batches of EvalWindows: ids/s and the peak (about 100 s, 2.6 GB)
 LLM_LONG=1 go test -v -run 'TestLAMBADA$' ./internal/gpt2  # GPT-2 on LAMBADA as lm-eval's lambada_openai: 1,678 correct and perplexity 40.0554, lm-eval's (about 4 min, 5.3 GB)
 go test -v -run 'LAMBADA|PaddedBatch' ./internal/gpt2  # LAMBADA's file in GPT-2's ids, the split, and 20 passages in padded batches against each alone (about 10 s)
+LLM_LONG=1 go test -v -timeout 0 -run TestGPT2Corpora ./internal/gpt2  # GPT-2's val and test on our four corpora in bits per byte, from cmd/tokenize -gpt2's files (about 63 min, 3.8 GB)
 LLM_LONG=1 go test -v -run TestEvalCost ./internal/gpt  # where a window of an evaluation goes at GPT-2's shape: its parts and a profile (about 32 s, 2.6 GB)
 go test -run TestGPT2Cache ./internal/gpt      # the cache against Forward on GPT-2's weights, to the bit (about 11 s, 3.1 GB; skips under -race)
 go run ./cmd/micrograd                         # train a small MLP, draw its decision boundary
@@ -104,6 +105,7 @@ go run ./cmd/tokenize -vocab 1024 -out data/tokens  # train a BPE tokenizer on T
 go run ./cmd/tokenize -corpus shakespeare,pan-tadeusz -balance -vocab 4096 -show 20  # both corpora, weighing the same; the first merges
 go run ./cmd/tokenize -corpus pan-tadeusz -text 'Zażółć gęślą jaźń'  # the tokens of a text
 go run ./cmd/tokenize -corpus tinystories -vocab 4096 -out data/tokens  # the stories, <|endoftext|> after each, on all cores (about 40 s, 7.6 GB; polishstories about 2 s)
+go run ./cmd/tokenize -corpus tinystories -gpt2 -out data/tokens  # a corpus in GPT-2's tokens, read from data/, not trained (phase 10; about 20 s, 8.1 GB; the others 1 s each)
 go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 10m ./internal/tokenizer  # fuzz one target; also FuzzPieces and FuzzReadBPE here, FuzzReadTokens in ./internal/dataset, FuzzReadStrings and FuzzSnappy in ./internal/parquet, FuzzRead in ./internal/safetensors; under a few minutes add -fuzzminimizetime 10x, or minimizing takes the run
 go run ./cmd/train                             # phase 7's GPT on Shakespeare's tokens at V = 1024, from cmd/tokenize's files: val in bits per byte, a sample (about 27 min)
 go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
@@ -139,7 +141,7 @@ No `src/` (a GOPATH-era convention). Following the official Go module layout for
 that are not libraries: programs in `cmd/`, all other code in `internal/`.
 
 ```
-cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6), train (phase 7), sample (phase 9; GPT-2 in phase 10)
+cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6; GPT-2's tokens in phase 10), train (phase 7), sample (phase 9; GPT-2 in phase 10)
 internal/         # library code, importable only from inside this module
   fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8); GPT-2's files at a pinned revision, and LAMBADA (phase 10)
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8); NEON's path for a product of one row, and a B read in place by its row stride (phase 9); a B past the L2 in tiles of its columns (phase 10)
@@ -150,7 +152,7 @@ internal/         # library code, importable only from inside this module
   optim/          # SGD, Adam, AdamW, LR schedules (phase 5); their state as bytes, for a checkpoint (phase 8)
   trainer/        # the training loop, for any model with Params, ZeroGrad, LossGrad and Loss; its log and CSV (moved from mlp in phase 7); gradient accumulation, and the state of a run that resumes it (phase 8)
   diag/           # looking inside a network: layer statistics, histograms, update ratios (phase 5)
-  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories, checkpoints and the evaluation prompts (phase 8); a continuation that stops at the end of a story, the prompts' continuations at several seeds, and the report's lines of test with their standard error (phase 9)
+  recipe/         # what fixes a training run: corpus, model, optimizer, schedule; shared by cmd/mlp and cmd/studio (phase 5b); a GPT, on characters or tokens, and cmd/train (phase 7); the corpora of stories, checkpoints and the evaluation prompts (phase 8); a continuation that stops at the end of a story, the prompts' continuations at several seeds, and the report's lines of test with their standard error (phase 9); a corpus in the tokens of any tokenizer by its name, GPT-2's among them, and a part's mean loss with its error by segments (phase 10)
   studio/         # the training studio: a session that owns one model, its HTTP handlers and embedded page (phase 5b); a GPT, its score by tokens (phase 7); the page's two tabs, its help, its look and logo (phase 7b); a sample by temperature, top-k and top-p, through the cache (phase 9)
   tokenizer/      # character-level and byte-level BPE, GPT-2's pre-tokenization, the tokenizer's file, bits per byte (phases 3, 6); tokentest/, the files that other packages' tests write (phase 7); stories encoded on all cores (phase 8); GPT-2's tokenizer read from its vocab.json and merges.txt (phase 10)
   dataset/        # corpus loading, cleaning, splitting (by chunks from phase 4, by segments from phase 6, into ranges of positions from phase 8), the token file (phase 6), mapped (phase 8), a text as uint16 (phase 8), the stories of TinyStories and PolishStories and their split (phase 8), batching (phases 3–4, 6, 8)
@@ -159,7 +161,7 @@ internal/         # library code, importable only from inside this module
   safetensors/    # a strict reader of the safetensors format, which copies one tensor at a time; safetest/, the files that tests write (phase 10)
   testutil/       # helpers shared by tests: real corpora and stories, the experiment gates, a writer that fails, a row of an experiment's table and the writer of its chart, one-hot matrices, the gradient check, NaN-aware comparisons, a normal quadrature, positions and random texts, a reader of CPU profiles, the same bits at any number of workers, what a call allocates (phases 3–8); a panic's message, a generator n draws on, the directory of the checkpoints, the samples of one label of a profile, two slices of the same bits, the least of a few counts of allocations (phase 9); the number of files the process has open, whether the race detector runs, the process's peak resident size (phase 10)
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9); an evaluation's batch bounded by the memory its blocks keep, and the logits of chosen rows alone (phase 10)
-  gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked; LAMBADA as lm-eval's lambada_openai, in batches padded on the right (phase 10); gpt2test/, GPT-2's files of any model, which tests write
+  gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked; LAMBADA as lm-eval's lambada_openai, in batches padded on the right; the tokenizer alone, for cmd/tokenize -gpt2 (phase 10); gpt2test/, GPT-2's files of any model, which tests write
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
 assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)
