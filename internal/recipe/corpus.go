@@ -119,7 +119,7 @@ func readTokens(dir string, r Recipe) (*Corpus, error) {
 		return nil, err
 	}
 	if v := c.Tok.Size(); v != r.Vocab {
-		return nil, fmt.Errorf("the files of %s-%s have V = %d, want vocab = %d (run %s)", r.Corpus, name, v, r.Vocab, tokenizeCommand(r.Corpus, name))
+		return nil, fmt.Errorf("the files of %s-%s have V = %d, want vocab = %d (run %s)", r.Corpus, name, v, r.Vocab, TokenizeCommand(r.Corpus, name))
 	}
 	c.Train = dataset.KeepSegments(c.Split.Train, c.Starts, r.TrainFrac, dataset.SplitSeed)
 	return c, nil
@@ -158,7 +158,7 @@ func LoadTokens(dir, corpus, name string) (*Corpus, error) {
 	}
 	base := corpus + "-" + name
 	path := filepath.Join(dir, "tokens", base)
-	command := tokenizeCommand(corpus, name)
+	command := TokenizeCommand(corpus, name)
 	tok, err := readBPE(path+".bpe", command)
 	if err != nil {
 		return nil, err
@@ -192,9 +192,10 @@ func LoadTokens(dir, corpus, name string) (*Corpus, error) {
 		Starts: toks.Starts, Stories: stories, end: end}, nil
 }
 
-// tokenizeCommand returns the command of cmd/tokenize that writes the files of
-// the tokenizer name of corpus, as LoadTokens names them.
-func tokenizeCommand(corpus, name string) string {
+// TokenizeCommand returns the command of cmd/tokenize that writes the files of
+// the tokenizer name of corpus, as LoadTokens names them, into data/tokens: the
+// hint of every error of those files.
+func TokenizeCommand(corpus, name string) string {
 	flag := "-vocab " + name
 	if name == GPT2Tokens {
 		flag = "-gpt2"

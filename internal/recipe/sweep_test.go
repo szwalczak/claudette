@@ -69,18 +69,11 @@ func sweepCorpus(t *testing.T, models int) (*Corpus, []Model) {
 	return c, ms
 }
 
-// sweepStarts returns the starts of two prompts on c, as Prompt pads them.
+// sweepStarts returns the starts of two prompts on c, as Prompt pads them to
+// one id (promptStarts).
 func sweepStarts(t *testing.T, c *Corpus) [][]uint16 {
 	t.Helper()
-	var starts [][]uint16
-	for _, p := range []string{"Ala ma", "Jaś i kot"} {
-		ids, err := c.Prompt(p, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		starts = append(starts, ids)
-	}
-	return starts
+	return promptStarts(t, c, []string{"Ala ma", "Jaś i kot"}, 1)
 }
 
 // TestSweep: each continuation of the sweep is Continue's at its setting, its
@@ -196,6 +189,50 @@ func pieceSample(start, ids []uint16, ended bool) sample {
 		b.WriteString(storyPieces[id])
 	}
 	return sample{start: start, ids: ids, ended: ended, text: b.String()}
+}
+
+// TestEncodedIn: a continuation in another vocabulary is read in c's ids: its
+// start is its prompt's on c, k seeds to a prompt, and its ids are its text,
+// U+FFFD and an empty text among them, encoded by c's tokenizer, which decode
+// to the text; its text and its end are its own.
+func TestEncodedIn(t *testing.T) {
+	c, _ := sweepCorpus(t, 1)
+	starts := sweepStarts(t, c)
+	other := []sample{ // ids of another vocabulary, which encodedIn does not read
+		{start: []uint16{9}, ids: []uint16{1, 2}, ended: true, text: " Ala ma kota."},
+		{start: []uint16{9}, ids: []uint16{3}, ended: false, text: ""},
+		{start: []uint16{8}, ids: []uint16{4, 5, 6}, ended: false, text: " Jaś\n\nzzz\uFFFDb"},
+		{start: []uint16{8}, ids: []uint16{7}, ended: true, text: " i kot."},
+	}
+	got := encodedIn(c, other, starts, 2)
+	if len(got) != len(other) {
+		t.Fatalf("%d samples, want %d", len(got), len(other))
+	}
+	for r, s := range got {
+		text, err := c.Tok.Decode(dataset.Ints(s.ids))
+		if !slices.Equal(s.start, starts[r/2]) || err != nil || text != other[r].text || s.text != other[r].text || s.ended != other[r].ended {
+			t.Errorf("sample %d: start %v, ids %v that decode to %q (%v), text %q, ended %v; want the start %v and %+v",
+				r, s.start, s.ids, text, err, s.text, s.ended, starts[r/2], other[r])
+		}
+	}
+	if n := len(got[0].ids); n == 0 || n >= len(other[0].text) {
+		t.Errorf("%q is %d ids of c's, want fewer than its bytes", other[0].text, n)
+	}
+}
+
+// TestUnseenCounts: the words of the samples that never holds, lowercased as
+// words reads them, from the most frequent, ties alphabetically, with a count
+// past one; a word that never lacks, and one of never that no sample has, are
+// not listed.
+func TestUnseenCounts(t *testing.T) {
+	samples := []sample{{text: "Zzz kot, ala. Kot zzz qq"}, {text: "qq yy"}}
+	want := []string{"kot ×2", "qq ×2", "zzz ×2", "yy"}
+	if got := unseenCounts([]string{"kot", "qq", "ww", "yy", "zzz"}, samples); !slices.Equal(got, want) {
+		t.Errorf("unseenCounts = %q, want %q", got, want)
+	}
+	if got := unseenCounts([]string{"kot"}, nil); len(got) != 0 {
+		t.Errorf("unseenCounts of none = %q", got)
+	}
 }
 
 // TestNewNames: a name is new unless a word of start begins with it, wherever

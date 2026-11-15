@@ -7,10 +7,10 @@
 package tokentest
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"llm/internal/cli"
@@ -20,9 +20,10 @@ import (
 
 // Files writes what cmd/tokenize -vocab v -out dir/tokens writes of text, a corpus
 // "shakespeare": a tokenizer trained on the whole text and the tokens of its
-// chunks, each encoded on its own. It returns the tokens as they were written.
-// Each file replaces the old one by a rename, as cmd/tokenize's do, so a corpus
-// loaded before reads on from its mapping (D5 of tasks/08-tinystories.md).
+// chunks, each encoded on its own (Encoded). It returns the tokens as they were
+// written. Each file replaces the old one by a rename, as cmd/tokenize's do, so
+// a corpus loaded before reads on from its mapping (D5 of
+// tasks/08-tinystories.md).
 func Files(t testing.TB, dir, text string, v int) dataset.Tokens {
 	t.Helper()
 	segs := dataset.Segments(text, dataset.Chunk)
@@ -34,21 +35,15 @@ func Files(t testing.TB, dir, text string, v int) dataset.Tokens {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, starts, err := tokenizer.EncodeSegments(tok, segs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: dataset.Uint16s(ids)}
-	writeFiles(t, dir, "shakespeare", tok, toks)
-	return toks
+	return Encoded(t, dir, "shakespeare", strconv.Itoa(v), tok, segs)
 }
 
 // Stories writes what cmd/tokenize -corpus name -vocab v -out dir/tokens writes
 // of stories, as the corpus of stories name (D4 of tasks/08-tinystories.md): a
 // tokenizer of v − 257 merges and <|endoftext|>, trained on all the stories
 // where cmd/tokenize takes the train ones, and the tokens of each story with
-// <|endoftext|> after it (tokenizer.EncodeStories). It returns the tokens as they
-// were written. Each file replaces the old one by a rename.
+// <|endoftext|> after it (Encoded). It returns the tokens as they were written.
+// Each file replaces the old one by a rename.
 func Stories(t testing.TB, dir, name string, stories []string, v int) dataset.Tokens {
 	t.Helper()
 	words := tokenizer.NewWords(tokenizer.SplitGPT2)
@@ -59,21 +54,37 @@ func Stories(t testing.TB, dir, name string, stories []string, v int) dataset.To
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, starts, err := tokenizer.EncodeStories(tok, stories)
-	if err != nil {
-		t.Fatal(err)
-	}
-	toks := dataset.Tokens{V: v, Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}
-	writeFiles(t, dir, name, tok, toks)
-	return toks
+	return Encoded(t, dir, name, strconv.Itoa(v), tok, stories)
 }
 
-// writeFiles writes tok and toks as cmd/tokenize writes the files of the corpus
-// name alone into dir/tokens.
-func writeFiles(t testing.TB, dir, name string, tok *tokenizer.BPE, toks dataset.Tokens) {
+// Encoded writes what cmd/tokenize -corpus corpus -out dir/tokens writes with
+// the tokenizer tok, named label: the tokenizer as <corpus>-<label>.bpe, and the
+// tokens of segs, each encoded on its own, as <corpus>-<label>.<corpus>.tok.
+// That is what cmd/tokenize -gpt2 writes with GPT-2's tokenizer, which it reads
+// rather than trains, under the label "gpt2" (D11 of tasks/10-gpt2.md). On a
+// corpus of stories each segment is a story, which <|endoftext|> follows
+// (tokenizer.EncodeStories); on a text each is a chunk (dataset.Segments). It
+// returns the tokens as they were written, of V = tok.Size(). Each file replaces
+// the old one by a rename.
+func Encoded(t testing.TB, dir, corpus, label string, tok *tokenizer.BPE, segs []string) dataset.Tokens {
 	t.Helper()
-	base := fmt.Sprintf("%s-%d", name, toks.V)
-	writeTokens(t, dir, base, name, toks)
+	var ids []uint16
+	var starts []int
+	if dataset.IsStoryCorpus(corpus) {
+		var err error
+		if ids, starts, err = tokenizer.EncodeStories(tok, segs); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		all, at, err := tokenizer.EncodeSegments(tok, segs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, starts = dataset.Uint16s(all), at
+	}
+	toks := dataset.Tokens{V: tok.Size(), Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}
+	base := corpus + "-" + label
+	writeTokens(t, dir, base, corpus, toks)
 	err := cli.ReplaceFile(filepath.Join(dir, "tokens", base+".bpe"), func(w io.Writer) error {
 		_, err := tok.WriteTo(w)
 		return err
@@ -81,6 +92,7 @@ func writeFiles(t testing.TB, dir, name string, tok *tokenizer.BPE, toks dataset
 	if err != nil {
 		t.Fatal(err)
 	}
+	return toks
 }
 
 // WriteTokens writes toks as the token file of the tokenizer base in dir/tokens,

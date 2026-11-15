@@ -36,8 +36,15 @@
 // Hugging Face's post on generation has nothing; an empty prompt is
 // <|endoftext|> alone, the start of a document, from which GPT-2's
 // unconditional samples are drawn. With -stop, the first <|endoftext|> that it
-// writes ends the sample, as it ends a document. GPT-2 has no corpus, so it
-// takes no -prompts.
+// writes ends the sample, as it ends a document.
+//
+// -corpus gives GPT-2 a corpus in its tokens, which cmd/tokenize -gpt2 writes
+// into -data's tokens/, and the corpus's conventions, as a checkpoint's corpus
+// gives them (step 9 of tasks/10-gpt2.md): on a corpus of stories a prompt
+// follows <|endoftext|>, which with -stop ends a sample, and on a text an empty
+// prompt is a line break and nothing ends a sample early. With it, -prompts
+// continues the corpus's evaluation prompts, as below. -corpus needs -gpt2, and
+// -prompts with -gpt2 needs -corpus.
 //
 // -prompts continues the corpus's evaluation prompts instead: the 44 of the
 // TinyStories paper on tinystories, and the openings of 20 val stories on
@@ -51,14 +58,16 @@
 // no -stop=false, and -seeds needs -prompts.
 //
 // Every flag is checked before anything loads; a bad one, a checkpoint that
-// Resume refuses, GPT-2's files that gpt2.Load refuses, a model that diverged,
-// a prompt that the vocabulary cannot encode and a corpus without evaluation
-// prompts are errors before anything is printed. For example:
+// Resume refuses, GPT-2's files that gpt2.Load refuses, a corpus of GPT-2's
+// tokens that recipe.LoadTokens refuses or that another tokenizer cut, a model
+// that diverged, a prompt that the vocabulary cannot encode and a corpus without
+// evaluation prompts are errors before anything is printed. For example:
 //
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once upon a time' -temp 0.8 -topp 0.95
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompts -temp 0.7 -seeds 10   # the 44, as the sweep draws them
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once' -n 1000 -cache=false   # through Sample, to compare
 //	go run ./cmd/sample -gpt2 -prompt 'I enjoy walking with my cute dog' -temp 0 -n 40   # the post's greedy text
+//	go run ./cmd/sample -gpt2 -corpus tinystories -prompts -topk 10   # GPT-2 on the 44, at M's setting
 package main
 
 import (
@@ -85,6 +94,7 @@ import (
 type config struct {
 	ckpt, data string
 	gpt2       bool             // sample GPT-2, read from data, in place of a checkpoint
+	corpus     string           // with gpt2, the corpus in GPT-2's tokens whose conventions it takes; "": none
 	prompt     string           // the text the sample continues, with \n for a newline
 	n          int              // the most ids that a sample draws
 	seed       uint64           // the seed of the one sample
@@ -122,6 +132,7 @@ func parse(args []string) (config, error) {
 	fs.StringVar(&cfg.ckpt, "ckpt", "", "the checkpoint of the model, as cmd/train -save and the studio write it")
 	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora and GPT-2's files, and the tokens of cmd/tokenize in its tokens/")
 	fs.BoolVar(&cfg.gpt2, "gpt2", false, "sample GPT-2 (124M), read from -data as cmd/fetch downloads it, in place of -ckpt")
+	fs.StringVar(&cfg.corpus, "corpus", "", "with -gpt2, the corpus in GPT-2's tokens, as cmd/tokenize -gpt2 writes it, whose conventions and evaluation prompts the sample takes")
 	fs.StringVar(&cfg.prompt, "prompt", "", `the text that the sample continues; \n stands for a newline`)
 	fs.IntVar(&cfg.n, "n", recipe.ContinueIDs, "the most ids that a sample draws")
 	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed of the sample")
@@ -136,18 +147,21 @@ func parse(args []string) (config, error) {
 }
 
 // check returns an error unless cfg is a sample that run can draw: a
-// checkpoint or GPT-2, not both, a sampler that passes Check, which names the
-// field by its flag, n ≥ 0 and seeds ≥ 1; with -prompts a checkpoint, whose
-// corpus has the prompts, no -prompt, no other -seed than 1 and no
-// -stop=false, which it would not read; and without it no other -seeds than 1.
+// checkpoint or GPT-2, not both, -corpus only with GPT-2, a sampler that passes
+// Check, which names the field by its flag, n ≥ 0 and seeds ≥ 1; with -prompts
+// a corpus, a checkpoint's or GPT-2's -corpus, which has the prompts, no
+// -prompt, no other -seed than 1 and no -stop=false, which it would not read;
+// and without it no other -seeds than 1.
 func (cfg config) check() error {
 	switch {
 	case cfg.ckpt == "" && !cfg.gpt2:
 		return errors.New("no -ckpt: want the checkpoint of a model, as cmd/train -save writes it, or -gpt2")
 	case cfg.ckpt != "" && cfg.gpt2:
 		return errors.New("-ckpt with -gpt2: want one model to sample")
-	case cfg.gpt2 && cfg.prompts:
-		return errors.New("-prompts with -gpt2: GPT-2 has no corpus, whose evaluation prompts -prompts continues")
+	case cfg.corpus != "" && !cfg.gpt2:
+		return errors.New("-corpus without -gpt2: a checkpoint's corpus is its recipe's")
+	case cfg.gpt2 && cfg.prompts && cfg.corpus == "":
+		return errors.New("-prompts with -gpt2 and no -corpus: want the corpus in GPT-2's tokens whose evaluation prompts it continues")
 	case cfg.n < 0:
 		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
 	case cfg.seeds < 1:
@@ -199,7 +213,8 @@ func run(w io.Writer, cfg config) error {
 // tasks/10-gpt2.md): the line that names the model, the model, its tokenizer,
 // what its ids are, the id that ends a sample, and the ids that the one sample
 // continues; or with -prompts the corpus whose evaluation prompts are
-// continued, the prompts, and the length to which each is padded.
+// continued, the prompts, and the length to which each is padded. A source on
+// a corpus takes its conventions from it (onCorpus).
 type source struct {
 	about   string               // the first line of the output, without its newline
 	m       recipe.Model         // the model
@@ -234,46 +249,85 @@ func fromCheckpoint(cfg config, prompt string) (source, error) {
 	src := source{
 		about: fmt.Sprintf("%s: %s on %s at step %d, %s: %d parameters",
 			cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams()),
-		m: x.Model, tok: c.Tok, unit: c.Unit, c: c, pad: r.Pad(),
+		m: x.Model, tok: c.Tok, unit: c.Unit,
 	}
-	if c.Stories {
-		src.ends = c.Ends
-	}
-	if cfg.prompts {
-		if src.prompts, err = recipe.Prompts(cfg.data, c); err != nil {
-			return source{}, fmt.Errorf("-prompts: %w", err)
-		}
-	} else if src.start, err = c.Prompt(prompt, src.pad); err != nil {
+	if err := src.onCorpus(cfg, prompt, c, r.Pad()); err != nil {
 		return source{}, err
 	}
 	return src, nil
+}
+
+// onCorpus gives src the conventions of the corpus c (D13 of
+// tasks/09-inference.md): on a corpus of stories its <|endoftext|> ends a
+// sample, and on a text no id does; with -prompts, c's evaluation prompts,
+// each padded to pad ids; and without, the ids of prompt as c.Prompt pads
+// them, after <|endoftext|> on a corpus of stories. It returns an error for a
+// prompt that the vocabulary cannot encode, and with -prompts a corpus whose
+// evaluation prompts recipe.Prompts cannot give.
+func (src *source) onCorpus(cfg config, prompt string, c *recipe.Corpus, pad int) error {
+	src.c, src.pad = c, pad
+	if c.Stories {
+		src.ends = c.Ends
+	}
+	var err error
+	if cfg.prompts {
+		if src.prompts, err = recipe.Prompts(cfg.data, c); err != nil {
+			return fmt.Errorf("-prompts: %w", err)
+		}
+	} else if src.start, err = c.Prompt(prompt, pad); err != nil {
+		return err
+	}
+	return nil
 }
 
 // fromGPT2 returns the source of GPT-2, which gpt2.Load reads from cfg.data
 // (D10 of tasks/10-gpt2.md). The prompt is the text as GPT-2's tokenizer
 // encodes it, with no padding and nothing in front; an empty prompt is
 // <|endoftext|> alone, the start of a document. With -stop the first
-// <|endoftext|> ends a sample, as it ends a document. It returns gpt2.Load's
-// error, which for a missing file names the command that fetches the four.
+// <|endoftext|> ends a sample, as it ends a document.
+//
+// With -corpus, the corpus in GPT-2's tokens that recipe.LoadTokens reads from
+// cfg.data gives the conventions in their place, as a checkpoint's corpus does
+// (onCorpus), with a GPT's padding of one id (Recipe.Pad). The corpus must be
+// cut by the tokenizer that Load read, by its hash.
+//
+// It returns gpt2.Load's error, which for a missing file names the command
+// that fetches the four; LoadTokens's, which names the command that writes the
+// corpus's files; a corpus of another tokenizer, with that command; and
+// onCorpus's.
 func fromGPT2(cfg config, prompt string) (source, error) {
 	m, tok, err := gpt2.Load(cfg.data)
 	if err != nil {
 		return source{}, err
 	}
-	eot, _ := tok.Special(tokenizer.EndOfText) // ReadGPT2 gives it the last id
-	ids, _ := tok.Encode(prompt)               // a BPE encodes every string
-	if len(ids) == 0 {
-		ids = []int{eot}
-	}
 	weights, _ := fetch.Lookup("gpt2") // the file of the weights, which Load has read
-	c := m.Config
-	return source{
-		about: fmt.Sprintf("%s: GPT-2, T = %d, d = %d, h = %d, L = %d, V = %d: %d parameters",
-			filepath.Join(cfg.data, weights.File), c.T, c.D, c.Heads, c.L, c.V, m.NumParams()),
-		m: m, tok: tok, unit: "token",
-		ends:  func(id uint16) bool { return int(id) == eot },
-		start: dataset.Uint16s(ids),
-	}, nil
+	path, mc := filepath.Join(cfg.data, weights.File), m.Config
+	src := source{m: m, tok: tok, unit: "token"}
+	shape := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d, V = %d: %d parameters", mc.T, mc.D, mc.Heads, mc.L, mc.V, m.NumParams())
+	if cfg.corpus == "" {
+		eot, _ := tok.Special(tokenizer.EndOfText) // ReadGPT2 gives it the last id
+		ids, _ := tok.Encode(prompt)               // a BPE encodes every string
+		if len(ids) == 0 {
+			ids = []int{eot}
+		}
+		src.about = fmt.Sprintf("%s: GPT-2, %s", path, shape)
+		src.ends = func(id uint16) bool { return int(id) == eot }
+		src.start = dataset.Uint16s(ids)
+		return src, nil
+	}
+	c, err := recipe.LoadTokens(cfg.data, cfg.corpus, recipe.GPT2Tokens)
+	if err != nil {
+		return source{}, err
+	}
+	if tokenizer.Hash(c.Tok.(*tokenizer.BPE)) != tokenizer.Hash(tok) { // LoadTokens reads a BPE
+		return source{}, fmt.Errorf("the tokens of %s-%s were cut by another tokenizer than GPT-2's in %s (run %s)",
+			cfg.corpus, recipe.GPT2Tokens, cfg.data, recipe.TokenizeCommand(cfg.corpus, recipe.GPT2Tokens))
+	}
+	src.about = fmt.Sprintf("%s: GPT-2 on %s, %s", path, c.Name, shape)
+	if err := src.onCorpus(cfg, prompt, c, 1); err != nil {
+		return source{}, err
+	}
+	return src, nil
 }
 
 // drawer draws from the model of a source by the flags of cfg, and times the

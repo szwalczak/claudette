@@ -44,20 +44,33 @@ func tinyGPT(name string, v, steps int) recipe.Recipe {
 }
 
 // storiesDir writes a corpus of tinystories into a new directory, with the file
-// of its two evaluation prompts, "Tom had" and "Lily\n\nhad", and returns it.
+// of its two evaluation prompts (writePrompts), and returns it.
 func storiesDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	tokentest.Stories(t, dir, "tinystories", storyTexts(), storiesV)
+	writePrompts(t, dir)
+	return dir
+}
+
+// storyTexts returns the stories of the tests' tinystories: "Tom had k." for
+// k = 0 … 27,929, 300 more than its valid file has.
+func storyTexts() []string {
 	stories := make([]string, dataset.TinyStoriesValid+300)
 	for k := range stories {
 		stories[k] = fmt.Sprintf("Tom had %d.", k)
 	}
-	tokentest.Stories(t, dir, "tinystories", stories, storiesV)
+	return stories
+}
+
+// writePrompts writes into dir the file of the two evaluation prompts of
+// tinystories, "Tom had" and "Lily\n\nhad".
+func writePrompts(t *testing.T, dir string) {
+	t.Helper()
 	src, _ := fetch.Lookup("tinystories-prompts")
 	if err := os.WriteFile(filepath.Join(dir, src.File), []byte("---\n- |-\n  Tom had\n- |-\n  Lily\n\n  had"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return dir
 }
 
 // checkpoint trains r on its corpus in dir and returns the file of the
@@ -138,10 +151,10 @@ func parts(t *testing.T, out string) (text, last string) {
 // with the seed 1 after an empty prompt, plain, stopped at <|endoftext|>,
 // through the cache. -h gives flag.ErrHelp, and an unknown flag an error.
 func TestParse(t *testing.T) {
-	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-prompt", `Tom\n`, "-n", "7", "-seed", "9",
+	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-corpus", "tinystories", "-prompt", `Tom\n`, "-n", "7", "-seed", "9",
 		"-temp", "0.5", "-topk", "3", "-topp", "0.9", "-stop=false", "-cache=false", "-prompts", "-seeds", "4"})
-	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, prompt: `Tom\n`, n: 7, seed: 9, sampler: nn.Sampler{Temp: 0.5, TopK: 3, TopP: 0.9},
-		prompts: true, seeds: 4}
+	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, corpus: "tinystories", prompt: `Tom\n`, n: 7, seed: 9,
+		sampler: nn.Sampler{Temp: 0.5, TopK: 3, TopP: 0.9}, prompts: true, seeds: 4}
 	if err != nil || fmt.Sprintf("%+v", cfg) != fmt.Sprintf("%+v", want) {
 		t.Errorf("parse = %+v, %v\nwant %+v", cfg, err, want)
 	}
@@ -344,6 +357,30 @@ func TestRunStream(t *testing.T) {
 	}
 }
 
+// continued returns what run prints after its first line with -prompts, of
+// the model m on the corpus of stories c, whose evaluation prompts are
+// writePrompts' two, each padded to pad ids, at -n n, -seeds k and the sampler
+// s, through the cache, after the line of the setting: recipe.PrintContinuations
+// of Corpus.Continue's continuations, and the last line, which counts the ids
+// drawn, each <|endoftext|> included.
+func continued(t *testing.T, c *recipe.Corpus, m recipe.Model, pad, n, k int, s nn.Sampler) string {
+	t.Helper()
+	drawn := 0
+	cont := func(rng *tensor.RNG, start []uint16, n int) ([]uint16, bool) {
+		ids, ended := c.Continue(m, rng, start, n, &s)
+		drawn += len(ids)
+		if ended {
+			drawn++
+		}
+		return ids, ended
+	}
+	var b strings.Builder
+	if err := c.PrintContinuations(cli.NewPrinter(&b), []string{"Tom had", "Lily\n\nhad"}, pad, n, k, cont); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s\n%d tokens drawn by Generate\n", b.String(), drawn)
+}
+
 // TestRunPrompts (D13): -prompts -seeds 2 continues each evaluation prompt with
 // the seeds 1 and 2, as recipe.PrintContinuations prints Continue's
 // continuations at the flags' setting, and its last line counts the ids drawn,
@@ -353,22 +390,8 @@ func TestRunPrompts(t *testing.T) {
 	dir := storiesDir(t)
 	ckpt := checkpoint(t, tinyGPT("tinystories", storiesV, 300), dir)
 	x, c := resumed(t, ckpt, dir)
-	prompts := []string{"Tom had", "Lily\n\nhad"}
 	out := output(t, parsed(t, ckpt, dir, "-prompts", "-seeds", "2", "-topk", "5", "-n", "20"))
-	s, drawn := &nn.Sampler{Temp: 1, TopK: 5, TopP: 1}, 0
-	cont := func(rng *tensor.RNG, start []uint16, n int) ([]uint16, bool) {
-		ids, ended := c.Continue(x.Model, rng, start, n, s)
-		drawn += len(ids)
-		if ended {
-			drawn++
-		}
-		return ids, ended
-	}
-	var b strings.Builder
-	if err := c.PrintContinuations(cli.NewPrinter(&b), prompts, 1, 20, 2, cont); err != nil {
-		t.Fatal(err)
-	}
-	want := header(ckpt, x, c) + "temp 1 topk 5 topp 1, by Generate\n" + b.String() + fmt.Sprintf("\n%d tokens drawn by Generate\n", drawn)
+	want := header(ckpt, x, c) + "temp 1 topk 5 topp 1, by Generate\n" + continued(t, c, x.Model, 1, 20, 2, nn.Sampler{Temp: 1, TopK: 5, TopP: 1})
 	if out != want {
 		t.Errorf("the output\n%s\nwant\n%s", out, want)
 	}
@@ -379,9 +402,9 @@ func TestRunPrompts(t *testing.T) {
 	}
 
 	out = output(t, parsed(t, ckpt, dir, "-prompts", "-cache=false"))
-	b.Reset()
+	var b strings.Builder
 	log := x.TC.From.Log
-	if err := x.PrintPrompts(cli.NewPrinter(&b), c, log[len(log)-1], prompts, recipe.ContinueIDs); err != nil {
+	if err := x.PrintPrompts(cli.NewPrinter(&b), c, log[len(log)-1], []string{"Tom had", "Lily\n\nhad"}, recipe.ContinueIDs); err != nil {
 		t.Fatal(err)
 	}
 	if want := header(ckpt, x, c) + "temp 1 topk 0 topp 1, by Sample\n" + b.String() + "\n800 tokens drawn by Sample\n"; out != want {

@@ -342,24 +342,43 @@ func runSweep(c *Corpus, models []Model, starts [][]uint16, k, n, after int) swe
 // plain sampling at the seed ContinueSeed alone; and the order of the rule.
 func scoreSweep(c *Corpus, samples [][]sample, stories []sample, k int) sweepResult {
 	res := sweepResult{samples: samples, real: stories}
-	var texts []string
-	for _, s := range slices.Concat(slices.Concat(samples...), stories) {
-		texts = append(texts, s.text)
-	}
-	never, nm := c.unseen(texts), newNamer(c)
-	for _, ss := range samples {
-		p := score(nm, never, ss)
-		p.pairs, p.distinct = diversity(ss, k)
-		res.ps = append(res.ps, p)
-	}
+	never, nm := c.unseen(textsOf(slices.Concat(samples...), stories)), newNamer(c)
+	res.ps = scoreRows(nm, never, samples, k)
 	res.line = score(nm, never, stories)
-	var first []sample
-	for j := 0; j < len(samples[0]); j += k {
-		first = append(first, samples[0][j])
-	}
-	res.first = score(nm, never, first)
+	res.first = score(nm, never, firstSeed(samples[0], k))
 	res.order = ruleOrder(sweepSettings, res.ps, res.line)
 	return res
+}
+
+// textsOf returns the texts of the samples of every group, in order.
+func textsOf(groups ...[]sample) []string {
+	var texts []string
+	for _, s := range slices.Concat(groups...) {
+		texts = append(texts, s.text)
+	}
+	return texts
+}
+
+// firstSeed returns the continuations of row, k of each start in turn as sweep
+// returns them, at the first of the k seeds, ContinueSeed: one a start.
+func firstSeed(row []sample, k int) []sample {
+	var first []sample
+	for j := 0; j < len(row); j += k {
+		first = append(first, row[j])
+	}
+	return first
+}
+
+// scoreRows returns the proxies of each row of rows, k continuations of each
+// start in turn, as score finds them with nm and never, and with their
+// diversity.
+func scoreRows(nm *namer, never []string, rows [][]sample, k int) []proxies {
+	ps := make([]proxies, len(rows))
+	for i, ss := range rows {
+		ps[i] = score(nm, never, ss)
+		ps[i].pairs, ps[i].distinct = diversity(ss, k)
+	}
+	return ps
 }
 
 // proxyRow returns the cells of a row of logSweep's table for p: the share
@@ -476,12 +495,7 @@ func TestSamplingSweep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			starts := make([][]uint16, len(prompts))
-			for i, p := range prompts {
-				if starts[i], err = c.Prompt(p, x.Recipe.Pad()); err != nil {
-					t.Fatal(err)
-				}
-			}
+			starts := promptStarts(t, c, prompts, x.Recipe.Pad())
 			began := time.Now()
 			res := runSweep(c, models, starts, sweepSeeds, ContinueIDs, OpeningWords)
 			t.Logf("%s: %v on %d workers", ck.file, time.Since(began).Round(time.Second), len(models))
