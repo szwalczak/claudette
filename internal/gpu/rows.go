@@ -1,0 +1,195 @@
+package gpu
+
+import (
+	"fmt"
+
+	"llm/internal/metal"
+	"llm/internal/nn"
+)
+
+// The ops of one row at a time (step 5): a SIMD group a row, rowsPerGroup
+// rows a threadgroup (rows.metal). The CPU computes each row in float64 and
+// rounds once; the GPU has no float64, so these keep a bound, not the bits:
+// derivation 10's, which carries one rounding an operation of the kernel, the
+// sums' γ of derivation 5, and the errors of exp, log, rsqrt and division
+// measured in ulp (TestMath). A row's bits depend on that row alone and on
+// its length, never on the other rows (D6).
+
+// rowsPerGroup is the rows of a threadgroup, a SIMD group of 32 each, which
+// the kernels count from their threadgroup.
+const rowsPerGroup = group / 32
+
+// rowGrid is the grid of a row kernel over n rows.
+func rowGrid(n int) (groups, threads [3]int) {
+	return [3]int{ceilDiv(n, rowsPerGroup), 1, 1}, [3]int{32 * rowsPerGroup, 1, 1}
+}
+
+// normParams is the MSL struct NormParams of rows.metal.
+type normParams struct {
+	N, D uint32
+	Eps  float32
+}
+
+// LayerNorm records nn.LayerNorm's Forward, each row of x (n×d) normalized
+// and scaled by gamma and beta (1×d each), in float32:
+//
+//	μ = Σ_j x_j / d,   σ² = Σ_j (x_j − μ)² / d,   r = 1/√(σ² + ε)
+//	x̂_j = (x_j − μ)·r,   y_j = γ_j·x̂_j + β_j
+//
+// with ε = nn.NormEps rounded to float32. It writes y and xhat (n×d each),
+// and r (1×n), which LayerNormBackward reads. Each entry lies within
+// derivation 10's bound of nn.LayerNorm's, which computes in float64 and
+// rounds once. y, xhat and r share no float32 with each other or with the
+// inputs.
+func (c *Context) LayerNorm(b *metal.Batch, y, xhat, r, x, gamma, beta Mat) {
+	n, d := x.Rows, x.Cols
+	dense("x", x, n, d)
+	dense("gamma", gamma, 1, d)
+	dense("beta", beta, 1, d)
+	dense("y", y, n, d)
+	dense("xhat", xhat, n, d)
+	dense("r", r, 1, n)
+	if n*d == 0 {
+		return
+	}
+	apartAll([]named{{"y", y}, {"xhat", xhat}, {"r", r}}, []named{{"x", x}, {"gamma", gamma}, {"beta", beta}})
+	g, t := rowGrid(n)
+	b.Dispatch(c.layerNorm, g, t, arg(x), arg(gamma), arg(beta), arg(y), arg(xhat), arg(r),
+		metal.Bytes(normParams{uint32(n), uint32(d), nn.NormEps}))
+}
+
+// LayerNormBackward records nn.LayerNorm's Backward for dy (n×d), from the
+// xhat and r that LayerNorm wrote and gamma:
+//
+//	dx̂_j = dy_j·γ_j,   dx_j = r·(dx̂_j − mean(dx̂) − x̂_j·mean(dx̂ ⊙ x̂))
+//	dγ += Σ_rows dy ⊙ x̂,   dβ += Σ_rows dy
+//
+// dx (n×d) lies within derivation 10's bound of nn.LayerNorm's on the same
+// x̂ and r. dgamma and dbeta (1×d each) gain ColDots and ColSums, the CPU's
+// bits on the same dy and x̂. dx shares no float32 with the others, nor do
+// dgamma and dbeta.
+func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat, r, gamma Mat) {
+	n, d := dy.Rows, dy.Cols
+	dense("dy", dy, n, d)
+	dense("xhat", xhat, n, d)
+	dense("r", r, 1, n)
+	dense("gamma", gamma, 1, d)
+	dense("dx", dx, n, d)
+	dense("dgamma", dgamma, 1, d)
+	dense("dbeta", dbeta, 1, d)
+	apartAll([]named{{"dx", dx}, {"dgamma", dgamma}, {"dbeta", dbeta}},
+		[]named{{"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
+	c.ColDots(b, dgamma, dy, xhat)
+	c.ColSums(b, dbeta, dy)
+	if n*d == 0 {
+		return
+	}
+	g, t := rowGrid(n)
+	b.Dispatch(c.layerNormBackward, g, t, arg(dy), arg(xhat), arg(r), arg(gamma), arg(dx),
+		metal.Bytes(normParams{uint32(n), uint32(d), nn.NormEps}))
+}
+
+// softmaxParams is the MSL struct SoftmaxParams of rows.metal.
+type softmaxParams struct{ N, T uint32 }
+
+// Softmax records the masked softmax of attention (D11) over s (n×t), in
+// place: row k holds the scores of the position i = k mod t of its window,
+// as the t×t scores of each (window, head) lie one after another, and
+// becomes
+//
+//	p_j = exp(s_j − m) / Σ_{l≤i} exp(s_l − m),   m = max_{l≤i} s_l,   for j ≤ i
+//	p_j = +0,                                                         for j > i
+//
+// as nn.Attention's causal softmax gives it, in float64 rounded once; each
+// p_j lies within derivation 10's bound of it. A row reads no score after
+// its position, so its bits do not change when they do, nor with t
+// (causality, derivation 5).
+func (c *Context) Softmax(b *metal.Batch, s Mat) {
+	dense("s", s, s.Rows, s.Cols)
+	if s.Rows*s.Cols == 0 {
+		return
+	}
+	g, t := rowGrid(s.Rows)
+	b.Dispatch(c.softmax, g, t, arg(s), metal.Bytes(softmaxParams{uint32(s.Rows), uint32(s.Cols)}))
+}
+
+// SoftmaxBackward records the backward of Softmax: da (n×t), the gradient
+// of the weights p (n×t) that Softmax wrote, becomes dS in its place (D11),
+// as nn.Attention's causal softmax gives it, in float64 rounded once (row k
+// at i = k mod t):
+//
+//	dS_j = p_j·(dA_j − Σ_{l≤i} p_l·dA_l),   j ≤ i
+//	dS_j = +0,                              j > i
+//
+// Each entry lies within derivation 10's bound of it. Entries of da after
+// the position are not read. p shares no float32 with da.
+func (c *Context) SoftmaxBackward(b *metal.Batch, da, p Mat) {
+	dense("da", da, da.Rows, da.Cols)
+	dense("p", p, da.Rows, da.Cols)
+	if da.Rows*da.Cols == 0 {
+		return
+	}
+	apart("da", da, "p", p)
+	g, t := rowGrid(da.Rows)
+	b.Dispatch(c.softmaxBackward, g, t, arg(da), arg(p), metal.Bytes(softmaxParams{uint32(da.Rows), uint32(da.Cols)}))
+}
+
+// entropyParams is the MSL struct EntropyParams of rows.metal.
+type entropyParams struct{ N, V, Grad uint32 }
+
+// CrossEntropy records the loss of each row of the logits z (n×v), whose
+// target is in y (1×n, uint32s), into loss (1×n):
+//
+//	ℓ_k = LSE(z_k) − z_k,y_k = (m − z_k,y_k) + log Σ_j exp(z_kj − m),   m = max_j z_kj
+//
+// as nn.CrossEntropy's AppendLosses gives it, in float64; each ℓ_k lies
+// within derivation 10's bound of it. A loss reads its own row alone.
+// loss shares no float32 with z or y, and a target past v panics (indices).
+func (c *Context) CrossEntropy(b *metal.Batch, loss, z, y Mat) {
+	c.crossEntropy(b, loss, Mat{}, z, y, Mat{}, false)
+}
+
+// CrossEntropyGrad is CrossEntropy, and also records into dz (n×v) the
+// gradient of Σ_k c_k·ℓ_k, with c_k the coefficient of row k in coef (1×n):
+//
+//	dz_kj = c_k·(p_kj − [j = y_k]),   p_kj = exp(z_kj − m) / Σ_l exp(z_kl − m)
+//
+// With c_k = w_k/W this is the gradient that nn.SoftmaxCrossEntropy writes
+// for the weights w, W = Σ w, rounded once from float64; each entry lies
+// within derivation 10's bound of it, with c_k rounded to float32. The
+// mean loss L = Σ_k c_k·ℓ_k is the caller's to sum, in float64, from loss.
+// dz may be z itself, which a pass of training no longer needs, and shares
+// no float32 with the others.
+func (c *Context) CrossEntropyGrad(b *metal.Batch, loss, dz, z, y, coef Mat) {
+	c.crossEntropy(b, loss, dz, z, y, coef, true)
+}
+
+// crossEntropy is CrossEntropy, with the gradient if grad. Without it, z
+// takes dz's place and loss coef's, which the kernel then neither reads nor
+// writes.
+func (c *Context) crossEntropy(b *metal.Batch, loss, dz, z, y, coef Mat, grad bool) {
+	n, v := z.Rows, z.Cols
+	dense("z", z, n, v)
+	dense("loss", loss, 1, n)
+	if grad {
+		dense("dz", dz, n, v)
+		dense("coef", coef, 1, n)
+	} else {
+		dz, coef = z, loss
+	}
+	if n > 0 && v == 0 {
+		panic(fmt.Sprintf("gpu: CrossEntropy of %d rows of no logits: a target needs one", n))
+	}
+	indices("y", y, n, v)
+	if n == 0 {
+		return
+	}
+	apartAll([]named{{"loss", loss}}, []named{{"z", z}, {"y", y}})
+	if grad {
+		apartAll([]named{{"loss", loss}, {"dz", dz}}, []named{{"y", y}, {"coef", coef}})
+		apartOrSame("dz", dz, "z", z)
+	}
+	g, t := rowGrid(n)
+	b.Dispatch(c.ce, g, t, arg(z), arg(y), arg(coef), arg(loss), arg(dz),
+		metal.Bytes(entropyParams{uint32(n), uint32(v), flag(grad)}))
+}

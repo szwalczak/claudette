@@ -141,6 +141,8 @@ go test -v -run TestRoofline ./internal/metal  # the GPU's peak, its bandwidth a
 go test -run '^$' -bench MatMul ./internal/gpu  # the GPU's tiled and plain products beside NEON's: the products of a step of S and M, of GPT-2's evaluation, 1024³ and 2048³ (about 3 min)
 LLM_LONG=1 go test -v -run TestTileSweep ./internal/gpu  # the tiled product at 114 tiles: the plain kernel's bits, 2048³ and the products of a pass of S, M and GPT-2 (about 3 min)
 go test -v -run TestMatMulRoofline ./internal/gpu  # each product of a pass on the measured roofline (about 2 s)
+go test -v -run 'TestMath|TestFloat64' ./internal/gpu  # the GPU's exp, tanh, log, rsqrt and division in ulp; its float64 by integers against Go's
+go test -v -run TestKernelCost ./internal/gpu  # each kernel of a step but the products, in a pass of S, M and GPT-2, by the GPU's clock (about 4 s)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```
@@ -173,7 +175,7 @@ internal/         # library code, importable only from inside this module
   gpt/            # the GPT: blocks of attention, windows, evaluation at a stride, sampling, and phase 7's experiments (phase 7); the cost of a training step (phase 8); generation one id at a time (phase 9); an evaluation's batch bounded by the memory its blocks keep, and the logits of chosen rows alone (phase 10)
   gpt2/           # GPT-2 (124M) loaded into gpt.Model: config.json checked against our forward pass, each tensor by its name, the byte rows of wte permuted, the masks checked; LAMBADA as lm-eval's lambada_openai, in batches padded on the right; the tokenizer alone, for cmd/tokenize -gpt2 (phase 10); gpt2test/, GPT-2's files of any model, which tests write
   metal/          # the GPU from Go without cgo: C called through the runtime's syscall9 by dynamic imports and trampolines, Objective-C's runtime (classes, selectors, messages, autorelease pools, NSStrings), the device; buffers over Go's own memory, MSL compiled at run time into pipelines specialized by function constants, and batches of dispatches in one command buffer, every argument checked before Metal sees it; a stub on every other platform and under purego (phase 10b)
-  gpu/            # the GPT on the GPU, through metal: one general matrix product, C = α·op(A)·op(B) + β·C over two batch indices, every operand read in place, checked against float64 and the CPU; tiled in 8×8 simdgroup matrices at the tile of a sweep, with the CPU's bits (phase 10b)
+  gpu/            # the GPT on the GPU, through metal: one general matrix product, C = α·op(A)·op(B) + β·C over two batch indices, every operand read in place, checked against float64 and the CPU; tiled in 8×8 simdgroup matrices at the tile of a sweep, with the CPU's bits (phase 10b); the other kernels of a step, each checked against the CPU op it replaces: its bits, the column sums by float64 in integers, or a derived bound
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # roadmap and per-phase plans
 assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)

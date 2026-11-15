@@ -9,6 +9,22 @@
 //     every product of the model (D10, derivation 7), by a tiled kernel in
 //     8×8 matrices at the tile of step 4's sweep, with step 3's plain one
 //     kept as its reference.
+//   - check.go: the checks of the other kernels' operands (step 5).
+//   - ops.go and ops.metal: the ops of one entry at a time: the residual
+//     add, the bias, GELU, the embedding and the gather of chosen rows.
+//   - sums.go and sums.metal: the sums that give the CPU's bits: the column
+//     sums of a bias's gradient and of LayerNorm's γ and β, in float64 by
+//     integers, and the scatter of the embedding's gradient (D12,
+//     derivations 8 and 10).
+//   - rows.go and rows.metal: the ops of one row at a time, a SIMD group
+//     each: LayerNorm, attention's masked softmax (D11) and the
+//     cross-entropy, within derivation 10's bounds of the CPU's.
+//
+// The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
+// result of its arithmetic, where the CPU keeps it (TestSubnormals). So a
+// kernel whose contract gives the CPU's bits gives them where no subnormal
+// arises, below 2⁻¹²⁶, except the column sums and the gather, which work on
+// the bits themselves.
 //
 // It reaches the GPU through internal/metal and knows nothing of
 // Objective-C. Neither gpt nor nn nor tensor imports it.
@@ -16,15 +32,23 @@ package gpu
 
 import (
 	_ "embed"
+	"fmt"
 	"sync"
 
 	"llm/internal/metal"
 )
 
-// matmulSrc is the MSL of the product's kernels.
-//
-//go:embed matmul.metal
-var matmulSrc string
+// The MSL of the package's kernels, compiled into one library.
+var (
+	//go:embed matmul.metal
+	matmulSrc string
+	//go:embed ops.metal
+	opsSrc string
+	//go:embed sums.metal
+	sumsSrc string
+	//go:embed rows.metal
+	rowsSrc string
+)
 
 // Context is the GPU and the package's kernels, ready to run. New makes one
 // a process, and like the device it is never released. Its methods record
@@ -33,7 +57,33 @@ type Context struct {
 	dev   *metal.Device
 	plain *metal.Pipeline // matmul_plain: one entry of C a thread (step 3)
 	tiled *tiled          // matmul_tiled at the tile of the sweep (step 4)
+	ops                   // the other kernels of a step (step 5)
 }
+
+// ops are the pipelines of step 5's kernels, one each, named as in their
+// MSL.
+type ops struct {
+	add, addBias, gelu, geluBackward, embed, gather            *metal.Pipeline
+	colSums, colDots, scatterAdd                               *metal.Pipeline
+	layerNorm, layerNormBackward, softmax, softmaxBackward, ce *metal.Pipeline
+}
+
+// pipes are o's pipelines by their kernels' names, as open makes them.
+func (o *ops) pipes() map[string]**metal.Pipeline {
+	return map[string]**metal.Pipeline{
+		"add": &o.add, "add_bias": &o.addBias, "gelu": &o.gelu, "gelu_backward": &o.geluBackward,
+		"embed": &o.embed, "gather": &o.gather,
+		"col_sums": &o.colSums, "col_dots": &o.colDots, "scatter_add": &o.scatterAdd,
+		"layernorm": &o.layerNorm, "layernorm_backward": &o.layerNormBackward,
+		"softmax": &o.softmax, "softmax_backward": &o.softmaxBackward, "cross_entropy": &o.ce,
+	}
+}
+
+// group is the threadgroup of step 5's kernels: 256 threads, or 8 SIMD
+// groups of a row each (rows.go). A pipeline that allows fewer is an error of
+// open, as is one whose SIMD groups are not of 32 threads, which the row
+// kernels' lanes assume.
+const group = 256
 
 // theTile is the tiled kernel's shape, chosen by step 4's sweep of tiles
 // (TestTileSweep): tiles of 32×32 of C, BK = 16, and 2 SIMD groups of 16×32
@@ -57,20 +107,28 @@ func open() (*Context, error) {
 	if err != nil {
 		return nil, err
 	}
-	lib, err := dev.Compile(matmulSrc + theTile.instance())
+	lib, err := dev.Compile(matmulSrc + opsSrc + sumsSrc + rowsSrc + theTile.instance())
 	if err != nil {
 		return nil, err
 	}
 	defer lib.Release()
-	plain, err := lib.Pipeline("matmul_plain")
-	if err != nil {
+	c := &Context{dev: dev}
+	if c.plain, err = lib.Pipeline("matmul_plain"); err != nil {
 		return nil, err
 	}
-	tiled, err := newTiled(lib, theTile)
-	if err != nil {
+	if c.tiled, err = newTiled(lib, theTile); err != nil {
 		return nil, err
 	}
-	return &Context{dev: dev, plain: plain, tiled: tiled}, nil
+	for name, p := range c.pipes() {
+		if *p, err = lib.Pipeline(name); err != nil {
+			return nil, err
+		}
+		if (*p).MaxThreads() < group || (*p).Width() != 32 {
+			return nil, fmt.Errorf("gpu: %s runs threadgroups of %d threads in SIMD groups of 32, and its pipeline at most %d in SIMD groups of %d",
+				name, group, (*p).MaxThreads(), (*p).Width())
+		}
+	}
+	return c, nil
 }
 
 // Device is the GPU, whose buffers hold the Mats of MatMul and whose batches

@@ -142,7 +142,10 @@ type matmulParams struct {
 //	γ_{k+2}·(|α|·Σ_p |op(A)_ip·op(B)_pj| + |β·c_ij|),  γ_n = n·u/(1 − n·u),  u = 2⁻²⁴
 //
 // and its bits depend only on its inputs and on k, never on the other
-// entries, m or n, so two runs agree (D6).
+// entries, m or n, so two runs agree (D6). The bound, as Higham's, assumes
+// no underflow: the GPU flushes a subnormal to zero (gpu.go), so where a
+// product or a partial sum falls below 2⁻¹²⁶, an entry may err by up to
+// 2⁻¹²⁶ a term more, and leave the CPU's bits.
 //
 // The product runs at the batch's End, after the dispatches recorded before
 // it, whose writes it reads (D9). Nothing is recorded for a C with no entry.

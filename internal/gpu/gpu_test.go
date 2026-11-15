@@ -36,7 +36,8 @@ func end(t testing.TB, b *metal.Batch) time.Duration {
 // TestNew: New opens the GPU and compiles the kernels once a process, so a
 // second call returns the same Context, on metal.Default's device. Where
 // there is no Metal its error is metal.ErrUnsupported (D3). The plain kernel
-// has SIMD groups of 32, and takes the threadgroup that MatMul gives it.
+// has SIMD groups of 32, and takes the threadgroup that MatMul gives it; so
+// does each kernel of step 5, the threadgroup of group.
 func TestNew(t *testing.T) {
 	c, err := New()
 	if errors.Is(err, metal.ErrUnsupported) {
@@ -57,5 +58,10 @@ func TestNew(t *testing.T) {
 	if p := c.plain; p.Width() != 32 || p.MaxThreads() < plainCols*plainRows {
 		t.Errorf("matmul_plain: width %d, %d threads at most, want 32 and %d or more",
 			p.Width(), p.MaxThreads(), plainCols*plainRows)
+	}
+	for name, p := range c.pipes() {
+		if *p == nil || (*p).Name() != name || (*p).Width() != 32 || (*p).MaxThreads() < group {
+			t.Errorf("%s: %v, want a pipeline of that name, of width 32 and %d threads or more", name, *p, group)
+		}
 	}
 }
