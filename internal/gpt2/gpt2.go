@@ -12,6 +12,11 @@
 // The one change on the way is a permutation of the 256 rows of the bytes in
 // wte, since our BPE numbers the bytes by their values and GPT-2 in another
 // order (derivation 2).
+//
+// LAMBADA, in lambada.go, scores a model as lm-eval's task lambada_openai does
+// (D9): ReadLAMBADA splits and encodes the passages, ScoreLAMBADA scores them
+// in batches padded on the right, which change no bit (derivation 5), and
+// Metrics gives the accuracy and the perplexity (derivation 6).
 package gpt2
 
 import (

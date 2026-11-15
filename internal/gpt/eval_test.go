@@ -467,7 +467,7 @@ func TestLossDraws(t *testing.T) {
 func fullHead(m *Model, ids []uint16, pos []int, s int) float64 {
 	t, v := min(m.Config.T, len(ids)-1), m.Config.V
 	var sum float64
-	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.evalWindows(t)) {
+	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.EvalWindows(t)) {
 		var x []uint16
 		var y []int
 		for _, w := range batch {
@@ -503,7 +503,7 @@ func TestScoredRows(t *testing.T) {
 }
 
 // evalShapes are the rows of D8's table of tasks/10-gpt2.md: a model, the
-// length t of its windows, and the windows of a batch that evalWindows gives.
+// length t of its windows, and the windows of a batch that EvalWindows gives.
 // The models of phases 7 to 9, each shape that a run or a checkpoint of theirs
 // has, are earlier, at their own T.
 var evalShapes = []struct {
@@ -526,7 +526,7 @@ var evalShapes = []struct {
 }
 
 // TestEvalWindows: D8's table of tasks/10-gpt2.md. Each row's windows are
-// evalWindows', and its kept memory is logged. Every model of phases 7 to 9
+// EvalWindows', and its kept memory is logged. Every model of phases 7 to 9
 // keeps lossBatch windows at every t up to its T, so their batches, and every
 // number they log, are those of before D8. GPT-2 runs one window of 1024 a
 // batch, ⌊2.95/1.55⌋ (step 6c), and 12 of LAMBADA's longest passage, ⌊12.5⌋.
@@ -540,15 +540,15 @@ func TestEvalWindows(t *testing.T) {
 	for _, s := range evalShapes {
 		c := s.c
 		kept := c.windowBytes(s.t)
-		got := c.evalWindows(s.t)
+		got := c.EvalWindows(s.t)
 		t.Logf("%s (L = %d, H = %d, d = %d), t = %d: %.1f MB a window, %d windows, %.2f GB",
 			s.name, c.L, c.Heads, c.D, s.t, float64(kept)/1e6, got, float64(int64(got)*kept)/1e9)
 		if got != s.want {
-			t.Errorf("%s: evalWindows(%d) = %d, want %d", s.name, s.t, got, s.want)
+			t.Errorf("%s: EvalWindows(%d) = %d, want %d", s.name, s.t, got, s.want)
 		}
 		for tt := 1; s.earlier && tt <= c.T; tt++ {
-			if got := c.evalWindows(tt); got != lossBatch {
-				t.Errorf("%s: evalWindows(%d) = %d, want lossBatch = %d", s.name, tt, got, lossBatch)
+			if got := c.EvalWindows(tt); got != lossBatch {
+				t.Errorf("%s: EvalWindows(%d) = %d, want lossBatch = %d", s.name, tt, got, lossBatch)
 			}
 		}
 	}

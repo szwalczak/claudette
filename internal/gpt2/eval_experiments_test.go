@@ -19,7 +19,7 @@ const evalStride = 512
 
 // TestGPT2EvalCost is step 6's measurement of done-when 4 of tasks/10-gpt2.md
 // (D8): GPT-2 scores the val of Tiny Shakespeare by LossesAt at S = 512, in
-// batches of evalWindows, one window of 1024 since step 6c. The corpus is cut
+// batches of EvalWindows, one window of 1024 since step 6c. The corpus is cut
 // into phase 4's chunks, each encoded alone by GPT-2's tokenizer, and val
 // holds the positions of the val chunks under SegmentSplit, as D11 will read
 // them through recipe.LoadTokens. It logs the ids, the positions and their
@@ -76,5 +76,54 @@ func TestGPT2EvalCost(t *testing.T) {
 		took.Round(time.Millisecond), rate, float64(loaded)/1e9, float64(peak)/1e9, float64(heap.HeapAlloc)/1e9)
 	if rate < 340 || peak >= 4.5e9 {
 		t.Logf("done-when 4 asks for 340 ids a second or more under 4.5 GB")
+	}
+}
+
+// TestLAMBADA is step 7's measurement of done-when 3 of tasks/10-gpt2.md (D9):
+// GPT-2 scores OpenAI's LAMBADA as lm-eval's lambada_openai does, all 5,153
+// passages in batches padded on the right with <|endoftext|>. It logs the
+// batches and the rows that the padding adds, the accuracy and the perplexity
+// beside lm-eval's 1,678 (0.3256) and 40.0554, the contexts whose ids were not
+// a prefix of the whole text's, the time, ids a second and the process's peak
+// resident size. It fails outside derivation 6's tolerance, 3 passages and
+// 0.01 of perplexity, or for a context that was not a prefix. The peak is the
+// process's, so it runs alone. Skips without GPT-2's files or LAMBADA's.
+//
+//	LLM_LONG=1 go test -v -run 'TestLAMBADA$' ./internal/gpt2
+func TestLAMBADA(t *testing.T) {
+	testutil.LongExperiment(t)
+	m, tok, ps := realLAMBADA(t)
+	eot, _ := tok.Special(tokenizer.EndOfText)
+	lens := make([]int, len(ps))
+	ids, notPrefix := 0, 0
+	for k, p := range ps {
+		lens[k] = len(p.IDs)
+		ids += len(p.IDs)
+		if !p.Prefix {
+			notPrefix++
+		}
+	}
+	batches := lambadaBatches(lens, m.Config.EvalWindows)
+	rows, most, least := 0, 0, math.MaxInt
+	for _, b := range batches {
+		rows += len(b) * lens[b[len(b)-1]]
+		most, least = max(most, len(b)), min(least, len(b))
+	}
+	t.Logf("%d passages, %d ids; %d batches of %d to %d passages, %d rows with the padding (%.1f%% more)",
+		len(ps), ids, len(batches), least, most, rows, 100*float64(rows-ids)/float64(ids))
+	t.Logf("the first batch, of the most rows, %d passages of %d ids; then from %d ids down",
+		len(batches[0]), lens[batches[0][len(batches[0])-1]], lens[batches[1][len(batches[1])-1]])
+
+	start := time.Now()
+	scored := ScoreLAMBADA(m, ps, uint16(eot))
+	took := time.Since(start)
+	correct, ppl := Metrics(scored)
+	t.Logf("accuracy %d of %d (%.4f), perplexity %.4f; lm-eval's 1,678 (0.3256) and 40.0554",
+		correct, len(ps), float64(correct)/float64(len(ps)), ppl)
+	t.Logf("%d contexts whose ids were not a prefix of the whole text's", notPrefix)
+	t.Logf("scored in %v: %.0f ids a second, %.0f rows with the padding; the process's peak %.2f GB",
+		took.Round(time.Millisecond), float64(ids)/took.Seconds(), float64(rows)/took.Seconds(), float64(testutil.MaxRSS(t))/1e9)
+	if notPrefix > 0 || !(math.Abs(float64(correct-1678)) <= 3) || !(math.Abs(ppl-40.0554) <= 0.01) {
+		t.Errorf("want 1,678 ± 3 passages correct and a perplexity of 40.0554 ± 0.01 (derivation 6), every context a prefix")
 	}
 }

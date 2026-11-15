@@ -490,7 +490,7 @@ var evalParts = append(slices.Clone(sampleParts),
 // after the first at S = T/2: 1024 rows through the blocks and the last 512
 // through the head. Each time is the best of 3 calls:
 //   - the window by LossAt and by LossesAt, and two windows by LossAt, in
-//     batches of evalWindows: one window each since step 6c;
+//     batches of EvalWindows: one window each since step 6c;
 //   - the parts of the window as scored runs them: the stream of 1024 rows
 //     through Forward's layers, which keep what a backward pass reads; Hᵀ; the
 //     pick and the head's product of 512 rows, which runs in tiles of Hᵀ's
@@ -519,7 +519,7 @@ func TestEvalCost(t *testing.T) {
 	perSecond := func(n int, d time.Duration) float64 { return float64(n) / d.Seconds() }
 	t.Logf("GPT-2's shape on %d cores: a window by LossAt %.0f ms, %.0f ids a second; by LossesAt %.0f ms, %.0f ids a second; two windows, %d a batch, by LossAt %.0f ms, %.0f ids a second",
 		runtime.GOMAXPROCS(0), ms(byLoss), perSecond(len(last), byLoss), ms(byLosses), perSecond(len(last), byLosses),
-		c.evalWindows(c.T), ms(byPair), perSecond(len(pair), byPair))
+		c.EvalWindows(c.T), ms(byPair), perSecond(len(pair), byPair))
 
 	x := dataset.AppendInts(nil, ids[:c.T])
 	var y, z *tensor.Tensor

@@ -4,7 +4,9 @@
 // head that is the embedding table itself, to V logits per row. The plan and
 // derivations are in tasks/07-gpt.md. The layers are internal/nn's. Phase 9
 // draws a sample through a sampler and, one id at a time, through a KV cache
-// of each block (Generate, eval.go, tasks/09-inference.md).
+// of each block (Generate, eval.go, tasks/09-inference.md). Phase 10 bounds an
+// evaluation's batch by the memory its blocks keep (EvalWindows), and gives
+// the logits of chosen rows alone (LogitsAt) for LAMBADA (tasks/10-gpt2.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -236,6 +238,24 @@ func (m *Model) ZeroGrad() {
 // [0, V).
 func (m *Model) Forward(ids []uint16, t int) *tensor.Tensor {
 	return m.forward(m.ints(ids), t, nil, nil)
+}
+
+// LogitsAt returns the given rows of Forward(ids, t), a len(rows)×V tensor, the
+// model's own until its next pass: row k is Forward's row rows[k], to the bit
+// (D9 of tasks/10-gpt2.md). Every row of the windows goes through the blocks,
+// and only those of rows through the head, which at GPT-2's V of 50,257 would
+// be most of the work for every row: so an evaluation reads the rows it scores,
+// as scored does, and LAMBADA its passages' targets. rows may repeat, come in
+// any order, or be empty.
+//
+// Panics as Forward does, or unless every row is in [0, len(ids)).
+func (m *Model) LogitsAt(ids []uint16, t int, rows []int) *tensor.Tensor {
+	for k, r := range rows {
+		if r < 0 || r >= len(ids) {
+			panic(fmt.Sprintf("gpt: LogitsAt: row %d at index %d, want one of the %d rows of ids", r, k, len(ids)))
+		}
+	}
+	return m.logits(m.stream(m.ints(ids), t, nil, nil), rows)
 }
 
 // ints returns ids as the ints that the embedding takes, in the model's buffer of

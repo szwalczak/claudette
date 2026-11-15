@@ -12,7 +12,7 @@ import (
 )
 
 // lossBatch is the most windows of an evaluation that run at once (D8 of
-// tasks/07-gpt.md): as many as a training batch. evalWindows gives fewer when
+// tasks/07-gpt.md): as many as a training batch. EvalWindows gives fewer when
 // they would keep more than evalBudget.
 const lossBatch = 32
 
@@ -58,15 +58,17 @@ func (c Config) windowBytes(t int) int64 {
 	return 4 * int64(c.L) * int64(t) * int64(c.Heads*t+keptPerRow*c.D)
 }
 
-// evalWindows returns how many windows of t ids an evaluation runs at once
+// EvalWindows returns how many windows of t ids an evaluation runs at once
 // (D8 of tasks/10-gpt2.md): as many as keep what the blocks hold for a batch
 // within evalBudget, at least one and at most lossBatch,
 //
 //	windows = min(lossBatch, max(1, ⌊evalBudget / windowBytes(t)⌋)).
 //
 // So GPT-2 runs one window a batch, and every model of phases 7 to 9 its 32.
-// t is the length of the windows, 1 ≤ t ≤ T.
-func (c Config) evalWindows(t int) int {
+// t is the length of the windows, 1 ≤ t ≤ T. A caller that batches windows of
+// its own through LogitsAt reads it too: LAMBADA's passages, padded to the
+// longest of their batch, 32 up to 94 ids and 12 at 224 (D9).
+func (c Config) EvalWindows(t int) int {
 	return int(min(lossBatch, max(1, evalBudget/c.windowBytes(t))))
 }
 
@@ -158,7 +160,7 @@ func walk(pos []int, n, t, s int) []window {
 	return ws
 }
 
-// scored runs the windows of walk forward, evalWindows(t) at a time, in
+// scored runs the windows of walk forward, EvalWindows(t) at a time, in
 // evaluation mode, and calls score with the logits z (R×V) of the R rows each
 // batch scores and their R targets, the positions in the order of pos. Only
 // those rows go through the head (D8). z and the targets are the model's
@@ -178,7 +180,7 @@ func (m *Model) scored(ids []uint16, pos []int, s int, score func(z *tensor.Tens
 			pos[0], pos[len(pos)-1], len(ids), len(ids)))
 	}
 	t := min(m.Config.T, len(ids)-1)
-	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.evalWindows(t)) {
+	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.EvalWindows(t)) {
 		x, rows, y := m.inputs[:0], m.rows[:0], m.targets[:0]
 		for b, w := range batch {
 			x = dataset.AppendInts(x, ids[w.e-t:w.e])

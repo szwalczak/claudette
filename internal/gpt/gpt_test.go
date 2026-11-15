@@ -358,6 +358,39 @@ func TestCutWindow(t *testing.T) {
 	}
 }
 
+// TestLogitsAt: the rows of LogitsAt are Forward's, to the bit (D9 of
+// tasks/10-gpt2.md), tied and untied, in 3 windows of T ids and of 3: every row
+// in order, a few out of order with one twice, and none, a 0×V tensor. A row
+// outside the windows panics before Forward's checks, and a bad window as
+// Forward does.
+func TestLogitsAt(t *testing.T) {
+	for _, c := range []Config{small(2), untied(small(2))} {
+		m := New(c, tensor.NewRNG(1))
+		for _, n := range []int{c.T, 3} {
+			ids := testutil.RandomText(tensor.NewRNG(2), 3*n, c.V)
+			whole := slices.Clone(m.Forward(ids, n).Data)
+			for _, rows := range [][]int{testutil.Span(0, 3*n), {3*n - 1, 0, n, n, 2}, {}} {
+				z := m.LogitsAt(ids, n, rows)
+				if want := []int{len(rows), c.V}; !slices.Equal(z.Shape, want) {
+					t.Errorf("untied = %v, t = %d, rows %v: shape %v, want %v", c.Untied, n, rows, z.Shape, want)
+					continue
+				}
+				for k, r := range rows {
+					if !testutil.SameBits(z.Data[k*c.V:(k+1)*c.V], whole[r*c.V:(r+1)*c.V]) {
+						t.Errorf("untied = %v, t = %d: row %d at index %d is not Forward's", c.Untied, n, r, k)
+					}
+				}
+			}
+		}
+	}
+	m := New(small(1), tensor.NewRNG(1))
+	ids := make([]uint16, 10)
+	testutil.MustPanicWith(t, "a row of −1", "gpt: LogitsAt: ", func() { m.LogitsAt(ids, 5, []int{0, -1}) })
+	testutil.MustPanicWith(t, "a row past the windows", "gpt: LogitsAt: ", func() { m.LogitsAt(ids, 5, []int{10}) })
+	testutil.MustPanicWith(t, "a row past bad windows", "gpt: LogitsAt: ", func() { m.LogitsAt(ids, 6, []int{10}) })
+	testutil.MustPanicWith(t, "t above T", "gpt: Forward: ", func() { m.LogitsAt(make([]uint16, 12), 6, []int{0}) })
+}
+
 // TestLossGrad: LossGrad's windows are D7's, ids[e−T : e] and their targets one
 // to the right, at the two ends a text allows, and its loss and gradient are
 // those of Forward, SoftmaxCrossEntropy and Backward on them.

@@ -49,7 +49,7 @@ func TestStepAllocatesNoTensor(t *testing.T) {
 
 // TestTrainAndEvaluateAllocateNoTensor (D10): training and evaluation alternate
 // without allocating after the first of each. A step runs 8 windows and an
-// evaluation up to evalWindows = lossBatch = 32 at a time, the last batch
+// evaluation up to EvalWindows = lossBatch = 32 at a time, the last batch
 // fewer, so a buffer keeps the larger capacity and serves both.
 func TestTrainAndEvaluateAllocateNoTensor(t *testing.T) {
 	const b = 8
@@ -131,7 +131,7 @@ func keptBy(f func()) int64 {
 }
 
 // TestKeptPerRow (derivation 7 of tasks/10-gpt2.md): what a block keeps for a
-// window of an evaluation is what evalWindows counts, each head's matrix A and
+// window of an evaluation is what EvalWindows counts, each head's matrix A and
 // keptPerRow numbers of d for each row. At two shapes, one with more of a
 // window in its rows and one with more in A, a new block runs Forward on one
 // window and another on two. The heap that the second keeps beyond the first is
