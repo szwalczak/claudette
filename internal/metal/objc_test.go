@@ -53,8 +53,12 @@ func TestRespondsToSelector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fn := id(send(l.lib, selNewFunctionWithName, uintptr(nsString("add"))))
+	fn := id(send(l.lib, selNewFunctionWithName, uintptr(nsString("consts"))))
 	defer release(fn)
+	dict := id(send(fn, selFunctionConstantsDictionary))
+	declared := id(send(dict, selAllValues))
+	values := id(send(classMTLFunctionConstantValues.id, selNew))
+	defer release(values)
 	batch := d.Begin()
 	defer batch.End()
 	// An NSError, from a source that does not compile.
@@ -63,21 +67,25 @@ func TestRespondsToSelector(t *testing.T) {
 		return send(d.dev, selNewLibraryWithSource, uintptr(nsString("not MSL")), uintptr(opts), p)
 	})
 	objects := map[receiver]id{
-		anObject:       obj,
-		aClass:         classNSObject.id,
-		stringClass:    classNSString.id,
-		aString:        nsString("Zażółć gęślą jaźń 🙂"),
-		aNumber:        id(send(batch.cb, selValueForKey, uintptr(nsString("status")))),
-		anError:        *errp,
-		aDevice:        d.dev,
-		aQueue:         d.queue,
-		aCommandBuffer: batch.cb,
-		anEncoder:      batch.enc,
-		compileOptions: opts,
-		aLibrary:       l.lib,
-		aFunction:      fn,
-		aPipeline:      kernel(t, "add").pso,
-		aBuffer:        buf.buf,
+		anObject:          obj,
+		aClass:            classNSObject.id,
+		stringClass:       classNSString.id,
+		aString:           nsString("Zażółć gęślą jaźń 🙂"),
+		aNumber:           id(send(batch.cb, selValueForKey, uintptr(nsString("status")))),
+		aDictionary:       dict,
+		anArray:           declared,
+		anError:           *errp,
+		aDevice:           d.dev,
+		aQueue:            d.queue,
+		aCommandBuffer:    batch.cb,
+		anEncoder:         batch.enc,
+		compileOptions:    opts,
+		aLibrary:          l.lib,
+		aFunction:         fn,
+		aFunctionConstant: id(send(declared, selObjectAtIndex, 0)),
+		constantValues:    values,
+		aPipeline:         kernel(t, "add").pso,
+		aBuffer:           buf.buf,
 	}
 	for r, o := range objects {
 		if o == 0 {

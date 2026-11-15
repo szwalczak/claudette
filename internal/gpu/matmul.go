@@ -119,10 +119,6 @@ type matmulParams struct {
 	Alpha, Beta                  float32
 }
 
-// The plain kernel's threadgroup: 32 columns of C, one SIMD group, which
-// read 32 adjacent entries of a row of B and of C, by 8 rows.
-const plainCols, plainRows = 32, 8
-
 // MatMul records in the batch b the product (D10)
 //
 //	C ← α·op(A)·op(B) + β·C
@@ -137,14 +133,16 @@ const plainCols, plainRows = 32, 8
 // BLAS's GEMM. At k = 0 every sum is empty: C becomes β·C, or 0 at β = 0.
 // Gradients accumulate through β = 1, as Grad does on the CPU.
 //
-// The plain kernel computes one entry of C a thread. It sums p in order,
-// from 0, by fused multiply-adds, each rounded once. Then it multiplies by
-// α, rounded, and adds β·c_ij by a fused multiply-add. So each entry lies
+// The tiled kernel computes a tile of C a threadgroup, in 8×8 matrices
+// (step 4). It sums the k terms of an entry in an order of its own, each
+// product and each addition rounded once at most. Then it multiplies by α,
+// rounded, and adds β·c_ij by a fused multiply-add. So each entry lies
 // within derivation 5's bound of the exact product,
 //
 //	γ_{k+2}·(|α|·Σ_p |op(A)_ip·op(B)_pj| + |β·c_ij|),  γ_n = n·u/(1 − n·u),  u = 2⁻²⁴
 //
-// and its bits depend only on its inputs, so two runs agree (D6).
+// and its bits depend only on its inputs and on k, never on the other
+// entries, m or n, so two runs agree (D6).
 //
 // The product runs at the batch's End, after the dispatches recorded before
 // it, whose writes it reads (D9). Nothing is recorded for a C with no entry.
@@ -162,6 +160,37 @@ const plainCols, plainRows = 32, 8
 //     first entry to its last) meets theirs: a thread could read what another
 //     has written.
 func (c *Context) MatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+	c.tiled.matmul(b, dst, a, ta, bm, tb, alpha, beta)
+}
+
+// plainMatMul is MatMul by the plain kernel of step 3, with MatMul's
+// contract and checks. It computes one entry of C a thread, and sums p in
+// order, from 0, by fused multiply-adds: the order of tensor.MatMul, whose
+// bits it gives at α = 1 and β = 0 (TestMatMulIsCPU). It stays as the GPU's
+// own reference, at shapes too large for the product in float64 on the CPU.
+func (c *Context) plainMatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+	if g, ok := prepare(dst, a, ta, bm, tb, alpha, beta); ok {
+		b.Dispatch(c.plain, [3]int{ceilDiv(g.n, plainCols), ceilDiv(g.m, plainRows), g.batch},
+			[3]int{plainCols, plainRows, 1}, g.args[:]...)
+	}
+}
+
+// The plain kernel's threadgroup: 32 columns of C, one SIMD group, which
+// read 32 adjacent entries of a row of B and of C, by 8 rows.
+const plainCols, plainRows = 32, 8
+
+// gemm is a product that has passed MatMul's checks, ready for either
+// kernel: C's m×n and its count of matrices, and the kernel's arguments, A,
+// B, C and the parameters.
+type gemm struct {
+	m, n, batch int
+	args        [4]metal.Arg
+}
+
+// prepare checks the product of MatMul's arguments by MatMul's rules, and
+// panics as MatMul's contract says. It returns the product, or ok = false
+// if C has no entry, when there is nothing to record.
+func prepare(dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) (g gemm, ok bool) {
 	sc, sa, sb := dst.span("dst"), a.span("a"), bm.span("b")
 	m, k := transposed(a.Rows, a.Cols, ta)
 	kb, n := transposed(bm.Rows, bm.Cols, tb)
@@ -171,7 +200,7 @@ func (c *Context) MatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, a
 			"with the same batch counts: dst %v, a %v (transposed %v), b %v (transposed %v)", dst, a, ta, bm, tb))
 	}
 	if sc == 0 {
-		return
+		return gemm{}, false
 	}
 	if !dst.distinct() {
 		panic(fmt.Sprintf("gpu: dst has two entries at the same float32: %v", dst))
@@ -200,10 +229,82 @@ func (c *Context) MatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, a
 		SC1: uint32(dst.S1), SC2: uint32(dst.S2),
 		Alpha: alpha, Beta: beta,
 	}
-	groups := [3]int{(n + plainCols - 1) / plainCols, (m + plainRows - 1) / plainRows, dst.N1 * dst.N2}
-	b.Dispatch(c.plain, groups, [3]int{plainCols, plainRows, 1},
-		arg(a, sa), arg(bm, sb), metal.Buf(dst.Buf, 4*dst.Off, 4*sc), metal.Bytes(p))
+	return gemm{m: m, n: n, batch: dst.N1 * dst.N2,
+		args: [4]metal.Arg{arg(a, sa), arg(bm, sb), metal.Buf(dst.Buf, 4*dst.Off, 4*sc), metal.Bytes(p)}}, true
 }
+
+// tile is the shape of the tiled kernel (derivation 4): a threadgroup
+// computes a BM×BN tile of C, BK of k at a time, with WM×WN SIMD groups,
+// each of which computes (BM/WM)×(BN/WN) of the tile in 8×8 matrices.
+type tile struct{ BM, BN, BK, WM, WN int }
+
+// name is the tiled kernel's name at t in the library:
+// matmul_BMxBNxBK_WMxWN.
+func (t tile) name() string {
+	return fmt.Sprintf("matmul_%dx%dx%d_%dx%d", t.BM, t.BN, t.BK, t.WM, t.WN)
+}
+
+// instance is the MSL that instantiates matmul_tiled's template at t under
+// t's name, which the source compiled by the library must end with.
+func (t tile) instance() string {
+	args := fmt.Sprintf("%d, %d, %d, %d, %d", t.BM, t.BN, t.BK, t.WM, t.WN)
+	return fmt.Sprintf("template [[host_name(%q)]] [[kernel]] decltype(matmul_tiled<%s>) matmul_tiled<%s>;\n",
+		t.name(), args, args)
+}
+
+// threads is the threadgroup's: 32 for each SIMD group.
+func (t tile) threads() int { return 32 * t.WM * t.WN }
+
+// tiled is the tiled kernel at one tile: a pipeline for each pair of
+// transposes, chosen by the function constants TA and TB (step 4).
+type tiled struct {
+	tile
+	pipes [4]*metal.Pipeline // by flag(ta) + 2·flag(tb)
+}
+
+// newTiled makes the tiled kernel's pipelines at t from lib, whose source
+// ends with t's instance. An error is Pipeline's, for a tile that lib has no
+// instance of, or Metal's, for one that needs more threadgroup memory than a
+// threadgroup has, or newTiled's own, for one of more threads than a
+// pipeline of it may run. It keeps no pipeline then.
+func newTiled(lib *metal.Library, t tile) (*tiled, error) {
+	k := &tiled{tile: t}
+	for i := range k.pipes {
+		p, err := lib.Pipeline(t.name(), uint32(i&1), uint32(i>>1))
+		if err != nil {
+			k.release()
+			return nil, err
+		}
+		k.pipes[i] = p
+		if p.MaxThreads() < t.threads() {
+			k.release()
+			return nil, fmt.Errorf("gpu: %s runs %d threads a threadgroup, and its pipeline at most %d",
+				t.name(), t.threads(), p.MaxThreads())
+		}
+	}
+	return k, nil
+}
+
+// release gives up the pipelines that k has made.
+func (k *tiled) release() {
+	for _, p := range k.pipes {
+		if p != nil {
+			p.Release()
+		}
+	}
+}
+
+// matmul is MatMul by k: a threadgroup of k.threads() for each tile of C
+// and each of its matrices.
+func (k *tiled) matmul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+	if g, ok := prepare(dst, a, ta, bm, tb, alpha, beta); ok {
+		b.Dispatch(k.pipes[flag(ta)+2*flag(tb)], [3]int{ceilDiv(g.n, k.BN), ceilDiv(g.m, k.BM), g.batch},
+			[3]int{k.threads(), 1, 1}, g.args[:]...)
+	}
+}
+
+// ceilDiv is ⌈x/d⌉, for x ≥ 0 and d > 0.
+func ceilDiv(x, d int) int { return (x + d - 1) / d }
 
 // transposed is (r, c), or (c, r) if t: the shape of op(X) from X's as
 // stored, and back.

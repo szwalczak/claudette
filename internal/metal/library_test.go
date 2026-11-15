@@ -65,6 +65,63 @@ func TestPipeline(t *testing.T) {
 	testutil.MustPanicWith(t, "Release twice", "metal: a pipeline used after its Release", q.Release)
 }
 
+// TestPipelineConstants: Pipeline sets a kernel's function constant i to
+// consts[i], and the kernel reads each, and the branch that the first picks,
+// in both of its variants. Each check of the declared constants gives an
+// error before Metal sees them (step 4's Results): a count that differs, in
+// either direction, and a constant at an index past the values given, which
+// Metal leaves unset without validation. A constant that is not a uint gives
+// Metal's own error.
+func TestPipelineConstants(t *testing.T) {
+	d := device(t)
+	l, err := testLibrary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		consts []uint32
+		want   [3]uint32
+	}{{[]uint32{3, 0}, [3]uint32{3, 0, 7}}, {[]uint32{0, 5}, [3]uint32{0, 5, 9}}} {
+		p, err := l.Pipeline("consts", tt.consts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := newGuarded(t, d, 3)
+		b := d.Begin()
+		b.Dispatch(p, [3]int{1, 1, 1}, [3]int{1, 1, 1}, out.arg())
+		end(t, b)
+		p.Release()
+		if got := [3]uint32(out.words()); got != tt.want {
+			t.Errorf("consts with %v wrote %v, want %v", tt.consts, got, tt.want)
+		}
+	}
+	for _, tt := range []struct {
+		name   string
+		consts []uint32
+		want   string
+	}{
+		{"consts", nil, `metal: "consts" declares 2 function constants, and 0 were given`},
+		{"consts", []uint32{1}, `metal: "consts" declares 2 function constants, and 1 were given`},
+		{"consts", []uint32{1, 2, 3}, `metal: "consts" declares 2 function constants, and 3 were given`},
+		{"add", []uint32{1}, `metal: "add" declares 0 function constants, and 1 were given`},
+		{"gapped", []uint32{1, 2}, `metal: "gapped" declares a function constant at index 2, past the 2 given`},
+	} {
+		if p, err := l.Pipeline(tt.name, tt.consts...); p != nil || err == nil || err.Error() != tt.want {
+			t.Errorf("Pipeline(%q, %v) = %v, %v, want the error %q", tt.name, tt.consts, p, err, tt.want)
+		}
+	}
+	lb, err := d.Compile("constant bool flag [[function_constant(0)]];\n" +
+		"kernel void flagged(device uint *out [[buffer(0)]]) { out[0] = flag; }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lb.Release()
+	if p, err := lb.Pipeline("flagged", 1); p != nil || err == nil ||
+		!strings.Contains(err.Error(), "is of type MTLDataTypeBool but value found has type MTLDataTypeUInt") {
+		t.Errorf("Pipeline of a bool constant given a uint = %v, %v, want Metal's error", p, err)
+	}
+}
+
 // releases checks that the handle's Release gives up its reference to obj:
 // with one more reference taken first, so that obj outlives the Release, its
 // retain count drops by 1. Neither a library nor a pipeline counts in

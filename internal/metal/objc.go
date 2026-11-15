@@ -34,21 +34,25 @@ type id uintptr
 type receiver int
 
 const (
-	anObject       receiver = iota // any object
-	aClass                         // a class object, such as NSObject's
-	stringClass                    // the class NSString
-	aString                        // an NSString
-	aNumber                        // an NSNumber
-	anError                        // an NSError
-	aDevice                        // an MTLDevice
-	aQueue                         // an MTLCommandQueue
-	aCommandBuffer                 // an MTLCommandBuffer
-	anEncoder                      // an MTLComputeCommandEncoder
-	compileOptions                 // an MTLCompileOptions
-	aLibrary                       // an MTLLibrary
-	aFunction                      // an MTLFunction
-	aPipeline                      // an MTLComputePipelineState
-	aBuffer                        // an MTLBuffer
+	anObject          receiver = iota // any object
+	aClass                            // a class object, such as NSObject's
+	stringClass                       // the class NSString
+	aString                           // an NSString
+	aNumber                           // an NSNumber
+	aDictionary                       // an NSDictionary
+	anArray                           // an NSArray
+	anError                           // an NSError
+	aDevice                           // an MTLDevice
+	aQueue                            // an MTLCommandQueue
+	aCommandBuffer                    // an MTLCommandBuffer
+	anEncoder                         // an MTLComputeCommandEncoder
+	compileOptions                    // an MTLCompileOptions
+	aLibrary                          // an MTLLibrary
+	aFunction                         // an MTLFunction
+	aFunctionConstant                 // an MTLFunctionConstant
+	constantValues                    // an MTLFunctionConstantValues
+	aPipeline                         // an MTLComputePipelineState
+	aBuffer                           // an MTLBuffer
 )
 
 // selector is a selector of the binding: its name, the kind of object that

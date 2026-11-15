@@ -175,6 +175,16 @@ func exact(p placed, f []float32, c0 float32, i1, i2, i, j int) (want, bound flo
 // step 4's.
 type mulFunc func(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32)
 
+// kernel is a mulFunc with its name, for a subtest.
+type kernel struct {
+	name string
+	mul  mulFunc
+}
+
+// kernels are c's two: the tiled one of step 4, which MatMul runs, and the
+// plain one of step 3.
+func kernels(c *Context) []kernel { return []kernel{{"tiled", c.MatMul}, {"plain", c.plainMatMul}} }
+
 // checkProducts runs the products by mul, all in one batch, over operands of
 // N(0, 1) in one buffer whose every other float32 is a canary. A C read at
 // β = 0 holds canaries too, so a kernel that reads it gives a NaN. It checks:
@@ -343,13 +353,21 @@ func attentionProducts() []product {
 	return ps
 }
 
-// TestMatMul: MatMul's table, which step 4's kernel runs too. Every m, n and
-// k of sizes with each pair of transposes, operands read and written in
-// place, and attention's six products, each against the product in float64
-// within derivation 5's bound, with its canaries, and twice to the same bits
-// (checkProducts).
+// TestMatMul: MatMul's table, on the tiled kernel and on the plain one of
+// step 3, unchanged (productTable).
 func TestMatMul(t *testing.T) {
 	c := testContext(t)
+	for _, k := range kernels(c) {
+		t.Run(k.name, func(t *testing.T) { productTable(t, c, k.mul) })
+	}
+}
+
+// productTable runs MatMul's table on the kernel mul: every m, n and k of
+// sizes with each pair of transposes, operands read and written in place,
+// and attention's six products, each against the product in float64 within
+// derivation 5's bound, with its canaries, and twice to the same bits
+// (checkProducts).
+func productTable(t *testing.T, c *Context, mul mulFunc) {
 	for _, tt := range []struct {
 		name string
 		ps   []product
@@ -358,24 +376,38 @@ func TestMatMul(t *testing.T) {
 		{"layouts", layoutProducts()},
 		{"attention", attentionProducts()},
 	} {
-		t.Run(tt.name, func(t *testing.T) { checkProducts(t, c, c.MatMul, tt.ps) })
+		t.Run(tt.name, func(t *testing.T) { checkProducts(t, c, mul, tt.ps) })
 	}
 }
 
-// TestPlainIsCPU: the plain kernel adds the terms of an entry in
-// tensor.MatMul's order, from 0, each by a fused multiply-add, as the CPU's
-// kernels do on arm64 (tensor.MatMul's contract). So at α = 1 and β = 0 its
-// C is the CPU's to the bit, at every shape of sizes and each pair of
-// transposes, op(A) and op(B) copied for the CPU. Only the plain kernel holds
-// this: step 4's tiles sum in another order (D6).
-func TestPlainIsCPU(t *testing.T) {
+// TestMatMulIsCPU: both kernels add the terms of an entry in tensor.MatMul's
+// order, from 0, each by a fused multiply-add, as the CPU's kernels do on
+// arm64 (tensor.MatMul's contract). So at α = 1 and β = 0 their C is the
+// CPU's to the bit, at every shape of sizes and each pair of transposes,
+// op(A) and op(B) copied for the CPU.
+//   - The plain kernel sums by its loop over p, in order.
+//   - The tiled kernel takes BK of k at a time, in order, and 8 of them at a
+//     time in simdgroup_multiply_accumulate. On the M3 that adds the 8 terms
+//     of each entry to the accumulator in order, by fused multiply-adds:
+//     Metal does not promise it, and this test measures it (step 4's
+//     Results). The zeros past k at an edge add nothing.
+func TestMatMulIsCPU(t *testing.T) {
 	c := testContext(t)
 	var ps []product
 	for _, p := range shapeProducts() {
 		p.alpha, p.beta = 1, 0
 		ps = append(ps, p)
 	}
-	pl, f := checkProducts(t, c, c.MatMul, ps)
+	for _, k := range kernels(c) {
+		t.Run(k.name, func(t *testing.T) { isCPU(t, c, k.mul, ps) })
+	}
+}
+
+// isCPU checks that the kernel mul gives tensor.MatMul's bits on the
+// products ps, single matrices at α = 1 and β = 0.
+func isCPU(t *testing.T, c *Context, mul mulFunc, ps []product) {
+	t.Helper()
+	pl, f := checkProducts(t, c, mul, ps)
 	for _, p := range pl {
 		a, b := tensor.New(p.m, p.k), tensor.New(p.k, p.n)
 		for i := range p.m {
@@ -480,12 +512,14 @@ func TestMatMulChecks(t *testing.T) {
 }
 
 // benchProduct is a product of the benchmarks, m×n×k over n1×n2 matrices,
-// dense, with A or B stored transposed where the model stores them so.
+// dense, with A or B stored transposed where the model stores them so. A
+// pass runs it count times: once a block, or once for the head.
 type benchProduct struct {
 	name    string
 	m, n, k int
 	ta, tb  bool
 	n1, n2  int
+	count   int
 }
 
 // String is p's name and shape, and its batch if it has one: the name of its
@@ -501,16 +535,21 @@ func (p benchProduct) String() string {
 // flops is the product's 2·m·n·k a matrix, over its batch.
 func (p benchProduct) flops() float64 { return 2 * float64(p.m*p.n*p.k*p.n1*p.n2) }
 
-// passProducts are the products of a pass of a GPT of width d and heads
-// heads, over b windows of t positions, whose head of v ids reads rows of the
-// b·t (derivation 7): the forward pass's, and the backward pass's too if
-// backward. Each Linear holds W as I×O. Attention's products are at their
+// passProducts are the products of a pass of a GPT of layers blocks of width
+// d and heads heads, over b windows of t positions, whose head of v ids reads
+// rows of the b·t (derivation 7): the forward pass's, and the backward
+// pass's too if backward. A block's are counted layers times, the head's
+// once. Each Linear holds W as I×O. Attention's products are at their
 // shapes, over b×heads matrices one after another, not in place.
-func passProducts(model string, b, t, d, heads, v, rows int, backward bool) []benchProduct {
+func passProducts(model string, layers, b, t, d, heads, v, rows int, backward bool) []benchProduct {
 	r, dh := b*t, d/heads
 	var ps []benchProduct
 	add := func(name string, m, n, k int, ta, tb bool, n1, n2 int) {
-		ps = append(ps, benchProduct{model + "/" + name, m, n, k, ta, tb, n1, n2})
+		count := layers
+		if strings.HasPrefix(name, "head") {
+			count = 1
+		}
+		ps = append(ps, benchProduct{model + "/" + name, m, n, k, ta, tb, n1, n2, count})
 	}
 	for _, l := range []struct {
 		name    string
@@ -543,49 +582,58 @@ func passProducts(model string, b, t, d, heads, v, rows int, backward bool) []be
 // tasks/08-tinystories.md), and those of a window of GPT-2's evaluation,
 // whose head reads the 512 positions that it scores (tasks/10-gpt2.md).
 var benchProducts = slices.Concat(
-	[]benchProduct{{"square", 1024, 1024, 1024, false, false, 1, 1}, {"square", 2048, 2048, 2048, false, false, 1, 1}},
-	passProducts("S", 8, 256, 128, 4, 4096, 8*256, true),
-	passProducts("M", 8, 256, 256, 8, 4096, 8*256, true),
-	passProducts("GPT-2", 1, 1024, 768, 12, 50257, 512, false),
+	[]benchProduct{{"square", 1024, 1024, 1024, false, false, 1, 1, 1}, {"square", 2048, 2048, 2048, false, false, 1, 1, 1}},
+	passProducts("S", 4, 8, 256, 128, 4, 4096, 8*256, true),
+	passProducts("M", 4, 8, 256, 256, 8, 4096, 8*256, true),
+	passProducts("GPT-2", 12, 1, 1024, 768, 12, 50257, 512, false),
 )
 
-// BenchmarkMatMul times the plain kernel on benchProducts, and NEON's
-// product beside it at the same m, n and k: tensor.MatMul on every core, or
-// for a batch, each matrix by MatMulSerial on its own core, as nn.Attention
-// runs them. The CPU reads its operands as it wants them, not transposed. The
-// GPU's GFLOPS are by its own time, without a batch's round trip, which a
-// pass shares among its 190 dispatches (derivation 3). The CPU's are by the
-// wall's.
+// operands are p's A, B and C, dense, each in a buffer of its own that b's
+// cleanup releases, with A and B stored transposed where p says, and the
+// matrices of a batch one after another. A and B hold small integers, whose
+// products and sums are exact.
+func (p benchProduct) operands(b testing.TB, c *Context) (a, bm, dst Mat) {
+	ar, ac := transposed(p.m, p.k, p.ta)
+	br, bc := transposed(p.k, p.n, p.tb)
+	mat := func(rows, cols int) Mat {
+		buf := c.Device().NewBuffer(4 * p.n1 * p.n2 * rows * cols)
+		b.Cleanup(buf.Release)
+		for i, f := 0, buf.Floats(); i < len(f); i++ {
+			f[i] = float32(i%7) - 3
+		}
+		return Mat{Buf: buf, Rows: rows, Cols: cols, LD: cols, N1: p.n1, N2: p.n2,
+			S1: p.n2 * rows * cols, S2: rows * cols}
+	}
+	return mat(ar, ac), mat(br, bc), mat(p.m, p.n)
+}
+
+// BenchmarkMatMul times the tiled kernel and the plain one on
+// benchProducts, and NEON's product beside them at the same m, n and k:
+// tensor.MatMul on every core, or for a batch, each matrix by MatMulSerial
+// on its own core, as nn.Attention runs them. The CPU reads its operands as
+// it wants them, not transposed. The GPU's GFLOPS are by its own time,
+// without a batch's round trip, which a pass shares among its 190 dispatches
+// (derivation 3). The CPU's are by the wall's.
 //
 //	go test -run '^$' -bench MatMul ./internal/gpu
 func BenchmarkMatMul(b *testing.B) {
 	c := testContext(b)
-	b.Run("plain", func(b *testing.B) {
-		for _, p := range benchProducts {
-			b.Run(p.String(), func(b *testing.B) {
-				ar, ac := transposed(p.m, p.k, p.ta)
-				br, bc := transposed(p.k, p.n, p.tb)
-				nb := p.n1 * p.n2
-				mat := func(rows, cols int) Mat {
-					buf := c.Device().NewBuffer(4 * nb * rows * cols)
-					b.Cleanup(buf.Release)
-					for i, f := 0, buf.Floats(); i < len(f); i++ {
-						f[i] = float32(i%7) - 3
+	for _, k := range kernels(c) {
+		b.Run(k.name, func(b *testing.B) {
+			for _, p := range benchProducts {
+				b.Run(p.String(), func(b *testing.B) {
+					a, bm, dst := p.operands(b, c)
+					var gpu time.Duration
+					for b.Loop() {
+						batch := c.Device().Begin()
+						k.mul(batch, dst, a, p.ta, bm, p.tb, 1, 0)
+						gpu += end(b, batch)
 					}
-					return Mat{Buf: buf, Rows: rows, Cols: cols, LD: cols, N1: p.n1, N2: p.n2,
-						S1: p.n2 * rows * cols, S2: rows * cols}
-				}
-				a, bm, dst := mat(ar, ac), mat(br, bc), mat(p.m, p.n)
-				var gpu time.Duration
-				for b.Loop() {
-					batch := c.Device().Begin()
-					c.MatMul(batch, dst, a, p.ta, bm, p.tb, 1, 0)
-					gpu += end(b, batch)
-				}
-				b.ReportMetric(p.flops()*float64(b.N)/gpu.Seconds()/1e9, "GFLOPS")
-			})
-		}
-	})
+					b.ReportMetric(p.flops()*float64(b.N)/gpu.Seconds()/1e9, "GFLOPS")
+				})
+			}
+		})
+	}
 	b.Run("cpu", func(b *testing.B) {
 		for _, p := range benchProducts {
 			b.Run(p.String(), func(b *testing.B) {

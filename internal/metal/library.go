@@ -14,11 +14,19 @@ type Library struct {
 }
 
 var (
-	classMTLCompileOptions = newClass("MTLCompileOptions")
+	classMTLCompileOptions         = newClass("MTLCompileOptions")
+	classMTLFunctionConstantValues = newClass("MTLFunctionConstantValues")
 
 	selSetFastMathEnabled            = newSel("setFastMathEnabled:", compileOptions)
 	selNewLibraryWithSource          = newSel("newLibraryWithSource:options:error:", aDevice)
 	selNewFunctionWithName           = newSel("newFunctionWithName:", aLibrary)
+	selNewFunctionConstantValues     = newSel("newFunctionWithName:constantValues:error:", aLibrary)
+	selFunctionConstantsDictionary   = newSel("functionConstantsDictionary", aFunction)
+	selAllValues                     = newSel("allValues", aDictionary)
+	selCount                         = newSel("count", anArray)
+	selObjectAtIndex                 = newSel("objectAtIndex:", anArray)
+	selIndex                         = newSel("index", aFunctionConstant)
+	selSetConstantValue              = newSel("setConstantValue:type:atIndex:", constantValues)
 	selFunctionType                  = newSel("functionType", aFunction)
 	selNewComputePipelineState       = newSel("newComputePipelineStateWithFunction:error:", aDevice)
 	selThreadExecutionWidth          = newSel("threadExecutionWidth", aPipeline)
@@ -74,14 +82,35 @@ type Pipeline struct {
 // functionKernel is MTLFunctionTypeKernel, the function type of a kernel.
 const functionKernel = 3
 
-// Pipeline returns the kernel name of the library, ready to run. An error
-// names a function that the library lacks, or one that is not a kernel, such
-// as a vertex function, on which Metal's validation aborts (step 2's
-// Results): Pipeline checks its type first (D2). Otherwise an error carries
-// Metal's message, as for a kernel that needs more threadgroup memory than
-// the device has. The function, the NSString of its name and the NSError live
-// in a pool scope of Pipeline's own (D4).
-func (l *Library) Pipeline(name string) (*Pipeline, error) {
+// dataTypeUInt is MTLDataTypeUInt, MSL's uint: the type of every function
+// constant that Pipeline sets.
+const dataTypeUInt = 33
+
+// Pipeline returns the kernel name of the library, ready to run, with its
+// function constants set to consts. Constant i, which the MSL declares as
+//
+//	constant uint c [[function_constant(i)]];
+//
+// takes consts[i]. Metal compiles the kernel again with each one as a
+// literal when it makes the pipeline, so a branch on a constant costs the
+// kernel nothing: it picks a variant, not a path at run time (step 4).
+//
+// An error names a function that the library lacks, or one that is not a
+// kernel, such as a vertex function, on which Metal's validation aborts (step
+// 2's Results): Pipeline checks its type first (D2). It checks the constants
+// that the kernel declares in the same way, before Metal sees them (step 4's
+// Results):
+//   - their count must be len(consts): a kernel with a constant that no value
+//     specializes aborts under validation;
+//   - each index must be below len(consts): without validation, Metal leaves
+//     a constant at another index unset, silently. MSL refuses two constants
+//     at one index, so the indices are 0 … len(consts)−1.
+//
+// Otherwise an error carries Metal's message: for a constant that is not a
+// uint, or a kernel that needs more threadgroup memory than the device has.
+// The functions, the constants' descriptions and values, the NSString of the
+// name and the NSError live in a pool scope of Pipeline's own (D4).
+func (l *Library) Pipeline(name string, consts ...uint32) (*Pipeline, error) {
 	live(l.lib, "a library used after its Release")
 	defer pushPool().pop()
 	fn := id(send(l.lib, selNewFunctionWithName, uintptr(nsString(name))))
@@ -91,6 +120,23 @@ func (l *Library) Pipeline(name string) (*Pipeline, error) {
 	defer release(fn)
 	if t := send(fn, selFunctionType); t != functionKernel {
 		return nil, fmt.Errorf("metal: %q is not a kernel: its MTLFunctionType is %d", name, t)
+	}
+	declared := id(send(id(send(fn, selFunctionConstantsDictionary)), selAllValues))
+	n := int(send(declared, selCount))
+	if n != len(consts) {
+		return nil, fmt.Errorf("metal: %q declares %d function constants, and %d were given", name, n, len(consts))
+	}
+	for i := range n {
+		if x := int(send(id(send(declared, selObjectAtIndex, uintptr(i))), selIndex)); x >= n {
+			return nil, fmt.Errorf("metal: %q declares a function constant at index %d, past the %d given", name, x, n)
+		}
+	}
+	if n > 0 {
+		var err error
+		if fn, err = l.specialize(name, consts); err != nil {
+			return nil, err
+		}
+		defer release(fn)
 	}
 	pso, err := withError("the pipeline of "+strconv.Quote(name), func(errp uintptr) uintptr {
 		return send(l.dev.dev, selNewComputePipelineState, uintptr(fn), errp)
@@ -104,6 +150,25 @@ func (l *Library) Pipeline(name string) (*Pipeline, error) {
 		width:      int(send(pso, selThreadExecutionWidth)),
 		maxThreads: int(send(pso, selMaxTotalThreadsPerThreadgroup)),
 	}, nil
+}
+
+// specialize returns the function name of the library with its function
+// constant i set to consts[i], ours (+1), or Metal's error. The values are
+// copied into the MTLFunctionConstantValues at each set. The caller is inside
+// a pool's scope, for the NSString and the NSError.
+func (l *Library) specialize(name string, consts []uint32) (id, error) {
+	values := id(send(classMTLFunctionConstantValues.id, selNew))
+	defer release(values)
+	v := new(uint32)
+	for i, c := range consts {
+		*v = c
+		withPinned(v, func(p uintptr) uintptr {
+			return send(values, selSetConstantValue, p, dataTypeUInt, uintptr(i))
+		})
+	}
+	return withError("the constants of "+strconv.Quote(name), func(errp uintptr) uintptr {
+		return send(l.lib, selNewFunctionConstantValues, uintptr(nsString(name)), uintptr(values), errp)
+	})
 }
 
 // Name is the kernel's name in its library.

@@ -95,3 +95,21 @@ kernel void big(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]
 vertex float4 vert(uint v [[vertex_id]]) {
 	return float4(0);
 }
+
+// consts: writes its two function constants out, and the branch that the
+// first one picks, which Metal resolves when it makes the pipeline (step 4).
+constant uint first [[function_constant(0)]];
+constant uint second [[function_constant(1)]];
+kernel void consts(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+	if (i != 0) return;
+	out[0] = first;
+	out[1] = second;
+	out[2] = first ? 7 : 9;
+}
+
+// gapped: two function constants, at indices 0 and 2, so that two values
+// leave the one at 2 unset: the first index past them.
+constant uint third [[function_constant(2)]];
+kernel void gapped(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+	if (i == 0) out[0] = first + third;
+}
