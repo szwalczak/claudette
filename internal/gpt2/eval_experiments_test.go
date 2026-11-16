@@ -39,9 +39,18 @@ const evalStride = 512
 func TestGPT2EvalCost(t *testing.T) {
 	testutil.LongExperiment(t)
 	m, tok := realGPT2(t)
+	ids, val := shakespeareVal(t, tok)
+	_, rate, peak := evalCost(t, tok, ids, val, testutil.MaxRSS(t), func() []float64 { return m.LossesAt(ids, val, evalStride) })
+	if rate < 340 || peak >= 4.5e9 {
+		t.Logf("done-when 4 of tasks/10-gpt2.md asks for 340 ids a second or more under 4.5 GB")
+	}
+}
+
+// shakespeareVal returns Tiny Shakespeare in GPT-2's ids, and the positions
+// of its val, as TestGPT2EvalCost reads them, and logs their counts.
+func shakespeareVal(t *testing.T, tok *tokenizer.BPE) (ids []uint16, val []int) {
 	segs, _, _ := testutil.Chunks(t, "shakespeare")
 	start := time.Now()
-	var ids []uint16
 	starts := make([]int, len(segs))
 	for c, s := range segs {
 		starts[c] = len(ids)
@@ -54,34 +63,38 @@ func TestGPT2EvalCost(t *testing.T) {
 		}
 	}
 	split := dataset.SegmentSplit(starts, len(ids), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(1)
-	val := split.Val.List()
+	val = split.Val.List()
 	runs := len(split.Val.Runs())
 	t.Logf("Tiny Shakespeare: %d chunks, %d of GPT-2's ids, encoded in %v; val %d positions in %d runs, %.0f a run",
 		len(segs), len(ids), time.Since(start).Round(time.Millisecond), len(val), runs, float64(len(val))/float64(runs))
-	loaded := testutil.MaxRSS(t)
+	return ids, val
+}
 
-	start = time.Now()
-	losses := m.LossesAt(ids, val, evalStride)
+// evalCost is the measurement of TestGPT2EvalCost, by losses, which scores
+// the positions val of ids, after a load whose peak resident size was
+// loaded. It logs and returns the loss in nats, ids a second and the
+// process's peak, and logs the time and the live heap after it.
+func evalCost(t *testing.T, tok *tokenizer.BPE, ids []uint16, val []int, loaded int64, losses func() []float64) (nats, rate float64, peak int64) {
+	start := time.Now()
+	ls := losses()
 	took := time.Since(start)
 	var sum float64
-	for _, l := range losses {
+	for _, l := range ls {
 		sum += l
 	}
-	nats := sum / float64(len(losses))
+	nats = sum / float64(len(ls))
 	bpb, err := tokenizer.BitsPerByte(tok, ids, val, nats)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rate, peak := float64(len(val))/took.Seconds(), testutil.MaxRSS(t)
+	rate, peak = float64(len(val))/took.Seconds(), testutil.MaxRSS(t)
 	var heap runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&heap)
 	t.Logf("val at S = %d: %.4f nats an id, %.4f bits a byte, perplexity %.2f", evalStride, nats, bpb, math.Exp(nats))
 	t.Logf("scored in %v: %.0f ids a second; the process's peak %.2f GB after the load, %.2f GB after the scoring; the live heap after it %.2f GB",
 		took.Round(time.Millisecond), rate, float64(loaded)/1e9, float64(peak)/1e9, float64(heap.HeapAlloc)/1e9)
-	if rate < 340 || peak >= 4.5e9 {
-		t.Logf("done-when 4 asks for 340 ids a second or more under 4.5 GB")
-	}
+	return nats, rate, peak
 }
 
 // TestLAMBADA is step 7's measurement of done-when 3 of tasks/10-gpt2.md (D9):

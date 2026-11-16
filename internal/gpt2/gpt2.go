@@ -17,7 +17,9 @@
 // LAMBADA, in lambada.go, scores a model as lm-eval's task lambada_openai does
 // (D9): ReadLAMBADA splits and encodes the passages, ScoreLAMBADA scores them
 // in batches padded on the right, which change no bit (derivation 5), and
-// Metrics gives the accuracy and the perplexity (derivation 6).
+// Metrics gives the accuracy and the perplexity (derivation 6). ScoreLAMBADA
+// takes any Scorer, the GPU's model too, and gives each passage's margin
+// (phase 10b, tasks/10b-gpu.md).
 package gpt2
 
 import (

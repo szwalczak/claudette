@@ -5,9 +5,10 @@
 // a row of an experiment's table and the writer of its chart, one-hot matrices,
 // comparisons of numbers, a mean over the standard normal by quadrature, the
 // gradient check of float32 parameters (gradcheck.go), a reader of CPU
-// profiles, of all their samples or of those of one label (pprof.go), and the
-// check that an op gives the same bits at any number of workers (parallel.go).
-// Only tests import it.
+// profiles, of all their samples or of those of one label (pprof.go), the
+// check that an op gives the same bits at any number of workers (parallel.go),
+// and the noise floor of a model, from its weights nudged by one ulp
+// (floor.go, derivation 6 of tasks/10b-gpu.md). Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and

@@ -19,6 +19,9 @@
 //   - rows.go and rows.metal: the ops of one row at a time, a SIMD group
 //     each: LayerNorm, attention's masked softmax (D11) and the
 //     cross-entropy, within derivation 10's bounds of the CPU's.
+//   - model.go: the GPT on the GPU, over the memory of the CPU's gpt.Model
+//     (D7, D8): its evaluation's passes, Forward, LogitsAt and the losses
+//     (step 6).
 //
 // The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
 // result of its arithmetic, where the CPU keeps it (TestSubnormals). So a

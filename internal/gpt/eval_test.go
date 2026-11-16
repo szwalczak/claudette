@@ -294,6 +294,80 @@ func meanByHand(m *Model, ids []uint16, pos []int, ws []window) float64 {
 	return sum / float64(len(pos))
 }
 
+// TestBatches: the batches of an evaluation hold the positions of pos once
+// each, in order, as walk's windows of t = min(T, len(ids) − 1) ids, at most
+// EvalWindows(t) of them a batch: row r of a batch is the place in its
+// windows of the id before the position it scores, and its target that
+// position's id. Every batch is buf, whose ids stay in the array of the
+// first batch (D10 of tasks/08-tinystories.md); a loop that breaks stops the
+// batches. It panics at the call, before any batch, and no positions give no
+// batch. Shape is the Config.
+func TestBatches(t *testing.T) {
+	c := Config{V: 50, T: 8, D: 8, Heads: 1, L: 1}
+	ids := testutil.RandomText(tensor.NewRNG(1), 300, c.V)
+	pos := testutil.Span(1, len(ids))
+	var (
+		buf     Batch
+		targets []int
+		first   *uint16 // the array of the first batch's ids
+	)
+	batches, windows := 0, 0
+	ws := walk(pos, len(ids), c.T, 1)
+	for b := range c.Batches(&buf, ids, pos, 1) {
+		if b != &buf || b.T != c.T || len(b.IDs)%b.T != 0 || len(b.IDs)/b.T > c.EvalWindows(b.T) {
+			t.Fatalf("batch %d: %d ids in windows of %d, want buf in at most %d windows of T = %d",
+				batches, len(b.IDs), b.T, c.EvalWindows(c.T), c.T)
+		}
+		for k, r := range b.Rows {
+			w := ws[windows+r/b.T]
+			p := pos[len(targets)+k]
+			if r%b.T != p-(w.e-b.T+1) || b.IDs[r] != ids[p-1] || b.Targets[k] != int(ids[p]) {
+				t.Fatalf("batch %d, row %d at %d: not position %d of the window ending at %d", batches, k, r, p, w.e)
+			}
+		}
+		if batches == 0 {
+			first = &b.IDs[0]
+		} else if &b.IDs[0] != first {
+			t.Fatalf("batch %d: its ids left the array of the first batch's", batches)
+		}
+		targets = append(targets, b.Targets...)
+		windows += len(b.IDs) / b.T
+		batches++
+	}
+	if want := (len(ws) + lossBatch - 1) / lossBatch; batches != want || windows != len(ws) || len(targets) != len(pos) {
+		t.Errorf("%d batches of %d windows scoring %d positions, want %d of %d scoring %d",
+			batches, windows, len(targets), want, len(ws), len(pos))
+	}
+	n := 0
+	for range c.Batches(&buf, ids, pos, 1) {
+		if n++; n == 2 {
+			break
+		}
+	}
+	if n != 2 {
+		t.Errorf("a loop that breaks at its second batch saw %d", n)
+	}
+	for range c.Batches(&buf, ids, nil, 1) {
+		t.Error("no positions gave a batch")
+	}
+	for _, tt := range []struct {
+		name string
+		pos  []int
+		s    int
+	}{
+		{"a stride of 0", pos, 0},
+		{"a stride past T", pos, c.T + 1},
+		{"positions out of order", []int{5, 4}, 1},
+		{"position 0", []int{0, 1}, 1},
+		{"a position past the text", []int{len(ids)}, 1},
+	} {
+		testutil.MustPanicWith(t, tt.name, "gpt: evaluation: ", func() { c.Batches(&buf, ids, tt.pos, tt.s) })
+	}
+	if m := New(c, tensor.NewRNG(1)); m.Shape() != c {
+		t.Errorf("Shape() = %+v, want the Config %+v", m.Shape(), c)
+	}
+}
+
 // TestLossAtByHand: the loss of the table of D8's windows is the mean over its
 // positions of one row each.
 func TestLossAtByHand(t *testing.T) {

@@ -7,6 +7,9 @@
 // of each block (Generate, eval.go, tasks/09-inference.md). Phase 10 bounds an
 // evaluation's batch by the memory its blocks keep (EvalWindows), and gives
 // the logits of chosen rows alone (LogitsAt) for LAMBADA (tasks/10-gpt2.md).
+// Phase 10b's model on the GPU scores the batches of an evaluation that this
+// model scores (Batches), and reads its shape as any model's (Shape)
+// (tasks/10b-gpu.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -139,8 +142,9 @@ type Model struct {
 	drop *tensor.RNG    // the masks of every R (D11); nil at p = 0
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
-	inputs, targets []int          // the ids and targets of a batch's windows, as ints (cut, scored, ints)
-	pos, rows       []int          // the place of each row in its window; the rows an evaluation scores
+	inputs, targets []int          // the ids and targets of a batch's windows, as ints (cut, ints)
+	pos             []int          // the place of each row in its window
+	batch           Batch          // the batch of an evaluation (Batches)
 	e               *tensor.Tensor // E = C[x] + P[…]
 	picked          *tensor.Tensor // the rows of Y that an evaluation scores, or the one that a sample draws from
 	hT              *tensor.Tensor // Hᵀ (d×V), the copy that the logits read (transposeHead)
@@ -239,6 +243,11 @@ func (m *Model) ZeroGrad() {
 func (m *Model) Forward(ids []uint16, t int) *tensor.Tensor {
 	return m.forward(m.ints(ids), t, nil, nil)
 }
+
+// Shape returns the model's Config: what a caller that takes any model with
+// LogitsAt, the GPU's among them (tasks/10b-gpu.md), reads of its shape, as
+// gpt2.ScoreLAMBADA does.
+func (m *Model) Shape() Config { return m.Config }
 
 // LogitsAt returns the given rows of Forward(ids, t), a len(rows)×V tensor, the
 // model's own until its next pass: row k is Forward's row rows[k], to the bit

@@ -15,6 +15,7 @@ import (
 	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/nn"
+	"llm/internal/tensor"
 )
 
 // Passage is one passage of LAMBADA in a tokenizer's ids, as lm-eval's task
@@ -120,17 +121,31 @@ func encodeLAMBADA(encode func(string) ([]int, error), text string) (Passage, er
 // Scored is what LAMBADA's two numbers read of one passage (derivation 6 of
 // tasks/10-gpt2.md): the target's NLL, Σⱼ −ln p(yⱼ | context, y₍<ⱼ₎) in nats,
 // and whether every target id is the argmax of its row, the first on a tie.
+// Margin says how far the verdict is from turning, in logits (derivation 6 of
+// tasks/10b-gpu.md): for a correct passage, the least over its target ids of
+// the target's logit minus the best other one; for a wrong one, the largest
+// over the ids it misses of the best other logit minus the target's, since
+// all of them must turn. It is 0 where a tie decides.
 type Scored struct {
 	NLL     float64
 	Correct bool
+	Margin  float64
+}
+
+// Scorer is what ScoreLAMBADA reads of a model: its shape, and the logits of
+// chosen rows of windows, as gpt.Model.LogitsAt gives them. *gpt.Model is one,
+// and so is the GPU's model, *gpu.Model (tasks/10b-gpu.md).
+type Scorer interface {
+	Shape() gpt.Config
+	LogitsAt(ids []uint16, t int, rows []int) *tensor.Tensor
 }
 
 // ScoreLAMBADA scores the passages ps on m (D9 of tasks/10-gpt2.md) and returns
 // each one's Scored, in the order of ps. The passages run in the batches of
-// lambadaBatches at m.Config.EvalWindows, in their order, each padded on the
-// right with pad up to the longest of its batch. Only the target rows go
-// through the head, by gpt.Model.LogitsAt, and through nn.CrossEntropy in one
-// call a batch.
+// lambadaBatches at the model's EvalWindows, in their order, each padded on
+// the right with pad up to the longest of its batch. Only the target rows go
+// through the head, by LogitsAt, and through nn.CrossEntropy in one call a
+// batch, on the CPU, whichever device gave the logits.
 //
 // Contract:
 //   - each passage scores as it would alone, to the bit, whatever its batch and
@@ -143,26 +158,27 @@ type Scored struct {
 // Panics unless pad is in [0, V) and every passage has 1 ≤ Context <
 // len(IDs) ≤ T, whether a batch needs the pad or not, or as Forward does for
 // an id outside [0, V).
-func ScoreLAMBADA(m *gpt.Model, ps []Passage, pad uint16) []Scored {
-	if int(pad) >= m.Config.V {
-		panic(fmt.Sprintf("gpt2: ScoreLAMBADA: pad %d, want an id in [0, V = %d)", pad, m.Config.V))
+func ScoreLAMBADA(m Scorer, ps []Passage, pad uint16) []Scored {
+	c := m.Shape()
+	if int(pad) >= c.V {
+		panic(fmt.Sprintf("gpt2: ScoreLAMBADA: pad %d, want an id in [0, V = %d)", pad, c.V))
 	}
 	lens := make([]int, len(ps))
 	for k, p := range ps {
-		if !(1 <= p.Context && p.Context < len(p.IDs) && len(p.IDs) <= m.Config.T) {
+		if !(1 <= p.Context && p.Context < len(p.IDs) && len(p.IDs) <= c.T) {
 			panic(fmt.Sprintf("gpt2: ScoreLAMBADA: passage %d has %d ids, %d of them the context's; want 1 ≤ context < ids ≤ T = %d",
-				k, len(p.IDs), p.Context, m.Config.T))
+				k, len(p.IDs), p.Context, c.T))
 		}
 		lens[k] = len(p.IDs)
 	}
-	v, scored := m.Config.V, make([]Scored, len(ps))
+	v, scored := c.V, make([]Scored, len(ps))
 	var (
 		ids     []uint16
 		rows, y []int
 		losses  []float64
 		ce      nn.CrossEntropy
 	)
-	for _, batch := range lambadaBatches(lens, m.Config.EvalWindows) {
+	for _, batch := range lambadaBatches(lens, c.EvalWindows) {
 		t := lens[batch[len(batch)-1]]
 		ids, rows, y = ids[:0], rows[:0], y[:0]
 		for b, k := range batch {
@@ -181,16 +197,40 @@ func ScoreLAMBADA(m *gpt.Model, ps []Passage, pad uint16) []Scored {
 		r := 0
 		for _, k := range batch {
 			s := Scored{Correct: true}
+			least, most := math.Inf(1), math.Inf(-1) // the margins of the ids it gets, and of those it misses
 			for range len(ps[k].IDs) - ps[k].Context {
 				row := z.Data[r*v : (r+1)*v]
 				s.NLL += losses[r]
-				s.Correct = s.Correct && slices.Index(row, slices.Max(row)) == y[r]
+				gap := margin(row, y[r])
+				if slices.Index(row, slices.Max(row)) == y[r] {
+					least = min(least, gap)
+				} else {
+					s.Correct, most = false, max(most, -gap)
+				}
 				r++
+			}
+			s.Margin = least
+			if !s.Correct {
+				s.Margin = most
 			}
 			scored[k] = s
 		}
 	}
 	return scored
+}
+
+// margin returns row[y] minus the largest other entry of row, in float64,
+// which holds the difference of two float32s exactly: +Inf if row has no
+// other entry, and NaN if either is NaN.
+func margin(row []float32, y int) float64 {
+	other := math.Inf(-1)
+	if y > 0 {
+		other = float64(slices.Max(row[:y]))
+	}
+	if y+1 < len(row) {
+		other = max(other, float64(slices.Max(row[y+1:])))
+	}
+	return float64(row[y]) - other
 }
 
 // lambadaBatches returns the indices of passages of the lengths lens, sorted by

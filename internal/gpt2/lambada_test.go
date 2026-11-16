@@ -257,21 +257,36 @@ func randomPassages(seed uint64, n int, c gpt.Config) []Passage {
 
 // alone scores a passage by hand: a Forward of its ids alone, every row through
 // the head, the loss of each target id by nn.SoftmaxCrossEntropy of its row,
-// and its argmax by a loop that keeps the first.
+// its argmax by a loop that keeps the first, and the best other logit by a
+// loop that skips the target, for the margin: the least over the ids it gets,
+// or the largest over those it misses.
 func alone(m *gpt.Model, p Passage) Scored {
 	v := m.Config.V
 	z := m.Forward(p.IDs, len(p.IDs))
 	s := Scored{Correct: true}
+	var gets, misses []float64
 	for j := p.Context; j < len(p.IDs); j++ {
-		row := z.Data[(j-1)*v : j*v]
-		s.NLL += nn.SoftmaxCrossEntropy(tensor.FromSlice(row, 1, v), []int{int(p.IDs[j])}, nil, nil)
-		best := 0
+		row, y := z.Data[(j-1)*v:j*v], int(p.IDs[j])
+		s.NLL += nn.SoftmaxCrossEntropy(tensor.FromSlice(row, 1, v), []int{y}, nil, nil)
+		best, other := 0, math.Inf(-1)
 		for i, x := range row {
 			if x > row[best] {
 				best = i
 			}
+			if i != y && float64(x) > other {
+				other = float64(x)
+			}
 		}
-		s.Correct = s.Correct && best == int(p.IDs[j])
+		if gap := float64(row[y]) - other; best == y {
+			gets = append(gets, gap)
+		} else {
+			misses = append(misses, -gap)
+		}
+	}
+	if s.Correct = len(misses) == 0; s.Correct {
+		s.Margin = slices.Min(gets)
+	} else {
+		s.Margin = slices.Max(misses)
 	}
 	return s
 }
@@ -279,8 +294,9 @@ func alone(m *gpt.Model, p Passage) Scored {
 // TestScoreLAMBADA: on a small random model, tied and untied, 40 passages of 2
 // to 12 ids score in two batches, 32 and 8, padded with 0 or with V − 1, as
 // each scores alone (alone), to the bit, in the order given. Some are
-// correct and some not. With a head of zeros every logit is 0: the argmax is
-// id 0, the first, and each target id costs ln V. No passages score as none.
+// correct and some not, each by a margin above 0. With a head of zeros every
+// logit is 0: the argmax is id 0, the first, each target id costs ln V, and
+// every margin is 0. No passages score as none.
 // A logit of NaN in every row, in an untied head, makes every passage
 // incorrect, of an NLL of NaN. A passage of no context, of no target or longer
 // than T panics, as does an id outside the vocabulary, and a pad outside it
@@ -297,6 +313,11 @@ func TestScoreLAMBADA(t *testing.T) {
 		}
 		if correct, _ := Metrics(want); correct == 0 || correct == len(ps) {
 			t.Fatalf("untied = %v: %d of %d passages correct, want some of each", untied, correct, len(ps))
+		}
+		for k, s := range want {
+			if !(s.Margin > 0) {
+				t.Errorf("untied = %v: passage %d has the margin %v, want one above 0 with random logits", untied, k, s.Margin)
+			}
 		}
 		lens := make([]int, len(ps))
 		for k, p := range ps {
@@ -319,7 +340,7 @@ func TestScoreLAMBADA(t *testing.T) {
 	clear(m.Head.W.Data) // tied: the embedding too
 	ln := math.Log(float64(lambadaShape.V))
 	ps := []Passage{{IDs: []uint16{3, 0, 0}, Context: 1}, {IDs: []uint16{3, 0, 2}, Context: 1}, {IDs: []uint16{5, 4, 0}, Context: 2}}
-	if got, want := ScoreLAMBADA(m, ps, 0), []Scored{{2 * ln, true}, {2 * ln, false}, {ln, true}}; !slices.Equal(got, want) {
+	if got, want := ScoreLAMBADA(m, ps, 0), []Scored{{2 * ln, true, 0}, {2 * ln, false, 0}, {ln, true, 0}}; !slices.Equal(got, want) {
 		t.Errorf("a head of zeros: %+v, want %+v", got, want)
 	}
 	if got := ScoreLAMBADA(m, nil, 0); len(got) != 0 {
@@ -357,7 +378,7 @@ func TestScoreLAMBADA(t *testing.T) {
 // TestMetrics: the passages correct, and exp of the mean NLL; of none, 0 and
 // NaN.
 func TestMetrics(t *testing.T) {
-	if correct, ppl := Metrics([]Scored{{1, true}, {2, false}, {3, true}}); correct != 2 || ppl != math.Exp(2) {
+	if correct, ppl := Metrics([]Scored{{NLL: 1, Correct: true}, {NLL: 2}, {NLL: 3, Correct: true}}); correct != 2 || ppl != math.Exp(2) {
 		t.Errorf("Metrics = %d, %v; want 2, e²", correct, ppl)
 	}
 	if correct, ppl := Metrics(nil); correct != 0 || !math.IsNaN(ppl) {
@@ -412,6 +433,12 @@ func TestGPT2PaddedBatch(t *testing.T) {
 		t.Skip("the race detector: TestScoreLAMBADA runs the same code")
 	}
 	m, tok, all := realLAMBADA(t)
+	paddedBatch(t, m, tok, all)
+}
+
+// paddedBatch is TestGPT2PaddedBatch on the model m, of GPT-2's shape, and
+// the passages all of LAMBADA.
+func paddedBatch(t *testing.T, m Scorer, tok *tokenizer.BPE, all []Passage) {
 	byLength := slices.SortedStableFunc(slices.Values(testutil.Span(0, len(all))), func(a, b int) int {
 		return cmp.Compare(len(all[a].IDs), len(all[b].IDs))
 	})
@@ -426,7 +453,7 @@ func TestGPT2PaddedBatch(t *testing.T) {
 		want[k] = ScoreLAMBADA(m, ps[k:k+1], 0)[0]
 	}
 	eot, _ := tok.Special(tokenizer.EndOfText)
-	batches := lambadaBatches(lens, m.Config.EvalWindows)
+	batches := lambadaBatches(lens, m.Shape().EvalWindows)
 	t.Logf("%d passages of %d to %d ids, in %d batches", len(ps), slices.Min(lens), slices.Max(lens), len(batches))
 	for _, pad := range []uint16{uint16(eot), 0} {
 		got := ScoreLAMBADA(m, ps, pad)

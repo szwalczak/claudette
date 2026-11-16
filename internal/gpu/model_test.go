@@ -1,0 +1,378 @@
+package gpu
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"llm/internal/gpt"
+	"llm/internal/metal"
+	"llm/internal/nn"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+)
+
+// modelShapes are the small random models of step 6's tests: tied and
+// untied heads, 1 and 4 heads of attention, 1 to 3 windows of t ≤ T ids,
+// and widths and vocabularies that are no multiple of a tile or of a SIMD
+// group.
+var modelShapes = []struct {
+	c    gpt.Config
+	b, t int // windows, and their length
+}{
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2}, 3, 16},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 1, L: 2, Untied: true}, 1, 9},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}, 2, 13},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 1, L: 1, Untied: true}, 3, 24},
+}
+
+// shapeName names a shape of modelShapes for a subtest.
+func shapeName(c gpt.Config, b, t int) string {
+	return fmt.Sprintf("V%d_D%d_H%d_L%d_untied%v_%dx%d", c.V, c.D, c.Heads, c.L, c.Untied, b, t)
+}
+
+// floorFactor is derivation 6's 10: a GPU's output lies within 10·Δ of the
+// CPU's, Δ the floor of that output.
+const floorFactor = 10
+
+// weights are pointers to the W.Data of every parameter of m, the slices
+// that testutil.Floor swaps for their nudged copies.
+func weights(m *gpt.Model) []*[]float32 {
+	var ws []*[]float32
+	for _, p := range m.Params() {
+		ws = append(ws, &p.W.Data)
+	}
+	return ws
+}
+
+// floor is testutil.Floor of run over the weights of m, nudged from seed 3:
+// run's outputs and their Δ.
+func floor[F float32 | float64](m *gpt.Model, run func() []F) ([]F, float64) {
+	ws := weights(m)
+	return testutil.Floor(ws, testutil.Nudged(ws, 3), run)
+}
+
+// randomModel returns gpt.New's model of the shape c from seed 1, with a
+// normal draw of 0.1 from seed 5 added to every bias, β and γ. gpt.New sets
+// them to 0 and 1, the same in every layer, so a pass that skipped a bias, or
+// read one LayerNorm's in another's place, would give its bits.
+func randomModel(c gpt.Config) *gpt.Model {
+	m, rng := gpt.New(c, tensor.NewRNG(1)), tensor.NewRNG(5)
+	for _, p := range m.Params() {
+		if len(p.W.Shape) == 1 {
+			for j := range p.W.Data {
+				p.W.Data[j] += float32(0.1 * rng.Normal())
+			}
+		}
+	}
+	return m
+}
+
+// newModel returns randomModel of the shape c, and the GPU's model over it,
+// released when t ends.
+func newModel(t *testing.T, ctx *Context, c gpt.Config) (*gpt.Model, *Model) {
+	t.Helper()
+	m := randomModel(c)
+	g, err := NewModel(ctx, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Release)
+	return m, g
+}
+
+// TestModelLogits: on each small model (randomModel), the GPU's logits by
+// Forward lie within 10·Δ of the CPU's, Δ their floor, measured on the CPU
+// first (derivation 6). The CPU's Forward gives the bits it gave before
+// NewModel moved the weights, two runs of the GPU give the same bits, and
+// LogitsAt's rows, in any order and repeated, are Forward's rows to the bit.
+// It logs Δ and the largest ratio of an error to 10·Δ.
+func TestModelLogits(t *testing.T) {
+	ctx := testContext(t)
+	for _, s := range modelShapes {
+		t.Run(shapeName(s.c, s.b, s.t), func(t *testing.T) {
+			m := randomModel(s.c)
+			ids := testutil.RandomText(tensor.NewRNG(2), s.b*s.t, s.c.V)
+			cpu, delta := floor(m, func() []float32 { return m.Forward(ids, s.t).Data })
+			g, err := NewModel(ctx, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Release()
+			if !testutil.SameBits(m.Forward(ids, s.t).Data, cpu) {
+				t.Error("the CPU's logits changed when NewModel moved the weights")
+			}
+			z := slices.Clone(g.Forward(ids, s.t).Data)
+			if !testutil.SameBits(g.Forward(ids, s.t).Data, z) {
+				t.Error("two runs of the GPU gave other bits")
+			}
+			var ratio float64
+			for i, x := range z {
+				err := math.Abs(float64(x) - float64(cpu[i]))
+				if !(err <= floorFactor*delta) {
+					t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g", i, x, cpu[i], err, floorFactor*delta)
+				}
+				ratio = max(ratio, err/(floorFactor*delta))
+			}
+			t.Logf("Δ = %.3g; the largest error is %.3f of 10·Δ", delta, ratio)
+
+			n, v := s.b*s.t, s.c.V
+			rows := []int{n - 1, 0, n / 2, 0}
+			at := g.LogitsAt(ids, s.t, rows)
+			if !slices.Equal(at.Shape, []int{len(rows), v}) {
+				t.Fatalf("LogitsAt has shape %v, want %d×%d", at.Shape, len(rows), v)
+			}
+			for k, r := range rows {
+				sameFloats(t, fmt.Sprintf("LogitsAt's row %d, Forward's %d", k, r), at.Data[k*v:(k+1)*v], z[r*v:(r+1)*v])
+			}
+			if none := g.LogitsAt(ids, s.t, nil); !slices.Equal(none.Shape, []int{0, v}) {
+				t.Errorf("LogitsAt of no rows has shape %v, want 0×%d", none.Shape, v)
+			}
+		})
+	}
+}
+
+// TestModelLoss: on each small model, at the stride 1 and at the log's, the
+// loss of each position by LossesAt lies within 10·Δ of the CPU's, Δ the
+// floor of the CPU's losses, the largest change of one of them, measured
+// first: as for the logits, Δ is taken over the outputs themselves, the
+// rows' losses, not over their mean, in which the nudges' effects cancel and
+// the roundings of the GPU's float32 losses need not (step 6's Results). So
+// the mean, by LossAt, lies within 10·Δ too, and it is the mean of
+// LossesAt's, to the bit, as Loss is LossAt at the log's stride. Two runs
+// give the same bits. It logs Δ and the largest ratio of an error to 10·Δ.
+func TestModelLoss(t *testing.T) {
+	ctx := testContext(t)
+	for _, s := range modelShapes {
+		t.Run(shapeName(s.c, s.b, s.t), func(t *testing.T) {
+			m := randomModel(s.c)
+			text := testutil.RandomText(tensor.NewRNG(2), 5*s.c.T+3, s.c.V)
+			pos := testutil.Span(1, len(text))
+			type part struct {
+				stride int
+				cpu    []float64
+				delta  float64
+			}
+			var parts []part
+			for _, stride := range []int{1, s.c.LogStride()} {
+				cpu, delta := floor(m, func() []float64 { return m.LossesAt(text, pos, stride) })
+				parts = append(parts, part{stride, cpu, delta})
+			}
+			g, err := NewModel(ctx, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Release()
+			for _, p := range parts {
+				bound := floorFactor * p.delta
+				got := g.LossesAt(text, pos, p.stride)
+				if !slices.Equal(g.LossesAt(text, pos, p.stride), got) {
+					t.Errorf("S = %d: two runs of the GPU gave other losses", p.stride)
+				}
+				var ratio, cpuSum, sum float64
+				for k, l := range got {
+					err := math.Abs(l - p.cpu[k])
+					if !(err <= bound) {
+						t.Fatalf("S = %d, position %d: the GPU's %.9f, the CPU's %.9f, %.3g apart, past 10·Δ = %.3g",
+							p.stride, pos[k], l, p.cpu[k], err, bound)
+					}
+					ratio = max(ratio, err/bound)
+					cpuSum, sum = cpuSum+p.cpu[k], sum+l
+				}
+				n := float64(len(pos))
+				mean := g.LossAt(text, pos, p.stride)
+				if mean != sum/n {
+					t.Errorf("S = %d: LossAt %v, the mean of LossesAt %v", p.stride, mean, sum/n)
+				}
+				if err := math.Abs(mean - cpuSum/n); !(err <= bound) {
+					t.Errorf("S = %d: LossAt %.9f, the CPU's %.9f, past 10·Δ = %.3g", p.stride, mean, cpuSum/n, bound)
+				}
+				t.Logf("S = %d: Δ = %.3g; the largest error is %.3f of 10·Δ", p.stride, p.delta, ratio)
+			}
+			if got, want := g.Loss(text, pos), g.LossAt(text, pos, s.c.LogStride()); got != want {
+				t.Errorf("Loss %v, LossAt at T/2 %v", got, want)
+			}
+			if got := g.LossesAt(text, nil, 1); len(got) != 0 {
+				t.Errorf("LossesAt of no positions: %v", got)
+			}
+		})
+	}
+}
+
+// TestModelCausality: on the GPU, to the bit (derivation 5):
+//   - causality: new ids after position i of a window leave its rows up to i
+//     as they were, for every i;
+//   - windows: new ids in one window leave the other windows' rows;
+//   - padding: a window of t < T ids alone gives the rows of the same ids
+//     followed by others up to T, which needs that no kernel's order of sums
+//     depends on the window's length, as LAMBADA's padded batches do.
+func TestModelCausality(t *testing.T) {
+	ctx := testContext(t)
+	for _, s := range modelShapes {
+		t.Run(shapeName(s.c, s.b, s.t), func(t *testing.T) {
+			_, g := newModel(t, ctx, s.c)
+			rng := tensor.NewRNG(2)
+			ids := testutil.RandomText(rng, s.b*s.t, s.c.V)
+			v, last := s.c.V, (s.b-1)*s.t // the last window's first row
+			before := slices.Clone(g.Forward(ids, s.t).Data)
+			for i := range s.t - 1 {
+				changed := slices.Clone(ids)
+				copy(changed[last+i+1:], testutil.RandomText(rng, s.t-i-1, s.c.V))
+				z := g.Forward(changed, s.t).Data
+				sameFloats(t, fmt.Sprintf("the rows up to %d of the last window, new ids after it", i), z[last*v:(last+i+1)*v], before[last*v:(last+i+1)*v])
+				sameFloats(t, fmt.Sprintf("the other windows, new ids after %d of the last", i), z[:last*v], before[:last*v])
+			}
+			if s.b > 1 {
+				changed := slices.Clone(ids)
+				copy(changed, testutil.RandomText(rng, s.t, s.c.V))
+				sameFloats(t, "the other windows, a new first window", g.Forward(changed, s.t).Data[s.t*v:], before[s.t*v:])
+			}
+			short := ids[:min(s.t, s.c.T-1)]
+			alone := slices.Clone(g.Forward(short, len(short)).Data)
+			padded := append(slices.Clone(short), testutil.RandomText(rng, s.c.T-len(short), s.c.V)...)
+			sameFloats(t, fmt.Sprintf("a window of %d alone and padded to %d", len(short), s.c.T), g.Forward(padded, s.c.T).Data[:len(alone)], alone)
+		})
+	}
+}
+
+// TestModelChecks: NewModel refuses a dropout above 0, naming D7, and keeps
+// every weight's and gradient's bits, a gradient set before it too. A pass
+// panics before the GPU sees it (D2): after a W.Data, a Grad.Data or a
+// parameter is replaced, a W.Data is cut short, alone or with its Grad.Data,
+// a block is added, or a parameter at the end (D8), each restored afterwards;
+// and at the arguments that gpt.Model refuses. A model works after each
+// panic, and after a panic while a pass records. A second NewModel of the
+// same gpt.Model gives the same logits, and the first model's passes panic.
+// After Release the CPU's model still gives its logits, and a pass and a
+// second Release panic.
+func TestModelChecks(t *testing.T) {
+	ctx := testContext(t)
+	c := modelShapes[0].c
+	drop := c
+	drop.Dropout = 0.1
+	if _, err := NewModel(ctx, gpt.New(drop, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "D7") {
+		t.Errorf("NewModel at a dropout of 0.1: %v, want an error that names D7", err)
+	}
+
+	m := randomModel(c)
+	var before [][]float32
+	for i, p := range m.Params() {
+		for j := range p.Grad.Data {
+			p.Grad.Data[j] = float32(i) + float32(j)/8
+		}
+		before = append(before, slices.Clone(p.W.Data), slices.Clone(p.Grad.Data))
+	}
+	g, err := NewModel(ctx, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range m.Params() {
+		if !testutil.SameBits(p.W.Data, before[2*i]) || !testutil.SameBits(p.Grad.Data, before[2*i+1]) {
+			t.Errorf("parameter %d: NewModel changed the bits of its weights or its gradient", i)
+		}
+	}
+	if g.Shape() != c {
+		t.Errorf("Shape() = %+v, want %+v", g.Shape(), c)
+	}
+	ids := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
+	want := slices.Clone(g.Forward(ids, c.T).Data)
+	fc := m.Blocks[0].Fc1
+	for _, tt := range []struct {
+		name    string
+		replace func() func() // replaces something and returns what puts it back
+	}{
+		{"a W.Data replaced", func() func() {
+			w := fc.W.W.Data
+			fc.W.W.Data = slices.Clone(w)
+			return func() { fc.W.W.Data = w }
+		}},
+		{"a W.Data cut short", func() func() {
+			w := fc.W.W.Data
+			fc.W.W.Data = w[:len(w)-1]
+			return func() { fc.W.W.Data = w }
+		}},
+		{"a W.Data and its Grad.Data cut short", func() func() {
+			w, gr := fc.W.W.Data, fc.W.Grad.Data
+			fc.W.W.Data, fc.W.Grad.Data = w[:len(w)-1], gr[:len(gr)-1]
+			return func() { fc.W.W.Data, fc.W.Grad.Data = w, gr }
+		}},
+		{"a Grad.Data of nil", func() func() {
+			gr := fc.B.Grad.Data
+			fc.B.Grad.Data = nil
+			return func() { fc.B.Grad.Data = gr }
+		}},
+		{"a Grad.Data replaced", func() func() {
+			gr := m.Tok.Table.Grad.Data
+			m.Tok.Table.Grad.Data = slices.Clone(gr)
+			return func() { m.Tok.Table.Grad.Data = gr }
+		}},
+		{"a parameter replaced", func() func() {
+			b := fc.B
+			fc.B = nn.NewParam(tensor.New(4 * c.D))
+			return func() { fc.B = b }
+		}},
+		{"a block added", func() func() {
+			blocks := m.Blocks
+			m.Blocks = append(slices.Clip(blocks), gpt.NewBlock(c, tensor.NewRNG(4)))
+			return func() { m.Blocks = blocks }
+		}},
+		{"a parameter more at the end: the head untied", func() func() {
+			m.Config.Untied = true // Params ends with the head, the embedding's table again
+			return func() { m.Config.Untied = false }
+		}},
+	} {
+		restore := tt.replace()
+		testutil.MustPanicWith(t, tt.name, "gpu: parameter ", func() { g.Forward(ids, c.T) })
+		restore()
+	}
+	text := testutil.RandomText(tensor.NewRNG(3), 3*c.T, c.V)
+	bad := slices.Clone(text)
+	bad[len(bad)-1] = uint16(c.V) // a target alone, past every window's inputs
+	for _, tt := range []struct {
+		name, prefix string
+		f            func()
+	}{
+		{"t = 0", "gpu: Forward: ", func() { g.Forward(ids, 0) }},
+		{"t > T", "gpu: Forward: ", func() { g.Forward(ids, 2*c.T) }},
+		{"no ids", "gpu: Forward: ", func() { g.Forward(nil, 1) }},
+		{"part of a window", "gpu: Forward: ", func() { g.Forward(ids[:c.T+1], c.T) }},
+		{"an id of V", "gpu: Forward: ", func() { g.Forward(append(slices.Clone(ids[:c.T-1]), uint16(c.V)), c.T) }},
+		{"LogitsAt, a row past the windows", "gpu: LogitsAt: ", func() { g.LogitsAt(ids, c.T, []int{0, len(ids)}) }},
+		{"LogitsAt, a row below 0", "gpu: LogitsAt: ", func() { g.LogitsAt(ids, c.T, []int{-1}) }},
+		{"LossAt, no positions", "gpu: LossAt: ", func() { g.LossAt(text, nil, 1) }},
+		{"LossAt, a stride of 0", "gpt: evaluation: ", func() { g.LossAt(text, []int{1}, 0) }},
+		{"LossAt, a position past the text", "gpt: evaluation: ", func() { g.LossAt(text, []int{len(text)}, 1) }},
+		{"LossesAt, a target of V", "gpu: evaluation: ", func() { g.LossesAt(bad, []int{len(bad) - 1}, 1) }},
+	} {
+		testutil.MustPanicWith(t, tt.name, tt.prefix, tt.f)
+	}
+	buf := ctx.Device().NewBuffer(4 * 4)
+	defer buf.Release()
+	x := Dense(buf, 0, 1, 4)
+	copy(buf.Floats(), []float32{1, 2, 3, 4})
+	testutil.MustPanicWith(t, "a panic while a pass records", "recording", func() {
+		g.run(func(b *metal.Batch) {
+			ctx.Add(b, x, x, x)
+			panic("recording")
+		})
+	})
+	if got := buf.Floats(); !slices.Equal(got, []float32{2, 4, 6, 8}) {
+		t.Errorf("the batch of a panic while recording gave %v, want what it recorded, run: [2 4 6 8]", got)
+	}
+	sameFloats(t, "the logits after the panics", g.Forward(ids, c.T).Data, want)
+	again, err := NewModel(ctx, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustPanicWith(t, "the first model after a second NewModel", "gpu: parameter ", func() { g.Forward(ids, c.T) })
+	sameFloats(t, "the logits of a second NewModel", again.Forward(ids, c.T).Data, want)
+	again.Release()
+
+	cpu := slices.Clone(m.Forward(ids, c.T).Data)
+	g.Release()
+	sameFloats(t, "the CPU's logits after Release", m.Forward(ids, c.T).Data, cpu)
+	testutil.MustPanicWith(t, "a pass after Release", "gpu: a pass ", func() { g.Forward(ids, c.T) })
+	testutil.MustPanicWith(t, "a second Release", "gpu: Release ", g.Release)
+}

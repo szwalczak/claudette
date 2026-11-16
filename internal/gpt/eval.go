@@ -145,7 +145,7 @@ type window struct{ e, from, to int }
 // context of q − e + t ids, so at least t − s + 1, and exactly t at s = 1. The one
 // exception is the first window, at e = t, whose row for q has the context q.
 //
-// pos is ascending within [1, n), 1 ≤ s ≤ T, and t = min(T, n − 1), as scored
+// pos is ascending within [1, n), 1 ≤ s ≤ T, and t = min(T, n − 1), as Batches
 // checks and sets. That keeps every p inside its window, whichever clamp holds: at
 // the first min, s ≤ T makes p at least e − t + 1, and t = n − 1 at a short text
 // leaves only e = t, which starts at 1.
@@ -160,37 +160,72 @@ func walk(pos []int, n, t, s int) []window {
 	return ws
 }
 
-// scored runs the windows of walk forward, EvalWindows(t) at a time, in
-// evaluation mode, and calls score with the logits z (R×V) of the R rows each
-// batch scores and their R targets, the positions in the order of pos. Only
-// those rows go through the head (D8). z and the targets are the model's
-// buffers, valid until the next batch. A window's logits do not depend on the
-// other windows of its batch, to the bit, so the size of a batch changes no loss
-// of LossesAt, and only the rounding of LossAt's sum. It panics as LossAt does,
-// but on an empty pos it calls nothing.
-func (m *Model) scored(ids []uint16, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
-	if s < 1 || s > m.Config.T {
-		panic(fmt.Sprintf("gpt: evaluation: stride %d, want 1 ≤ S ≤ T = %d", s, m.Config.T))
+// Batch is one batch of an evaluation, as Batches cuts it (D8 of
+// tasks/07-gpt.md): windows of T ids, one after the other in IDs, and the
+// rows of them that it scores, in the order of the positions, with their
+// targets. Row b·T + i is position i of window b, as in a pass of the model.
+type Batch struct {
+	IDs     []uint16
+	T       int
+	Rows    []int
+	Targets []int
+}
+
+// Batches returns the batches in which an evaluation scores each position of
+// pos once at the stride s: the windows of walk, EvalWindows(t) at a time, with
+// t = min(T, len(ids) − 1). LossAt and LossesAt run through it, and so does the
+// GPU's model (tasks/10b-gpu.md), so both score the same rows of the same
+// windows. Each batch is buf itself, its slices reused from one batch to the
+// next and from one call to the next, so a caller that keeps buf allocates
+// none of them after its first evaluation (D10 of tasks/08-tinystories.md). A
+// batch is valid until the next.
+//
+// Panics, when called, unless pos is ascending within [1, len(ids)) and
+// 1 ≤ s ≤ T. An empty pos gives no batch.
+func (c Config) Batches(buf *Batch, ids []uint16, pos []int, s int) iter.Seq[*Batch] {
+	if s < 1 || s > c.T {
+		panic(fmt.Sprintf("gpt: evaluation: stride %d, want 1 ≤ S ≤ T = %d", s, c.T))
 	}
 	if !slices.IsSorted(pos) {
 		panic("gpt: evaluation: positions out of order, want them ascending")
 	}
-	if len(pos) > 0 && (pos[0] < 1 || pos[len(pos)-1] >= len(ids)) {
+	if len(pos) == 0 {
+		return func(func(*Batch) bool) {}
+	}
+	if pos[0] < 1 || pos[len(pos)-1] >= len(ids) {
 		panic(fmt.Sprintf("gpt: evaluation: positions from %d to %d in a text of %d ids, want 1 ≤ p < %d",
 			pos[0], pos[len(pos)-1], len(ids), len(ids)))
 	}
-	t := min(m.Config.T, len(ids)-1)
-	for batch := range slices.Chunk(walk(pos, len(ids), t, s), m.Config.EvalWindows(t)) {
-		x, rows, y := m.inputs[:0], m.rows[:0], m.targets[:0]
-		for b, w := range batch {
-			x = dataset.AppendInts(x, ids[w.e-t:w.e])
-			for _, p := range pos[w.from:w.to] {
-				rows = append(rows, b*t+p-(w.e-t+1))
-				y = append(y, int(ids[p]))
+	t := min(c.T, len(ids)-1)
+	ws := walk(pos, len(ids), t, s)
+	return func(yield func(*Batch) bool) {
+		for batch := range slices.Chunk(ws, c.EvalWindows(t)) {
+			buf.IDs, buf.T, buf.Rows, buf.Targets = buf.IDs[:0], t, buf.Rows[:0], buf.Targets[:0]
+			for b, w := range batch {
+				buf.IDs = append(buf.IDs, ids[w.e-t:w.e]...)
+				for _, p := range pos[w.from:w.to] {
+					buf.Rows = append(buf.Rows, b*t+p-(w.e-t+1))
+					buf.Targets = append(buf.Targets, int(ids[p]))
+				}
+			}
+			if !yield(buf) {
+				return
 			}
 		}
-		m.inputs, m.rows, m.targets = x, rows, y
-		score(m.logits(m.stream(x, t, nil, nil), rows), y)
+	}
+}
+
+// scored runs the batches of Batches forward, in evaluation mode, and calls
+// score with the logits z (R×V) of the R rows each batch scores and their R
+// targets, the positions in the order of pos. Only those rows go through the
+// head (D8). z and the targets are the model's buffers, valid until the next
+// batch. A window's logits do not depend on the other windows of its batch, to
+// the bit, so the size of a batch changes no loss of LossesAt, and only the
+// rounding of LossAt's sum. It panics as LossAt does, but on an empty pos it
+// calls nothing.
+func (m *Model) scored(ids []uint16, pos []int, s int, score func(z *tensor.Tensor, y []int)) {
+	for b := range m.Config.Batches(&m.batch, ids, pos, s) {
+		score(m.logits(m.stream(m.ints(b.IDs), b.T, nil, nil), b.Rows), b.Targets)
 	}
 }
 
