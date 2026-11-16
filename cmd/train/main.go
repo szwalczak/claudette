@@ -85,7 +85,18 @@
 // its report has the lines after the checkpoint's. It takes -data and the flags of
 // the sample, the files and the profiles, and none that fixes a run, which would
 // make it another run: a new -steps would move the cosine. Without -save it
-// writes no checkpoint of its own. For example:
+// writes no checkpoint of its own.
+//
+// -gpu runs the passes of training and of evaluation on the GPU, over the
+// model's own memory (step 8 of tasks/10b-gpu.md): every step's gradient, the
+// losses of the log, and the last lines of val and of -test. The optimizer,
+// the clipping, the samples, the prompts' continuations and the checkpoints
+// stay on the CPU, on the same numbers, so a checkpoint resumes on either
+// device whichever wrote it, and -gpu, like -data, does not fix a run. The
+// GPU runs without dropout (D7 there), so it takes -dropout 0, which phase
+// 7's defaults are not. Its losses lie within the noise floor of the CPU's
+// (derivation 6 there), not on their bits, and two runs on the GPU give the
+// same bits. The report says where the passes ran. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
@@ -97,6 +108,7 @@
 //	go run ./cmd/train -save run.ckpt && go run ./cmd/train -resume run.ckpt -save run.ckpt -csv loss.csv
 //	go run ./cmd/train -resume s.ckpt -prompts -n 0   # the continuations of a run that saved its last point in s.ckpt
 //	go run ./cmd/train -resume s.ckpt -test -n 0      # its test split
+//	go run ./cmd/train -dropout 0 -gpu                # phase 7's run without dropout, on the GPU
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -113,6 +125,7 @@ import (
 
 	"llm/internal/cli"
 	"llm/internal/gpt"
+	"llm/internal/gpu"
 	"llm/internal/recipe"
 	"llm/internal/trainer"
 )
@@ -128,13 +141,14 @@ type config struct {
 	csv, svg               string           // files for the log and its chart; "" for none
 	cpuprofile, memprofile string           // files for the profiles of the run; "" for none
 	save, resume           string           // the checkpoint to write at every point, and the one to resume; "" for none
+	gpu                    bool             // run the passes of training and evaluation on the GPU
 	clock                  func() time.Time // times the progress lines; nil: no time, so that a test's output repeats
 }
 
 // own are the flags that do not fix a run, cmd/train's own: every other flag is a
 // field of the recipe, which -resume takes from its checkpoint.
 var own = map[string]bool{"data": true, "n": true, "prompt": true, "prompts": true, "test": true, "csv": true, "svg": true,
-	"cpuprofile": true, "memprofile": true, "save": true, "resume": true}
+	"cpuprofile": true, "memprofile": true, "save": true, "resume": true, "gpu": true}
 
 func main() {
 	cfg, err := parse(os.Args[1:])
@@ -220,21 +234,23 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
 	fs.StringVar(&cfg.save, "save", "", "write the run's checkpoint to this file at every line of the log")
 	fs.StringVar(&cfg.resume, "resume", "", "continue the run of this checkpoint, on its recipe; with no flag that fixes a run")
+	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0; the optimizer and the samples stay on the CPU")
 	return fs
 }
 
 // run trains the GPT of cfg's recipe on its corpus, or with -resume continues the
-// run of a checkpoint, and writes the report to w, the progress lines as training
-// goes, timed by cfg.clock if it is not nil, val at a stride of 1 at -eval 0, with
-// -test the lines of test (recipe.PrintTest) at the stride of the last line of
-// val, a sample at the end, and with -prompts the continuations of the evaluation
-// prompts (recipe.PrintPrompts); with -save it writes the run's checkpoint at
-// every point, with -csv and -svg the log and its chart, and with -cpuprofile
-// and -memprofile the profiles. It returns an error for a recipe that fails
-// Check, a negative -n, a checkpoint that recipe.Resume refuses or that is not
-// of a GPT, a corpus that cannot be loaded (recipe.Load), -prompts on a corpus
-// whose evaluation prompts recipe.Prompts cannot give, a prompt that the
-// vocabulary cannot encode, a CPU profile that cannot start, a
+// run of a checkpoint, with -gpu on the GPU (onGPU), and writes the report to w,
+// the progress lines as training goes, timed by cfg.clock if it is not nil, val
+// at a stride of 1 at -eval 0, with -test the lines of test (recipe.PrintTest)
+// at the stride of the last line of val, a sample at the end, and with -prompts
+// the continuations of the evaluation prompts (recipe.PrintPrompts); with -save
+// it writes the run's checkpoint at every point, with -csv and -svg the log and
+// its chart, and with -cpuprofile and -memprofile the profiles. It returns an
+// error for a recipe that fails Check, a negative -n, a checkpoint that
+// recipe.Resume refuses or that is not of a GPT, a corpus that cannot be loaded
+// (recipe.Load), -prompts on a corpus whose evaluation prompts recipe.Prompts
+// cannot give, a prompt that the vocabulary cannot encode, a CPU profile that
+// cannot start, -gpu where there is no GPU or at a dropout above 0 (onGPU), a
 // checkpoint that cannot be written, which ends the run there, or the first
 // failed write. All but the last two come before anything is printed.
 func run(w io.Writer, cfg config) (err error) {
@@ -276,6 +292,13 @@ func run(w io.Writer, cfg config) (err error) {
 	if x == nil {
 		x = recipe.New(r, c)
 	}
+	if cfg.gpu {
+		g, err := onGPU(x)
+		if err != nil {
+			return fmt.Errorf("-gpu: %w", err)
+		}
+		defer g.Release()
+	}
 	x.Clock = cfg.clock
 	var saved error // of the last checkpoint written, which stops the run if it is not nil
 	if cfg.save != "" {
@@ -289,8 +312,7 @@ func run(w io.Writer, cfg config) (err error) {
 	if saved != nil {
 		return errors.Join(fmt.Errorf("checkpoint: %w", saved), out.Err())
 	}
-	last := log[len(log)-1]
-	g := x.Model.(*gpt.Model)
+	last, g := log[len(log)-1], x.Scorer()
 	if !last.Diverged() && r.Eval == 0 {
 		val := c.Split.Val.List()
 		c.PrintPart(out, recipe.Part{Name: "val", Nats: g.LossAt(c.IDs, val, 1), Pos: val, Note: " (S = 1)"})
@@ -298,7 +320,7 @@ func run(w io.Writer, cfg config) (err error) {
 	if !last.Diverged() && cfg.test {
 		s := 1 // the stride of the last line of val
 		if r.Eval > 0 {
-			s = g.Config.LogStride()
+			s = x.Model.(*gpt.Model).Config.LogStride()
 		}
 		c.PrintTest(out, func(pos []int) []float64 { return g.LossesAt(c.IDs, pos, s) }, fmt.Sprintf(" (S = %d)", s))
 	}
@@ -317,6 +339,27 @@ func run(w io.Writer, cfg config) (err error) {
 		return err
 	}
 	return writeMemProfile(cfg.memprofile)
+}
+
+// onGPU moves the GPT of x onto the GPU (D8 of tasks/10b-gpu.md):
+// gpu.NewModel over the gpt.Model's own memory, which becomes x.Passes and
+// runs the passes of training and of evaluation from then on, as x's report
+// and run's last lines read them. Everything else keeps the gpt.Model, which
+// computes on the same numbers: the optimizer, the samples, the prompts'
+// continuations and the checkpoints. It returns the GPU's model, which the
+// caller releases at the end. Its error is gpu.New's, metal.ErrUnsupported
+// where there is no Metal (D3), or NewModel's, for a dropout above 0 (D7).
+func onGPU(x *recipe.Run) (*gpu.Model, error) {
+	ctx, err := gpu.New()
+	if err != nil {
+		return nil, err
+	}
+	g, err := gpu.NewModel(ctx, x.Model.(*gpt.Model))
+	if err != nil {
+		return nil, err
+	}
+	x.Passes = g
+	return g, nil
 }
 
 // startCPUProfile starts runtime/pprof's CPU profile into the file path, and

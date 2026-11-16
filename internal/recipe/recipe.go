@@ -21,7 +21,10 @@
 // added a corpus in the tokens of any tokenizer by its name, GPT-2's among them
 // (LoadTokens, GPT2Tokens), with the command that writes its files
 // (TokenizeCommand), and a part's mean loss with its standard error by segments
-// outside a report (Corpus.MeanError, report.go).
+// outside a report (Corpus.MeanError, report.go). tasks/10b-gpu.md added a GPT's
+// passes on another device, over the model's own parameters, which a run trains
+// and scores with (Passes, Scorer): the GPU's, which cmd/train -gpu sets, while
+// the package itself knows no GPU.
 package recipe
 
 import (
@@ -458,11 +461,30 @@ type Model interface {
 	Generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16]
 }
 
+// Scorer scores the positions of a GPT at a stride, as the last lines of a
+// report read them (LossAt and LossesAt of gpt.Model): gpt.Model, and
+// gpu.Model on the GPU.
+type Scorer interface {
+	LossAt(ids []uint16, pos []int, s int) float64
+	LossesAt(ids []uint16, pos []int, s int) []float64
+}
+
+// Passes runs the passes of a GPT, of training and of evaluation, in the
+// place of the gpt.Model's own, over the model's own parameters: gpu.Model,
+// which shares the gpt.Model's memory (D8 of tasks/10b-gpu.md). Device names
+// where they run, as a report says it.
+type Passes interface {
+	trainer.Model
+	Scorer
+	Device() string
+}
+
 // Run is a recipe built: a fresh model, its optimizer, and the settings of
 // its training, with what a report says of them.
 type Run struct {
 	Recipe Recipe
 	Model  Model
+	Passes Passes // if not nil, a GPT's passes on another device, over Model's parameters (step 8 of tasks/10b-gpu.md); the caller's, as the hooks are
 	Opt    optim.Optimizer
 	Train  dataset.Ranges   // what trainer.Run draws batches from: the corpus's Train for an MLP, the ends of the windows inside it for a GPT
 	Val    []int            // the val column of the log, which trainer.Run takes: all of the corpus's val, or at Eval > 0 a sample of it (New)
@@ -523,4 +545,22 @@ func New(r Recipe, c *Corpus) *Run {
 	}
 	opt, name, decay := r.optimizer(m.Params())
 	return &Run{Recipe: r, Model: m, Opt: opt, Train: train, Val: val, TC: tc, Name: name, Decay: decay, When: when}
+}
+
+// passes returns what trains x's model and scores its log: Passes if it is
+// set, and the model itself otherwise.
+func (x *Run) passes() trainer.Model {
+	if x.Passes != nil {
+		return x.Passes
+	}
+	return x.Model
+}
+
+// Scorer returns what scores the positions of x's GPT at a stride: Passes if
+// it is set, and the gpt.Model otherwise. Panics for an MLP's run.
+func (x *Run) Scorer() Scorer {
+	if x.Passes != nil {
+		return x.Passes
+	}
+	return x.Model.(*gpt.Model)
 }

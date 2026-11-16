@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"llm/internal/gpt"
 	"llm/internal/metal"
@@ -55,7 +56,17 @@ type Model struct {
 	arena grown     // the matrices of a pass (layout)
 	batch gpt.Batch // the batch of an evaluation (gpt.Config.Batches)
 	keys  []uint32  // the position of each row of a training pass, the keys of dP's scatter
+
+	// A profile's (step 8): what each pass records, by metal.Batch.Only, nil
+	// for all; and what the last pass took.
+	only func(name string, groups [3]int) bool
+	last passTime
 }
+
+// passTime is what a pass took, which a profile reads (step 8): the CPU's
+// time to record its batch, from Begin, and End's, which commits the batch
+// and waits for it; and the GPU's time within End, by its clock.
+type passTime struct{ record, end, gpu time.Duration }
 
 // linear is an nn.Linear's parameters as matrices of the weights' buffer:
 // W (in×out) and b (1×out).
@@ -125,6 +136,10 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 
 // Shape returns the shape of the model, the gpt.Model's Config.
 func (g *Model) Shape() gpt.Config { return g.m.Config }
+
+// Device returns where the model runs, as a report names it: "Apple M3's
+// GPU".
+func (g *Model) Device() string { return g.ctx.dev.Name() + "'s GPU" }
 
 // Params returns the parameters of the gpt.Model, m.Params(), whose W.Data
 // and Grad.Data lie in the GPU's buffers (D8): AdamW and the clipped norm
@@ -313,12 +328,16 @@ func mean[F float32 | float64](xs []F) float64 {
 	return sum / float64(len(xs))
 }
 
-// run records a pass into one batch by record, and runs it (D9). A failed
-// batch, which no kernel of the package makes, panics with Metal's error. If
-// record panics, the batch still ends, running what it recorded, so that the
-// goroutine's thread and pool are left as Begin found them.
+// run records a pass into one batch by record, and runs it (D9), keeping
+// what it took in g.last. A failed batch, which no kernel of the package
+// makes, panics with Metal's error. If record panics, the batch still ends,
+// running what it recorded, so that the goroutine's thread and pool are left
+// as Begin found them. Under a profile's g.only the batch records only the
+// dispatches it keeps (metal.Batch.Only).
 func (g *Model) run(record func(b *metal.Batch)) {
+	start := time.Now()
 	b := g.ctx.dev.Begin()
+	b.Only(g.only)
 	ended := false
 	defer func() {
 		if !ended {
@@ -327,9 +346,12 @@ func (g *Model) run(record func(b *metal.Batch)) {
 	}()
 	record(b)
 	ended = true
-	if _, err := b.End(); err != nil {
+	recorded := time.Now()
+	gpu, err := b.End()
+	if err != nil {
 		panic("gpu: a pass of the model failed: " + err.Error())
 	}
+	g.last = passTime{record: recorded.Sub(start), end: time.Since(recorded), gpu: gpu}
 }
 
 // check panics after Release, and unless every parameter of the gpt.Model

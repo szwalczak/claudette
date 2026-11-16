@@ -14,6 +14,7 @@ import (
 	"llm/internal/bigram"
 	"llm/internal/cli"
 	"llm/internal/dataset"
+	"llm/internal/gpt"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -204,6 +205,74 @@ func TestReportEval(t *testing.T) {
 	}
 	if got, _ := reported(t, mlp, c); !strings.Contains(got, "training stopped") || strings.Contains(got, "(all ") {
 		t.Errorf("a run that diverged reports\n%s\nwant no line of all of val", got)
+	}
+}
+
+// counted is a GPT's passes that a test puts in the place of its own, as the
+// GPU's model is put (step 8 of tasks/10b-gpu.md): the gpt.Model's own
+// passes, each call counted, on "a test's device".
+type counted struct {
+	*gpt.Model
+	lossGrads, losses, scores int
+}
+
+func (p *counted) LossGrad(ids []uint16, ends []int) float64 {
+	p.lossGrads++
+	return p.Model.LossGrad(ids, ends)
+}
+
+func (p *counted) Loss(ids []uint16, pos []int) float64 {
+	p.losses++
+	return p.Model.Loss(ids, pos)
+}
+
+func (p *counted) LossAt(ids []uint16, pos []int, s int) float64 {
+	p.scores++
+	return p.Model.LossAt(ids, pos, s)
+}
+
+func (p *counted) LossesAt(ids []uint16, pos []int, s int) []float64 {
+	p.scores++
+	return p.Model.LossesAt(ids, pos, s)
+}
+
+func (p *counted) Device() string { return "a test's device" }
+
+// TestReportPasses (step 8 of tasks/10b-gpu.md): a run with Passes trains and
+// scores through them. On stories at Eval > 0, in 2 micro-batches of 6
+// steps, LossGrad runs 12 times and Loss twice at each of the 3 points and
+// once for all of val; the model's own passes run none. The report is the
+// one without Passes, to the byte, but for the line of the device after the
+// model's, since these passes are the model's. Scorer is the Passes, and
+// without them the gpt.Model.
+func TestReportPasses(t *testing.T) {
+	dir := t.TempDir()
+	tokentest.Stories(t, dir, "polishstories", storyTexts(400), storiesV)
+	r := smallStories("polishstories")
+	r.Eval, r.Accum = 100, 2
+	c, err := Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _ := reported(t, r, c)
+	x := New(r, c)
+	if s := x.Scorer(); s != Scorer(x.Model.(*gpt.Model)) {
+		t.Errorf("Scorer without Passes is %T, want the gpt.Model", s)
+	}
+	p := &counted{Model: x.Model.(*gpt.Model)}
+	x.Passes, x.Model = p, &counted{Model: p.Model} // the model's own passes, counted apart
+	var b strings.Builder
+	x.TrainAndReport(cli.NewPrinter(&b), c)
+	model := fmt.Sprintf("model: %s: %d parameters\n", r.Shape(), p.NumParams())
+	if want := strings.Replace(plain, model, model+"passes on a test's device, the optimizer and the samples on the CPU\n", 1); b.String() != want {
+		t.Errorf("the report with Passes is\n%s\nwant\n%s", b.String(), want)
+	}
+	if own := x.Model.(*counted); p.lossGrads != 12 || p.losses != 7 || own.lossGrads+own.losses != 0 {
+		t.Errorf("LossGrad and Loss ran %d and %d times through Passes, and %d and %d through the model; want 12, 7, 0 and 0",
+			p.lossGrads, p.losses, own.lossGrads, own.losses)
+	}
+	if s := x.Scorer(); s != Scorer(p) {
+		t.Errorf("Scorer with Passes is %T, want the Passes", s)
 	}
 }
 

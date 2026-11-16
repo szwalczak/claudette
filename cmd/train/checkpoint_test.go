@@ -21,11 +21,27 @@ import (
 // returns path.
 func stoppedAt(t *testing.T, r recipe.Recipe, dir string, stop int, path string) string {
 	t.Helper()
+	return stoppedOn(t, r, dir, stop, path, false)
+}
+
+// stoppedOn is stoppedAt, with the run's passes on the GPU if gpu, as -gpu
+// runs them (onGPU).
+func stoppedOn(t *testing.T, r recipe.Recipe, dir string, stop int, path string, gpu bool) string {
+	t.Helper()
 	c, err := recipe.Load(dir, r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	x := recipe.New(r, c)
+	var m trainer.Model = x.Model
+	if gpu {
+		g, err := onGPU(x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.Release()
+		m = g
+	}
 	done := make(chan struct{})
 	x.TC.Done = done
 	x.TC.Report = func(p trainer.Point) {
@@ -34,7 +50,7 @@ func stoppedAt(t *testing.T, r recipe.Recipe, dir string, stop int, path string)
 		}
 	}
 	x.TC.Save = func(st trainer.State) error { return x.WriteCheckpoint(path, st) }
-	trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+	trainer.Run(m, c.IDs, x.Train, x.Val, x.Opt, x.TC)
 	return path
 }
 
@@ -85,13 +101,14 @@ func readFile(t *testing.T, path string) []byte {
 }
 
 // TestParseResume: -resume takes -data and the flags of the sample, the files, the
-// profiles and the checkpoints, and a flag that fixes a run is an error that names
-// it, the first in the order of the names. -save takes them all. A flag that does
-// not parse is the flag package's error, as without -resume.
+// profiles, the checkpoints and the device, and a flag that fixes a run is an
+// error that names it, the first in the order of the names. -save takes them
+// all. A flag that does not parse is the flag package's error, as without
+// -resume.
 func TestParseResume(t *testing.T) {
 	cfg, err := parse([]string{"-resume", "run.ckpt", "-save", "next.ckpt", "-data", "d", "-n", "5", "-prompt", "a", "-prompts",
-		"-test", "-csv", "c", "-svg", "s", "-cpuprofile", "p", "-memprofile", "m"})
-	if err != nil || cfg.resume != "run.ckpt" || cfg.save != "next.ckpt" || !cfg.prompts || !cfg.test || cfg.recipe != recipe.Phase7() {
+		"-test", "-csv", "c", "-svg", "s", "-cpuprofile", "p", "-memprofile", "m", "-gpu"})
+	if err != nil || cfg.resume != "run.ckpt" || cfg.save != "next.ckpt" || !cfg.prompts || !cfg.test || !cfg.gpu || cfg.recipe != recipe.Phase7() {
 		t.Errorf("-resume with the program's own flags: %+v, %v", cfg, err)
 	}
 	for _, tt := range []struct {

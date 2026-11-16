@@ -196,7 +196,7 @@ func TestRecipeFlags(t *testing.T) {
 		t.Errorf("no flags: %v, recipe %+v; want phase 7's", err, cfg.recipe)
 	}
 	if cfg.data != "data" || cfg.n != 500 || cfg.prompt != "\n" || cfg.csv != "" || cfg.svg != "" || cfg.cpuprofile != "" || cfg.memprofile != "" ||
-		cfg.save != "" || cfg.resume != "" {
+		cfg.save != "" || cfg.resume != "" || cfg.gpu {
 		t.Errorf("no flags: %+v", cfg)
 	}
 }

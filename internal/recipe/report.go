@@ -165,17 +165,19 @@ func (x *Run) named() string {
 // TrainAndReport trains x on c, writes to out what cmd/mlp and cmd/train say of a
 // run as it goes, and returns the log; a report's lines come during the training,
 // so the two are one call. It says what the text is and how it is split,
-// the counted bigram's baseline, the model, the training, what the log's columns
-// score at Eval > 0, the step that a resumed run goes on from, a line for each
-// point of the log that the run logs, whether training stopped, and the train
-// and val loss of the last point. A GPT's batches are windows, of which it counts
-// those that lie in train, and an epoch reads as many ids as the train positions
-// hold. At Eval > 0 the last val is a sample's, and the report ends with all of
+// the counted bigram's baseline, the model, the device of x.Passes if it is
+// set, the training, what the log's columns score at Eval > 0, the step that
+// a resumed run goes on from, a line for each point of the log that the run
+// logs, whether training stopped, and the train and val loss of the last
+// point. A GPT's batches are windows, of which it counts those that lie in
+// train, and an epoch reads as many ids as the train positions hold. At Eval > 0 the last val is a sample's, and the report ends with all of
 // val, once (D13 of tasks/08-tinystories.md), for a model trained to its last
 // step that did not diverge: not after a Save that failed or a Done. It trains
 // with a copy of x.TC whose Report it sets, and with x.Clock its Tick, in place
 // of any the caller set there; x.TC.From resumes the run, and x.TC.Save is
-// called, as trainer.Run says (D12 there).
+// called, as trainer.Run says (D12 there). The passes of training and of the
+// log, and that last val, are x.Passes' if it is set, and the model's own
+// otherwise (step 8 of tasks/10b-gpu.md).
 //
 // With x.Clock each line of the log also says the time since training began and
 // the ids per second of the steps so far, which leaves out the time of the
@@ -199,6 +201,9 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	baseline, alpha := c.Baseline()
 	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
 	out.Printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
+	if x.Passes != nil {
+		out.Printf("passes on %s, the optimizer and the samples on the CPU\n", x.Passes.Device())
+	}
 	micro := ""
 	if r.Accum > 1 {
 		micro = fmt.Sprintf(" in %d micro-batches", r.Accum)
@@ -236,7 +241,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		}
 		out.Printf("%s%s\n", line, timed(p.Step))
 	}
-	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, tc)
+	log := trainer.Run(x.passes(), c.IDs, x.Train, x.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	if last.Stopped() {
 		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
@@ -253,7 +258,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	c.PrintPart(out, Part{Name: "val", Nats: last.Val, Pos: x.Val, Note: aside(fmt.Sprintf("a sample of %d positions", len(x.Val)), stride)})
 	if !last.Diverged() && last.Step == r.Steps {
 		all := s.Val.List()
-		c.PrintPart(out, Part{Name: "val", Nats: x.Model.Loss(c.IDs, all), Pos: all, Note: aside(fmt.Sprintf("all %d positions", len(all)), stride)})
+		c.PrintPart(out, Part{Name: "val", Nats: x.passes().Loss(c.IDs, all), Pos: all, Note: aside(fmt.Sprintf("all %d positions", len(all)), stride)})
 	}
 	return log
 }

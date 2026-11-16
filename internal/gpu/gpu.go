@@ -21,7 +21,9 @@
 //     cross-entropy, within derivation 10's bounds of the CPU's.
 //   - model.go: the GPT on the GPU, over the memory of the CPU's gpt.Model
 //     (D7, D8): its evaluation's passes, Forward, LogitsAt and the losses
-//     (step 6), and its training pass, LossGrad (step 7).
+//     (step 6), and its training pass, LossGrad (step 7), which cmd/train
+//     -gpu trains with, and whose time a profile reads by kind of kernel
+//     (step 8).
 //
 // The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
 // result of its arithmetic, where the CPU keeps it (TestSubnormals). So a
