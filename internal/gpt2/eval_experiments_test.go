@@ -172,35 +172,23 @@ const (
 func TestGPT2Corpora(t *testing.T) {
 	testutil.LongExperiment(t)
 	m, _ := realGPT2(t)
-	for _, corpus := range []string{"shakespeare", "pan-tadeusz", "tinystories", "polishstories"} {
+	for _, corpus := range corpora {
 		t.Run(corpus, func(t *testing.T) {
-			c, err := recipe.LoadTokens(testutil.DataDir, corpus, recipe.GPT2Tokens)
-			if errors.Is(err, fs.ErrNotExist) {
-				t.Skip(err)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			c := gpt2Tokens(t, corpus)
 			var bpb, se [2]float64
 			for i, part := range []struct {
 				name string
 				pos  dataset.Ranges
 			}{{"val", c.Split.Val}, {"test", c.Split.Test}} {
-				pos, of, kind := part.pos, "", "chunks"
-				if c.Stories {
-					kind = "stories"
-					pos = dataset.SampleSegments(part.pos, c.Starts, storySample, storySeed)
-					of = fmt.Sprintf(" of %d", segments(c.Starts, part.pos.List()))
-				}
-				list := pos.List()
+				list, held := scored(c, part.pos)
 				start := time.Now()
 				losses := m.LossesAt(c.IDs, list, evalStride)
 				took := time.Since(start)
 				nats, natsSE := c.MeanError(list, losses)
 				perNat := c.BitsPerNat(list)
 				bpb[i], se[i] = nats*perNat, natsSE*perNat
-				t.Logf("%s %s: %d positions in %d%s %s, %.3f bytes a token: %.4f nats a token (SE %.4f) = %.4f bits a byte (SE %.4f), perplexity %.2f a token = %.3f a byte; scored in %v, %.0f ids a second",
-					corpus, part.name, len(list), segments(c.Starts, list), of, kind, 1/(math.Ln2*perNat), nats, natsSE, bpb[i], se[i],
+				t.Logf("%s %s: %d positions in %s, %.3f bytes a token: %.4f nats a token (SE %.4f) = %.4f bits a byte (SE %.4f), perplexity %.2f a token = %.3f a byte; scored in %v, %.0f ids a second",
+					corpus, part.name, len(list), held, 1/(math.Ln2*perNat), nats, natsSE, bpb[i], se[i],
 					math.Exp(nats), math.Exp2(bpb[i]), took.Round(time.Second), float64(len(list))/took.Seconds())
 			}
 			diff, diffSE := bpb[1]-bpb[0], math.Hypot(se[0], se[1])
@@ -208,6 +196,37 @@ func TestGPT2Corpora(t *testing.T) {
 		})
 	}
 	t.Logf("the process's peak %.2f GB", float64(testutil.MaxRSS(t))/1e9)
+}
+
+// corpora are our four corpora, in the order of TestGPT2Corpora's table.
+var corpora = []string{"shakespeare", "pan-tadeusz", "tinystories", "polishstories"}
+
+// gpt2Tokens returns corpus in GPT-2's tokens, as cmd/tokenize -gpt2 writes
+// it, or skips t without its files.
+func gpt2Tokens(t *testing.T, corpus string) *recipe.Corpus {
+	t.Helper()
+	c, err := recipe.LoadTokens(testutil.DataDir, corpus, recipe.GPT2Tokens)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// scored returns the positions of the part pos of c that TestGPT2Corpora
+// scores (D11 of tasks/10-gpt2.md), ascending, and the segments that hold
+// them, as "111 chunks" or "1306 of 13815 stories": in a text all of them, and
+// in stories a sample of whole stories, storySample positions or a story
+// more, drawn with storySeed (dataset.SampleSegments).
+func scored(c *recipe.Corpus, pos dataset.Ranges) (list []int, held string) {
+	if !c.Stories {
+		list = pos.List()
+		return list, fmt.Sprintf("%d chunks", segments(c.Starts, list))
+	}
+	list = dataset.SampleSegments(pos, c.Starts, storySample, storySeed).List()
+	return list, fmt.Sprintf("%d of %d stories", segments(c.Starts, list), segments(c.Starts, pos.List()))
 }
 
 // segments returns how many of the segments that starts begins hold a

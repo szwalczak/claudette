@@ -152,6 +152,7 @@ go test -v -run TestStepCost ./internal/gpu    # where a GPU step's time goes: i
 go test -v -run 'GPU$' ./internal/gpt2         # GPT-2 on the GPU: the post's greedy text within the floor, and padded batches to the bit (about 20 s)
 LLM_LONG=1 go test -v -run 'TestGPT2EvalCostGPU$' ./internal/gpt2  # GPT-2 scores Shakespeare's val on the GPU: ids/s and the peak (about 17 s)
 LLM_LONG=1 go test -v -timeout 0 -run 'TestLAMBADAGPU$' ./internal/gpt2  # LAMBADA on the GPU, against the CPU's floor and margins (about 9 min)
+LLM_LONG=1 go test -v -timeout 0 -run 'TestGPT2CorporaGPU$' ./internal/gpt2  # the four corpora's val on the GPU, against phase 10's bits per byte within the floor (step 9, about 6 min, 4.8 GB)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```

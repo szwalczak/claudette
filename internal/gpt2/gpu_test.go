@@ -261,3 +261,77 @@ func TestGPT2EvalCostGPU(t *testing.T) {
 		t.Logf("D14 of tasks/10b-gpu.md asks for 1,053 ids a second or more")
 	}
 }
+
+// phase10Val is the val of each corpus in bits a byte, as GPT-2 scored it on
+// the CPU in TestGPT2Corpora: the table of step 8 of tasks/10-gpt2.md, printed
+// to four places, so known to within phase10Rounding.
+var phase10Val = map[string]float64{
+	"shakespeare":   1.7989,
+	"pan-tadeusz":   3.3394,
+	"tinystories":   0.8295,
+	"polishstories": 3.0994,
+}
+
+// phase10Rounding is half the last place of phase10Val.
+const phase10Rounding = 5e-5
+
+// floorRows is how many of a val's first positions the CPU scores twice, with
+// GPT-2's weights as they are and nudged, for TestGPT2CorporaGPU's floor.
+const floorRows = 2048
+
+// TestGPT2CorporaGPU is TestGPT2Corpora's val on the GPU (step 9 of
+// tasks/10b-gpu.md): GPT-2 scores the same positions of each corpus, by
+// LossesAt at S = 512, in the same batches. The test of each corpus is not
+// read: phase 10 has read it once.
+//
+// Derivation 6's floor is measured on the CPU first, over the first floorRows
+// positions of each val: Δ is the largest change of a position's loss when
+// every weight moves by one ulp. On those positions every loss of the GPU
+// must lie within 10·Δ of the CPU's. If the rest of val's do too, the mean,
+// a plain mean of the positions' losses, lies within 10·Δ of the CPU's mean,
+// which phase 10 printed to four places, so the GPU's bits a byte must lie
+// within 10·Δ·BitsPerNat + phase10Rounding of phase10Val. A sample's Δ is at
+// most the whole val's, so the bound is if anything the stricter for it.
+// Each corpus logs its floor and the CPU's time for it, the largest error of
+// a row against 10·Δ, its val in nats a token and bits a byte against phase
+// 10's, and its time and ids a second; the process's peak comes last. A
+// corpus without its files is skipped, and the test without Metal. About 6
+// minutes and 4.8 GB:
+//
+//	LLM_LONG=1 go test -v -timeout 0 -run 'TestGPT2CorporaGPU$' ./internal/gpt2
+func TestGPT2CorporaGPU(t *testing.T) {
+	testutil.LongExperiment(t)
+	g, m, _ := realGPU(t)
+	ws := weights(m)
+	nudged := testutil.Nudged(ws, floorSeed) // 0.5 GB of nudged weights
+	for _, corpus := range corpora {
+		t.Run(corpus, func(t *testing.T) {
+			c := gpt2Tokens(t, corpus)
+			list, held := scored(c, c.Split.Val)
+			rows := list[:min(floorRows, len(list))]
+			start := time.Now()
+			cpu, delta := testutil.Floor(ws, nudged, func() []float64 { return m.LossesAt(c.IDs, rows, evalStride) })
+			floorTook := time.Since(start)
+			worst := testutil.MaxDiff(g.LossesAt(c.IDs, rows, evalStride), cpu)
+			t.Logf("%s: the floor of val's first %d positions: Δ = %.3g, so 10·Δ = %.3g (%v on the CPU); the GPU's largest error of a row %.3g, %.3f of 10·Δ",
+				corpus, len(rows), delta, 10*delta, floorTook.Round(time.Second), worst, worst/(10*delta))
+			if !(worst <= 10*delta) {
+				t.Errorf("a row of the GPU %.3g from the CPU's, past 10·Δ = %.3g", worst, 10*delta)
+			}
+
+			start = time.Now()
+			losses := g.LossesAt(c.IDs, list, evalStride)
+			took := time.Since(start)
+			nats, natsSE := c.MeanError(list, losses)
+			perNat := c.BitsPerNat(list)
+			bpb, want, bound := nats*perNat, phase10Val[corpus], 10*delta*perNat+phase10Rounding
+			t.Logf("%s val: %d positions in %s: %.6f nats a token (SE %.4f) = %.6f bits a byte (SE %.4f); phase 10's %.4f, %+.2g apart, %.3f of the bound %.3g; scored in %v, %.0f ids a second",
+				corpus, len(list), held, nats, natsSE, bpb, natsSE*perNat, want, bpb-want, math.Abs(bpb-want)/bound, bound,
+				took.Round(time.Millisecond), float64(len(list))/took.Seconds())
+			if !(math.Abs(bpb-want) <= bound) {
+				t.Errorf("%s val: %.6f bits a byte, want phase 10's %.4f within %.3g", corpus, bpb, want, bound)
+			}
+		})
+	}
+	t.Logf("the process's peak %.2f GB", float64(testutil.MaxRSS(t))/1e9)
+}
