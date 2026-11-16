@@ -238,13 +238,14 @@ func TestModelCausality(t *testing.T) {
 }
 
 // TestModelChecks: NewModel refuses a dropout above 0, naming D7, and keeps
-// every weight's and gradient's bits, a gradient set before it too. A pass
-// panics before the GPU sees it (D2): after a W.Data, a Grad.Data or a
-// parameter is replaced, a W.Data is cut short, alone or with its Grad.Data,
-// a block is added, or a parameter at the end (D8), each restored afterwards;
-// and at the arguments that gpt.Model refuses. A model works after each
-// panic, and after a panic while a pass records. A second NewModel of the
-// same gpt.Model gives the same logits, and the first model's passes panic.
+// every weight's and gradient's bits, a gradient set before it too. A pass,
+// LossGrad's and ZeroGrad among them, panics before the GPU sees it (D2):
+// after a W.Data, a Grad.Data or a parameter is replaced, a W.Data is cut
+// short, alone or with its Grad.Data, a block is added, or a parameter at the
+// end (D8), each restored afterwards; and at the arguments that gpt.Model
+// refuses, which add nothing to a gradient. A model works after each panic,
+// and after a panic while a pass records. A second NewModel of the same
+// gpt.Model gives the same logits, and the first model's passes panic.
 // After Release the CPU's model still gives its logits, and a pass and a
 // second Release panic.
 func TestModelChecks(t *testing.T) {
@@ -278,6 +279,16 @@ func TestModelChecks(t *testing.T) {
 	}
 	ids := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 	want := slices.Clone(g.Forward(ids, c.T).Data)
+	text := testutil.RandomText(tensor.NewRNG(3), 3*c.T, c.V)
+	ends := []int{c.T, 2*c.T + 1}
+	passes := []struct {
+		name string
+		f    func()
+	}{
+		{"Forward", func() { g.Forward(ids, c.T) }},
+		{"LossGrad", func() { g.LossGrad(text, ends) }},
+		{"ZeroGrad", g.ZeroGrad},
+	}
 	fc := m.Blocks[0].Fc1
 	for _, tt := range []struct {
 		name    string
@@ -324,12 +335,16 @@ func TestModelChecks(t *testing.T) {
 		}},
 	} {
 		restore := tt.replace()
-		testutil.MustPanicWith(t, tt.name, "gpu: parameter ", func() { g.Forward(ids, c.T) })
+		for _, p := range passes {
+			testutil.MustPanicWith(t, tt.name+", "+p.name, "gpu: parameter ", p.f)
+		}
 		restore()
 	}
-	text := testutil.RandomText(tensor.NewRNG(3), 3*c.T, c.V)
 	bad := slices.Clone(text)
 	bad[len(bad)-1] = uint16(c.V) // a target alone, past every window's inputs
+	badInput := slices.Clone(text)
+	badInput[c.T] = uint16(c.V) // an input of the second window alone
+	kept := grads(m)
 	for _, tt := range []struct {
 		name, prefix string
 		f            func()
@@ -345,8 +360,16 @@ func TestModelChecks(t *testing.T) {
 		{"LossAt, a stride of 0", "gpt: evaluation: ", func() { g.LossAt(text, []int{1}, 0) }},
 		{"LossAt, a position past the text", "gpt: evaluation: ", func() { g.LossAt(text, []int{len(text)}, 1) }},
 		{"LossesAt, a target of V", "gpu: evaluation: ", func() { g.LossesAt(bad, []int{len(bad) - 1}, 1) }},
+		{"LossGrad, no windows", "gpu: LossGrad: ", func() { g.LossGrad(text, nil) }},
+		{"LossGrad, an end below T", "gpu: LossGrad: ", func() { g.LossGrad(text, []int{c.T, c.T - 1}) }},
+		{"LossGrad, an end at the text's end", "gpu: LossGrad: ", func() { g.LossGrad(text, []int{len(text)}) }},
+		{"LossGrad, an input of V", "gpu: LossGrad: ", func() { g.LossGrad(badInput, []int{c.T, 2 * c.T}) }},
+		{"LossGrad, a target of V", "gpu: LossGrad: ", func() { g.LossGrad(bad, []int{len(bad) - 1}) }},
 	} {
 		testutil.MustPanicWith(t, tt.name, tt.prefix, tt.f)
+	}
+	for i, gr := range grads(m) {
+		sameFloats(t, fmt.Sprintf("gradient %d after the panics", i), gr, kept[i])
 	}
 	buf := ctx.Device().NewBuffer(4 * 4)
 	defer buf.Release()
@@ -373,6 +396,8 @@ func TestModelChecks(t *testing.T) {
 	cpu := slices.Clone(m.Forward(ids, c.T).Data)
 	g.Release()
 	sameFloats(t, "the CPU's logits after Release", m.Forward(ids, c.T).Data, cpu)
-	testutil.MustPanicWith(t, "a pass after Release", "gpu: a pass ", func() { g.Forward(ids, c.T) })
+	for _, p := range passes {
+		testutil.MustPanicWith(t, p.name+" after Release", "gpu: a pass ", p.f)
+	}
 	testutil.MustPanicWith(t, "a second Release", "gpu: Release ", g.Release)
 }

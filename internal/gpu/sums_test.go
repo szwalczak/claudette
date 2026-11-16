@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -13,6 +14,10 @@ import (
 // partial sums of each column of x after each row, the exact products, the
 // roundings to float32, and the rounded sums added into a float32.
 const float64Src = `
+struct SumParams {
+    uint rows, cols;
+};
+
 kernel void partials(device const uint *x [[buffer(0)]],
                      device ulong *out [[buffer(1)]],
                      constant SumParams &p [[buffer(2)]],
@@ -190,7 +195,7 @@ func TestFloat64(t *testing.T) {
 		}
 		b := c.Device().Begin()
 		b.Dispatch(partials, [3]int{1, 1, 1}, [3]int{cols, 1, 1}, metal.Buf(x, 0, x.Len()), metal.Buf(out, 0, out.Len()),
-			metal.Bytes(sumParams{rows, cols}))
+			metal.Bytes([2]uint32{rows, cols}))
 		end(t, b)
 		fails := 0
 		for j := range cols {
@@ -339,5 +344,92 @@ func TestSortRows(t *testing.T) {
 		if !slices.Equal(got, tt.want) {
 			t.Errorf("SortRows(%v, %d) = %v, want %v", tt.keys, tt.v, got, tt.want)
 		}
+	}
+}
+
+// colSumsCPU is dst + the column sums of x (rows×cols), or of x ⊙ y if y is
+// not nil, as nn's layers add them into a gradient: each column summed in
+// float64 over the rows in order, from +0, rounded once, and added into dst
+// in float32. A product of two float32s is exact in float64, so it does not
+// matter whether Go fuses it into the sum.
+func colSumsCPU(dst, x, y []float32, rows, cols int) []float32 {
+	out := slices.Clone(dst)
+	for j := range cols {
+		var s float64
+		for r := range rows {
+			v := float64(x[r*cols+j])
+			if y != nil {
+				v *= float64(y[r*cols+j])
+			}
+			s += v
+		}
+		out[j] += float32(s)
+	}
+	return out
+}
+
+// TestSumColumns: SumColumns gives each sum the CPU's bits (colSumsCPU),
+// plain and of products, recorded together: sums of 0 to 33 rows and of 0 to
+// 70 columns, widths that are no multiple of a SIMD group, into gradients
+// that start from values of their own, one X read by two sums, and the X of
+// one sum the Y of another; and maxSums + 5 sums, which take two dispatches.
+// Two runs give the same bits, and the canaries survive (arena.run).
+func TestSumColumns(t *testing.T) {
+	c := testContext(t)
+	// A sum is the indices of its X, Y (−1: none) and Dst among the specs.
+	type sum struct{ x, y, dst int }
+	mixed := []spec{
+		{7, 5, false}, {1, 5, true},
+		{33, 70, false}, {33, 70, false}, {1, 70, true},
+		{0, 3, false}, {1, 3, true},
+		{1, 1, false}, {1, 1, false}, {1, 1, true},
+		{5, 0, false}, {1, 0, true},
+		{33, 70, false}, {1, 70, true},
+		{0, 4, false}, {0, 4, false}, {1, 4, true},
+		{1, 70, true}, {1, 70, true},
+	}
+	mixedSums := []sum{{0, -1, 1}, {2, 3, 4}, {5, -1, 6}, {7, 8, 9}, {10, -1, 11}, {12, -1, 13}, {14, 15, 16},
+		{2, -1, 17}, {12, 2, 18}} // the last two: sum 1's X again, and as sum 5's Y
+	var many []spec
+	var manySums []sum
+	for k := range maxSums + 5 {
+		rows, cols, y := 1+k%3, 1+k%4, -1
+		i := len(many)
+		many = append(many, spec{rows, cols, false}, spec{rows, cols, false}, spec{1, cols, true})
+		if k%2 == 1 {
+			y = i + 1
+		}
+		manySums = append(manySums, sum{i, y, i + 2})
+	}
+	for _, tt := range []struct {
+		name  string
+		specs []spec
+		sums  []sum
+	}{
+		{"mixed", mixed, mixedSums},
+		{"more than a dispatch holds", many, manySums},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newArena(t, c, tt.specs...)
+			r := tensor.NewRNG(1)
+			for i := range a.mats {
+				a.normal(i, r, 1)
+			}
+			var sums []Sum
+			var want [][]float32
+			for _, s := range tt.sums {
+				x := a.mats[s.x]
+				sum, y := Sum{Dst: a.mats[s.dst], X: x}, []float32(nil)
+				if s.y >= 0 {
+					sum.Y, y = a.mats[s.y], a.f(s.y)
+				}
+				sums = append(sums, sum)
+				want = append(want, colSumsCPU(a.f(s.dst), a.f(s.x), y, x.Rows, x.Cols))
+			}
+			a.run(t, c, func(b *metal.Batch) { c.SumColumns(b, sums...) })
+			for k, s := range tt.sums {
+				sameFloats(t, fmt.Sprintf("sum %d", k), a.f(s.dst), want[k])
+			}
+		})
 	}
 }

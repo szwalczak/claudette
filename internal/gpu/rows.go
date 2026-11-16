@@ -66,21 +66,43 @@ func (c *Context) LayerNorm(b *metal.Batch, y, xhat, r, x, gamma, beta Mat) {
 //
 // dx (n×d) lies within derivation 10's bound of nn.LayerNorm's on the same
 // x̂ and r. dgamma and dbeta (1×d each) gain ColDots and ColSums, the CPU's
-// bits on the same dy and x̂. dx shares no float32 with the others, nor do
-// dgamma and dbeta.
+// bits on the same dy and x̂, in one dispatch (SumColumns). dx shares no
+// float32 with the others, nor do dgamma and dbeta.
 func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat, r, gamma Mat) {
+	c.checkNormDx(dx, dy, xhat, r, gamma)
+	dense("dgamma", dgamma, 1, dy.Cols)
+	dense("dbeta", dbeta, 1, dy.Cols)
+	apartAll([]named{{"dgamma", dgamma}, {"dbeta", dbeta}},
+		[]named{{"dx", dx}, {"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
+	c.SumColumns(b, Sum{Dst: dgamma, X: dy, Y: xhat}, Sum{Dst: dbeta, X: dy})
+	c.normDx(b, dx, dy, xhat, r, gamma)
+}
+
+// layerNormDx records LayerNormBackward's dx alone, without dγ and dβ: the
+// backward pass of a Model sums those with every other column sum of the
+// pass, at its end (SumColumns). It checks and panics as LayerNormBackward
+// does for dx and its inputs.
+func (c *Context) layerNormDx(b *metal.Batch, dx, dy, xhat, r, gamma Mat) {
+	c.checkNormDx(dx, dy, xhat, r, gamma)
+	c.normDx(b, dx, dy, xhat, r, gamma)
+}
+
+// checkNormDx checks the operands of LayerNormBackward's dx: dy, xhat and dx
+// n×d, r 1×n and gamma 1×d, dense, and dx apart from the others.
+func (c *Context) checkNormDx(dx, dy, xhat, r, gamma Mat) {
 	n, d := dy.Rows, dy.Cols
 	dense("dy", dy, n, d)
 	dense("xhat", xhat, n, d)
 	dense("r", r, 1, n)
 	dense("gamma", gamma, 1, d)
 	dense("dx", dx, n, d)
-	dense("dgamma", dgamma, 1, d)
-	dense("dbeta", dbeta, 1, d)
-	apartAll([]named{{"dx", dx}, {"dgamma", dgamma}, {"dbeta", dbeta}},
-		[]named{{"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
-	c.ColDots(b, dgamma, dy, xhat)
-	c.ColSums(b, dbeta, dy)
+	apartAll([]named{{"dx", dx}}, []named{{"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
+}
+
+// normDx records the kernel of LayerNormBackward's dx on operands that
+// checkNormDx has passed. Nothing is recorded for no entry.
+func (c *Context) normDx(b *metal.Batch, dx, dy, xhat, r, gamma Mat) {
+	n, d := dy.Rows, dy.Cols
 	if n*d == 0 {
 		return
 	}

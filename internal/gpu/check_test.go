@@ -109,10 +109,11 @@ func (a *arena) run(t testing.TB, c *Context, rec func(b *metal.Batch)) {
 	}
 }
 
-// TestChecks: each rule of check.go panics, in the methods of step 5, before
-// anything is recorded (D2), and the operands at the edges of the rules
-// pass: in place where a kernel may work in place, and with no entry, where
-// nothing is recorded. The matrices lie in one buffer of 100 float32s.
+// TestChecks: each rule of check.go panics, in the methods of steps 5 and 7,
+// before anything is recorded (D2), and the operands at the edges of the
+// rules pass: in place where a kernel may work in place, and with no entry,
+// where nothing is recorded. The matrices lie in one buffer of 100 float32s,
+// and another where a rule needs two.
 func TestChecks(t *testing.T) {
 	c := testContext(t)
 	buf, other := c.Device().NewBuffer(4*100), c.Device().NewBuffer(4*100)
@@ -121,6 +122,11 @@ func TestChecks(t *testing.T) {
 	ids := Dense(buf, 90, 1, 4)
 	copy(ids.Buf.Uint32s()[90:94], []uint32{0, 1, 2, 3})
 	b := c.Device().Begin()
+	// normBack records LayerNormBackward with dx and dγ, the others apart.
+	normBack := func(dx, dgamma Mat) {
+		c.LayerNormBackward(b, dx, dgamma, Dense(buf, 13, 1, 3), Dense(buf, 30, 2, 3), Dense(buf, 40, 2, 3),
+			Dense(buf, 50, 1, 2), Dense(buf, 60, 1, 3))
+	}
 	for _, tt := range []struct {
 		name, prefix string
 		f            func()
@@ -190,6 +196,37 @@ func TestChecks(t *testing.T) {
 				copy(other.Uint32s(), []uint32{0, 1, 0, 2})
 				c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), o)
 			}},
+		{"an X in another buffer", "gpu: SumColumns: x in another buffer than the first sum's",
+			func() {
+				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3)},
+					Sum{Dst: Dense(buf, 3, 1, 3), X: Dense(other, 10, 2, 3)})
+			}},
+		{"a Y in another buffer", "gpu: SumColumns: y in another buffer than the first sum's",
+			func() {
+				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3), Y: Dense(buf, 20, 2, 3)},
+					Sum{Dst: Dense(buf, 3, 1, 3), X: Dense(buf, 10, 2, 3), Y: Dense(other, 20, 2, 3)})
+			}},
+		{"a Dst in another buffer", "gpu: SumColumns: dst in another buffer than the first sum's",
+			func() {
+				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3)},
+					Sum{Dst: Dense(other, 0, 1, 3), X: Dense(buf, 10, 2, 3)})
+			}},
+		{"a Dst over another", "gpu: dst shares float32s with dst",
+			func() {
+				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3)},
+					Sum{Dst: Dense(buf, 2, 1, 3), X: Dense(buf, 10, 2, 3)})
+			}},
+		{"a Dst over another sum's X", "gpu: dst shares float32s with x",
+			func() {
+				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3)},
+					Sum{Dst: Dense(buf, 3, 1, 3), X: Dense(buf, 1, 2, 3)})
+			}},
+		{"a Y of another shape", "gpu: y is 2×2, want 2×3",
+			func() {
+				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3), Y: Dense(buf, 20, 2, 2)})
+			}},
+		{"a Dst of another width", "gpu: dst is 1×2, want 1×3",
+			func() { c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 2), X: Dense(buf, 10, 2, 3)}) }},
 		{"x̂ over y", "gpu: y shares float32s with xhat",
 			func() {
 				c.LayerNorm(b, Dense(buf, 0, 2, 3), Dense(buf, 5, 2, 3), Dense(buf, 20, 1, 2),
@@ -200,6 +237,12 @@ func TestChecks(t *testing.T) {
 				c.LayerNormBackward(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 1, 3), Dense(buf, 12, 1, 3),
 					Dense(buf, 30, 2, 3), Dense(buf, 40, 2, 3), Dense(buf, 50, 1, 2), Dense(buf, 60, 1, 3))
 			}},
+		{"dx over dy", "gpu: dx shares float32s with dy",
+			func() { normBack(Dense(buf, 32, 2, 3), Dense(buf, 10, 1, 3)) }},
+		{"dγ over γ", "gpu: dgamma shares float32s with gamma",
+			func() { normBack(Dense(buf, 0, 2, 3), Dense(buf, 61, 1, 3)) }},
+		{"dγ of another width", "gpu: dgamma is 1×2, want 1×3",
+			func() { normBack(Dense(buf, 0, 2, 3), Dense(buf, 10, 1, 2)) }},
 		{"p over dA", "gpu: da shares float32s with p",
 			func() { c.SoftmaxBackward(b, Dense(buf, 0, 3, 3), Dense(buf, 8, 3, 3)) }},
 		{"a target past V", "gpu: y holds 3 at 3, want below 3",
@@ -233,6 +276,9 @@ func TestChecks(t *testing.T) {
 	c.AddBias(b, Dense(buf, 0, 0, 3), Dense(buf, 0, 1, 3))
 	c.Embed(b, Dense(buf, 0, 0, 2), Dense(buf, 0, 1, 0), Dense(buf, 10, 3, 2), Dense(buf, 20, 4, 2), 2)
 	c.ColSums(b, Dense(buf, 0, 1, 0), Dense(buf, 0, 3, 0))
+	c.SumColumns(b)
+	c.SumColumns(b, Sum{Dst: Dense(other, 0, 1, 3), X: Dense(buf, 10, 2, 3), Y: Dense(buf, 10, 2, 3)},
+		Sum{Dst: Dense(other, 3, 1, 0), X: Dense(buf, 0, 2, 0)})
 	c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 0, 3), Dense(buf, 20, 1, 0))
 	copy(other.Uint32s(), []uint32{1, 0, 0, 1})
 	c.ScatterAdd(b, Dense(buf, 0, 2, 0), Dense(buf, 10, 2, 0), Dense(other, 0, 1, 4))

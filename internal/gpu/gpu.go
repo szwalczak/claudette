@@ -14,14 +14,14 @@
 //     add, the bias, GELU, the embedding and the gather of chosen rows.
 //   - sums.go and sums.metal: the sums that give the CPU's bits: the column
 //     sums of a bias's gradient and of LayerNorm's γ and β, in float64 by
-//     integers, and the scatter of the embedding's gradient (D12,
-//     derivations 8 and 10).
+//     integers, all of a pass's in one dispatch (step 7), and the scatter of
+//     the embedding's gradient (D12, derivations 8 and 10).
 //   - rows.go and rows.metal: the ops of one row at a time, a SIMD group
 //     each: LayerNorm, attention's masked softmax (D11) and the
 //     cross-entropy, within derivation 10's bounds of the CPU's.
 //   - model.go: the GPT on the GPU, over the memory of the CPU's gpt.Model
 //     (D7, D8): its evaluation's passes, Forward, LogitsAt and the losses
-//     (step 6).
+//     (step 6), and its training pass, LossGrad (step 7).
 //
 // The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
 // result of its arithmetic, where the CPU keeps it (TestSubnormals). So a
@@ -67,7 +67,7 @@ type Context struct {
 // MSL.
 type ops struct {
 	add, addBias, gelu, geluBackward, embed, gather            *metal.Pipeline
-	colSums, colDots, scatterAdd                               *metal.Pipeline
+	colSums, scatterAdd                                        *metal.Pipeline
 	layerNorm, layerNormBackward, softmax, softmaxBackward, ce *metal.Pipeline
 }
 
@@ -76,7 +76,7 @@ func (o *ops) pipes() map[string]**metal.Pipeline {
 	return map[string]**metal.Pipeline{
 		"add": &o.add, "add_bias": &o.addBias, "gelu": &o.gelu, "gelu_backward": &o.geluBackward,
 		"embed": &o.embed, "gather": &o.gather,
-		"col_sums": &o.colSums, "col_dots": &o.colDots, "scatter_add": &o.scatterAdd,
+		"col_sums": &o.colSums, "scatter_add": &o.scatterAdd,
 		"layernorm": &o.layerNorm, "layernorm_backward": &o.layerNormBackward,
 		"softmax": &o.softmax, "softmax_backward": &o.softmaxBackward, "cross_entropy": &o.ce,
 	}

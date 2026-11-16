@@ -1,4 +1,4 @@
-// The sums of gpu.ColSums, gpu.ColDots and gpu.ScatterAdd (step 5 of
+// The sums of gpu.SumColumns and gpu.ScatterAdd (steps 5 and 7 of
 // tasks/10b-gpu.md): sums whose order and arithmetic are the CPU's, so that
 // their bits are the CPU's (D6, derivation 8).
 //
@@ -188,48 +188,52 @@ inline uint f64_acc(uint dst, ulong s) {
     return f64_float(f64_add(f64_of(dst), f64_of(f64_float(s))));
 }
 
-// SumParams is gpu.sumParams: a rows×cols matrix, dense.
-struct SumParams {
-    uint rows, cols;
+// SumJob is gpu.sumJob: one column sum of col_sums. X, rows×cols, lies at
+// x in its buffer, and Y, of the same shape, at y in its, read only if dot;
+// the sums go into the cols float32s at dst in theirs. The job's columns are
+// those of the dispatch from first on. Every offset counts float32s.
+struct SumJob {
+    uint x, y, dst, rows, cols, first, dot;
 };
 
-// col_sums adds into dst[j] the sum of column j of x, in float64, row by row
-// in order from +0, rounded once to float32: what nn.Linear adds into its
-// bias's gradient, and nn.LayerNorm into dβ's. One thread a column. The
-// float32s are read and written as their bits.
-kernel void col_sums(device const uint *x [[buffer(0)]],
-                     device uint *dst [[buffer(1)]],
-                     constant SumParams &p [[buffer(2)]],
-                     uint j [[thread_position_in_grid]]) {
-    if (j >= p.cols) {
-        return;
+// col_sums adds into dst[j] the sum of column j of X, or of X ⊙ Y if dot, in
+// float64, row by row in order from +0, each product exact, rounded once to
+// float32: what nn.Linear adds into its bias's gradient, and nn.LayerNorm
+// into dβ and dγ. One thread a column of all the jobs' columns, which find
+// their job among the n in order of their first column: so the few columns
+// of each sum, d to 4d, fill the GPU together (step 5's Results). An exact
+// product makes a fused multiply-add and a plain one the same, so the CPU's
+// bits do not depend on whether Go fuses them. The float32s are read and
+// written as their bits.
+kernel void col_sums(device const uint *xs [[buffer(0)]],
+                     device const uint *ys [[buffer(1)]],
+                     device uint *dsts [[buffer(2)]],
+                     constant uint &n [[buffer(3)]],
+                     constant SumJob *jobs [[buffer(4)]],
+                     uint c [[thread_position_in_grid]]) {
+    uint k = 0;
+    while (k + 1 < n && jobs[k + 1].first <= c) {
+        k++;
     }
+    SumJob job = jobs[k];
+    uint j = c - job.first;
+    if (j >= job.cols) {
+        return; // past the last job's columns
+    }
+    device const uint *x = xs + job.x, *y = ys + job.y;
     ulong s = 0;
-    for (uint r = 0; r < p.rows; r++) {
-        s = f64_add(s, f64_of(x[r * p.cols + j]));
+    if (job.dot) {
+        for (uint r = 0; r < job.rows; r++) {
+            uint i = r * job.cols + j;
+            s = f64_add(s, f64_mul(x[i], y[i]));
+        }
+    } else {
+        for (uint r = 0; r < job.rows; r++) {
+            s = f64_add(s, f64_of(x[r * job.cols + j]));
+        }
     }
-    dst[j] = f64_acc(dst[j], s);
-}
-
-// col_dots adds into dst[j] the sum of x[r][j]·y[r][j] over the rows, in
-// float64 from +0, each product exact, rounded once to float32: what
-// nn.LayerNorm adds into dγ. An exact product makes a fused multiply-add and
-// a plain one the same, so the CPU's bits do not depend on whether Go fuses
-// them. One thread a column.
-kernel void col_dots(device const uint *x [[buffer(0)]],
-                     device const uint *y [[buffer(1)]],
-                     device uint *dst [[buffer(2)]],
-                     constant SumParams &p [[buffer(3)]],
-                     uint j [[thread_position_in_grid]]) {
-    if (j >= p.cols) {
-        return;
-    }
-    ulong s = 0;
-    for (uint r = 0; r < p.rows; r++) {
-        uint k = r * p.cols + j;
-        s = f64_add(s, f64_mul(x[k], y[k]));
-    }
-    dst[j] = f64_acc(dst[j], s);
+    device uint *d = dsts + job.dst + j;
+    *d = f64_acc(*d, s);
 }
 
 // ScatterParams is gpu.scatterParams: n rows of d.

@@ -1,0 +1,300 @@
+package gpu
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+
+	"llm/internal/gpt"
+	"llm/internal/nn"
+	"llm/internal/optim"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+	"llm/internal/trainer"
+)
+
+// The GPU's model is a trainer.Model.
+var _ trainer.Model = (*Model)(nil)
+
+// ends returns a random text for c and the ends of b windows of T spread
+// over it, as gpt's tests draw a batch.
+func ends(seed uint64, c gpt.Config, b int) (ids []uint16, ends []int) {
+	ids = testutil.RandomText(tensor.NewRNG(seed), (b+1)*c.T+1, c.V)
+	for k := range b {
+		ends = append(ends, (k+1)*c.T+k)
+	}
+	return ids, ends
+}
+
+// rowLosses returns the CPU's loss of every row of the windows of T ids that
+// end at ends, the terms whose mean LossGrad returns: the windows cut as
+// gpt.Model.LossGrad cuts them, through Forward and AppendLosses.
+func rowLosses(m *gpt.Model, ids []uint16, ends []int) []float64 {
+	t := m.Config.T
+	var x []uint16
+	var y []int
+	for _, e := range ends {
+		x = append(x, ids[e-t:e]...)
+		for _, id := range ids[e-t+1 : e+1] {
+			y = append(y, int(id))
+		}
+	}
+	var ce nn.CrossEntropy
+	return ce.AppendLosses(nil, m.Forward(x, t), y)
+}
+
+// grads returns a copy of the gradient of every parameter of m.
+func grads(m *gpt.Model) [][]float32 {
+	var gs [][]float32
+	for _, p := range m.Params() {
+		gs = append(gs, slices.Clone(p.Grad.Data))
+	}
+	return gs
+}
+
+// gradFloor returns the CPU's gradients of one LossGrad of the windows that
+// end at ends, from 0, and Δ of each parameter's: the largest change of one
+// of its entries when every weight moves by one ulp (derivation 6). Δ is
+// taken over each gradient's entries, as the losses' is over the rows, not
+// over the whole (step 6's Results): the gradients of the parameters differ
+// in size by orders. m's gradients end at 0.
+func gradFloor(m *gpt.Model, ids []uint16, ends []int) (cpu [][]float32, deltas []float64) {
+	ws := weights(m)
+	nudged := testutil.Nudged(ws, 3)
+	for _, p := range m.Params() {
+		g, delta := testutil.Floor(ws, nudged, func() []float32 {
+			m.ZeroGrad()
+			m.LossGrad(ids, ends)
+			return p.Grad.Data
+		})
+		cpu, deltas = append(cpu, g), append(deltas, delta)
+	}
+	m.ZeroGrad()
+	return cpu, deltas
+}
+
+// TestModelGrad: on each small model (randomModel), at B windows of T, the
+// GPU's LossGrad against the CPU's (derivation 6), with each floor measured
+// on the CPU first:
+//   - every entry of every gradient, the tied head's in C's included, lies
+//     within 10·Δ of the CPU's, Δ the floor of that parameter's gradient;
+//   - the loss lies within 10·Δ of the CPU's, Δ the floor of the rows'
+//     losses, as LossAt's does;
+//   - the CPU's LossGrad, over the GPU's buffers, gives the bits it gave
+//     before NewModel;
+//   - two runs from ZeroGrad give the same bits;
+//   - a second call adds the gradient again: twice the first, to the bit,
+//     where each entry takes one addition, and within the CPU's test's
+//     tolerance in the tables, where the scatter adds several rows into one
+//     (TestGradientsAccumulate of gpt); ZeroGrad clears every gradient.
+//
+// It logs both Δ and the largest ratios of an error to 10·Δ.
+func TestModelGrad(t *testing.T) {
+	ctx := testContext(t)
+	for _, s := range modelShapes {
+		t.Run(shapeName(s.c, s.b, s.c.T), func(t *testing.T) {
+			m := randomModel(s.c)
+			ids, ends := ends(2, s.c, s.b)
+			cpuGrads, deltas := gradFloor(m, ids, ends)
+			cpuRows, lossDelta := floor(m, func() []float64 { return rowLosses(m, ids, ends) })
+			cpuLoss := m.LossGrad(ids, ends)
+			m.ZeroGrad()
+
+			g, err := NewModel(ctx, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Release()
+			m.LossGrad(ids, ends)
+			for i, gr := range grads(m) {
+				sameFloats(t, fmt.Sprintf("the CPU's gradient %d over the GPU's buffers", i), gr, cpuGrads[i])
+			}
+
+			g.ZeroGrad()
+			loss := g.LossGrad(ids, ends)
+			once := grads(m)
+			var ratio float64
+			for i, gr := range once {
+				bound := floorFactor * deltas[i]
+				for j, x := range gr {
+					err := math.Abs(float64(x) - float64(cpuGrads[i][j]))
+					if !(err <= bound) {
+						t.Fatalf("parameter %d, entry %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g",
+							i, j, x, cpuGrads[i][j], err, bound)
+					}
+					if bound > 0 {
+						ratio = max(ratio, err/bound)
+					}
+				}
+			}
+			if err := math.Abs(loss - cpuLoss); !(err <= floorFactor*lossDelta) {
+				t.Errorf("loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", loss, cpuLoss, floorFactor*lossDelta)
+			}
+			t.Logf("the gradients' Δ: %.3g to %.3g; the largest error is %.3f of 10·Δ. The rows' losses: Δ = %.3g, the mean %.3f of 10·Δ",
+				slices.Min(deltas), slices.Max(deltas), ratio, lossDelta, math.Abs(loss-cpuLoss)/(floorFactor*lossDelta))
+			if mean := mean(cpuRows); mean != cpuLoss {
+				t.Errorf("the CPU's rows' losses have the mean %v, its LossGrad %v", mean, cpuLoss)
+			}
+
+			g.ZeroGrad()
+			if again := g.LossGrad(ids, ends); again != loss {
+				t.Errorf("two runs: losses %v and %v", loss, again)
+			}
+			for i, gr := range grads(m) {
+				sameFloats(t, fmt.Sprintf("two runs, gradient %d", i), gr, once[i])
+			}
+			g.LossGrad(ids, ends)
+			tables := map[*nn.Param]bool{m.Tok.Table: true, m.Pos.Table: true}
+			for i, p := range m.Params() {
+				for j, x := range p.Grad.Data {
+					want := 2 * once[i][j]
+					if tables[p] && !(math.Abs(float64(x-want)) <= 1e-5) || !tables[p] && math.Float32bits(x) != math.Float32bits(want) {
+						t.Fatalf("parameter %d, entry %d: %v after two calls, want %v", i, j, x, want)
+					}
+				}
+			}
+			g.ZeroGrad()
+			for i, p := range m.Params() {
+				if !testutil.IsZero(p.Grad.Data) {
+					t.Errorf("ZeroGrad left parameter %d", i)
+				}
+			}
+		})
+	}
+}
+
+// TestModelGradCheck: gpt's gradient check (derivation 11 of
+// tasks/07-gpt.md) on the GPU: the gradient of LossGrad against the central
+// difference of the GPU's own loss of the same windows, over every entry of
+// every parameter, at GradStepGPT, against GradTolDeep. The models are gpt's
+// TestGradCheck's at L = 3, tied and untied, with gpt.New's weights: V = 7,
+// T = 5, d = 12 and 3 heads. They take 4.5 s each, so under -short one runs
+// at L = 1, untied, as gpt's deeper checks run only without it. The loss
+// differentiated is LossGrad's without its backward pass, in an evaluation's
+// layout, which gives LossGrad's loss to the bit. No gradient is 0.
+func TestModelGradCheck(t *testing.T) {
+	ctx := testContext(t)
+	small := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 3}
+	cs := []gpt.Config{small, small}
+	cs[1].Untied = true
+	if testing.Short() {
+		cs = cs[1:]
+		cs[0].L = 1
+	}
+	for _, c := range cs {
+		t.Run(shapeName(c, 3, c.T), func(t *testing.T) {
+			m := gpt.New(c, tensor.NewRNG(1))
+			g, err := NewModel(ctx, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Release()
+			ids, ends := ends(2, c, 3)
+			f := func() float64 { return g.lossGrad(ids, ends, false) }
+			if loss, alone := g.LossGrad(ids, ends), f(); loss != alone {
+				t.Fatalf("LossGrad's loss %v, and %v without the backward pass", loss, alone)
+			}
+			var worst float64
+			for i, p := range m.Params() {
+				err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepGPT)
+				if testutil.Larger(err, worst) {
+					worst = err
+				}
+				if testutil.IsZero(p.Grad.Data) {
+					t.Errorf("the gradient of parameter %d is 0", i)
+				}
+			}
+			t.Logf("largest error %.1e", worst)
+			if !(worst <= testutil.GradTolDeep) {
+				t.Errorf("largest error %v, want ≤ %v", worst, testutil.GradTolDeep)
+			}
+		})
+	}
+}
+
+// TestModelDiverged: a NaN or an infinity in any parameter gives LossGrad a
+// loss that is not finite, and no panic, as on the CPU (gpt's TestDiverged):
+// that loss is how trainer.Run learns that a run diverged. The cross-entropy
+// kernel's max passes over a NaN, and its sum of exponentials takes it.
+func TestModelDiverged(t *testing.T) {
+	ctx := testContext(t)
+	c := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 2}
+	m := gpt.New(c, tensor.NewRNG(1))
+	g, err := NewModel(ctx, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Release()
+	ids, ends := ends(1, c, 2)
+	for _, bad := range []float64{math.NaN(), math.Inf(1)} {
+		for i, p := range m.Params() {
+			w := p.W.Data[0]
+			p.W.Data[0] = float32(bad)
+			if loss := g.LossGrad(ids, ends); !math.IsNaN(loss) && !math.IsInf(loss, 0) {
+				t.Errorf("%v in parameter %d: loss %v, want one that is not finite", bad, i, loss)
+			}
+			p.W.Data[0] = w
+		}
+	}
+}
+
+// recorder is a trainer.Model that keeps the window ends of its first
+// LossGrad, the first step's batch, whose floor a test measures afterwards.
+type recorder struct {
+	trainer.Model
+	first []int
+}
+
+func (r *recorder) LossGrad(ids []uint16, ends []int) float64 {
+	if r.first == nil {
+		r.first = slices.Clone(ends)
+	}
+	return r.Model.LossGrad(ids, ends)
+}
+
+// TestModelTrain: trainer.Run takes the GPU's model, with AdamW and the
+// clipped norm on the CPU over its buffers (D8). Ten steps of AdamW from the
+// same weights and the same seed, on the CPU's model and on the GPU's: the
+// first step draws the same windows on both, and its loss lies within 10·Δ of
+// the CPU's, Δ the floor of the rows' losses of that batch, measured on the
+// CPU from the same weights. The later steps' are logged after it, with the
+// val of the log's points: they drift apart, since the weights after a step
+// differ by roundings, and training is chaotic (derivation 6).
+func TestModelTrain(t *testing.T) {
+	ctx := testContext(t)
+	c := modelShapes[0].c
+	text := testutil.RandomText(tensor.NewRNG(2), 20*c.T, c.V)
+	train := gpt.Windows(testutil.SpanRanges(1, len(text)), c.T)
+	val := train.List()[:5]
+	run := func(m trainer.Model) (losses []float64, log []trainer.Point) {
+		tc := trainer.Config{Batch: 4, Steps: 10, Every: 5, LR: optim.Constant(3e-3), Clip: 1, Seed: 3,
+			Tick: func(k trainer.Tick) { losses = append(losses, k.Loss) }}
+		opt := optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01)
+		return losses, trainer.Run(m, text, train, val, opt, tc)
+	}
+	cpu := &recorder{Model: randomModel(c)}
+	cpuLosses, cpuLog := run(cpu)
+	_, g := newModel(t, ctx, c)
+	gpu := &recorder{Model: g}
+	losses, log := run(gpu)
+	if len(losses) != 10 || len(cpuLosses) != 10 || len(log) != len(cpuLog) {
+		t.Fatalf("%d and %d steps, %d and %d points; want 10 steps on each", len(losses), len(cpuLosses), len(log), len(cpuLog))
+	}
+	if !slices.Equal(gpu.first, cpu.first) {
+		t.Fatalf("the first step's windows end at %v on the GPU, at %v on the CPU", gpu.first, cpu.first)
+	}
+
+	m := randomModel(c)
+	_, delta := floor(m, func() []float64 { return rowLosses(m, text, cpu.first) })
+	if err := math.Abs(losses[0] - cpuLosses[0]); !(err <= floorFactor*delta) {
+		t.Errorf("the first step's loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", losses[0], cpuLosses[0], floorFactor*delta)
+	}
+	t.Logf("the first step: Δ = %.3g, the losses %.3f of 10·Δ apart", delta, math.Abs(losses[0]-cpuLosses[0])/(floorFactor*delta))
+	for s := range losses {
+		t.Logf("step %2d: the CPU's loss %.7f, the GPU's %.7f, %.2g apart", s+1, cpuLosses[s], losses[s], losses[s]-cpuLosses[s])
+	}
+	for k, p := range log {
+		t.Logf("point at step %2d: val %.7f on the CPU, %.7f on the GPU", p.Step, cpuLog[k].Val, p.Val)
+	}
+}
