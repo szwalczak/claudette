@@ -31,8 +31,13 @@ func arg(m Mat) metal.Arg { return metal.Buf(m.Buf, 4*m.Off, 4*m.Rows*m.Cols) }
 
 // overlap says whether the dense a and b share a float32. A matrix with no
 // entry shares none.
-func overlap(a, b Mat) bool {
-	na, nb := a.Rows*a.Cols, b.Rows*b.Cols
+func overlap(a, b Mat) bool { return meets(a, a.Rows*a.Cols, b, b.Rows*b.Cols) }
+
+// meets says whether the na float32s from a.Off and the nb from b.Off share
+// one: they lie in one buffer, neither is empty, and each begins before the
+// other ends. MatMul's checks read the spans of its operands so (prepare),
+// and the other kernels' their dense matrices (overlap).
+func meets(a Mat, na int, b Mat, nb int) bool {
 	return a.Buf == b.Buf && na > 0 && nb > 0 && a.Off < b.Off+nb && b.Off < a.Off+na
 }
 

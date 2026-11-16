@@ -24,6 +24,8 @@
 //     (step 6), and its training pass, LossGrad (step 7), which cmd/train
 //     -gpu trains with, and whose time a profile reads by kind of kernel
 //     (step 8).
+//   - arena.go: the matrices of a pass, laid out in one buffer that grows to
+//     the largest pass (derivation 9).
 //
 // The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
 // result of its arithmetic, where the CPU keeps it (TestSubnormals). So a

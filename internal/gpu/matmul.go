@@ -213,7 +213,7 @@ func prepare(dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) (g gemm,
 		m    Mat
 		span int
 	}{{"a", a, sa}, {"b", bm, sb}} {
-		if x.m.Buf == dst.Buf && x.span > 0 && x.m.Off < dst.Off+sc && dst.Off < x.m.Off+x.span {
+		if meets(x.m, x.span, dst, sc) {
 			panic(fmt.Sprintf("gpu: dst shares float32s with %s: dst %v, %s %v", x.name, dst, x.name, x.m))
 		}
 	}

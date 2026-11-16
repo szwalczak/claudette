@@ -6,7 +6,8 @@
 // operations of the hardware, join the lanes (derivation 5).
 // So a row's bits depend on that row alone, and on its length, never on the
 // other rows or their count (D6). A SIMD group past the last row returns
-// whole; the kernels have no barrier that it would miss.
+// whole; the kernels have no threadgroup barrier that it would miss, and
+// cross_entropy's simdgroup_barrier is its own SIMD group's.
 
 #include <metal_stdlib>
 using namespace metal;

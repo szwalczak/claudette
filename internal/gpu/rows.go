@@ -69,7 +69,7 @@ func (c *Context) LayerNorm(b *metal.Batch, y, xhat, r, x, gamma, beta Mat) {
 // bits on the same dy and x̂, in one dispatch (SumColumns). dx shares no
 // float32 with the others, nor do dgamma and dbeta.
 func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat, r, gamma Mat) {
-	c.checkNormDx(dx, dy, xhat, r, gamma)
+	checkNormDx(dx, dy, xhat, r, gamma)
 	dense("dgamma", dgamma, 1, dy.Cols)
 	dense("dbeta", dbeta, 1, dy.Cols)
 	apartAll([]named{{"dgamma", dgamma}, {"dbeta", dbeta}},
@@ -83,13 +83,13 @@ func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat,
 // pass, at its end (SumColumns). It checks and panics as LayerNormBackward
 // does for dx and its inputs.
 func (c *Context) layerNormDx(b *metal.Batch, dx, dy, xhat, r, gamma Mat) {
-	c.checkNormDx(dx, dy, xhat, r, gamma)
+	checkNormDx(dx, dy, xhat, r, gamma)
 	c.normDx(b, dx, dy, xhat, r, gamma)
 }
 
 // checkNormDx checks the operands of LayerNormBackward's dx: dy, xhat and dx
 // n×d, r 1×n and gamma 1×d, dense, and dx apart from the others.
-func (c *Context) checkNormDx(dx, dy, xhat, r, gamma Mat) {
+func checkNormDx(dx, dy, xhat, r, gamma Mat) {
 	n, d := dy.Rows, dy.Cols
 	dense("dy", dy, n, d)
 	dense("xhat", xhat, n, d)

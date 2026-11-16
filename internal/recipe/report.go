@@ -170,8 +170,9 @@ func (x *Run) named() string {
 // a resumed run goes on from, a line for each point of the log that the run
 // logs, whether training stopped, and the train and val loss of the last
 // point. A GPT's batches are windows, of which it counts those that lie in
-// train, and an epoch reads as many ids as the train positions hold. At Eval > 0 the last val is a sample's, and the report ends with all of
-// val, once (D13 of tasks/08-tinystories.md), for a model trained to its last
+// train, and an epoch reads as many ids as the train positions hold. At
+// Eval > 0 the last val is a sample's, and the report ends with all of val,
+// once (D13 of tasks/08-tinystories.md), for a model trained to its last
 // step that did not diverge: not after a Save that failed or a Done. It trains
 // with a copy of x.TC whose Report it sets, and with x.Clock its Tick, in place
 // of any the caller set there; x.TC.From resumes the run, and x.TC.Save is
