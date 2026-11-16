@@ -227,17 +227,27 @@ func (c *Corpus) PrintContinuations(out *cli.Printer, prompts []string, pad, n, 
 // drops it, and says that the sample ended. By causality that is the Cut of
 // Generate's first n ids, without drawing the ids after the end. On any other
 // corpus nothing ends a sample early, and it draws n ids. Bound to m and s, it
-// is a Continuer.
+// is a Continuer. It is the function Continue with c's Ends.
+//
+// Panics if n < 0, and as m.Generate does.
+func (c *Corpus) Continue(m Model, rng *tensor.RNG, start []uint16, n int, s *nn.Sampler) (ids []uint16, ended bool) {
+	return Continue(m, c.Ends, rng, start, n, s)
+}
+
+// Continue draws at most n ids after start from m's Generate with rng and s,
+// and stops at the first id that ends reports, which it drops, with ended true
+// (D4 of tasks/09-inference.md): a corpus's Ends, or GPT-2's <|endoftext|> in
+// the studio (step 10 of tasks/10-gpt2.md).
 //
 // Contract:
-//   - ids are those of Generate's first n up to the first <|endoftext|>, which
-//     ended says came within the n; ended is false on a corpus of other text
-//   - it draws one value of rng per id, an <|endoftext|> included, and none
+//   - ids are those of Generate's first n up to the first that ends, which
+//     ended says came within the n; ended is false if none of the n did
+//   - it draws one value of rng per id, the one that ends included, and none
 //     after the last id it reads
 //   - n = 0 draws nothing, and the sample has not ended
 //
 // Panics if n < 0, and as m.Generate does.
-func (c *Corpus) Continue(m Model, rng *tensor.RNG, start []uint16, n int, s *nn.Sampler) (ids []uint16, ended bool) {
+func Continue(m Model, ends func(id uint16) bool, rng *tensor.RNG, start []uint16, n int, s *nn.Sampler) (ids []uint16, ended bool) {
 	if n < 0 {
 		panic(fmt.Sprintf("recipe: Continue: n = %d, want ≥ 0", n))
 	}
@@ -247,7 +257,7 @@ func (c *Corpus) Continue(m Model, rng *tensor.RNG, start []uint16, n int, s *nn
 		return ids, false
 	}
 	for id := range gen {
-		if c.Ends(id) {
+		if ends(id) {
 			return ids, true
 		}
 		if ids = append(ids, id); len(ids) == n {

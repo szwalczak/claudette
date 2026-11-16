@@ -51,10 +51,11 @@ const eventGap = 250 * time.Millisecond
 //     checkpoint's; they answer with the status after the action.
 //   - GET /api/checkpoints is {"checkpoints"}: s.Checkpoints(), the names that
 //     /api/load takes.
-//   - POST /api/sample takes {"prompt", "n", "seed", "temp", "topk", "topp"},
-//     the last three a sampler's settings, 1, 0 and 1 if left out, and answers
-//     {"text", "step"}; POST /api/score takes {"text"} and answers s.Score of
-//     it.
+//   - POST /api/sample takes {"model", "prompt", "n", "seed", "temp", "topk",
+//     "topp"}, the last three a sampler's settings, 1, 0 and 1 if left out, and
+//     answers {"text", "step"}; POST /api/score takes {"model", "text"} and
+//     answers s.Score of it. The model is a Source: "gpt2" for GPT-2, and the
+//     session's model if left out (step 10 of tasks/10-gpt2.md).
 //   - GET /chart/{name}.svg is s.Chart(name), and GET
 //     /chart/compare.svg?runs=1,3 s.Compare of the runs 1 and 3 (D15).
 //   - GET /log.csv is s.WriteCSV.
@@ -119,6 +120,7 @@ func Handler(s *Session) http.Handler {
 	mux.HandleFunc("POST /api/sample", func(w http.ResponseWriter, r *http.Request) {
 		plain := nn.Plain() // a setting left out is plain sampling's
 		q := struct {
+			Model  Source  `json:"model"`
 			Prompt string  `json:"prompt"`
 			N      int     `json:"n"`
 			Seed   uint64  `json:"seed"`
@@ -130,7 +132,7 @@ func Handler(s *Session) http.Handler {
 			fail(w, err)
 			return
 		}
-		text, step, err := s.Sample(q.Prompt, q.N, q.Seed, &nn.Sampler{Temp: q.Temp, TopK: q.TopK, TopP: q.TopP})
+		text, step, err := s.Sample(q.Model, q.Prompt, q.N, q.Seed, &nn.Sampler{Temp: q.Temp, TopK: q.TopK, TopP: q.TopP})
 		if err != nil {
 			fail(w, err)
 			return
@@ -142,13 +144,14 @@ func Handler(s *Session) http.Handler {
 	})
 	mux.HandleFunc("POST /api/score", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
-			Text string `json:"text"`
+			Model Source `json:"model"`
+			Text  string `json:"text"`
 		}
 		if err := decode(w, r, &q); err != nil {
 			fail(w, err)
 			return
 		}
-		sc, err := s.Score(q.Text)
+		sc, err := s.Score(q.Model, q.Text)
 		if err != nil {
 			fail(w, err)
 			return

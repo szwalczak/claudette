@@ -199,17 +199,25 @@ func Path(dir, name string) string {
 	return filepath.Join(dir, src.File)
 }
 
-// Write writes f into a new directory of t, each file under the name of its
-// source in fetch's registry (gpt2, gpt2-config, gpt2-vocab and
-// gpt2-merges), the weights unpadded with GPT-2's metadata, and returns the
+// Write writes f into a new directory of t, as WriteTo does, and returns the
 // directory.
 func (f Files) Write(t testing.TB) string {
+	t.Helper()
+	dir := t.TempDir()
+	f.WriteTo(t, dir)
+	return dir
+}
+
+// WriteTo writes f into dir, which exists, each file under the name of its
+// source in fetch's registry (gpt2, gpt2-config, gpt2-vocab and gpt2-merges),
+// the weights unpadded with GPT-2's metadata: beside a corpus that another
+// test wrote there, say, as the studio reads both from one directory.
+func (f Files) WriteTo(t testing.TB, dir string) {
 	t.Helper()
 	config, err := json.Marshal(f.Config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
 	for name, data := range map[string][]byte{
 		"gpt2":        safetest.Encode(f.Tensors, map[string]string{"format": "pt"}, 0),
 		"gpt2-config": config,
@@ -220,5 +228,4 @@ func (f Files) Write(t testing.TB) string {
 			t.Fatal(err)
 		}
 	}
-	return dir
 }

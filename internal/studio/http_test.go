@@ -172,6 +172,13 @@ func TestRoutes(t *testing.T) {
 		{"train while empty", "POST", "/api/train", "", 409, "application/json", "train while empty", ""},
 		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},
 		{"a score while empty", "POST", "/api/score", `{"text":"ąb"}`, 409, "application/json", "score while empty", ""},
+		{"a model that is not one", "POST", "/api/sample", `{"model":"gpt3","n":1}`, 400, "application/json", `the model "gpt3"`, ""},
+		{"a score of a model that is not one", "POST", "/api/score", `{"model":"ours","text":"ąb"}`, 400, "application/json",
+			`the model "ours"`, ""},
+		{"a sample of GPT-2 too long", "POST", "/api/sample", `{"model":"gpt2","n":1001}`, 400, "application/json",
+			"a sample of 1001 ids after a prompt of 0 characters, want 0 to 1000", ""},
+		{"GPT-2 not fetched", "POST", "/api/score", `{"model":"gpt2","text":"ąb"}`, 400, "application/json",
+			"run go run ./cmd/fetch gpt2-config", ""},
 		{"a chart while empty", "GET", "/chart/loss.svg", "", 409, "application/json", "chart while empty", ""},
 		{"the log while empty", "GET", "/log.csv", "", 409, "application/json", "csv while empty", ""},
 		{"a compare chart while empty", "GET", "/chart/compare.svg?runs=1", "", 400, "application/json",
@@ -203,7 +210,7 @@ func TestRoutes(t *testing.T) {
 		{"a setting of the wrong type", "POST", "/api/sample", `{"n":1,"topk":0.5}`, 400, "application/json", "cannot unmarshal number 0.5", ""},
 		{"a score at step 0", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json",
 			`{"pieces":["ą","b"],"tokens":[1,1],"uniform":1.0986122886681096,"unit":"character","step":0,` +
-				`"loss":[1.0986122886681096,1.0986122886681096],"mean":1.0986122886681096}`, ""},
+				`"loss":[1.0986122886681096,1.0986122886681096],"mean":1.0986122886681096,"bits":1.0566416671474375}`, ""},
 		{"a score of no text", "POST", "/api/score", `{}`, 400, "application/json", "score a text of 0 characters, want 1 to 10000", ""},
 		{"a text outside the vocabulary", "POST", "/api/score", `{"text":"ąx"}`, 400, "application/json",
 			`score: tokenizer: Encode: character 'x' (U+0078) at byte 2 is not in the vocabulary`, ""},
@@ -434,7 +441,7 @@ func TestCheckpointsRoute(t *testing.T) {
 func TestSampleRoute(t *testing.T) {
 	s, _ := built(t, small())
 	srv := serve(t, s)
-	plain, _, err := s.Sample("ąb", 40, 1, nil)
+	plain, _, err := s.Sample(Ours, "ąb", 40, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +456,7 @@ func TestSampleRoute(t *testing.T) {
 		{`,"topp":0.01`, &nn.Sampler{Temp: 1, TopP: 0.01}},
 		{`,"temp":0.5,"topk":2,"topp":0.01`, &nn.Sampler{Temp: 0.5, TopK: 2, TopP: 0.01}},
 	} {
-		text, _, err := s.Sample("ąb", 40, 1, tt.sp)
+		text, _, err := s.Sample(Ours, "ąb", 40, 1, tt.sp)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -465,7 +472,7 @@ func TestSampleRoute(t *testing.T) {
 	wait(t, s, Done)
 	var texts []string
 	for seed := range uint64(2) {
-		text, step, err := s.Sample("ąb", 40, seed, nil)
+		text, step, err := s.Sample(Ours, "ąb", 40, seed, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -490,7 +497,7 @@ func TestScoreRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
-	sc, err := s.Score("ąb\nb")
+	sc, err := s.Score(Ours, "ąb\nb")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,6 +505,53 @@ func TestScoreRoute(t *testing.T) {
 	_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/score", `{"text":"ąb\nb"}`)
 	if err != nil || body != want || sc.Step != small().Steps {
 		t.Errorf("%q %v, want %q at step %d", body, err, want, small().Steps)
+	}
+}
+
+// TestGPT2Route (step 10 of tasks/10-gpt2.md): /api/sample and /api/score of
+// the model "gpt2" answer what Sample and Score of GPT2 make of their bodies,
+// at step 0, while the session's model is Empty and then once it has trained.
+// "model": "" is the session's model, as no key is.
+func TestGPT2Route(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	withGPT2(t, dir)
+	s := newSession(t, dir)
+	srv := serve(t, s)
+	check := func(when string) {
+		t.Helper()
+		text, _, err := s.Sample(GPT2, "ąb", 20, 3, &nn.Sampler{Temp: 0.8, TopK: 50, TopP: 0.9})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc, err := s.Score(GPT2, "ąb\nb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct{ path, body, want string }{
+			{"/api/sample", `{"model":"gpt2","prompt":"ąb","n":20,"seed":3,"temp":0.8,"topk":50,"topp":0.9}`,
+				fmt.Sprintf(`{"text":%s,"step":0}`+"\n", jsonOf(t, text))},
+			{"/api/score", `{"model":"gpt2","text":"ąb\nb"}`, jsonOf(t, sc) + "\n"},
+		} {
+			if _, _, body, err := request(srv.Client(), "POST", srv.URL+tt.path, tt.body); err != nil || body != tt.want {
+				t.Errorf("%s: POST %s %s = %q %v, want %q", when, tt.path, tt.body, body, err, tt.want)
+			}
+		}
+	}
+	check("empty")
+	if err := s.Build(small()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Train(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s, Done)
+	check("done")
+	sc, err := s.Score(Ours, "ąb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/score", `{"model":"","text":"ąb"}`); err != nil || body != jsonOf(t, sc)+"\n" {
+		t.Errorf(`POST /api/score {"model":""} = %q %v, want the session's model's score %q`, body, err, jsonOf(t, sc))
 	}
 }
 

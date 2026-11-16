@@ -15,6 +15,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/gpt2/gpt2test"
 	"llm/internal/safetensors"
@@ -134,6 +135,36 @@ func TestLoadTokenizer(t *testing.T) {
 	if n := testutil.OpenFiles(); n != files {
 		t.Errorf("LoadTokenizer of an empty merges.txt: %d files open after, %d before", n, files)
 	}
+}
+
+// TestPrompt (D10, step 10 of tasks/10-gpt2.md): a prompt is the text's ids,
+// with nothing in front; an empty one is <|endoftext|> alone, and the name of
+// <|endoftext|> in a text is its bytes, not the special id. A tokenizer without
+// <|endoftext|> panics.
+func TestPrompt(t *testing.T) {
+	dir := gpt2test.Of(gpt2test.Random(small, 1)).Write(t)
+	tok, err := LoadTokenizer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eot, _ := tok.Special(tokenizer.EndOfText)
+	for _, text := range []string{"", "ąb", "aaaa b", tokenizer.EndOfText, "\xff"} {
+		want := []uint16{uint16(eot)}
+		if ids, _ := tok.Encode(text); len(ids) > 0 {
+			want = dataset.Uint16s(ids)
+		}
+		if got := Prompt(tok, text); !slices.Equal(got, want) || text != "" && slices.Contains(got, uint16(eot)) {
+			t.Errorf("Prompt(%q) = %v, want %v", text, got, want)
+		}
+	}
+	words := tokenizer.NewWords(tokenizer.SplitGPT2)
+	words.Add("ab ab", 1)
+	plain, _, err := tokenizer.TrainBPE(words, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustPanicWith(t, "no <|endoftext|>", "gpt2: Prompt: a tokenizer without <|endoftext|>",
+		func() { Prompt(plain, "") })
 }
 
 // counter is an io.ReaderAt that counts its reads by their offset and length.

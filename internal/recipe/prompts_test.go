@@ -432,6 +432,13 @@ func TestContinueScripted(t *testing.T) {
 		}
 	}
 	testutil.MustPanicWith(t, "n = -1", "recipe: Continue: n = -1", func() { stories.Continue(&scripted{}, nil, nil, -1, nil) })
+	// The function, with an end of its own: GPT-2's in the studio (step 10 of
+	// tasks/10-gpt2.md).
+	m := &scripted{script: []uint16{3, 9, 4, 7, 5}}
+	if ids, ended := Continue(m, func(id uint16) bool { return id == 7 }, nil, nil, 5, nil); !slices.Equal(ids, []uint16{3, 9, 4}) ||
+		!ended || m.drawn != 4 {
+		t.Errorf("ending at 7: %v, ended %v, %d made; want [3 9 4], true, 4", ids, ended, m.drawn)
+	}
 }
 
 // TestContinue (D4 of tasks/09-inference.md): on a corpus of stories, and a

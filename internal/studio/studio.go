@@ -12,7 +12,9 @@
 // A session saves its model as a checkpoint, loads one, and resumes a run that
 // was stopped (checkpoints.go, step 12 of tasks/08-tinystories.md). It samples
 // at a temperature, with top-k and top-p, through a GPT's cache, and a sample
-// on stories ends with its story (step 12 of tasks/09-inference.md).
+// on stories ends with its story (step 12 of tasks/09-inference.md). Beside its
+// model, it samples and scores with GPT-2, which it reads from the data
+// directory and never trains (Source, step 10 of tasks/10-gpt2.md).
 package studio
 
 import (
@@ -27,6 +29,8 @@ import (
 	"unicode/utf8"
 
 	"llm/internal/dataset"
+	"llm/internal/gpt"
+	"llm/internal/gpt2"
 	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/recipe"
@@ -57,8 +61,9 @@ const (
 // saved or resumed, but it can score a text: its losses are NaN or +Inf. A run
 // that has done all its steps cannot be resumed.
 // The compare chart reads only the runs that have ended (D15), so it is
-// allowed in every state; like every action, it is refused once the session
-// is closed.
+// allowed in every state, and so are a sample and a score of GPT-2, which
+// needs no model of the session's (Source); like every action, they are
+// refused once the session is closed.
 type action string
 
 const (
@@ -72,6 +77,7 @@ const (
 	save    action = "save"
 	load    action = "load"
 	resume  action = "resume"
+	useGPT2 action = "gpt2" // a sample or a score of GPT-2
 )
 
 var needs = map[action][]State{
@@ -85,6 +91,7 @@ var needs = map[action][]State{
 	save:    {Done},
 	load:    {Empty, Ready, Done},
 	resume:  {Done},
+	useGPT2: {Empty, Ready, Training, Stopping, Done},
 }
 
 var (
@@ -106,7 +113,35 @@ var (
 // still reads T ids for each, so it holds the owner, and its run, for longer:
 // 3.3 s and 6.6 s, which is why the page's GPT is the first. A text to score
 // is bounded as a prompt is.
-const maxPrompt, maxSample = 10000, 10000
+//
+// GPT-2 draws an id in about 20 ms on the CPU, 300 times the page's GPT's
+// 0.064 ms, so its sample is bounded at 1,000 ids, about 20 s (step 10 of
+// tasks/10-gpt2.md). Its score of 10,000 characters of Shakespeare, 2,805 of its
+// tokens, takes 5 s.
+const maxPrompt, maxSample, maxGPT2Sample = 10000, 10000, 1000
+
+// Source is the model that Sample and Score use (step 10 of tasks/10-gpt2.md),
+// as the API's key "model" names it: Ours, the session's model, which Build
+// builds or Load loads and which trains here; or GPT2, GPT-2 (124M) as OpenAI
+// trained it, which the session reads from its data directory as gpt2.Load
+// does, the first time it is used, and keeps, about 2.5 GB. GPT-2 needs no model
+// of the session's and changes nothing of it: its sample or its score while
+// Training is served between two steps, as the session's own are. So the same
+// text is scored by both, piece by piece, and in bits per byte (Score.Bits).
+type Source string
+
+const (
+	Ours Source = ""
+	GPT2 Source = "gpt2"
+)
+
+// check returns an error unless src is Ours or GPT2.
+func (src Source) check() error {
+	if src != Ours && src != GPT2 {
+		return fmt.Errorf("studio: the model %q, want %q for the session's or %q for GPT-2", string(src), string(Ours), string(GPT2))
+	}
+	return nil
+}
 
 // Status is a copy of what the page shows of a session (D12), taken at one
 // moment, so that its fields agree with each other. Its JSON (D10, json.go)
@@ -184,19 +219,29 @@ type RunSummary struct {
 // at the steps done when it was scored. On characters a piece is one character
 // and one id. On tokens it is as few tokens as make whole characters (cut), and
 // its loss the sum over them, so a character whose token is half of it has two
-// tokens over it. The context of the first ids reaches before the text, into the
-// line breaks of recipe.Recipe.Pad, as those of a short prompt (recipe.Corpus.Prompt),
-// so that every piece is scored and the first as the start of a line. Its JSON
-// (json.go) writes Losses as "loss", and a loss or a Mean that is not finite as
-// null.
+// tokens over it. The context of the first ids reaches before the text, into
+// the ids of an empty prompt (lm.start): the line breaks of recipe.Recipe.Pad on
+// a text, as those of a short prompt (recipe.Corpus.Prompt), and <|endoftext|>
+// on stories and for GPT-2. So every piece is scored, the first as the start of
+// a line, a story or a document. Its JSON (json.go) writes Losses as "loss",
+// and a loss, a Mean or Bits that is not finite as null.
+//
+// Bits is the text's loss in bits for each of its B bytes of UTF-8, the one
+// loss that compares models of different tokenizers (derivation 6 of
+// tasks/06-bpe.md, step 10 of tasks/10-gpt2.md):
+//
+//	bits = Σ_t ℓ_t / (B · ln 2)
+//
+// over every id of the text, since the ids decode to its bytes, each once.
 type Score struct {
 	Pieces  []string  `json:"pieces"`  // the text's pieces, in order, which join to the text
 	Tokens  []int     `json:"tokens"`  // the ids of each piece, 1 each on characters
 	Losses  []float64 `json:"-"`       // ℓ of each piece; NaN or +Inf where the logits are not finite
 	Mean    float64   `json:"-"`       // the mean loss of an id: the text's loss, as the val loss is the val split's
+	Bits    float64   `json:"-"`       // the text's loss in bits per byte
 	Uniform float64   `json:"uniform"` // ln V: the loss of every id under a uniform guess
 	Unit    string    `json:"unit"`    // what an id is: "character" or "token" (recipe.Corpus.Unit)
-	Step    int       `json:"step"`    // the steps done
+	Step    int       `json:"step"`    // the steps done; 0 for GPT-2, which does none here
 }
 
 // Session is the studio's one session (D3): at most one model, its recipe,
@@ -221,6 +266,10 @@ type Session struct {
 	quit    chan struct{} // closed by Close: the owner returns
 	ended   chan struct{} // closed once the owner has returned
 
+	// gpt2 is GPT-2 once the owner has loaded it (loadGPT2): nil before its
+	// first use. It is the owner's alone.
+	gpt2 *lm
+
 	mu     sync.Mutex // guards the fields below, and those of m
 	state  State
 	m      *model // nil while Empty
@@ -241,12 +290,55 @@ type ended struct {
 	log     []trainer.Point
 }
 
+// lm is a model as Sample and Score use it, with the conventions of its text
+// (step 10 of tasks/10-gpt2.md): the session's, on its corpus (ours), or GPT-2,
+// on its own (pretrained). Its fields are the owner's to use, and never change.
+type lm struct {
+	net    recipe.Model
+	tok    tokenizer.Tokenizer
+	unit   string                                  // what an id is: "character" or "token"
+	start  func(text string) ([]uint16, error)     // the ids that a sample continues; of "", the context of a text scored
+	ends   func(id uint16) bool                    // whether id ends a sample
+	losses func(ids []uint16, pos []int) []float64 // the loss of each position of pos, as Score reads them
+}
+
+// ours returns the lm of the run x on the corpus c: its model, which scores a
+// text at the stride 1, and the corpus's conventions. A prompt is padded to
+// recipe.Recipe.Pad as recipe.Corpus.Prompt pads it, after <|endoftext|> on
+// stories, which ends a sample there (D14 of tasks/09-inference.md).
+func ours(x *recipe.Run, c *recipe.Corpus) lm {
+	pad := x.Recipe.Pad()
+	return lm{net: x.Model, tok: c.Tok, unit: c.Unit, ends: c.Ends, losses: x.Model.Losses,
+		start: func(text string) ([]uint16, error) { return c.Prompt(text, pad) }}
+}
+
+// pretrained returns the lm of GPT-2, m with its tokenizer tok, as gpt2.Load
+// reads them (step 10 of tasks/10-gpt2.md). A prompt is gpt2.Prompt's, as
+// cmd/sample -gpt2 draws from it: the text with nothing in front, and
+// <|endoftext|> alone for an empty one, which is so the context of a text
+// scored, the start of a document. <|endoftext|> ends a sample, as it ends a
+// document. A text scored is read at the stride T/2 (gpt.Config.LogStride),
+// the shift of Generate: within the window of T = 1,024 ids that is the stride
+// 1, and past it each id reads 513 to 1,024 ids before it, for a pass of the
+// window every 512 ids, where the stride 1 takes one for every id: a text of
+// 1,100 ids took 64 s at the stride 1, in 77 passes, and one of 2,805 takes 5 s
+// at T/2.
+func pretrained(m *gpt.Model, tok *tokenizer.BPE) lm {
+	eot, _ := tok.Special(tokenizer.EndOfText) // gpt2.Load's tokenizer has it, the last id
+	return lm{net: m, tok: tok, unit: "token",
+		start:  func(text string) ([]uint16, error) { return gpt2.Prompt(tok, text), nil },
+		ends:   func(id uint16) bool { return int(id) == eot },
+		losses: func(ids []uint16, pos []int) []float64 { return m.LossesAt(ids, pos, m.Config.LogStride()) }}
+}
+
 // model is a model built by Build or loaded by Load, and what its run has
 // published. The owner writes its fields under the session's mutex, and only
 // appends to ticks and log, so that a reader that took them under the mutex
 // may go on reading them once it has released it: what it took is never
 // written again (snapshot).
 type model struct {
+	lm lm // what Sample and Score use of it: the run's model on its corpus (ours)
+
 	recipe   recipe.Recipe
 	command  string
 	corpus   *recipe.Corpus
@@ -446,8 +538,9 @@ func (s *Session) Build(r recipe.Recipe) error {
 // bigram, and what 1 nat is in bits per byte at its train and val columns.
 func newModel(x *recipe.Run, c *recipe.Corpus) *model {
 	baseline, _ := c.Baseline()
-	return &model{recipe: x.Recipe, command: commandLine(x.Recipe), corpus: c, run: x, params: x.Model.NumParams(),
-		baseline: baseline, trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)), valBits: c.BitsPerNat(x.Val)}
+	return &model{lm: ours(x, c), recipe: x.Recipe, command: commandLine(x.Recipe), corpus: c, run: x,
+		params: x.Model.NumParams(), baseline: baseline, trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)),
+		valBits: c.BitsPerNat(x.Val)}
 }
 
 // commandLine returns the command that runs r (done-when 2, done-when 6 of
@@ -587,45 +680,93 @@ func (s *Session) stopRun() {
 	}
 }
 
-// Sample draws at most n ids after prompt from the session's model (D9 of
+// Sample draws at most n ids after prompt from the model of src (D9 of
 // tasks/04-mlp.md) by the sampler sp, nil for plain sampling, with the RNG of
 // seed, and returns them as text, with the steps done when they were drawn. It
 // draws through the model's Generate, which a GPT runs through its cache, and
-// on a corpus of stories it stops at the first <|endoftext|>, which it drops
-// (recipe.Corpus.Continue, D14 of tasks/09-inference.md). A token can be half a
-// character, so what is not UTF-8 shows as U+FFFD (D14 of tasks/07-gpt.md). The
-// prompt is padded to recipe.Recipe.Pad as recipe.Corpus.Prompt does. While
+// stops at the first id that ends a sample (lm.ends), which it drops
+// (recipe.Continue, D14 of tasks/09-inference.md): <|endoftext|> on a corpus of
+// stories and for GPT-2. A token can be half a character, so what is not UTF-8
+// shows as U+FFFD (D14 of tasks/07-gpt.md). The prompt is the lm's start: padded
+// to recipe.Recipe.Pad as recipe.Corpus.Prompt does, or GPT-2's (Source). While
 // Training it is served between two steps, and changes no number of the run
-// (design note 2). It returns an error for n outside 0 … 10,000, a prompt of
-// more than 10,000 characters or one that the vocabulary cannot encode, or a
-// sampler that fails nn.Sampler.Check, and an error wrapping ErrState before
-// the first Build or for a model that diverged.
-func (s *Session) Sample(prompt string, n int, seed uint64, sp *nn.Sampler) (text string, step int, err error) {
-	if n < 0 || n > maxSample || utf8.RuneCountInString(prompt) > maxPrompt {
+// (design note 2). It returns an error for a src that is neither Ours nor GPT2,
+// for n outside 0 … 10,000, or 0 … 1,000 for GPT-2, a prompt of more than 10,000
+// characters or one that the vocabulary cannot encode, a sampler that fails
+// nn.Sampler.Check, and GPT-2's files that gpt2.Load refuses; an error wrapping
+// ErrState for the session's model before the first Build, or one that
+// diverged.
+func (s *Session) Sample(src Source, prompt string, n int, seed uint64, sp *nn.Sampler) (text string, step int, err error) {
+	most := maxSample
+	if src == GPT2 {
+		most = maxGPT2Sample
+	}
+	err = src.check()
+	switch {
+	case err != nil:
+	case n < 0 || n > most || utf8.RuneCountInString(prompt) > maxPrompt:
 		err = fmt.Errorf("studio: a sample of %d ids after a prompt of %d characters, want 0 to %d ids after at most %d characters",
-			n, utf8.RuneCountInString(prompt), maxSample, maxPrompt)
-	} else if bad := sp.Check(); bad != nil {
-		err = fmt.Errorf("studio: sample: %w", bad)
+			n, utf8.RuneCountInString(prompt), most, maxPrompt)
+	default:
+		if bad := sp.Check(); bad != nil {
+			err = fmt.Errorf("studio: sample: %w", bad)
+		}
 	}
 	if err != nil {
 		s.record(err)
 		return "", 0, err
 	}
-	err = s.do(sample, func() (func(), error) {
-		m, at := s.current()
-		ids, err := m.corpus.Prompt(prompt, m.recipe.Pad())
+	err = s.with(sample, src, func(l *lm, at int) error {
+		ids, err := l.start(prompt)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out, err := drawSample(m.corpus, m.run.Model, tensor.NewRNG(seed), ids, n, sp)
+		out, err := drawSample(l, tensor.NewRNG(seed), ids, n, sp)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		text, err = m.corpus.Tok.Decode(dataset.Ints(out)) // no error: Sample's ids are of the vocabulary
+		text, err = l.tok.Decode(dataset.Ints(out)) // no error: Sample's ids are of the vocabulary
 		text, step = strings.ToValidUTF8(text, "\uFFFD"), at
-		return nil, err
+		return err
 	})
 	return text, step, err
+}
+
+// with has the owner run f on the model of src, and records its error, as do
+// does: with the session's model, if the state allows the action a, Sample or
+// Score, and the steps it has done; or with GPT-2 (loadGPT2), in any state, at
+// step 0. f may hold the owner for long: the model is the owner's, and so are
+// the tensors that f reads.
+func (s *Session) with(a action, src Source, f func(l *lm, step int) error) error {
+	if src == GPT2 {
+		return s.do(useGPT2, func() (func(), error) {
+			l, err := s.loadGPT2()
+			if err != nil {
+				return nil, err
+			}
+			return nil, f(l, 0)
+		})
+	}
+	return s.do(a, func() (func(), error) {
+		m, at := s.current()
+		return nil, f(&m.lm, at)
+	})
+}
+
+// loadGPT2 returns GPT-2's lm (pretrained), which it reads from the session's
+// data directory by gpt2.Load the first time, and keeps; it returns Load's
+// error, and keeps nothing, so that a later call tries again. In the owner
+// only.
+func (s *Session) loadGPT2() (*lm, error) {
+	if s.gpt2 == nil {
+		m, tok, err := gpt2.Load(s.dataDir)
+		if err != nil {
+			return nil, err
+		}
+		l := pretrained(m, tok)
+		s.gpt2 = &l
+	}
+	return s.gpt2, nil
 }
 
 // current returns the session's model and the steps it has done, for a
@@ -637,31 +778,34 @@ func (s *Session) current() (m *model, step int) {
 	return s.m, s.m.step()
 }
 
-// drawSample is c.Continue of m by s, with its one panic left as an error
+// drawSample is recipe.Continue of l by s, with its one panic left as an error
 // wrapping ErrState: once the prompt, n and s are checked, it panics only for
 // logits that are not finite. A model may diverge before its run ends on a
 // point that shows it, in an update or in the step whose loss is not finite,
 // and a panic in the owner would end the program.
-func drawSample(c *recipe.Corpus, m recipe.Model, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) (ids []uint16, err error) {
+func drawSample(l *lm, rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) (ids []uint16, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("%w: sample: %v", ErrState, p)
 		}
 	}()
-	ids, _ = c.Continue(m, rng, prompt, n, s)
+	ids, _ = recipe.Continue(l.net, l.ends, rng, prompt, n, s)
 	return ids, nil
 }
 
-// Score scores text with the session's model (Score): the loss of each of
-// its pieces. While Training it is served between two steps, as a sample is,
-// and changes no number of the run (design note 2): the model evaluates, as
-// Loss does. It returns an error for a text of no character or of more than
-// 10,000, one that is not UTF-8 or one that the vocabulary cannot encode, and
-// an error wrapping ErrState before the first Build. A model whose logits are
-// not finite, as those of a model that diverged may be, scores NaN or +Inf.
-func (s *Session) Score(text string) (Score, error) {
-	var bad error
+// Score scores text with the model of src (Score): the loss of each of its
+// pieces. While Training it is served between two steps, as a sample is, and
+// changes no number of the run (design note 2): the model evaluates, as Loss
+// does. It returns an error for a src that is neither Ours nor GPT2, a text of
+// no character or of more than 10,000, one that is not UTF-8 or one that the
+// vocabulary cannot encode, and GPT-2's files that gpt2.Load refuses; an error
+// wrapping ErrState for the session's model before the first Build. A model
+// whose logits are not finite, as those of a model that diverged may be, scores
+// NaN or +Inf.
+func (s *Session) Score(src Source, text string) (Score, error) {
+	bad := src.check()
 	switch n := utf8.RuneCountInString(text); {
+	case bad != nil:
 	case n < 1 || n > maxPrompt:
 		bad = fmt.Errorf("studio: score a text of %d characters, want 1 to %d", n, maxPrompt)
 	case !utf8.ValidString(text):
@@ -672,29 +816,28 @@ func (s *Session) Score(text string) (Score, error) {
 		return Score{}, bad
 	}
 	var sc Score
-	err := s.do(score, func() (func(), error) {
-		m, at := s.current()
-		ids, err := m.corpus.Tok.Encode(text)
+	err := s.with(score, src, func(l *lm, at int) error {
+		ids, err := l.tok.Encode(text)
 		if err != nil {
-			return nil, fmt.Errorf("studio: score: %w", err)
+			return fmt.Errorf("studio: score: %w", err)
 		}
-		pad, err := m.corpus.Prompt("", m.recipe.Pad()) // line breaks
+		front, err := l.start("") // line breaks, or <|endoftext|>
 		if err != nil {
-			return nil, err
+			return err
 		}
 		pos := make([]int, len(ids))
 		for i := range pos {
-			pos[i] = len(pad) + i
+			pos[i] = len(front) + i
 		}
-		losses := m.run.Model.Losses(append(pad, dataset.Uint16s(ids)...), pos)
+		losses := l.losses(append(front, dataset.Uint16s(ids)...), pos)
 		var sum float64
-		for _, l := range losses {
-			sum += l
+		for _, x := range losses {
+			sum += x
 		}
-		pieces, tokens, summed := cut(m.corpus.Tok, text, ids, losses)
+		pieces, tokens, summed := cut(l.tok, text, ids, losses)
 		sc = Score{Pieces: pieces, Tokens: tokens, Losses: summed, Mean: sum / float64(len(losses)),
-			Uniform: math.Log(float64(m.corpus.Tok.Size())), Unit: m.corpus.Unit, Step: at}
-		return nil, nil
+			Bits: sum / (math.Ln2 * float64(len(text))), Uniform: math.Log(float64(l.tok.Size())), Unit: l.unit, Step: at}
+		return nil
 	})
 	return sc, err
 }

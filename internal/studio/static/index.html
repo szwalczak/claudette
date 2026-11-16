@@ -158,7 +158,7 @@
 </div>
 <div data-tab="sample" class="column" hidden>
 <p id="no-model" class="alert" hidden>There is no model yet: build one on the <a href="#train">Train</a> tab, and
-  sample it here, during its run or after it.</p>
+  sample it here, during its run or after it. GPT-2 needs none.</p>
 <section id="sample-part" class="card">
   <div class="title"><h2>Sample</h2>
     <button type="button" class="help" data-help="help-sample" aria-label="About Sample">?</button></div>
@@ -172,13 +172,16 @@
       <label>top-p <input name="topp" value="1" inputmode="decimal"></label>
       <label>seed <input name="seed" value="1" inputmode="numeric"></label>
       <button data-action="sample" disabled>Sample</button>
+      <button data-action="gpt2" class="outline" disabled>Sample GPT-2</button>
     </div>
     <p class="error" id="sample-error"></p>
   </form>
-  <div id="drawn" hidden>
-    <p class="muted">Drawn at step <span id="drawn-at"></span>, after the prompt in grey:</p>
-    <pre class="sample"><span id="drawn-prompt" class="prompt"></span><span id="drawn-text"></span></pre>
-  </div>
+  <!-- The last sample of each model (Source): app.js puts a copy of the template after it for the
+       session's model, and one for GPT-2 under that (step 10 of tasks/10-gpt2.md). -->
+  <template id="drawn"><div class="drawn" hidden>
+    <p class="muted">Drawn <span class="by"></span>, after the prompt in grey:</p>
+    <pre class="sample"><span class="prompt"></span><span class="text"></span></pre>
+  </div></template>
 </section>
 <section id="score-part" class="card">
   <div class="title"><h2>Score</h2>
@@ -186,16 +189,21 @@
   <form name="score">
     <label>text
       <textarea name="text" rows="3" placeholder="a text in the corpus's characters, or any on tokens"></textarea></label>
-    <div class="row"><button data-action="score" disabled>Score</button></div>
+    <div class="row"><button data-action="score" disabled>Score</button>
+      <button data-action="gpt2" class="outline" disabled>Score with GPT-2</button></div>
     <p class="error" id="score-error"></p>
   </form>
-  <div id="scored" hidden>
-    <p class="muted">Scored at step <span id="scored-at"></span>: on average <span id="scored-mean"></span> a
-      <span id="scored-unit"></span>, against <span id="scored-uniform"></span> for a uniform guess. The redder a
-      piece, the more it surprised the model: its loss, −ln p, as a share of the uniform guess's, full red from it
-      on. A piece is a character, or on tokens the tokens of whole characters, and it shows its loss and p when
-      pointed at.</p>
-    <pre class="score" id="scored-text"></pre>
+  <div id="scores" hidden>
+    <p class="muted">The redder a piece, the more it surprised the model: its loss, −ln p, as a share of the uniform
+      guess's, full red from it on. A piece is a character, or on tokens the tokens of whole characters, and it shows
+      its loss and p when pointed at.</p>
+    <!-- The last score of each model (Source), as the samples' blocks are made. -->
+    <template id="scored"><div class="scored" hidden>
+      <p class="muted">Scored <span class="by"></span>: on average <span class="mean"></span> a
+        <span class="unit"></span>, <span class="bits"></span> a byte, against <span class="uniform"></span> for a
+        uniform guess.</p>
+      <pre class="score"></pre>
+    </div></template>
   </div>
 </section>
 </div>
@@ -728,6 +736,19 @@
       <dt>seed</dt>
       <dd data-explains="sample.seed">Draws the sample. The same model, prompt and seed give the same text;
         another seed gives another text, from the same probabilities.</dd>
+      <dt>Sample GPT-2</dt>
+      <dd>Draws from <a href="https://en.wikipedia.org/wiki/GPT-2" target="_blank">GPT-2</a> in place of the
+        session's model, with the same settings: OpenAI's model of 2019, 124 million parameters trained on 40 GB of
+        web pages, with 50,257 tokens and a window of 1,024. It needs no model here and changes nothing of the
+        session's, and its sample shows under the session's model's, so the two continue one prompt side by side.
+        It reads the prompt with nothing before it, an empty one as <code>&lt;|endoftext|&gt;</code>, the start of a
+        document, and its sample ends where it writes <code>&lt;|endoftext|&gt;</code>, the end of one. Its first
+        use reads it from <code>data/</code>, which <code>go run ./cmd/fetch gpt2 gpt2-vocab gpt2-merges
+        gpt2-config</code> fills: about 3 seconds, and 2.5 GB of memory that the studio keeps. It draws about 50
+        tokens a second, so a sample is at most 1,000 tokens, and a run waits for it. The same sample from the
+        terminal is <code>go run ./cmd/sample -gpt2</code> with the form's values as <code>-prompt</code>,
+        <code>-n</code>, <code>-temp</code>, <code>-topk</code>, <code>-topp</code> and <code>-seed</code>. Phase
+        10, <code>tasks/10-gpt2.md</code>.</dd>
     </dl>
   </div>
 </dialog>
@@ -742,11 +763,25 @@
       uniform guess's, ln V for each id: white where the model was sure, full red where it did no better than a
       guess. Pointing at a piece shows its loss and p. A score can be taken during a run, as a sample can. D18
       of <code>tasks/05b-studio.md</code>, step 11 of <code>tasks/07-gpt.md</code>.</p>
+    <p>Over the text, the mean loss of an id, and the loss in
+      <a href="https://en.wikipedia.org/wiki/Bit" target="_blank">bits</a> for each byte of its UTF-8: all the ids'
+      losses over ln 2 times the bytes. A mean over ids compares only models of one tokenizer, since a token of
+      another may cover more of the text; bits per byte compare any two (derivation 6 of
+      <code>tasks/06-bpe.md</code>).</p>
     <dl>
       <dt>text</dt>
       <dd data-explains="score.text">The text to score, from 1 to 10,000 characters: on characters, the
         corpus's own; on tokens, any. The first characters are read after line breaks, as the start of a line. A
         line of the corpus scores pale; a typo, a name, or a word of another language shows red.</dd>
+      <dt>Score with GPT-2</dt>
+      <dd>Scores the text with GPT-2, OpenAI's model of 124 million parameters (the Sample tab's help says more),
+        in place of the session's model. It reads the text after <code>&lt;|endoftext|&gt;</code>, as the start
+        of a document, and past its window of 1,024 tokens each token after the 513 to 1,024 before it: 10,000
+        characters of Shakespeare take it about 5 seconds. Its score shows under the session's model's, so the two
+        surprises compare piece by piece, and in bits per byte. On phase 8's stories its loss is higher: on
+        TinyStories' test GPT-2 takes 0.831 bits per byte, and M, 4.3 million parameters trained on the stories,
+        0.551. On Shakespeare it is lower, 1.788 against phase 7's GPT's 1.866. Step 8 of
+        <code>tasks/10-gpt2.md</code>.</dd>
     </dl>
   </div>
 </dialog>

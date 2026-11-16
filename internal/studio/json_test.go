@@ -119,8 +119,8 @@ func TestStatusJSON(t *testing.T) {
 }
 
 // TestScoreJSON (D18): a score in JSON under the keys the page reads,
-// Losses as "loss", with null for a loss or a mean that is NaN or ±Inf, and
-// read back as the same score, but for NaN in place of ±Inf.
+// Losses as "loss", with null for a loss, a mean or bits per byte that is NaN
+// or ±Inf, and read back as the same score, but for NaN in place of ±Inf.
 func TestScoreJSON(t *testing.T) {
 	inf, nan := math.Inf(1), math.NaN()
 	for _, c := range []struct {
@@ -129,11 +129,12 @@ func TestScoreJSON(t *testing.T) {
 		json string
 	}{
 		{"known", Score{Pieces: []string{"ą", "\n", "<"}, Tokens: []int{2, 1, 1}, Losses: []float64{0.125, 2.5, 0.1234567890123456789}, Mean: 0.9,
-			Uniform: math.Log(65), Unit: "token", Step: 1234},
+			Bits: 0.75, Uniform: math.Log(65), Unit: "token", Step: 1234},
 			`{"pieces":["ą","\n","\u003c"],"tokens":[2,1,1],"uniform":4.174387269895637,"unit":"token","step":1234,` +
-				`"loss":[0.125,2.5,0.12345678901234568],"mean":0.9}`},
-		{"unknown", Score{Pieces: []string{"a", "b", "c"}, Tokens: []int{1, 1, 1}, Losses: []float64{nan, inf, -inf}, Mean: nan, Uniform: 1, Unit: "character"},
-			`{"pieces":["a","b","c"],"tokens":[1,1,1],"uniform":1,"unit":"character","step":0,"loss":[null,null,null],"mean":null}`},
+				`"loss":[0.125,2.5,0.12345678901234568],"mean":0.9,"bits":0.75}`},
+		{"unknown", Score{Pieces: []string{"a", "b", "c"}, Tokens: []int{1, 1, 1}, Losses: []float64{nan, inf, -inf}, Mean: nan, Bits: inf,
+			Uniform: 1, Unit: "character"},
+			`{"pieces":["a","b","c"],"tokens":[1,1,1],"uniform":1,"unit":"character","step":0,"loss":[null,null,null],"mean":null,"bits":null}`},
 	} {
 		b, err := json.Marshal(c.sc)
 		if err != nil || string(b) != c.json {
@@ -146,7 +147,7 @@ func TestScoreJSON(t *testing.T) {
 		}
 		want := c.sc
 		want.Losses = slices.Clone(want.Losses)
-		for _, x := range append([]*float64{&want.Mean}, pointers(want.Losses)...) {
+		for _, x := range append([]*float64{&want.Mean, &want.Bits}, pointers(want.Losses)...) {
 			if math.IsInf(*x, 0) {
 				*x = nan
 			}
@@ -156,7 +157,7 @@ func TestScoreJSON(t *testing.T) {
 		}
 	}
 	var sc Score
-	for _, bad := range []string{`{"loss":[1,"2"]}`, `{"mean":"1"}`, `{"pieces":"ab"}`, `[`} {
+	for _, bad := range []string{`{"loss":[1,"2"]}`, `{"mean":"1"}`, `{"bits":"1"}`, `{"pieces":"ab"}`, `[`} {
 		if err := json.Unmarshal([]byte(bad), &sc); err == nil {
 			t.Errorf("Unmarshal(%s): no error", bad)
 		}

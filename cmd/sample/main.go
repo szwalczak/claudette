@@ -81,7 +81,6 @@ import (
 	"time"
 
 	"llm/internal/cli"
-	"llm/internal/dataset"
 	"llm/internal/fetch"
 	"llm/internal/gpt2"
 	"llm/internal/nn"
@@ -306,13 +305,9 @@ func fromGPT2(cfg config, prompt string) (source, error) {
 	shape := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d, V = %d: %d parameters", mc.T, mc.D, mc.Heads, mc.L, mc.V, m.NumParams())
 	if cfg.corpus == "" {
 		eot, _ := tok.Special(tokenizer.EndOfText) // ReadGPT2 gives it the last id
-		ids, _ := tok.Encode(prompt)               // a BPE encodes every string
-		if len(ids) == 0 {
-			ids = []int{eot}
-		}
 		src.about = fmt.Sprintf("%s: GPT-2, %s", path, shape)
 		src.ends = func(id uint16) bool { return int(id) == eot }
-		src.start = dataset.Uint16s(ids)
+		src.start = gpt2.Prompt(tok, prompt)
 		return src, nil
 	}
 	c, err := recipe.LoadTokens(cfg.data, cfg.corpus, recipe.GPT2Tokens)

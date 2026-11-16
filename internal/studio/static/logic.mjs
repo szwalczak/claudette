@@ -1,9 +1,9 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
 // form's values and the recipe they make, the fields that a choice shows, the
 // buttons that a status enables, a status as the text of the run panel, a run
-// that has ended as a row of the list of runs, the pieces of a text scored, an
-// answer's error, the charts' URLs, the tab that a URL's fragment names, and
-// the help's line of which choices read a field.
+// that has ended as a row of the list of runs, the pieces of a text scored and
+// the model that drew or scored it, an answer's error, the charts' URLs, the tab
+// that a URL's fragment names, and the help's line of which choices read a field.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -132,31 +132,45 @@ export function float(name, text) {
   return x;
 }
 
-// sampleBody returns the body of /api/sample for the sample form's values
-// {prompt, n, seed, temp, topk, topp}: the prompt as it is, n, the seed and
-// top-k as whole numbers (whole), and the temperature and top-p as numbers
+// sampleBody returns the body of /api/sample of the model, a Source of
+// studio.go ("" for the session's, "gpt2" for GPT-2), for the sample form's
+// values {prompt, n, seed, temp, topk, topp}: the prompt as it is, n, the seed
+// and top-k as whole numbers (whole), and the temperature and top-p as numbers
 // (float), which it throws for. The bounds of n and of the prompt, and the
 // sampler's, are the server's (D10, and D14 of tasks/09-inference.md).
-export function sampleBody(values) {
+export function sampleBody(values, model) {
   return {
-    prompt: values.prompt, n: whole("n", values.n), seed: whole("seed", values.seed),
+    model, prompt: values.prompt, n: whole("n", values.n), seed: whole("seed", values.seed),
     temp: float("temp", values.temp), topk: whole("topk", values.topk), topp: float("topp", values.topp),
   };
 }
 
+// models names each Source of studio.go, as a sample or a score says what
+// drew or scored it (by), in the order in which the page shows their blocks.
+export const models = {"": "the session's model", gpt2: "GPT-2"};
+
+// by returns what drew a sample or scored a text, in the words of "Drawn …"
+// and "Scored …": the session's model at the steps it had done, "at step
+// 1,234", or "by GPT-2" (step 10 of tasks/10-gpt2.md).
+export function by(model, step) {
+  return model === "" ? `at step ${grouped(step)}` : `by ${models[model] ?? model}`;
+}
+
 // allowed maps each state of a session to the actions that it allows (D3,
 // D7), as needs does in studio.go, with Stop while training. The page
-// enables only their buttons; the server refuses the others with a 409.
+// enables only their buttons; the server refuses the others with a 409. A
+// sample or a score of GPT-2, "gpt2", is allowed in every state (step 10 of
+// tasks/10-gpt2.md).
 const allowed = {
-  empty: ["build", "load"],
-  ready: ["build", "train", "sample", "score", "load"],
-  training: ["stop", "sample", "score"],
-  stopping: ["sample", "score"],
-  done: ["build", "resume", "sample", "score", "save", "load"],
+  empty: ["build", "load", "gpt2"],
+  ready: ["build", "train", "sample", "score", "load", "gpt2"],
+  training: ["stop", "sample", "score", "gpt2"],
+  stopping: ["sample", "score", "gpt2"],
+  done: ["build", "resume", "sample", "score", "save", "load", "gpt2"],
 };
 
 // allows reports whether a session in state allows action: "build",
-// "train", "resume", "stop", "sample", "score", "save" or "load".
+// "train", "resume", "stop", "sample", "score", "save", "load" or "gpt2".
 export function allows(state, action) {
   return allowed[state]?.includes(action) ?? false;
 }
@@ -205,6 +219,12 @@ export function duration(s) {
 // "1.4900 nats = 2.150 bits"; a dash for null.
 export function nats(x) {
   return x === null ? dash : `${x.toFixed(4)} nats = ${(x / Math.LN2).toFixed(3)} bits`;
+}
+
+// bits returns a loss of x bits, as Score.Bits gives a text's for each byte:
+// "0.831 bits"; a dash for null.
+export function bits(x) {
+  return x === null ? dash : `${x.toFixed(3)} bits`;
 }
 
 // perByte returns a loss of x nats per character with its bits per byte, as

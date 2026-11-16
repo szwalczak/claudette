@@ -264,6 +264,13 @@
       "stopping",
       "done"
     ],
+    "gpt2": [
+      "empty",
+      "ready",
+      "training",
+      "stopping",
+      "done"
+    ],
     "load": [
       "empty",
       "ready",
@@ -1001,7 +1008,33 @@
         null,
         null
       ],
-      "mean": null
+      "mean": null,
+      "bits": null
+    },
+    "gpt2": {
+      "pieces": [
+        "Once",
+        " upon",
+        " a",
+        " time"
+      ],
+      "tokens": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "uniform": 10.82490511970208,
+      "unit": "token",
+      "step": 0,
+      "loss": [
+        6.5,
+        4.25,
+        0.125,
+        0.0625
+      ],
+      "mean": 2.734375,
+      "bits": 0.9862173131076898
     },
     "tokens": {
       "pieces": [
@@ -1028,7 +1061,8 @@
         0.5,
         40
       ],
-      "mean": 5.222222222222222
+      "mean": 5.222222222222222,
+      "bits": 5.650555576815107
     },
     "trained": {
       "pieces": [
@@ -1058,7 +1092,8 @@
         0.5,
         6
       ],
-      "mean": 2.1458333333333335
+      "mean": 2.1458333333333335,
+      "bits": 3.095783108574234
     }
   }
 }

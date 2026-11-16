@@ -407,8 +407,8 @@ func kinds() [][2]string {
 // (kinds), the body of /api/presets, statuses in each state as JSON (D10)
 // with their runs (D15), the states that each action needs (needs), the
 // most runs that the compare chart draws (maxCompare), and the scores of a
-// text by a model that has trained, by one that diverged (D18) and by a GPT on
-// tokens. So the page's tests run on the server's keys, kinds and nulls, its
+// text by a model that has trained, by one that diverged (D18), by a GPT on
+// tokens and by GPT-2 (step 10 of tasks/10-gpt2.md). So the page's tests run on the server's keys, kinds and nulls, its
 // buttons follow the server's states, and it lets no more runs be ticked than
 // Compare draws. The statuses' numbers are made up, but each is a status that a
 // session can show (consistent), among them a run stopped that can be resumed
@@ -468,11 +468,14 @@ func TestPageData(t *testing.T) {
 	uniform := math.Log(65)
 	scores := map[string]Score{
 		"trained": {Pieces: strings.Split("To be\n", ""), Tokens: []int{1, 1, 1, 1, 1, 1}, Losses: []float64{2.5, 0.75, 0.125, 3, 0.5, 6},
-			Mean: 12.875 / 6, Uniform: uniform, Unit: "character", Step: 1234},
-		"diverged": {Pieces: []string{"T", "o"}, Tokens: []int{1, 1}, Losses: []float64{nan, nan}, Mean: nan, Uniform: uniform,
+			Mean: 12.875 / 6, Bits: 12.875 / (6 * math.Ln2), Uniform: uniform, Unit: "character", Step: 1234},
+		"diverged": {Pieces: []string{"T", "o"}, Tokens: []int{1, 1}, Losses: []float64{nan, nan}, Mean: nan, Bits: nan, Uniform: uniform,
 			Unit: "character", Step: 7},
 		"tokens": {Pieces: []string{"the", "ł", "\n", "\n\n", "🙂"}, Tokens: []int{1, 2, 1, 1, 4}, Losses: []float64{0.5, 5, 1, 0.5, 40},
-			Mean: 47 / 9.0, Uniform: math.Log(1024), Unit: "token", Step: 1234},
+			Mean: 47 / 9.0, Bits: 47 / (12 * math.Ln2), Uniform: math.Log(1024), Unit: "token", Step: 1234},
+		// GPT-2's, which has done no step here (Source).
+		"gpt2": {Pieces: []string{"Once", " upon", " a", " time"}, Tokens: []int{1, 1, 1, 1}, Losses: []float64{6.5, 4.25, 0.125, 0.0625},
+			Mean: 10.9375 / 4, Bits: 10.9375 / (16 * math.Ln2), Uniform: math.Log(50257), Unit: "token"},
 	}
 	b, err := json.MarshalIndent(struct {
 		Fields     [][2]string        `json:"fields"`

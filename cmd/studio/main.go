@@ -5,7 +5,9 @@
 // of the runs that have ended. Making a model and using it go on two tabs, and
 // a "?" beside each part of the page explains it (tasks/07b-studio-ux.md). A
 // model is saved as a checkpoint, loaded, and its run resumed, with the files of
-// cmd/train's -save and -resume (step 12 of tasks/08-tinystories.md).
+// cmd/train's -save and -resume (step 12 of tasks/08-tinystories.md). Beside the
+// session's model, GPT-2 samples and scores, read from -data as cmd/fetch
+// downloads it, without training (step 10 of tasks/10-gpt2.md).
 //
 // Usage:
 //
@@ -14,8 +16,8 @@
 // It listens on -addr, 127.0.0.1:8080 by default, which may name another
 // loopback address but no other (D11): the studio has no login. It prints
 // the page's address and, with -open (the default), opens it in the default
-// browser (D13). The corpora are read from -data, which cmd/fetch fills, and
-// their tokens from -data/tokens, which cmd/tokenize fills. The checkpoints are
+// browser (D13). The corpora and GPT-2 are read from -data, which cmd/fetch
+// fills, and the corpora's tokens from -data/tokens, which cmd/tokenize fills. The checkpoints are
 // the files name.ckpt of -checkpoints, which the page's Save creates if needed.
 // The session and its models live in memory: Ctrl+C stops a run, shuts the
 // server down, and loses them, but for the checkpoints saved. For example:
@@ -74,7 +76,7 @@ func parse(args []string) (config, error) {
 	var cfg config
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8080", "the loopback address to listen on, host:port; port 0 picks a free one")
-	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora (go run ./cmd/fetch fills it), and their tokens in its tokens/ (go run ./cmd/tokenize)")
+	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora and GPT-2 (go run ./cmd/fetch fills it), and the corpora's tokens in its tokens/ (go run ./cmd/tokenize)")
 	fs.StringVar(&cfg.checkpoints, "checkpoints", "checkpoints", "directory of the checkpoints that the page saves and loads, as cmd/train's -save writes them")
 	fs.BoolVar(&cfg.open, "open", true, "open the page in the default browser")
 	return cfg, fs.Parse(args)

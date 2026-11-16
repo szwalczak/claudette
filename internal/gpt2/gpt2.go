@@ -33,6 +33,7 @@ import (
 	"slices"
 	"strings"
 
+	"llm/internal/dataset"
 	"llm/internal/fetch"
 	"llm/internal/gpt"
 	"llm/internal/nn"
@@ -407,4 +408,25 @@ func LoadTokenizer(dir string) (*tokenizer.BPE, error) {
 	}
 	defer closeAll()
 	return tokenizer.ReadGPT2(files["gpt2-vocab"], files["gpt2-merges"])
+}
+
+// Prompt returns the ids that a sample of GPT-2 continues, tok being its
+// tokenizer (D10 of tasks/10-gpt2.md): text as tok encodes it, with nothing in
+// front, as the prompt of Hugging Face's post on generation has nothing; and
+// for a text of no id, <|endoftext|> alone, the start of a document, from
+// which GPT-2's unconditional samples are drawn. cmd/sample -gpt2 and the
+// studio draw from these ids (step 10).
+//
+// Panics if tok has no <|endoftext|>, which every tokenizer that Load and
+// LoadTokenizer read has.
+func Prompt(tok *tokenizer.BPE, text string) []uint16 {
+	ids, _ := tok.Encode(text) // a BPE encodes every string
+	if len(ids) == 0 {
+		eot, ok := tok.Special(tokenizer.EndOfText)
+		if !ok {
+			panic("gpt2: Prompt: a tokenizer without " + tokenizer.EndOfText)
+		}
+		ids = []int{eot}
+	}
+	return dataset.Uint16s(ids)
 }

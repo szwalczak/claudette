@@ -5,7 +5,7 @@
 // They read ../testdata/page.json, which TestPageData keeps equal to what the
 // server sends and decides: the fields of a recipe with their kinds, the
 // presets, a status in each state with its runs, the states that each action
-// needs, the most runs that the compare chart draws, and three scores of a
+// needs, the most runs that the compare chart draws, and four scores of a
 // text. They also read index.html, whose elements app.js fills from what
 // logic.mjs returns.
 
@@ -13,8 +13,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
-  allows, chartURL, compareURL, duration, enabled, failure, fields, float, formValues, grouped, maxCompare, nats, perByte,
-  reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
+  allows, bits, by, chartURL, compareURL, duration, enabled, failure, fields, float, formValues, grouped, maxCompare, models,
+  nats, perByte, reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -168,13 +168,14 @@ test("recipe parses each field as its kind, and names the field whose text is no
 
 test("a sample's body", () => {
   const plain = {temp: "1", topk: "0", topp: "1"};
-  assert.deepEqual(sampleBody({prompt: "<b>\n", n: "500", seed: "1", ...plain}),
-    {prompt: "<b>\n", n: 500, seed: 1, temp: 1, topk: 0, topp: 1});
-  assert.deepEqual(sampleBody({prompt: "", n: "0", seed: "0", temp: " 0.7", topk: "40 ", topp: ".95"}),
-    {prompt: "", n: 0, seed: 0, temp: 0.7, topk: 40, topp: 0.95});
-  // Out of the sampler's ranges, but numbers: Check is the server's.
-  assert.deepEqual(sampleBody({prompt: "", n: "1", seed: "1", temp: "-1", topk: "0", topp: "2e0"}),
-    {prompt: "", n: 1, seed: 1, temp: -1, topk: 0, topp: 2});
+  assert.deepEqual(sampleBody({prompt: "<b>\n", n: "500", seed: "1", ...plain}, ""),
+    {model: "", prompt: "<b>\n", n: 500, seed: 1, temp: 1, topk: 0, topp: 1});
+  assert.deepEqual(sampleBody({prompt: "", n: "0", seed: "0", temp: " 0.7", topk: "40 ", topp: ".95"}, "gpt2"),
+    {model: "gpt2", prompt: "", n: 0, seed: 0, temp: 0.7, topk: 40, topp: 0.95});
+  // Out of the sampler's ranges, but numbers: Check is the server's, and so
+  // are the bounds of n, which differ for GPT-2.
+  assert.deepEqual(sampleBody({prompt: "", n: "1001", seed: "1", temp: "-1", topk: "0", topp: "2e0"}, "gpt2"),
+    {model: "gpt2", prompt: "", n: 1001, seed: 1, temp: -1, topk: 0, topp: 2});
   for (const [key, text, message] of [
     ["n", "-1", /^n: want a whole number/],
     ["seed", "1.5", /^seed: want a whole number/],
@@ -184,12 +185,14 @@ test("a sample's body", () => {
     ["topk", "-1", /^topk: want a whole number/],
     ["topp", "Infinity", /^topp: want a number/],
   ]) {
-    assert.throws(() => sampleBody({prompt: "", n: "1", seed: "1", ...plain, [key]: text}), {message}, `${key} ${text}`);
+    assert.throws(() => sampleBody({prompt: "", n: "1", seed: "1", ...plain, [key]: text}, ""), {message}, `${key} ${text}`);
   }
 });
 
-// The buttons of the page, which the elements' test below finds in index.html.
-const buttons = ["build", "train", "resume", "stop", "save", "load", "sample", "score"];
+// The buttons of the page, which the elements' test below finds in index.html:
+// the Sample and Score cards have each a button of GPT-2 (step 10 of
+// tasks/10-gpt2.md).
+const buttons = ["build", "train", "resume", "stop", "save", "load", "sample", "gpt2", "score", "gpt2"];
 
 test("the buttons that each state allows are those of the server's needs, and Stop while training", () => {
   const states = new Set(Object.values(page.needs).flat());
@@ -218,6 +221,19 @@ test("a status enables what its state allows, and Resume only when the server sa
   assert.equal(enabled(diverged, "save"), true, "Save follows the state, and the server says why it refuses");
   assert.equal(enabled(ready, "save"), false);
   assert.equal(enabled(ready, "load"), true);
+  for (const st of Object.values(page.statuses)) {
+    assert.equal(enabled(st, "gpt2"), true, `GPT-2 while ${st.state}: it needs no model of the session's`);
+  }
+});
+
+test("what drew a sample or scored a text", () => {
+  assert.equal(by("", 0), "at step 0");
+  assert.equal(by("", page.scores.trained.step), "at step 1,234");
+  assert.equal(by("gpt2", page.scores.gpt2.step), "by GPT-2");
+  assert.equal(by("gpt2", 1234), "by GPT-2", "GPT-2 does no step here, whatever the answer says");
+  assert.equal(bits(page.scores.trained.bits), "3.096 bits");
+  assert.equal(bits(page.scores.gpt2.bits), "0.986 bits");
+  assert.equal(bits(page.scores.diverged.bits), "–");
 });
 
 test("numbers as text", () => {
@@ -369,6 +385,16 @@ test("the page has an element for each thing that logic.mjs gives app.js", () =>
   }
   assert.deepEqual(all(/data-field="([^"]+)"/g, html).sort(), Object.keys(runRow(page.statuses.stopped.runs[0])).sort(),
     "the row of a run");
+  // The template of the block of the last sample and of the last score, which
+  // app.js copies for each model, the session's and then GPT-2's, with the
+  // parts that it fills (step 10 of tasks/10-gpt2.md).
+  assert.deepEqual(Object.keys(models), ["", "gpt2"], "the models, in the order of their blocks");
+  for (const [kind, parts] of [["drawn", ["by", "prompt", "text"]], ["scored", ["by", "mean", "unit", "bits", "uniform", "score"]]]) {
+    const blocks = [...html.matchAll(new RegExp(`<template id="${kind}"><div class="${kind}" hidden>(.*?)</div></template>`, "gs"))];
+    assert.equal(blocks.length, 1, `the template ${kind}`);
+    assert.deepEqual(all(/class="([^"]+)"/g, blocks[0][1]).filter((c) => c !== "muted").sort(),
+      (kind === "drawn" ? ["sample", ...parts] : parts).sort(), `the parts of ${kind}`);
+  }
   // Each column's heading over its field: the first column is the tick box.
   const head = html.slice(html.indexOf('<table id="runs">'), html.indexOf("</thead>"));
   const row = all(/data-field="([^"]+)"/g, html.slice(html.indexOf('<template id="run">'), html.indexOf('class="detail"')));

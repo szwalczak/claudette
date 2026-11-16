@@ -11,7 +11,7 @@ import (
 // them where a number is unknown: Left before the first step, a point's
 // minibatch loss and norms at step 0, the losses of a model that diverged,
 // among them the val loss of a run that diverged (RunSummary) and those of a
-// text that it scores (Score).
+// text that it scores, and its bits per byte (Score).
 // So each field that may hold one has the type number, which JSON writes as
 // null and reads back as NaN.
 
@@ -130,21 +130,22 @@ func (r *RunSummary) UnmarshalJSON(b []byte) error {
 type plainScore Score
 
 // scoreJSON is Score in JSON: the fields of Score under their tags, Losses
-// as "loss", a list of numbers, and Mean as a number.
+// as "loss", a list of numbers, and Mean and Bits as numbers.
 type scoreJSON struct {
 	plainScore
 	Loss []number `json:"loss"`
 	Mean number   `json:"mean"`
+	Bits number   `json:"bits"`
 }
 
-// MarshalJSON writes sc as scoreJSON: a loss or a Mean that is NaN or ±Inf
-// as null.
+// MarshalJSON writes sc as scoreJSON: a loss, a Mean or Bits that is NaN or
+// ±Inf as null.
 func (sc Score) MarshalJSON() ([]byte, error) {
 	loss := make([]number, len(sc.Losses))
 	for i, l := range sc.Losses {
 		loss[i] = number(l)
 	}
-	return json.Marshal(scoreJSON{plainScore(sc), loss, number(sc.Mean)})
+	return json.Marshal(scoreJSON{plainScore(sc), loss, number(sc.Mean), number(sc.Bits)})
 }
 
 // UnmarshalJSON reads what MarshalJSON writes: the same score, but for a
@@ -159,6 +160,6 @@ func (sc *Score) UnmarshalJSON(b []byte) error {
 	for i, l := range j.Loss {
 		sc.Losses[i] = float64(l)
 	}
-	sc.Mean = float64(j.Mean)
+	sc.Mean, sc.Bits = float64(j.Mean), float64(j.Bits)
 	return nil
 }

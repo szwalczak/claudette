@@ -7,8 +7,8 @@
 // never parsed as HTML: a sample or a text scored may well contain "<".
 
 import {
-  chartURL, compareURL, enabled, failure, fields, formValues, grouped, maxCompare, nats, reads, readWith, recipe, runRow,
-  runText, sampleBody, scorePieces, tabOf,
+  bits, by, chartURL, compareURL, enabled, failure, fields, formValues, maxCompare, models, nats, reads, readWith, recipe,
+  runRow, runText, sampleBody, scorePieces, tabOf,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -107,17 +107,45 @@ function show(st) {
   showRuns(st.runs);
 }
 
-// built is the number of the model whose sample and score the page shows
-// (Status.Built). Both, and the errors of their sections, are of that model:
-// a sentence outside its vocabulary may be inside the next one's.
+// built is the number of the session's model whose sample and score the page
+// shows (Status.Built). Both, and the errors of their sections, are of that
+// model: a sentence outside its vocabulary may be inside the next one's.
 let built = 0;
 
-// forget hides the sample drawn and the text scored, and empties the error
-// lines of their sections, once the session's model is another. The prompt
-// and the text stay in their forms.
+// forget hides the sample drawn and the text scored by the session's model,
+// and empties the error lines of their sections, once that model is another.
+// GPT-2's stay, since GPT-2 does not change. The prompt and the text stay in
+// their forms.
 function forget() {
-  $("drawn").hidden = $("scored").hidden = true;
+  result("drawn", "").hidden = result("scored", "").hidden = true;
+  $("scores").hidden = result("scored", "gpt2").hidden;
   $("sample-error").textContent = $("score-error").textContent = "";
+}
+
+// The blocks of the last sample ("drawn") and the last score ("scored") of
+// each model, a Source of studio.go (step 10 of tasks/10-gpt2.md): copies of
+// the template of their kind, put after it in the order of models, the
+// session's model's over GPT-2's.
+for (const kind of ["drawn", "scored"]) {
+  const template = $(kind);
+  template.after(...Object.keys(models).map((model) => {
+    const block = template.content.firstElementChild.cloneNode(true);
+    block.dataset.model = model;
+    return block;
+  }));
+}
+
+// result returns the block of kind of the model: "" for the session's, "gpt2"
+// for GPT-2.
+function result(kind, model) {
+  return document.querySelector(`.${kind}[data-model="${model}"]`);
+}
+
+// modelOf returns the model of the button that submitted a form, with the
+// event e: GPT-2 for its button, "gpt2", and the session's, "", for the
+// other, or for Enter in a field, which submits by the form's first button.
+function modelOf(e) {
+  return e.submitter?.dataset.action === "gpt2" ? "gpt2" : "";
 }
 
 // The charts are fetched again at most once a second (D2): latest is the
@@ -198,16 +226,29 @@ function compare() {
   }
 }
 
-// showScore writes the score sc into the page (D18): its step, its mean per
-// id and a uniform guess's loss, and each piece in a span of its own, as
-// scorePieces has it, red by its heat, with the edges of the pieces marked on
-// tokens, where they are not those of the characters.
-function showScore(sc) {
-  $("scored-at").textContent = grouped(sc.step);
-  $("scored-mean").textContent = nats(sc.mean);
-  $("scored-unit").textContent = sc.unit;
-  $("scored-uniform").textContent = nats(sc.uniform);
-  $("scored-text").classList.toggle("tokens", sc.unit === "token");
+// showSample writes the sample of the model, its answer {text, step} to the
+// prompt, into the model's block.
+function showSample(model, prompt, {text, step}) {
+  const block = result("drawn", model);
+  block.querySelector(".by").textContent = by(model, step);
+  block.querySelector(".prompt").textContent = prompt;
+  block.querySelector(".text").textContent = text;
+  block.hidden = false;
+}
+
+// showScore writes the score sc of the model into the model's block (D18):
+// what scored it, its mean per id, its bits per byte and a uniform guess's
+// loss, and each piece in a span of its own, as scorePieces has it, red by its
+// heat, with the edges of the pieces marked on tokens, where they are not those
+// of the characters.
+function showScore(model, sc) {
+  const block = result("scored", model), field = (name) => block.querySelector(`.${name}`);
+  field("by").textContent = by(model, sc.step);
+  field("mean").textContent = nats(sc.mean);
+  field("unit").textContent = sc.unit;
+  field("bits").textContent = bits(sc.bits);
+  field("uniform").textContent = nats(sc.uniform);
+  field("score").classList.toggle("tokens", sc.unit === "token");
   const spans = scorePieces(sc).map(({text, heat, title}) => {
     const span = document.createElement("span");
     span.textContent = text;
@@ -219,8 +260,8 @@ function showScore(sc) {
     }
     return span;
   });
-  $("scored-text").replaceChildren(...spans);
-  $("scored").hidden = false;
+  field("score").replaceChildren(...spans);
+  block.hidden = $("scores").hidden = false;
 }
 
 // listCheckpoints fills the list of checkpoints with the names that the
@@ -339,18 +380,20 @@ checkpointForm.querySelector('[data-action="load"]').addEventListener("click", (
     fill(formValues((await call("POST", "/api/load", {name: checkpointForm.elements.file.value})).recipe));
   });
 });
+// Sample and Score use the session's model, and their GPT-2 buttons GPT-2
+// (step 10 of tasks/10-gpt2.md), each into its own block.
 sampleForm.addEventListener("submit", (e) => {
   e.preventDefault();
+  const model = modelOf(e);
   act($("sample-error"), async () => {
-    const body = sampleBody(Object.fromEntries(new FormData(sampleForm)));
-    const {text, step} = await call("POST", "/api/sample", body);
-    $("drawn-prompt").textContent = body.prompt;
-    $("drawn-text").textContent = text;
-    $("drawn-at").textContent = grouped(step);
-    $("drawn").hidden = false;
+    const body = sampleBody(Object.fromEntries(new FormData(sampleForm)), model);
+    showSample(model, body.prompt, await call("POST", "/api/sample", body));
   });
 });
 scoreForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  act($("score-error"), async () => showScore(await call("POST", "/api/score", {text: scoreForm.elements.text.value})));
+  const model = modelOf(e);
+  act($("score-error"), async () => {
+    showScore(model, await call("POST", "/api/score", {model, text: scoreForm.elements.text.value}));
+  });
 });

@@ -246,7 +246,8 @@ func consistent(st Status) error {
 // the run has ended, and so leaves the session Done. Done comes twice: after a
 // run that did all its steps, which cannot be resumed, and after a run stopped,
 // which can (step 12 of tasks/08-tinystories.md). Load takes a checkpoint of a
-// run stopped after 10 of its 30 steps.
+// run stopped after 10 of its 30 steps. GPT-2's score is allowed in every
+// state, and changes none (step 10 of tasks/10-gpt2.md).
 func TestStates(t *testing.T) {
 	type cell struct {
 		after   State
@@ -262,13 +263,14 @@ func TestStates(t *testing.T) {
 		{"Build", true, func(s *Session) error { return s.Build(small()) }},
 		{"Train", true, (*Session).Train},
 		{"Stop", false, func(s *Session) error { s.Stop(); return nil }},
-		{"Sample", true, func(s *Session) error { _, _, err := s.Sample("ąb", 5, 1, nil); return err }},
-		{"Score", true, func(s *Session) error { _, err := s.Score("ąb"); return err }},
+		{"Sample", true, func(s *Session) error { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); return err }},
+		{"Score", true, func(s *Session) error { _, err := s.Score(Ours, "ąb"); return err }},
 		{"Chart", false, func(s *Session) error { return s.Chart(io.Discard, "loss") }},
 		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
 		{"Save", true, func(s *Session) error { return s.Save("saved") }},
 		{"Load", true, func(s *Session) error { return s.Load("c") }},
 		{"Resume", true, (*Session).Resume},
+		{"GPT-2", true, func(s *Session) error { _, err := s.Score(GPT2, "ąb"); return err }},
 	}
 	stopping := func(t *testing.T, s *Session) func() {
 		if err := s.Build(long()); err != nil {
@@ -288,13 +290,15 @@ func TestStates(t *testing.T) {
 		want  []cell                                          // per action
 	}{
 		{"empty", Empty, func(*testing.T, *Session) func() { return nil },
-			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty), no(Empty), no(Empty), ok(Done), no(Empty)}},
+			[]cell{ok(Ready), no(Empty), ok(Empty), no(Empty), no(Empty), no(Empty), no(Empty), no(Empty), ok(Done), no(Empty),
+				ok(Empty)}},
 		{"ready", Ready, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
 			}
 			return nil
-		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready), ok(Ready), no(Ready), ok(Done), no(Ready)}},
+		}, []cell{ok(Ready), ok(Training), ok(Ready), ok(Ready), ok(Ready), ok(Ready), ok(Ready), no(Ready), ok(Done), no(Ready),
+			ok(Ready)}},
 		{"training", Training, func(t *testing.T, s *Session) func() {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
@@ -304,10 +308,10 @@ func TestStates(t *testing.T) {
 			}
 			return hold(t, s)
 		}, []cell{no(Training), no(Training), ok(Stopping), ok(Training), ok(Training), ok(Training), ok(Training),
-			no(Training), no(Training), no(Training)}},
+			no(Training), no(Training), no(Training), ok(Training)}},
 		{"stopping", Stopping, stopping,
 			[]cell{no(Stopping), no(Stopping), ok(Stopping), ok(Done), ok(Done), ok(Stopping), ok(Stopping),
-				no(Stopping), no(Stopping), no(Stopping)}},
+				no(Stopping), no(Stopping), no(Stopping), ok(Done)}},
 		{"done", Done, func(t *testing.T, s *Session) func() {
 			if err := s.Build(small()); err != nil {
 				t.Fatal(err)
@@ -317,18 +321,20 @@ func TestStates(t *testing.T) {
 			}
 			wait(t, s, Done)
 			return nil
-		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), no(Done)}},
+		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), no(Done), ok(Done)}},
 		{"stopped", Done, func(t *testing.T, s *Session) func() {
 			stopping(t, s)()
 			wait(t, s, Done)
 			return nil
-		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Training)}},
+		}, []cell{ok(Ready), no(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Done), ok(Training),
+			ok(Done)}},
 	}
 	for _, tt := range tests {
 		for i, a := range actions {
 			want := tt.want[i]
 			t.Run(fmt.Sprintf("%s/%s", tt.name, a.name), func(t *testing.T) {
 				dir := testutil.CorpusDir(t, abText)
+				withGPT2(t, dir)
 				s := newSession(t, dir)
 				checkpointAt(t, dir, s.ckptDir, "c", small(), 10)
 				release := tt.setup(t, s)
@@ -394,9 +400,10 @@ func TestCheckedAgain(t *testing.T) {
 // run of the session has the log of recipe.New and Train, to the byte as
 // CSV, for phase 4's main model, phase 5's recipe and a small GPT with dropout
 // on characters and on tokens at short lengths, although a subscriber draws a
-// sample and scores a text after every change it is told of. At least one
-// sample is drawn between two steps. The status at the end has the run's steps,
-// its last point and its note.
+// sample and scores a text after every change it is told of, with the model and
+// with GPT-2 (step 10 of tasks/10-gpt2.md), which it loads between two steps. At
+// least one sample is drawn between two steps. The status at the end has the
+// run's steps, its last point and its note.
 func TestSessionIsTrain(t *testing.T) {
 	phase5 := recipe.Phase5()
 	phase5.Warmup = 20 // of the 60 steps below, as the 500 of phase 5's 50,000
@@ -409,6 +416,7 @@ func TestSessionIsTrain(t *testing.T) {
 			r := tt.r
 			r.Steps, r.Every = 60, 20 // short enough for -race
 			s, dir := built(t, r)
+			withGPT2(t, dir)
 			changed, cancel := s.Subscribe()
 			defer cancel()
 			sampled := make(chan []int)
@@ -422,12 +430,18 @@ func TestSessionIsTrain(t *testing.T) {
 					if st.State != Training {
 						continue
 					}
-					text, step, err := s.Sample("ąb", 20, 3, nil)
+					text, step, err := s.Sample(Ours, "ąb", 20, 3, nil)
 					if err != nil || r.Vocab == 0 && len([]rune(text)) != 20 {
 						t.Errorf("Sample = %q, %v; want 20 characters", text, err)
 					}
-					if sc, err := s.Score("ąb\nąb"); err != nil || len(sc.Losses) != tt.pieces {
+					if sc, err := s.Score(Ours, "ąb\nąb"); err != nil || len(sc.Losses) != tt.pieces {
 						t.Errorf("Score = %+v, %v; want %d losses", sc, err, tt.pieces)
+					}
+					if _, at, err := s.Sample(GPT2, "ąb", 5, 3, nil); err != nil || at != 0 {
+						t.Errorf("Sample(GPT2) at step %d, %v; want step 0", at, err)
+					}
+					if sc, err := s.Score(GPT2, "ąb\nąb"); err != nil || len(sc.Losses) != 5 || sc.Step != 0 {
+						t.Errorf("Score(GPT2) = %+v, %v; want 5 losses at step 0", sc, err)
 					}
 					steps = append(steps, step)
 				}
@@ -559,7 +573,7 @@ func TestDiverged(t *testing.T) {
 	if st.Last == nil || !st.Last.Stopped() || !strings.HasPrefix(st.Note, fmt.Sprintf("diverged at step %d:", st.Step)) {
 		t.Fatalf("status %+v, last %+v; want a run stopped by a loss that is not finite", st, st.Last)
 	}
-	_, _, err := s.Sample("ąb", 5, 1, nil)
+	_, _, err := s.Sample(Ours, "ąb", 5, 1, nil)
 	if want := fmt.Sprintf("diverged at step %d", st.Step); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) ||
 		s.Status().Err != err.Error() {
 		t.Errorf("Sample = %v, status error %q; want ErrState with %q in both", err, s.Status().Err, want)
@@ -579,7 +593,7 @@ func TestDiverged(t *testing.T) {
 	if names, err := s.Checkpoints(); err != nil || len(names) != 0 {
 		t.Errorf("Checkpoints = %q, %v; want none saved", names, err)
 	}
-	if sc, err := s.Score("ąb"); err != nil || len(sc.Losses) != 2 {
+	if sc, err := s.Score(Ours, "ąb"); err != nil || len(sc.Losses) != 2 {
 		t.Errorf("Score = %+v, %v; want 2 losses", sc, err)
 	}
 	for _, name := range []string{"loss", "norm", "rate"} {
@@ -609,17 +623,17 @@ func TestSampleNotFinite(t *testing.T) {
 					p.W.Data[i] = float32(math.NaN())
 				}
 			}
-			if _, _, err := s.Sample("ąb", 7, 1, nil); !errors.Is(err, ErrState) {
+			if _, _, err := s.Sample(Ours, "ąb", 7, 1, nil); !errors.Is(err, ErrState) {
 				t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
 			}
-			if sc, err := s.Score("ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
+			if sc, err := s.Score(Ours, "ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
 				!math.IsNaN(sc.Mean) {
 				t.Errorf("NaN parameters: Score = %+v, %v; want 3 losses of NaN, and a mean of NaN", sc, err)
 			}
 			if err := s.Build(r); err != nil {
 				t.Fatal(err)
 			}
-			if text, _, err := s.Sample("ąb", 7, 1, nil); err != nil || len([]rune(text)) != 7 {
+			if text, _, err := s.Sample(Ours, "ąb", 7, 1, nil); err != nil || len([]rune(text)) != 7 {
 				t.Errorf("then a model built afresh: Sample = %q, %v; want 7 characters", text, err)
 			}
 		})
@@ -660,7 +674,7 @@ func TestClose(t *testing.T) {
 	s, _ := training(t, long())
 	release := hold(t, s)
 	waiting := make(chan error, 1)
-	go func() { _, _, err := s.Sample("ąb", 5, 1, nil); waiting <- err }()
+	go func() { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); waiting <- err }()
 	time.Sleep(10 * time.Millisecond) // for the Sample to wait for the owner, which is held
 	closed := make(chan struct{})
 	go func() { s.Close(); close(closed) }()
@@ -689,7 +703,7 @@ func TestClose(t *testing.T) {
 	if err := s.Compare(io.Discard, []int{1}); !errors.Is(err, ErrState) {
 		t.Errorf("Compare(1) after Close = %v, want ErrState", err)
 	}
-	if _, err := s.Score("ąb"); !errors.Is(err, ErrState) {
+	if _, err := s.Score(Ours, "ąb"); !errors.Is(err, ErrState) {
 		t.Errorf("Score after Close = %v, want ErrState", err)
 	}
 }
@@ -718,7 +732,7 @@ func TestSampleErrors(t *testing.T) {
 		{"ąb", 1, &nn.Sampler{Temp: 1}, "studio: sample: topp = 0, want 0 < p ≤ 1"},
 		{"ąb", 1, &nn.Sampler{Temp: 1, TopP: 1.5}, "studio: sample: topp = 1.5"},
 	} {
-		_, _, err := s.Sample(tt.prompt, tt.n, 1, tt.sp)
+		_, _, err := s.Sample(Ours, tt.prompt, tt.n, 1, tt.sp)
 		if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || s.Status().Err != err.Error() {
 			t.Errorf("Sample(%.10q…, %d, %v) = %v, status error %q; want an error with %q in both",
 				tt.prompt, tt.n, tt.sp, err, s.Status().Err, tt.want)
@@ -728,8 +742,8 @@ func TestSampleErrors(t *testing.T) {
 		prompt string
 		n      int
 	}{{"ąb", 0}, {"ąb", maxSample}, {strings.Repeat("ąb", maxPrompt/2), 3}} {
-		text, step, err := s.Sample(tt.prompt, tt.n, 5, nil)
-		again, _, _ := s.Sample(tt.prompt, tt.n, 5, nil)
+		text, step, err := s.Sample(Ours, tt.prompt, tt.n, 5, nil)
+		again, _, _ := s.Sample(Ours, tt.prompt, tt.n, 5, nil)
 		if err != nil || len([]rune(text)) != tt.n || step != 0 || again != text || s.Status().Err != "" {
 			t.Errorf("Sample(%.10q…, %d) = %d characters, step %d, %v; status error %q", tt.prompt, tt.n, len([]rune(text)), step, err, s.Status().Err)
 		}
@@ -760,7 +774,7 @@ func TestSampleSettings(t *testing.T) {
 			}
 			var plain string
 			for _, sp := range settings {
-				text, _, err := s.Sample("ąb", 40, 7, sp)
+				text, _, err := s.Sample(Ours, "ąb", 40, 7, sp)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -808,7 +822,7 @@ func TestSampleStories(t *testing.T) {
 	}
 	ended := map[bool]int{}
 	for seed := range uint64(10) {
-		text, _, err := s.Sample("Ala", 200, seed, nil)
+		text, _, err := s.Sample(Ours, "Ala", 200, seed, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -852,7 +866,7 @@ func checkScore(t *testing.T, r recipe.Recipe) {
 	newline, _ := c.Tok.Encode("\n")
 	check := func(text string, step int) Score {
 		t.Helper()
-		sc, err := s.Score(text)
+		sc, err := s.Score(Ours, text)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -927,7 +941,7 @@ func TestScoreTokens(t *testing.T) {
 			if err := s.Build(r); err != nil {
 				t.Fatal(err)
 			}
-			sc, err := s.Score(tt.text)
+			sc, err := s.Score(Ours, tt.text)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -997,7 +1011,7 @@ func TestSampleTokens(t *testing.T) {
 	}
 	x := recipe.New(r, c)
 	for _, prompt := range []string{"", "ł"} {
-		text, _, err := s.Sample(prompt, 200, 1, nil)
+		text, _, err := s.Sample(Ours, prompt, 200, 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1051,13 +1065,13 @@ func TestScoreErrors(t *testing.T) {
 		{"ąbc", "'c' (U+0063) at byte 3 is not in the vocabulary"},
 		{"ą\xffb", "not valid UTF-8"},
 	} {
-		_, err := s.Score(tt.text)
+		_, err := s.Score(Ours, tt.text)
 		if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || s.Status().Err != err.Error() {
 			t.Errorf("Score(%.10q…) = %v, status error %q; want an error with %q in both", tt.text, err, s.Status().Err, tt.want)
 		}
 	}
 	for _, text := range []string{"b", strings.Repeat("ąb", maxPrompt/2)} {
-		if sc, err := s.Score(text); err != nil || len(sc.Losses) != len([]rune(text)) || s.Status().Err != "" {
+		if sc, err := s.Score(Ours, text); err != nil || len(sc.Losses) != len([]rune(text)) || s.Status().Err != "" {
 			t.Errorf("Score(%.10q…) = %d losses, %v; status error %q", text, len(sc.Losses), err, s.Status().Err)
 		}
 	}
@@ -1065,11 +1079,11 @@ func TestScoreErrors(t *testing.T) {
 	if err := unbroken.Build(small()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := unbroken.Score("ąb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), `padding it needs "\n"`) {
+	if _, err := unbroken.Score(Ours, "ąb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), `padding it needs "\n"`) {
 		t.Errorf("a vocabulary without \"\\n\": Score = %v, want an error about padding", err)
 	}
 	tokens, _ := built(t, smallTokens())
-	if _, err := tokens.Score("ą\xffb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "not valid UTF-8") {
+	if _, err := tokens.Score(Ours, "ą\xffb"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "not valid UTF-8") {
 		t.Errorf("on tokens, which encode any bytes: Score = %v, want an error about UTF-8", err)
 	}
 }
@@ -1263,7 +1277,7 @@ func TestSubscribe(t *testing.T) {
 	}
 	changed, cancel := s.Subscribe()
 	defer cancel()
-	sample := func(prompt string) func() { return func() { s.Sample(prompt, 5, 1, nil) } }
+	sample := func(prompt string) func() { return func() { s.Sample(Ours, prompt, 5, 1, nil) } }
 	for _, tt := range []struct {
 		action string
 		do     func()
@@ -1291,14 +1305,16 @@ func TestSubscribe(t *testing.T) {
 
 // TestRace is done-when 4, under go test -race: 8 goroutines build, train,
 // stop, sample, score, subscribe and read the status, the charts, the compare chart
-// of the runs that have ended and the log of one session in a random order
-// for 2 s. Every error is either nil or wraps
+// of the runs that have ended and the log of one session, and sample and score
+// GPT-2 (step 10 of tasks/10-gpt2.md), in a random order for 2 s. Every error is either nil or wraps
 // ErrState, and every status they read is consistent. So that the test is
 // not one of refusals, at least one run has started, one has been stopped,
 // one sample has been drawn from a model that has trained, and one text has
 // been scored by one.
 func TestRace(t *testing.T) {
-	s := newSession(t, testutil.CorpusDir(t, abText))
+	dir := testutil.CorpusDir(t, abText)
+	withGPT2(t, dir)
+	s := newSession(t, dir)
 	deadline := time.Now().Add(2 * time.Second)
 	var trains, stops, samples, scores atomic.Int64
 	var wg sync.WaitGroup
@@ -1307,7 +1323,7 @@ func TestRace(t *testing.T) {
 			rng := tensor.NewRNG(uint64(g))
 			for time.Now().Before(deadline) {
 				var err error
-				switch rng.IntN(10) {
+				switch rng.IntN(11) {
 				case 0:
 					r := small()
 					r.Steps, r.Every = 20+rng.IntN(200), 1+rng.IntN(50)
@@ -1320,7 +1336,7 @@ func TestRace(t *testing.T) {
 					s.Stop()
 				case 3:
 					var step int
-					if _, step, err = s.Sample("ąb", 1+rng.IntN(50), uint64(g), nil); err == nil && step > 0 {
+					if _, step, err = s.Sample(Ours, "ąb", 1+rng.IntN(50), uint64(g), nil); err == nil && step > 0 {
 						samples.Add(1)
 					}
 				case 4:
@@ -1349,8 +1365,14 @@ func TestRace(t *testing.T) {
 					}
 				case 9:
 					var sc Score
-					if sc, err = s.Score([]string{"b", "ąb\n"}[rng.IntN(2)]); err == nil && sc.Step > 0 {
+					if sc, err = s.Score(Ours, []string{"b", "ąb\n"}[rng.IntN(2)]); err == nil && sc.Step > 0 {
 						scores.Add(1)
+					}
+				case 10:
+					if rng.IntN(2) == 0 {
+						_, _, err = s.Sample(GPT2, "ąb", 1+rng.IntN(50), uint64(g), nil)
+					} else {
+						_, err = s.Score(GPT2, "ąb\n")
 					}
 				}
 				if err != nil && !errors.Is(err, ErrState) {
@@ -1396,14 +1418,14 @@ func BenchmarkScore(b *testing.B) {
 		}
 		b.Run(tt.name+"/score", func(b *testing.B) {
 			for b.Loop() {
-				if _, err := s.Score(text); err != nil {
+				if _, err := s.Score(Ours, text); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
 		b.Run(tt.name+"/sample", func(b *testing.B) {
 			for b.Loop() {
-				if _, _, err := s.Sample("", maxSample, 1, nil); err != nil {
+				if _, _, err := s.Sample(Ours, "", maxSample, 1, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
