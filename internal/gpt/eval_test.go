@@ -786,32 +786,38 @@ func TestSampleByHand(t *testing.T) {
 // TestGenerate: at every setting, Generate draws what full passes over its
 // windows draw, which shift by T/2 past T (D7 of tasks/09-inference.md), and at
 // a shift of 1 it is Sample, for 3T ids from prompts shorter than T, of T and
-// longer. Each draws one number per id, so the generator stands where the
-// definition's does. A caller that stops after k ids leaves the generator k
+// longer, with LayerNorm and with RMSNorm (step 4 of tasks/11-modern.md). Each
+// draws one number per id, so the generator stands where the definition's does.
+// A caller that stops after k ids leaves the generator k
 // draws on; the prompt was copied when Generate was called; and a second range
 // starts again after the prompt, drawing from the generator where the first
 // left it.
 func TestGenerate(t *testing.T) {
 	c := sharp(2)
-	m := New(c, tensor.NewRNG(1))
 	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 	ref := settings()
-	for k, s := range settings() {
-		for _, l := range []int{1, c.T, 2 * c.T} {
-			rng, other := tensor.NewRNG(3), tensor.NewRNG(3)
-			want, _ := byHand(m, other, text[:l], 3*c.T, ref[k], c.T/2)
-			if got := nn.Take(m.Generate(rng, text[:l], s), 3*c.T); !slices.Equal(got, want) {
-				t.Errorf("%v, a prompt of %d: Generate %v, by hand %v", s, l, got, want)
-			}
-			if rng.Float64() != other.Float64() {
-				t.Errorf("%v, a prompt of %d: the generator is not where the definition's is", s, l)
-			}
-			want = m.Sample(tensor.NewRNG(3), text[:l], 3*c.T, s)
-			if got := nn.Take(m.generate(tensor.NewRNG(3), text[:l], s, 1), 3*c.T); !slices.Equal(got, want) {
-				t.Errorf("%v, a prompt of %d, a shift of 1: %v, Sample %v", s, l, got, want)
+	for _, norm := range []string{"", "rms"} {
+		c.Norm = norm
+		m := New(c, tensor.NewRNG(1))
+		for k, s := range settings() {
+			for _, l := range []int{1, c.T, 2 * c.T} {
+				rng, other := tensor.NewRNG(3), tensor.NewRNG(3)
+				want, _ := byHand(m, other, text[:l], 3*c.T, ref[k], c.T/2)
+				if got := nn.Take(m.Generate(rng, text[:l], s), 3*c.T); !slices.Equal(got, want) {
+					t.Errorf("norm %q, %v, a prompt of %d: Generate %v, by hand %v", norm, s, l, got, want)
+				}
+				if rng.Float64() != other.Float64() {
+					t.Errorf("norm %q, %v, a prompt of %d: the generator is not where the definition's is", norm, s, l)
+				}
+				want = m.Sample(tensor.NewRNG(3), text[:l], 3*c.T, s)
+				if got := nn.Take(m.generate(tensor.NewRNG(3), text[:l], s, 1), 3*c.T); !slices.Equal(got, want) {
+					t.Errorf("norm %q, %v, a prompt of %d, a shift of 1: %v, Sample %v", norm, s, l, got, want)
+				}
 			}
 		}
 	}
+	c.Norm = ""
+	m := New(c, tensor.NewRNG(1))
 
 	// At T = 1 the window is one id, and so is the shift: every id is a prefill
 	// of one row, Sample's window.
@@ -850,21 +856,24 @@ func TestGenerate(t *testing.T) {
 // those of full passes over the same windows. That holds while the text fits
 // in T, where the window grows by one id a step, and past it, where it shifts
 // by T/2 (D7) or by 1. Models of L = 1 to 3 blocks and 1 to 4 heads, tied and
-// untied, at σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T
-// ids. The reference is a second model of the same seed: a pass of the model
-// itself in between two ids would leave the range undefined.
+// untied, with LayerNorm and with RMSNorm (step 4 of tasks/11-modern.md), at
+// σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T ids. The
+// reference is a second model of the same seed: a pass of the model itself in
+// between two ids would leave the range undefined.
 func TestGenerateIsForward(t *testing.T) {
 	for l := 1; l <= 3; l++ {
 		for heads := 1; heads <= 4; heads++ {
 			for _, untie := range []bool{false, true} {
-				c := Config{V: 7, T: 8, D: 12, Heads: heads, L: l, Untied: untie, Std: 1}
-				m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
-				text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
-				for _, p := range []int{1, c.T - 1, c.T + 3} {
-					for _, shift := range []int{c.T / 2, 1} {
-						want, logits := byHand(ref, tensor.NewRNG(3), text[:p], 3*c.T, nil, shift)
-						drawsAsByHand(t, fmt.Sprintf("L = %d, %d heads, untied %v, a prompt of %d, shift %d", l, heads, untie, p, shift),
-							m, m.generate(tensor.NewRNG(3), text[:p], nil, shift), want, logits)
+				for _, norm := range []string{"", "rms"} {
+					c := Config{V: 7, T: 8, D: 12, Heads: heads, L: l, Untied: untie, Std: 1, Norm: norm}
+					m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
+					text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
+					for _, p := range []int{1, c.T - 1, c.T + 3} {
+						for _, shift := range []int{c.T / 2, 1} {
+							want, logits := byHand(ref, tensor.NewRNG(3), text[:p], 3*c.T, nil, shift)
+							drawsAsByHand(t, fmt.Sprintf("L = %d, %d heads, untied %v, norm %q, a prompt of %d, shift %d", l, heads, untie, norm, p, shift),
+								m, m.generate(tensor.NewRNG(3), text[:p], nil, shift), want, logits)
+						}
 					}
 				}
 			}

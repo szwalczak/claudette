@@ -76,6 +76,15 @@ func TestParallelOps(t *testing.T) {
 			l.Backward(dy)
 			return append(testutil.Float64s(y, dx), grads(l.Params())...)
 		}},
+		{"RMSNorm", func(rng *tensor.RNG) []float64 {
+			l := NewRMSNorm(parCols)
+			randomize(rng, l.Gain.W)
+			x, dy := tensor.Randn(rng, parRows, parCols), tensor.Randn(rng, parRows, parCols)
+			y := l.Forward(x, true)
+			dx := l.Backward(dy)
+			l.Backward(dy)
+			return append(testutil.Float64s(y, dx), grads(l.Params())...)
+		}},
 		{"Linear", func(rng *tensor.RNG) []float64 {
 			l := NewLinear(20, parCols, 1, rng)
 			randomize(rng, l.B.W)

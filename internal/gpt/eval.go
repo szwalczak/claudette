@@ -450,7 +450,7 @@ func (m *Model) extend(ids []uint16) *tensor.Tensor {
 		x = b.Extend(x, m.kv[l])
 	}
 	m.y = nil
-	return m.Norm.Forward(x, true) // LayerNorm ignores the mode
+	return m.Norm.Forward(x, true) // a GPT's norms ignore the mode
 }
 
 // windows is the loop of Sample, for a prompt of at least one id and an s that

@@ -111,3 +111,13 @@ func TestOf(t *testing.T) {
 			tok.Size(), eot, ids, merges)
 	}
 }
+
+// TestNamesRefusesTheOptions (D3 of tasks/11-modern.md): GPT-2's file holds no
+// model with an option of phase 11, so Names panics on one, and so does Of,
+// which writes its tensors by Names, before anything is written.
+func TestNamesRefusesTheOptions(t *testing.T) {
+	m := Random(gpt.Config{V: 260, T: 4, D: 8, Heads: 2, L: 2, Norm: "rms"}, 1)
+	const want = `gpt2test: Names of a model with norm "rms"`
+	testutil.MustPanicWith(t, "Names of a model with RMSNorm", want, func() { Names(m) })
+	testutil.MustPanicWith(t, "Of a model with RMSNorm", want, func() { Of(m) })
+}

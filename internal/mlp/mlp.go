@@ -128,7 +128,7 @@ type Model struct {
 	Emb    *nn.Embedding // C: V×d
 	Hidden []*nn.Linear  // W₁: nd×H, then W₂ … W_L: H×H, each with its bias b_l: H
 	Out    *nn.Linear    // W_out: H×V and b_out: V
-	norms  []norm        // N_l of each hidden layer: identity, or *nn.LayerNorm or *nn.BatchNorm with γ_l and β_l: H, by Norm
+	norms  []nn.Norm     // N_l of each hidden layer: identity, or *nn.LayerNorm or *nn.BatchNorm with γ_l and β_l: H, by Norm
 	acts   []activation  // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
@@ -145,19 +145,11 @@ type activation interface {
 	Backward(dy *tensor.Tensor) *tensor.Tensor
 }
 
-// norm is what the model calls of a normalization, one per hidden layer
-// (D5, D6): the identity, *nn.LayerNorm or *nn.BatchNorm. Forward takes the
-// mode, training or evaluation, which only a BatchNorm tells apart. Params are
-// its γ and β.
-type norm interface {
-	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
-	Backward(dy *tensor.Tensor) *tensor.Tensor
-	Params() []*nn.Param
-}
-
-// identity is the norm of Norm: "none", N(Z) = Z: it returns the tensor it is
-// given, forward and backward, and has no parameters, so a model without a norm
-// performs phase 4's operations and no others.
+// identity is the nn.Norm of Norm: "none", N(Z) = Z: it returns the tensor it
+// is given, forward and backward, and has no parameters, so a model without a
+// norm performs phase 4's operations and no others. The model calls the norm
+// of each hidden layer (D5, D6) through nn.Norm, the interface that it shares
+// with gpt since phase 11 (D4 of tasks/11-modern.md).
 type identity struct{}
 
 func (identity) Forward(x *tensor.Tensor, _ bool) *tensor.Tensor { return x }
@@ -167,7 +159,7 @@ func (identity) Params() []*nn.Param                             { return nil }
 // newNorm returns a new norm of the name, which Check has accepted, for rows
 // of h units: a LayerNorm for "layer" and a BatchNorm for "batch", with γ = 1
 // and β = 0 (D3), and the identity for "none".
-func newNorm(name string, h int) norm {
+func newNorm(name string, h int) nn.Norm {
 	switch name {
 	case "layer":
 		return nn.NewLayerNorm(h)
@@ -208,7 +200,7 @@ func New(cfg Config, rng *tensor.RNG) *Model {
 	}
 	// One norm and one activation per layer, since each keeps what its
 	// Backward needs.
-	norms, acts := make([]norm, cfg.Layers), make([]activation, cfg.Layers)
+	norms, acts := make([]nn.Norm, cfg.Layers), make([]activation, cfg.Layers)
 	var gain float64
 	for l := range acts {
 		norms[l] = newNorm(cfg.Norm, cfg.Hidden)

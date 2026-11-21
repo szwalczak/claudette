@@ -46,17 +46,24 @@ func Random(c gpt.Config, seed uint64) *gpt.Model {
 // Names returns the name in GPT-2's file of each parameter of m, written from
 // the model's fields by derivation 3's table of tasks/10-gpt2.md. The head is
 // wte, so an untied head has no name.
+//
+// Panics for a model with an option of phase 11 (D3 of tasks/11-modern.md),
+// such as Norm "rms": GPT-2's file has no tensor of such a model, so no test
+// writes one of it.
 func Names(m *gpt.Model) map[*nn.Param]string {
-	names := map[*nn.Param]string{
-		m.Tok.Table: "wte.weight", m.Pos.Table: "wpe.weight",
-		m.Norm.Gain: "ln_f.weight", m.Norm.Bias: "ln_f.bias",
+	if n := m.Config.Norm; n != "" {
+		panic(fmt.Sprintf("gpt2test: Names of a model with norm %q: GPT-2's file holds LayerNorms", n))
 	}
+	ln := func(n nn.Norm) *nn.LayerNorm { return n.(*nn.LayerNorm) }
+	lnf, names := ln(m.Norm), map[*nn.Param]string{m.Tok.Table: "wte.weight", m.Pos.Table: "wpe.weight"}
+	names[lnf.Gain], names[lnf.Bias] = "ln_f.weight", "ln_f.bias"
 	for l, b := range m.Blocks {
+		ln1, ln2 := ln(b.LN1), ln(b.LN2)
 		for p, name := range map[*nn.Param]string{
-			b.LN1.Gain: "ln_1.weight", b.LN1.Bias: "ln_1.bias",
+			ln1.Gain: "ln_1.weight", ln1.Bias: "ln_1.bias",
 			b.Attn.Proj.W: "attn.c_attn.weight", b.Attn.Proj.B: "attn.c_attn.bias",
 			b.Attn.Out.W: "attn.c_proj.weight", b.Attn.Out.B: "attn.c_proj.bias",
-			b.LN2.Gain: "ln_2.weight", b.LN2.Bias: "ln_2.bias",
+			ln2.Gain: "ln_2.weight", ln2.Bias: "ln_2.bias",
 			b.Fc1.W: "mlp.c_fc.weight", b.Fc1.B: "mlp.c_fc.bias",
 			b.Fc2.W: "mlp.c_proj.weight", b.Fc2.B: "mlp.c_proj.bias",
 		} {

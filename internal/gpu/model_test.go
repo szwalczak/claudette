@@ -237,8 +237,9 @@ func TestModelCausality(t *testing.T) {
 	}
 }
 
-// TestModelChecks: NewModel refuses a dropout above 0, naming D7, and keeps
-// every weight's and gradient's bits, a gradient set before it too. A pass,
+// TestModelChecks: NewModel refuses a dropout above 0, naming D7, and an
+// RMSNorm until step 7 of tasks/11-modern.md, naming it; and it keeps every
+// weight's and gradient's bits, a gradient set before it too. A pass,
 // LossGrad's and ZeroGrad among them, panics before the GPU sees it (D2):
 // after a W.Data, a Grad.Data or a parameter is replaced, a W.Data is cut
 // short, alone or with its Grad.Data, a block is added, or a parameter at the
@@ -255,6 +256,11 @@ func TestModelChecks(t *testing.T) {
 	drop.Dropout = 0.1
 	if _, err := NewModel(ctx, gpt.New(drop, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "D7") {
 		t.Errorf("NewModel at a dropout of 0.1: %v, want an error that names D7", err)
+	}
+	norm := c
+	norm.Norm = "rms"
+	if _, err := NewModel(ctx, gpt.New(norm, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
+		t.Errorf("NewModel with RMSNorm: %v, want an error that names step 7 of tasks/11-modern.md", err)
 	}
 
 	m := randomModel(c)

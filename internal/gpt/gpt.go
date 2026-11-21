@@ -9,7 +9,9 @@
 // the logits of chosen rows alone (LogitsAt) for LAMBADA (tasks/10-gpt2.md).
 // Phase 10b's model on the GPU scores the batches of an evaluation that this
 // model scores (Batches), and reads its shape as any model's (Shape)
-// (tasks/10b-gpu.md).
+// (tasks/10b-gpu.md). Phase 11 makes the pieces of GPT-2's layout options of
+// Config, whose zero values are GPT-2's: an RMSNorm in the place of every
+// LayerNorm (Norm) (tasks/11-modern.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -52,18 +54,25 @@ const defaultTableStd = 0.02
 // p of D11 in every R. Std, if not 0, is the σ of every table and matrix. At 0, the
 // model the plan recommends, the tables have σ = 0.02 and the matrices σ = 1/√D.
 // The last layer of each branch has σ/√(2L) of the σ of the matrices (D6).
+//
+// Norm is the normalization of the 2L + 1 norms, LN₁ and LN₂ of each block and
+// LN_f (D3 and D4 of tasks/11-modern.md): "", GPT-2's LayerNorm, or "rms", an
+// RMSNorm. "" is the one spelling of GPT-2's choice, so that one model has one
+// Config, and every Config of phases 7 to 10 is GPT-2's layout as it was.
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
 	Dropout           float32
 	Std               float32
+	Norm              string // "": LayerNorm, GPT-2's; "rms": RMSNorm
 }
 
 // Check returns an error unless New can build a model of the shape c: V from 1
 // to dataset.MaxVocab, whose ids a text holds, T, D and L ≥ 1, Heads ≥ 1
-// dividing D, Dropout in [0, 1), and Std finite and ≥ 0. It names the first field
-// that fails by the recipe's flag, as mlp.Config.Check does, so that a program can
-// pass its message on.
+// dividing D, Dropout in [0, 1), Std finite and ≥ 0, and Norm "" or "rms". It
+// names the first field that fails by the recipe's flag, as mlp.Config.Check
+// does, so that a program can pass its message on. A norm of the MLP's, such as
+// "layer", is refused with a message that names the GPT's spellings.
 func (c Config) Check() error {
 	switch {
 	case c.V < 1:
@@ -82,8 +91,31 @@ func (c Config) Check() error {
 		return fmt.Errorf("dropout = %v, want 0 ≤ p < 1", c.Dropout)
 	case !(c.Std >= 0 && c.Std <= math.MaxFloat32): // NaN is neither
 		return fmt.Errorf("std = %v, want a finite number ≥ 0", c.Std)
+	case c.Norm != "" && c.Norm != "rms":
+		return fmt.Errorf(`norm = %q, want "" (GPT-2's LayerNorm) or rms (RMSNorm)`, c.Norm)
 	}
 	return nil
+}
+
+// newNorm returns a new norm of D numbers of the kind c.Norm, which Check has
+// accepted (D4 of tasks/11-modern.md): a LayerNorm for "", with γ = 1 and
+// β = 0, and an RMSNorm for "rms", with γ = 1. Neither draws from an RNG, so a
+// seed gives either model the same weights in every other layer.
+func (c Config) newNorm() nn.Norm {
+	if c.Norm == "rms" {
+		return nn.NewRMSNorm(c.D)
+	}
+	return nn.NewLayerNorm(c.D)
+}
+
+// normParams returns the parameters of one norm of c (derivation 4 of
+// tasks/11-modern.md): 2d for a LayerNorm, its γ and β, and d for an RMSNorm,
+// its γ alone.
+func (c Config) normParams() int {
+	if c.Norm == "rms" {
+		return c.D
+	}
+	return 2 * c.D
 }
 
 // tableStd returns the std of C, P and an untied head.
@@ -120,9 +152,10 @@ func (c Config) branchStd() float32 {
 //	Z   = Y·Hᵀ                 (B·t)×V   the logits
 //
 // The head H is C itself, or with Untied a V×d table of its own, and has no
-// bias (D5). Backward runs the layers' Backward in reverse order. Each layer
-// keeps what its Backward needs, and the model keeps Y. Config is a field, not
-// embedded, as in mlp.Model.
+// bias (D5). LN_f is a LayerNorm, or with Norm "rms" an RMSNorm, as is every
+// norm of the blocks. Backward runs the layers' Backward in reverse order.
+// Each layer keeps what its Backward needs, and the model keeps Y. Config is a
+// field, not embedded, as in mlp.Model.
 //
 // Every layer keeps its results from one pass to the next, and so does the model
 // (D10 of tasks/08-tinystories.md): a training step allocates no tensor after its
@@ -135,8 +168,8 @@ type Model struct {
 	Tok, Pos *nn.Embedding // C: V×d, P: T×d
 	R        *nn.Dropout   // at Config.Dropout, on E
 	Blocks   []*Block
-	Norm     *nn.LayerNorm // LN_f
-	Head     *nn.Param     // H: V×d, Tok.Table itself unless Untied
+	Norm     nn.Norm   // LN_f: *nn.LayerNorm, or *nn.RMSNorm by Config.Norm
+	Head     *nn.Param // H: V×d, Tok.Table itself unless Untied
 
 	y    *tensor.Tensor // Y of the last Forward, for Backward; nil before one, and after a sample of Generate
 	drop *tensor.RNG    // the masks of every R (D11); nil at p = 0
@@ -158,8 +191,9 @@ type Model struct {
 // New returns a model of the shape c, initialized from rng by D6: C and then P
 // at the tables' std, the blocks in order as NewBlock draws them, and an untied
 // head last, at the tables' std. So a seed fixes the model, and tied and untied
-// models of one seed have the same C, P and blocks. The biases are 0, every
-// LayerNorm's gain is 1 and its bias 0. At p > 0 one more draw, the last, seeds the
+// models of one seed have the same C, P and blocks, as do models of one seed
+// with either norm, which draws nothing. The biases are 0, every norm's gain is
+// 1 and a LayerNorm's bias 0. At p > 0 one more draw, the last, seeds the
 // RNG of the masks, so dropout moves no draw of the weights, and a seed fixes the
 // masks too (D11).
 //
@@ -174,7 +208,7 @@ func New(c Config, rng *tensor.RNG) *Model {
 		Tok:    nn.NewEmbeddingStd(c.V, c.D, std, rng),
 		Pos:    nn.NewEmbeddingStd(c.T, c.D, std, rng),
 		R:      nn.NewDropout(c.Dropout),
-		Norm:   nn.NewLayerNorm(c.D),
+		Norm:   c.newNorm(),
 	}
 	for range c.L {
 		m.Blocks = append(m.Blocks, NewBlock(c, rng))
@@ -196,9 +230,9 @@ func New(c Config, rng *tensor.RNG) *Model {
 func (m *Model) Masks() *tensor.RNG { return m.drop }
 
 // Params returns the parameters in the order of derivation 1: C, P, each block's
-// (Block.Params), LN_f's gain and bias, and an untied head last. A tied table
-// is listed once. They are the model's own, not copies: an update through them
-// changes the model.
+// (Block.Params), LN_f's (its gain, and a LayerNorm's bias), and an untied head
+// last. A tied table is listed once. They are the model's own, not copies: an
+// update through them changes the model.
 func (m *Model) Params() []*nn.Param {
 	ps := []*nn.Param{m.Tok.Table, m.Pos.Table}
 	for _, b := range m.Blocks {
@@ -211,14 +245,18 @@ func (m *Model) Params() []*nn.Param {
 	return ps
 }
 
-// NumParams returns the number of trained numbers (derivation 1):
+// NumParams returns the number of trained numbers (derivation 1, and
+// derivation 4 of tasks/11-modern.md), with k the numbers of one norm, 2d for
+// a LayerNorm and d for an RMSNorm:
 //
-//	N = (V + T)·d + 2d + L·(12d² + 13d),   plus V·d if the head is untied
+//	N = (V + T)·d + k + L·(12d² + 9d + 2k),   plus V·d if the head is untied
 //
-// Heads do not enter: they only say how the columns are cut.
+// which at GPT-2's layout is (V + T)·d + 2d + L·(12d² + 13d). Heads do not
+// enter: they only say how the columns are cut.
 func (m *Model) NumParams() int {
 	c := m.Config
-	n := (c.V+c.T)*c.D + 2*c.D + c.L*(12*c.D*c.D+13*c.D)
+	k := c.normParams()
+	n := (c.V+c.T)*c.D + k + c.L*(12*c.D*c.D+9*c.D+2*k)
 	if c.Untied {
 		n += c.V * c.D
 	}
@@ -324,7 +362,7 @@ func (m *Model) stream(ids []int, t int, drop *tensor.RNG, trace []Trace) *tenso
 			trace[l].Stream = x
 		}
 	}
-	m.y = m.Norm.Forward(x, true) // LayerNorm ignores the mode
+	m.y = m.Norm.Forward(x, true) // a GPT's norms ignore the mode
 	return m.y
 }
 
@@ -343,7 +381,7 @@ func (m *Model) next(y *tensor.Tensor) *tensor.Tensor {
 	return m.head(m.pick(y, []int{y.Shape[0] - 1}))
 }
 
-// pick returns the given rows of y (LayerNorm's, contiguous), a len(rows)×d
+// pick returns the given rows of y (LN_f's, contiguous), a len(rows)×d
 // tensor, in the model's buffer until its next pass.
 func (m *Model) pick(y *tensor.Tensor, rows []int) *tensor.Tensor {
 	d := m.Config.D

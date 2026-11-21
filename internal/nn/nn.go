@@ -9,7 +9,8 @@
 // derived for the bigram model of phase 3 (tasks/03-bigram.md, derivations
 // 4–6), and moved here when the MLP became their second user. The losses of
 // every row of a batch in one call came with GPT-2's evaluation (phase 10,
-// tasks/10-gpt2.md).
+// tasks/10-gpt2.md). RMSNorm, and the Norm interface that the models share,
+// are phase 11's (tasks/11-modern.md).
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in
@@ -101,8 +102,9 @@ func (p *Param) ZeroGrad() {
 
 // checkedDY returns the data of dy, contiguous, for the Backward of the layer
 // named layer, whose last Forward kept the tensor kept (nil if none came) of
-// the shape of its output: Tanh, GELU, LayerNorm, BatchNorm and attend. Panics,
-// naming the layer, if kept is nil or unless dy has the shape of kept.
+// the shape of its output: Tanh, GELU, LayerNorm, RMSNorm, BatchNorm and
+// attend. Panics, naming the layer, if kept is nil or unless dy has the shape
+// of kept.
 //
 // Only the check is shared; each pass writes out its own loop, with the
 // formula in it. In the review of step 5 of tasks/04-mlp.md, a loop shared

@@ -206,7 +206,8 @@ func TestCheck(t *testing.T) {
 }
 
 // TestCheckModel: a recipe's model is mlp or gpt, each refuses the fields of the
-// other, naming the field and the model, a GPT's shape is gpt.Config.Check's, and
+// other, naming the field and the model, a GPT's shape is gpt.Config.Check's, its
+// norm among it, where the MLP's spellings are refused and an MLP refuses rms, and
 // tokens start at the 256 bytes and take no cut. The settings of the optimizers and
 // schedules hold for a GPT as they do for an MLP.
 func TestCheckModel(t *testing.T) {
@@ -225,7 +226,10 @@ func TestCheckModel(t *testing.T) {
 		{small, func(r *Recipe) { r.Untied = true }, "untied = true with model mlp"},
 		{small, func(r *Recipe) { r.Dropout = 0.2 }, "dropout = 0.2 with model mlp"},
 		{smallGPT, func(r *Recipe) { r.Hidden = 4 }, "hidden = 4 with model gpt"},
-		{smallGPT, func(r *Recipe) { r.Norm = "none" }, `norm = "none" with model gpt`},
+		{smallGPT, func(r *Recipe) { r.Norm = "rms" }, ""},
+		{smallGPT, func(r *Recipe) { r.Norm = "none" }, `norm = "none", want "" (GPT-2's LayerNorm) or rms (RMSNorm)`},
+		{smallGPT, func(r *Recipe) { r.Norm = "layer" }, `norm = "layer", want "" (GPT-2's LayerNorm) or rms (RMSNorm)`},
+		{small, func(r *Recipe) { r.Norm = "rms" }, `unknown normalization "rms"`},
 		{smallGPT, func(r *Recipe) { r.Residual = true }, "residual = true with model gpt"},
 		{smallGPT, func(r *Recipe) { r.Gain = 1 }, "gain = 1 with model gpt"},
 		{smallGPT, func(r *Recipe) { r.Act = "gelu" }, `act = "gelu" with model gpt`},
@@ -314,6 +318,7 @@ func TestArgsGPT(t *testing.T) {
 		{func(r *Recipe) { r.Opt, r.Beta2, r.WD, r.Momentum = "sgd", 0, 0, 0.9 }, "-opt sgd -momentum 0.9 -beta2 0 -wd 0"},
 		{func(r *Recipe) { r.Sched, r.Drop, r.Warmup = "drop", 0.5, 0 }, "-sched drop -drop 0.5 -warmup 0"},
 		{func(r *Recipe) { r.LR = 1e-3 }, "-lr 0.001"},
+		{func(r *Recipe) { r.Norm = "rms" }, "-norm rms"},
 	}
 	for _, tt := range tests {
 		r := Phase7()
@@ -326,7 +331,7 @@ func TestArgsGPT(t *testing.T) {
 
 // TestShape: the parts of Shape beyond phase 4's appear only where they are
 // not its own, in a fixed order, and a GPT says T, d, h and L, and V, an untied
-// head and dropout where it has them.
+// head, dropout and RMSNorm where it has them.
 func TestShape(t *testing.T) {
 	r := small()
 	r.Layers, r.Residual, r.Gain, r.Norm = 3, true, 1, "batch"
@@ -339,6 +344,10 @@ func TestShape(t *testing.T) {
 	}
 	g.Vocab, g.Untied, g.Dropout = 1024, true, 0.2
 	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g.Norm = "rms"
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RMSNorm"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
 	}
 }

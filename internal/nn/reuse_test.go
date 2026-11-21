@@ -66,6 +66,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 	dy := []*tensor.Tensor{tensor.Randn(rng, b, h), tensor.Randn(rng, b, h)}
 	linear, _, _ := newTestLinear(2, b, h, h)
 	ln, _, _ := newTestLayerNorm(3, b, h)
+	rms, _, _ := newTestRMSNorm(3, b, h)
 	bn, _, _ := newTestBatchNorm(4, b, h)
 	attention, _, _ := newTestAttention(5, 2, b/2, h, 2, attentionStd)
 	kv := NewKV(h, 2, 2*b)
@@ -84,6 +85,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 		{"Tanh", func(k int) *tensor.Tensor { return tanh.Forward(x[k]) }, func(k int) *tensor.Tensor { return tanh.Backward(dy[k]) }},
 		{"GELU", func(k int) *tensor.Tensor { return gelu.Forward(x[k]) }, func(k int) *tensor.Tensor { return gelu.Backward(dy[k]) }},
 		{"LayerNorm", func(k int) *tensor.Tensor { return ln.Forward(x[k], true) }, func(k int) *tensor.Tensor { return ln.Backward(dy[k]) }},
+		{"RMSNorm", func(k int) *tensor.Tensor { return rms.Forward(x[k], true) }, func(k int) *tensor.Tensor { return rms.Backward(dy[k]) }},
 		{"BatchNorm", func(k int) *tensor.Tensor { return bn.Forward(x[k], true) }, func(k int) *tensor.Tensor { return bn.Backward(dy[k]) }},
 		{"Dropout", func(k int) *tensor.Tensor { return drop.Forward(x[k], tensor.NewRNG(7)) }, func(k int) *tensor.Tensor { return drop.Backward(dy[k]) }},
 		{"Attention", func(k int) *tensor.Tensor { return attention.Forward(x[k], b/2) }, func(k int) *tensor.Tensor { return attention.Backward(dy[k]) }},

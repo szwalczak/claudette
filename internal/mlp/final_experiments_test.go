@@ -718,18 +718,18 @@ type partTimes struct {
 // timedNorm and timedAct are a norm and an activation of a model that add the
 // time of every call to t.
 type timedNorm struct {
-	norm
+	nn.Norm
 	t *partTimes
 }
 
 func (n timedNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
 	defer addSince(&n.t.normFwd, time.Now())
-	return n.norm.Forward(x, train)
+	return n.Norm.Forward(x, train)
 }
 
 func (n timedNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	defer addSince(&n.t.normBwd, time.Now())
-	return n.norm.Backward(dy)
+	return n.Norm.Backward(dy)
 }
 
 type timedAct struct {

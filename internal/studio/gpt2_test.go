@@ -34,7 +34,7 @@ func withGPT2(t *testing.T, dir string) (*gpt.Model, *tokenizer.BPE) {
 	t.Helper()
 	src := gpt2test.Random(smallGPT2, 1)
 	d, eot := smallGPT2.D, smallGPT2.V-1
-	for i, b := range src.Norm.Bias.W.Data {
+	for i, b := range src.Norm.(*nn.LayerNorm).Bias.W.Data {
 		src.Tok.Table.W.Data[eot*d+i] = b / 2
 	}
 	gpt2test.Of(src).WriteTo(t, dir)

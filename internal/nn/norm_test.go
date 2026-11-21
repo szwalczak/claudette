@@ -33,27 +33,34 @@ func newTestLayerNorm(seed uint64, b, h int) (l *LayerNorm, x, r *tensor.Tensor)
 	return l, x, tensor.Randn(rng, b, h)
 }
 
-// normLayer is LayerNorm or BatchNorm, for the helpers and the tests that
-// treat both alike.
-type normLayer interface {
-	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
-	Backward(dy *tensor.Tensor) *tensor.Tensor
-}
-
-// normGrads runs a training forward pass and a backward pass of n, whose γ
-// and β are gain and bias, on x with dY = r, from zero gradients, and returns
-// dX.
-func normGrads(n normLayer, gain, bias *Param, x, r *tensor.Tensor) *tensor.Tensor {
-	gain.ZeroGrad()
-	bias.ZeroGrad()
+// normGrads runs a training forward pass and a backward pass of n on x with
+// dY = r, from zero gradients, and returns dX.
+func normGrads(n Norm, x, r *tensor.Tensor) *tensor.Tensor {
+	for _, p := range n.Params() {
+		p.ZeroGrad()
+	}
 	n.Forward(x, true)
 	return n.Backward(r)
 }
 
-// normChecks are the tensors of a gradient check of a norm on x: x with dx,
-// and its γ and β, gain and bias, with the gradients that Backward added.
-func normChecks(gain, bias *Param, x, dx *tensor.Tensor) []checked {
-	return []checked{{"x", x.Data, dx.Data}, {"γ", gain.W.Data, gain.Grad.Data}, {"β", bias.W.Data, bias.Grad.Data}}
+// normChecks are the tensors of a gradient check of a norm n on x: x with dx,
+// and its γ and its β, if it has one, with the gradients that Backward added.
+func normChecks(n Norm, x, dx *tensor.Tensor) []checked {
+	checks := []checked{{"x", x.Data, dx.Data}}
+	for i, p := range n.Params() {
+		checks = append(checks, checked{[]string{"γ", "β"}[i], p.W.Data, p.Grad.Data})
+	}
+	return checks
+}
+
+// normGradData returns the gradients of n's parameters, one after the other,
+// in the layer's own memory.
+func normGradData(n Norm) []float32 {
+	var gs []float32
+	for _, p := range n.Params() {
+		gs = append(gs, p.Grad.Data...)
+	}
+	return gs
 }
 
 // layerNorm64 is derivation 5 for one row x, in float64: μ, σ² and r of x
@@ -201,9 +208,9 @@ func TestLayerNormNonFinite(t *testing.T) {
 // which TestNormGradCheckStep measured to fit LayerNorm (D12).
 func TestLayerNormGradCheck(t *testing.T) {
 	l, x, r := newTestLayerNorm(7, 5, 6)
-	dx := normGrads(l, l.Gain, l.Bias, x, r)
+	dx := normGrads(l, x, r)
 	f := func() float64 { return testutil.Probe(r, l.Forward(x, true)) }
-	for _, p := range normChecks(l.Gain, l.Bias, x, dx) {
+	for _, p := range normChecks(l, x, dx) {
 		err := testutil.GradCheck(f, p.x, p.g, testutil.GradStep32)
 		t.Logf("d%s: largest error %.1e", p.name, err)
 		if !(err <= testutil.GradTol32) {
@@ -223,7 +230,7 @@ func TestLayerNormGradientIsProjected(t *testing.T) {
 	stds := []float64{1, math.Sqrt(NormEps)}
 	x := scaledRows(8, b, h, stds)
 	l, _, r := newTestLayerNorm(9, b, h)
-	dx := normGrads(l, l.Gain, l.Bias, x, r)
+	dx := normGrads(l, x, r)
 	for i := range b {
 		var sum, abs, dot, xx, dd, dotHat float64
 		_, variance, ri := layerNorm64(x.Data[i*h:(i+1)*h], l.Gain.W.Data, l.Bias.W.Data, NormEps)
@@ -255,7 +262,7 @@ func TestLayerNormGradientIsProjected(t *testing.T) {
 func TestLayerNormGradCheckCatchesBugs(t *testing.T) {
 	const b, h = 5, 6
 	l, x, r := newTestLayerNorm(10, b, h)
-	dx := normGrads(l, l.Gain, l.Bias, x, r)
+	dx := normGrads(l, x, r)
 	noMean, noProjection, noR := tensor.New(b, h), tensor.New(b, h), tensor.New(b, h)
 	for i := range b {
 		var meanD, meanDX float64
@@ -286,83 +293,110 @@ func TestLayerNormGradCheckCatchesBugs(t *testing.T) {
 	}
 }
 
-// TestLayerNormModes (D5): Forward ignores the mode, so training and
-// evaluation give the same Y to the bit, and a Backward follows either with
-// the same dX and gradients.
-func TestLayerNormModes(t *testing.T) {
-	l, x, r := newTestLayerNorm(11, 5, 6)
-	var results [][]float32
-	for _, train := range []bool{true, false} {
-		l.Gain.ZeroGrad()
-		l.Bias.ZeroGrad()
-		y := l.Forward(x, train)
-		results = append(results, slices.Concat(y.Data, l.Backward(r).Data, l.Gain.Grad.Data, l.Bias.Grad.Data))
-	}
-	if !slices.Equal(results[0], results[1]) {
-		t.Error("training and evaluation give different results")
-	}
-}
-
-// TestNormParams: both norms list γ and then β, their own and not copies; a
-// BatchNorm's running averages are not among them.
+// TestNormParams: LayerNorm and BatchNorm list γ and then β, and RMSNorm γ
+// alone, their own and not copies; a BatchNorm's running averages are not
+// among them.
 func TestNormParams(t *testing.T) {
-	l, bn := NewLayerNorm(3), NewBatchNorm(3)
+	l, rms, bn := NewLayerNorm(3), NewRMSNorm(3), NewBatchNorm(3)
 	if got, want := l.Params(), []*Param{l.Gain, l.Bias}; !slices.Equal(got, want) {
 		t.Error("LayerNorm: Params are not γ and β")
+	}
+	if got, want := rms.Params(), []*Param{rms.Gain}; !slices.Equal(got, want) {
+		t.Error("RMSNorm: Params are not γ")
 	}
 	if got, want := bn.Params(), []*Param{bn.Gain, bn.Bias}; !slices.Equal(got, want) {
 		t.Error("BatchNorm: Params are not γ and β")
 	}
 }
 
-// TestLayerNormBadInputPanics: NewLayerNorm of no columns; Forward of an x
-// that is not a matrix with H columns; Backward before any Forward, and of a
-// dY whose shape is not that of the last Forward's x, before any gradient is
-// written.
-func TestLayerNormBadInputPanics(t *testing.T) {
-	testutil.MustPanic(t, "NewLayerNorm(0)", func() { NewLayerNorm(0) })
-	l := NewLayerNorm(3)
-	testutil.MustPanic(t, "Backward before Forward", func() { l.Backward(tensor.New(4, 3)) })
-	for _, shape := range [][]int{{3}, {4, 2}, {4, 3, 1}} {
-		testutil.MustPanic(t, fmt.Sprintf("Forward of x %v", shape), func() { l.Forward(tensor.New(shape...), true) })
-	}
-	l.Forward(ones(4, 3), true)
-	for _, shape := range [][]int{{3}, {5, 3}, {4, 2}, {3, 4}, {4, 3, 1}} {
-		testutil.MustPanic(t, fmt.Sprintf("Backward of dy %v after a batch of 4", shape), func() { l.Backward(ones(shape...)) })
-	}
-	if !testutil.IsZero(l.Gain.Grad.Data) || !testutil.IsZero(l.Bias.Grad.Data) {
-		t.Errorf("a Backward that panicked wrote gradients: %v, %v", l.Gain.Grad.Data, l.Bias.Grad.Data)
-	}
-}
-
-// testNorms make a LayerNorm or a BatchNorm with newTestLayerNorm or
-// newTestBatchNorm, for the tests that treat both alike, and return it with
-// its γ and β, a batch x and a probe r.
+// testNorms make a LayerNorm, an RMSNorm or a BatchNorm with newTestLayerNorm,
+// newTestRMSNorm or newTestBatchNorm, for the tests that treat them alike, and
+// return it with a batch x and a probe r.
 var testNorms = []struct {
 	name string
-	new  func(seed uint64, b, h int) (n normLayer, gain, bias *Param, x, r *tensor.Tensor)
+	new  func(seed uint64, b, h int) (n Norm, x, r *tensor.Tensor)
 }{
-	{"LayerNorm", func(seed uint64, b, h int) (normLayer, *Param, *Param, *tensor.Tensor, *tensor.Tensor) {
-		l, x, r := newTestLayerNorm(seed, b, h)
-		return l, l.Gain, l.Bias, x, r
+	{"LayerNorm", func(seed uint64, b, h int) (Norm, *tensor.Tensor, *tensor.Tensor) {
+		return newTestLayerNorm(seed, b, h)
 	}},
-	{"BatchNorm", func(seed uint64, b, h int) (normLayer, *Param, *Param, *tensor.Tensor, *tensor.Tensor) {
-		bn, x, r := newTestBatchNorm(seed, b, h)
-		return bn, bn.Gain, bn.Bias, x, r
+	{"RMSNorm", func(seed uint64, b, h int) (Norm, *tensor.Tensor, *tensor.Tensor) {
+		return newTestRMSNorm(seed, b, h)
+	}},
+	{"BatchNorm", func(seed uint64, b, h int) (Norm, *tensor.Tensor, *tensor.Tensor) {
+		return newTestBatchNorm(seed, b, h)
 	}},
 }
 
-// TestNormGradientsAccumulate (D3), for LayerNorm and BatchNorm: a second
-// Backward adds the same gradients again, so Gain.Grad and Bias.Grad double,
-// exactly, and dX is the same both times. Backward uses the last Forward:
-// after Forward(x₁) and Forward(x₂) it is the gradient of x₂.
+// rowNorms are the norms that scale each row by its own numbers, LayerNorm
+// and RMSNorm, by their constructors, for the tests that treat the two alike
+// and BatchNorm apart.
+var rowNorms = []struct {
+	name string
+	new  func(h int) Norm
+}{
+	{"LayerNorm", func(h int) Norm { return NewLayerNorm(h) }},
+	{"RMSNorm", func(h int) Norm { return NewRMSNorm(h) }},
+}
+
+// TestRowNormModes (D5): a row norm's Forward ignores the mode, so training
+// and evaluation give the same Y to the bit, and a Backward follows either
+// with the same dX and gradients. BatchNorm's modes differ
+// (TestBatchNormEvaluation). Phase 5's TestLayerNormModes, with RMSNorm.
+func TestRowNormModes(t *testing.T) {
+	for _, tn := range testNorms {
+		if tn.name == "BatchNorm" {
+			continue
+		}
+		n, x, r := tn.new(11, 5, 6)
+		var results [][]float32
+		for _, train := range []bool{true, false} {
+			for _, p := range n.Params() {
+				p.ZeroGrad()
+			}
+			y := n.Forward(x, train)
+			results = append(results, slices.Concat(y.Data, n.Backward(r).Data, normGradData(n)))
+		}
+		if !slices.Equal(results[0], results[1]) {
+			t.Errorf("%s: training and evaluation give different results", tn.name)
+		}
+	}
+}
+
+// TestRowNormBadInputPanics, for LayerNorm and RMSNorm, each panic naming the
+// layer: New of no columns; Forward of an x that is not a matrix with H
+// columns; Backward before any Forward, and of a dY whose shape is not that of
+// the last Forward's x, before any gradient is written. Phase 5's
+// TestLayerNormBadInputPanics, with RMSNorm.
+func TestRowNormBadInputPanics(t *testing.T) {
+	for _, rn := range rowNorms {
+		testutil.MustPanicWith(t, "New"+rn.name+"(0)", "nn: New"+rn.name, func() { rn.new(0) })
+		l := rn.new(3)
+		fwd, bwd := "nn: "+rn.name+".Forward", "nn: "+rn.name+".Backward"
+		testutil.MustPanicWith(t, rn.name+": Backward before Forward", bwd, func() { l.Backward(tensor.New(4, 3)) })
+		for _, shape := range [][]int{{3}, {4, 2}, {4, 3, 1}} {
+			testutil.MustPanicWith(t, fmt.Sprintf("%s: Forward of x %v", rn.name, shape), fwd, func() { l.Forward(tensor.New(shape...), true) })
+		}
+		l.Forward(ones(4, 3), true)
+		for _, shape := range [][]int{{3}, {5, 3}, {4, 2}, {3, 4}, {4, 3, 1}} {
+			testutil.MustPanicWith(t, fmt.Sprintf("%s: Backward of dy %v after a batch of 4", rn.name, shape), bwd, func() { l.Backward(ones(shape...)) })
+		}
+		if g := normGradData(l); !testutil.IsZero(g) {
+			t.Errorf("%s: a Backward that panicked wrote gradients: %v", rn.name, g)
+		}
+	}
+}
+
+// TestNormGradientsAccumulate (D3), for every norm: a second Backward adds the
+// same gradients again, so the Grad of γ and of β double, exactly, and dX is
+// the same both times. Backward uses the last Forward: after Forward(x₁) and
+// Forward(x₂) it is the gradient of x₂.
 func TestNormGradientsAccumulate(t *testing.T) {
 	for _, tn := range testNorms {
-		n, gain, bias, x, r := tn.new(12, 5, 6)
-		dx := clone(normGrads(n, gain, bias, x, r)) // the layer's own, until its next Backward
-		once := slices.Concat(gain.Grad.Data, bias.Grad.Data)
+		n, x, r := tn.new(12, 5, 6)
+		dx := clone(normGrads(n, x, r)) // the layer's own, until its next Backward
+		once := slices.Clone(normGradData(n))
 		again := n.Backward(r)
-		for i, g := range slices.Concat(gain.Grad.Data, bias.Grad.Data) {
+		for i, g := range normGradData(n) {
 			if g != 2*once[i] {
 				t.Errorf("%s: gradient %d is %v after two Backward calls, want 2·%v", tn.name, i, g, once[i])
 			}
@@ -371,27 +405,28 @@ func TestNormGradientsAccumulate(t *testing.T) {
 			t.Errorf("%s: the second Backward returns dX = %v, the first %v", tn.name, again.Data, dx.Data)
 		}
 
-		_, _, _, other, _ := tn.new(13, 5, 6)
-		gain.ZeroGrad()
-		bias.ZeroGrad()
+		_, other, _ := tn.new(13, 5, 6)
+		for _, p := range n.Params() {
+			p.ZeroGrad()
+		}
 		n.Forward(other, true)
 		n.Forward(x, true)
 		got := n.Backward(r)
-		if !slices.Equal(got.Data, dx.Data) || !slices.Equal(slices.Concat(gain.Grad.Data, bias.Grad.Data), once) {
+		if !slices.Equal(got.Data, dx.Data) || !slices.Equal(normGradData(n), once) {
 			t.Errorf("%s: after Forward(other), Forward(x), Backward gives other gradients than those of x", tn.name)
 		}
 	}
 }
 
-// TestNormReadsViews, for LayerNorm and BatchNorm: an x or a dY that is a
-// view gives the Y, dX and gradients of its contiguous copy, bit for bit.
+// TestNormReadsViews, for every norm: an x or a dY that is a view gives the Y,
+// dX and gradients of its contiguous copy, bit for bit.
 func TestNormReadsViews(t *testing.T) {
 	for _, tn := range testNorms {
-		n, gain, bias, x, r := tn.new(14, 5, 6)
+		n, x, r := tn.new(14, 5, 6)
 		run := func(x, r *tensor.Tensor) []float32 {
 			y := slices.Clone(n.Forward(x, true).Data) // the layer's own, until its next Forward
-			dx := normGrads(n, gain, bias, x, r).Data
-			return slices.Concat(y, dx, gain.Grad.Data, bias.Grad.Data)
+			dx := normGrads(n, x, r).Data
+			return slices.Concat(y, dx, normGradData(n))
 		}
 		want := run(x, r)
 		if got := run(asView(x), r); !slices.Equal(got, want) {
@@ -652,9 +687,9 @@ func TestBatchNormNonFinite(t *testing.T) {
 // to float32, which TestNormGradCheckStep measured to fit BatchNorm (D12).
 func TestBatchNormGradCheck(t *testing.T) {
 	bn, x, r := newTestBatchNorm(18, 5, 6)
-	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
+	dx := normGrads(bn, x, r)
 	f := func() float64 { return testutil.Probe(r, bn.Forward(x, true)) }
-	for _, p := range normChecks(bn.Gain, bn.Bias, x, dx) {
+	for _, p := range normChecks(bn, x, dx) {
 		err := testutil.GradCheck(f, p.x, p.g, testutil.GradStep32)
 		t.Logf("d%s: largest error %.1e", p.name, err)
 		if !(err <= testutil.GradTol32) {
@@ -673,7 +708,7 @@ func TestBatchNormGradientIsProjected(t *testing.T) {
 	stds := []float64{1, math.Sqrt(NormEps)}
 	x := scaledColumns(19, b, h, stds)
 	bn, _, r := newTestBatchNorm(20, b, h)
-	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
+	dx := normGrads(bn, x, r)
 	for j := range h {
 		var sum, abs, dot, xx, dd, dotHat float64
 		_, variance, rj := batchNorm64(bn, x, j, NormEps)
@@ -705,7 +740,7 @@ func TestBatchNormGradientIsProjected(t *testing.T) {
 func TestBatchNormGradCheckCatchesBugs(t *testing.T) {
 	const b, h = 5, 6
 	bn, x, r := newTestBatchNorm(21, b, h)
-	dx := normGrads(bn, bn.Gain, bn.Bias, x, r)
+	dx := normGrads(bn, x, r)
 	noMean, noProjection, noR := tensor.New(b, h), tensor.New(b, h), tensor.New(b, h)
 	for i := range b {
 		for j := range h {

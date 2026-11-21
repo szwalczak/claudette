@@ -27,13 +27,22 @@ func TestBlockShapes(t *testing.T) {
 	}
 }
 
-// TestBlockParams: the order of Params, and that each is the layer's own.
+// TestBlockParams: the order of Params, with either norm, and that each is the
+// layer's own.
 func TestBlockParams(t *testing.T) {
 	b := NewBlock(small(1), tensor.NewRNG(1))
-	want := []*nn.Param{b.LN1.Gain, b.LN1.Bias, b.Attn.Proj.W, b.Attn.Proj.B, b.Attn.Out.W, b.Attn.Out.B,
-		b.LN2.Gain, b.LN2.Bias, b.Fc1.W, b.Fc1.B, b.Fc2.W, b.Fc2.B}
+	ln1, ln2 := b.LN1.(*nn.LayerNorm), b.LN2.(*nn.LayerNorm)
+	want := []*nn.Param{ln1.Gain, ln1.Bias, b.Attn.Proj.W, b.Attn.Proj.B, b.Attn.Out.W, b.Attn.Out.B,
+		ln2.Gain, ln2.Bias, b.Fc1.W, b.Fc1.B, b.Fc2.W, b.Fc2.B}
 	if !slices.Equal(b.Params(), want) {
 		t.Error("Params are not LN₁, Proj, Out, LN₂, Fc₁, Fc₂, each weights first")
+	}
+	r := NewBlock(rms(small(1)), tensor.NewRNG(1))
+	rms1, rms2 := r.LN1.(*nn.RMSNorm), r.LN2.(*nn.RMSNorm)
+	want = []*nn.Param{rms1.Gain, r.Attn.Proj.W, r.Attn.Proj.B, r.Attn.Out.W, r.Attn.Out.B,
+		rms2.Gain, r.Fc1.W, r.Fc1.B, r.Fc2.W, r.Fc2.B}
+	if !slices.Equal(r.Params(), want) {
+		t.Error("with RMSNorm, Params are not γ₁, Proj, Out, γ₂, Fc₁, Fc₂, each weights first")
 	}
 }
 
@@ -107,9 +116,12 @@ func TestBlockLeavesItsInput(t *testing.T) {
 
 // TestBlockGradCheck: over x and over every parameter, at T = 1, at a t below T,
 // with 1 head and with 3, on the scale of the model's stream and on a larger one
-// (derivation 11).
+// (derivation 11), with LayerNorm and with RMSNorm.
 func TestBlockGradCheck(t *testing.T) {
-	names := []string{"γ₁", "β₁", "Proj's W", "Proj's b", "Out's W", "Out's b", "γ₂", "β₂", "Fc₁'s W", "Fc₁'s b", "Fc₂'s W", "Fc₂'s b"}
+	names := map[string][]string{
+		"":    {"γ₁", "β₁", "Proj's W", "Proj's b", "Out's W", "Out's b", "γ₂", "β₂", "Fc₁'s W", "Fc₁'s b", "Fc₂'s W", "Fc₂'s b"},
+		"rms": {"γ₁", "Proj's W", "Proj's b", "Out's W", "Out's b", "γ₂", "Fc₁'s W", "Fc₁'s b", "Fc₂'s W", "Fc₂'s b"},
+	}
 	for _, tt := range []struct {
 		name  string
 		c     Config
@@ -124,6 +136,9 @@ func TestBlockGradCheck(t *testing.T) {
 		{"x of unit scale", small(2), 2, 5, 1},
 		{"dropout", dropped(small(2)), 2, 5, 0.03},
 		{"dropout, one row", dropped(small(1)), 2, 1, 0.03},
+		{"RMSNorm", rms(small(2)), 2, 5, 0.03},
+		{"RMSNorm, one row", rms(small(1)), 2, 1, 0.03},
+		{"RMSNorm, x of unit scale", rms(small(2)), 2, 5, 1},
 	} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(tt.c, rng)
@@ -144,7 +159,7 @@ func TestBlockGradCheck(t *testing.T) {
 		}
 		check("x", x.Data, dx.Data)
 		for i, p := range block.Params() {
-			check(names[i], p.W.Data, p.Grad.Data)
+			check(names[tt.c.Norm][i], p.W.Data, p.Grad.Data)
 		}
 	}
 }
@@ -183,29 +198,37 @@ func TestBlockBadInputPanics(t *testing.T) {
 // TestBlockExtend is Block.Extend's contract (D6 of tasks/09-inference.md): a
 // window of T = 5 rows run through Extend in chunks of any sizes, from an empty
 // cache, gives Forward's rows of the window, to the bit, with +0 and −0 as one
-// value, since every layer but attention works on each row alone. A Backward
+// value, since every layer but attention works on each row alone: with
+// LayerNorm and with RMSNorm, which also scales each row alone. A Backward
 // after an Extend panics in attention, and a row past the cache's capacity
 // panics as attention's Extend does, with the cache as it was.
 func TestBlockExtend(t *testing.T) {
+	for _, c := range []Config{small(2), rms(small(2))} {
+		rng := tensor.NewRNG(5)
+		block := NewBlock(c, rng)
+		x := tensor.Randn(rng, c.T, c.D)
+		want := slices.Clone(block.Forward(x, c.T, nil).Data)
+		rows := func(lo, hi int) *tensor.Tensor { return tensor.FromSlice(x.Data[lo*c.D:hi*c.D], hi-lo, c.D) }
+		for _, chunks := range [][]int{{5}, {1, 1, 1, 1, 1}, {2, 3}, {4, 1}} {
+			kv := nn.NewKV(c.D, c.Heads, c.T)
+			lo := 0
+			for _, r := range chunks {
+				if y := block.Extend(rows(lo, lo+r), kv); !slices.Equal(y.Data, want[lo*c.D:(lo+r)*c.D]) {
+					t.Errorf("norm %q, chunks %v: rows %d … %d differ from Forward's", c.Norm, chunks, lo, lo+r-1)
+				}
+				lo += r
+			}
+			if kv.Len() != c.T {
+				t.Errorf("norm %q, chunks %v: the cache holds %d rows, want %d", c.Norm, chunks, kv.Len(), c.T)
+			}
+		}
+	}
+
 	c := small(2)
 	rng := tensor.NewRNG(5)
 	block := NewBlock(c, rng)
 	x := tensor.Randn(rng, c.T, c.D)
-	want := slices.Clone(block.Forward(x, c.T, nil).Data)
 	rows := func(lo, hi int) *tensor.Tensor { return tensor.FromSlice(x.Data[lo*c.D:hi*c.D], hi-lo, c.D) }
-	for _, chunks := range [][]int{{5}, {1, 1, 1, 1, 1}, {2, 3}, {4, 1}} {
-		kv := nn.NewKV(c.D, c.Heads, c.T)
-		lo := 0
-		for _, r := range chunks {
-			if y := block.Extend(rows(lo, lo+r), kv); !slices.Equal(y.Data, want[lo*c.D:(lo+r)*c.D]) {
-				t.Errorf("chunks %v: rows %d … %d differ from Forward's", chunks, lo, lo+r-1)
-			}
-			lo += r
-		}
-		if kv.Len() != c.T {
-			t.Errorf("chunks %v: the cache holds %d rows, want %d", chunks, kv.Len(), c.T)
-		}
-	}
 
 	kv := nn.NewKV(c.D, c.Heads, c.T)
 	block.Extend(x, kv)

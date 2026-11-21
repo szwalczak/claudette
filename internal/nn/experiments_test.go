@@ -321,15 +321,15 @@ func TestGELUTanhForm(t *testing.T) {
 // The experiments of phase 5 (tasks/05-deep.md).
 
 // TestNormGradCheckStep is the experiment of steps 5 and 6 of
-// tasks/05-deep.md (D12): the error of the gradient check of LayerNorm, and of
-// BatchNorm in training, alone through the probe loss against the step h, as
-// TestActivationGradCheckStep measured it for an activation: the largest
-// error over x, γ and β and 8 seeds, dividing by the realized and by the
-// nominal step, on a batch of the small model's shape (B = 5 rows of H = 6)
-// and on a larger one (16 rows of 32). A norm is linear in γ and β but not in
-// x, so h = 1 does not apply, and E(h) has both of derivation 11's terms:
-// truncation h²·|f‴|/6 at large steps and the float32 rounding of Y, δ/h, at
-// small ones. Predicted before the run, for LayerNorm: the best step near
+// tasks/05-deep.md (D12): the error of the gradient check of LayerNorm, of
+// RMSNorm, and of BatchNorm in training, alone through the probe loss against
+// the step h, as TestActivationGradCheckStep measured it for an activation:
+// the largest error over x, γ and β and 8 seeds, dividing by the realized and
+// by the nominal step, on a batch of the small model's shape (B = 5 rows of
+// H = 6) and on a larger one (16 rows of 32). A norm is linear in γ and β but
+// not in x, so h = 1 does not apply, and E(h) has both of derivation 11's
+// terms: truncation h²·|f‴|/6 at large steps and the float32 rounding of Y,
+// δ/h, at small ones. Predicted before the run, for LayerNorm: the best step near
 // 5·10⁻³ and a floor near 10⁻⁵; for BatchNorm, whose columns of 5 numbers
 // have a σ that varies more than that of rows of 6, a floor 10 times
 // LayerNorm's. The batches have a standard deviation of about 2, so r ≈ ½ and
@@ -338,7 +338,9 @@ func TestGELUTanhForm(t *testing.T) {
 // times below GradTol32, the check of the norm uses phase 4's pair.
 //
 // The prediction for BatchNorm failed: its floor is 1.8 to 2.1 times
-// LayerNorm's (step 6's Results), so it uses phase 4's pair too.
+// LayerNorm's (step 6's Results), so it uses phase 4's pair too. RMSNorm
+// (step 4 of tasks/11-modern.md) joined the experiment unpredicted: at
+// GradStep32 its error is 2.6·10⁻⁵ and 5.7·10⁻⁵, so it uses the pair as well.
 func TestNormGradCheckStep(t *testing.T) {
 	testutil.Experiment(t)
 	const seeds = 8
@@ -349,11 +351,11 @@ func TestNormGradCheckStep(t *testing.T) {
 			name := fmt.Sprintf("%s, %d rows of %d", tn.name, size.b, size.h)
 			realized, nominal := make([]float64, len(steps)), make([]float64, len(steps))
 			for seed := range uint64(seeds) {
-				l, gain, bias, x, r := tn.new(seed+1, size.b, size.h)
-				dx := normGrads(l, gain, bias, x, r)
+				l, x, r := tn.new(seed+1, size.b, size.h)
+				dx := normGrads(l, x, r)
 				f := func() float64 { return testutil.Probe(r, l.Forward(x, true)) }
 				for k, h := range steps {
-					for _, p := range normChecks(gain, bias, x, dx) {
+					for _, p := range normChecks(l, x, dx) {
 						re, no := testutil.GradCheckSteps(f, p.x, p.g, h)
 						realized[k], nominal[k] = max(realized[k], re), max(nominal[k], no)
 					}

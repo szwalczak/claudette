@@ -23,6 +23,13 @@ func untied(c Config) Config {
 	return c
 }
 
+// rms returns c with an RMSNorm in the place of every LayerNorm (D4 of
+// tasks/11-modern.md).
+func rms(c Config) Config {
+	c.Norm = "rms"
+	return c
+}
+
 // mainModel is the model of D12 at a vocabulary of v.
 func mainModel(v int) Config { return Config{V: v, T: 64, D: 128, Heads: 4, L: 4} }
 
@@ -64,8 +71,10 @@ func TestConfigCheck(t *testing.T) {
 		want string // "" for a good configuration
 	}{
 		{"the smallest", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1}, ""},
+		{"the smallest with RMSNorm", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1, Norm: "rms"}, ""},
 		{"the main model", mainModel(65), ""},
 		{"untied", untied(good), ""},
+		{"RMSNorm", rms(good), ""},
 		{"dropout", dropped(good), ""},
 		{"the largest dropout", with(func(c *Config) { c.Dropout = math.Nextafter32(1, 0) }), ""},
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
@@ -89,6 +98,8 @@ func TestConfigCheck(t *testing.T) {
 		{"a negative std", with(func(c *Config) { c.Std = -0.1 }), "std = -0.1, want a finite number ≥ 0"},
 		{"a NaN std", with(func(c *Config) { c.Std = float32(math.NaN()) }), "std = NaN, want a finite number ≥ 0"},
 		{"an infinite std", with(func(c *Config) { c.Std = float32(math.Inf(1)) }), "std = +Inf, want a finite number ≥ 0"},
+		{"an MLP's norm", with(func(c *Config) { c.Norm = "layer" }), `norm = "layer", want "" (GPT-2's LayerNorm) or rms (RMSNorm)`},
+		{"another spelling of RMSNorm", with(func(c *Config) { c.Norm = "RMS" }), `norm = "RMS", want "" (GPT-2's LayerNorm) or rms (RMSNorm)`},
 	} {
 		err := tt.c.Check()
 		switch {
@@ -130,7 +141,9 @@ func TestNewPanics(t *testing.T) {
 }
 
 // TestNumParams: N of derivation 1, the numbers of D12 among them, is what Params
-// holds, a block has 12d² + 13d, and the number of heads does not enter.
+// holds, a block has 12d² + 13d, and the number of heads does not enter. With
+// RMSNorm each of the 2L + 1 norms has d numbers fewer: derivation 4 of
+// tasks/11-modern.md, whose table has S and the wider M of phase 8.
 func TestNumParams(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -145,6 +158,12 @@ func TestNumParams(t *testing.T) {
 		{Config{V: 65, T: 64, D: 128, Heads: 1, L: 4}, 809_856},
 		{Config{V: 65, T: 64, D: 128, Heads: 8, L: 4}, 809_856},
 		{small(1), (7+5)*12 + 2*12 + 12*144 + 13*12},
+		{rms(mainModel(65)), 809_856 - 9*128},
+		{rms(small(1)), (7+5)*12 + 2*12 + 12*144 + 13*12 - 3*12},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4}, 1_350_400},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms"}, 1_349_248},
+		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4}, 4_273_664},
+		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Norm: "rms"}, 4_271_360},
 	} {
 		m := New(tt.c, tensor.NewRNG(1))
 		if got := m.NumParams(); got != tt.want {
@@ -165,18 +184,30 @@ func TestNumParams(t *testing.T) {
 	if block != 198_272 {
 		t.Errorf("a block of d = 128 holds %d numbers, want 198,272", block)
 	}
+	block = 0
+	for _, p := range NewBlock(rms(mainModel(65)), tensor.NewRNG(1)).Params() {
+		block += p.W.Size()
+	}
+	if block != 198_272-2*128 {
+		t.Errorf("a block of d = 128 with RMSNorm holds %d numbers, want 198,016", block)
+	}
 }
 
 // TestParams: the order of derivation 1, the tied table once and an untied head
-// last. Each is the layer's own, so that an update reaches the model.
+// last, and LN_f's gain and bias, or with RMSNorm its gain alone. Each is the
+// layer's own, so that an update reaches the model.
 func TestParams(t *testing.T) {
-	for _, c := range []Config{small(2), untied(small(2))} {
+	for _, c := range []Config{small(2), untied(small(2)), rms(small(2)), rms(untied(small(2)))} {
 		m := New(c, tensor.NewRNG(1))
 		want := []*nn.Param{m.Tok.Table, m.Pos.Table}
 		for _, b := range m.Blocks {
 			want = append(want, b.Params()...)
 		}
-		want = append(want, m.Norm.Gain, m.Norm.Bias)
+		if c.Norm == "rms" {
+			want = append(want, m.Norm.(*nn.RMSNorm).Gain)
+		} else {
+			want = append(want, m.Norm.(*nn.LayerNorm).Gain, m.Norm.(*nn.LayerNorm).Bias)
+		}
 		if c.Untied {
 			want = append(want, m.Head)
 		}
@@ -198,7 +229,10 @@ func TestParams(t *testing.T) {
 
 // TestNewDraws: D6, to the bit. C, P, each block and an untied head are the
 // draws of the seed in that order, the tables at their std, Proj and Fc₁ at σ,
-// Out and Fc₂ at the branch std; every bias is 0 and every gain 1.
+// Out and Fc₂ at the branch std; every bias is 0 and every gain 1. With
+// RMSNorm every norm is one, and the draws are the same, since a norm draws
+// nothing: a seed gives the model with either norm the same weights (D6 of
+// tasks/11-modern.md).
 func TestNewDraws(t *testing.T) {
 	for _, tt := range []struct {
 		c                Config
@@ -209,6 +243,8 @@ func TestNewDraws(t *testing.T) {
 		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Untied: true}, 0.02, 0.25, 0.125},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.1}, 0.1, 0.1, 0.05},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true}, 0.3, 0.3, 0.15},
+		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Norm: "rms"}, 0.02, 0.25, 0.125},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true, Norm: "rms"}, 0.3, 0.3, 0.15},
 	} {
 		c := tt.c
 		m := New(c, tensor.NewRNG(7))
@@ -233,9 +269,19 @@ func TestNewDraws(t *testing.T) {
 					t.Errorf("%+v: a bias of %d numbers is not 0", c, p.W.Size())
 				}
 			}
-			for _, n := range []*nn.LayerNorm{b.LN1, b.LN2, m.Norm} {
-				if !testutil.IsZero(n.Bias.W.Data) || slices.ContainsFunc(n.Gain.W.Data, func(g float32) bool { return g != 1 }) {
-					t.Errorf("%+v: a LayerNorm does not start at γ = 1 and β = 0", c)
+			for _, n := range []nn.Norm{b.LN1, b.LN2, m.Norm} {
+				var gain, bias *nn.Param
+				switch n := n.(type) {
+				case *nn.LayerNorm:
+					gain, bias = n.Gain, n.Bias
+				case *nn.RMSNorm:
+					gain = n.Gain
+				}
+				if wantRMS := c.Norm == "rms"; gain == nil || (bias == nil) != wantRMS {
+					t.Fatalf("%+v: a norm of type %T", c, n)
+				}
+				if bias != nil && !testutil.IsZero(bias.W.Data) || slices.ContainsFunc(gain.W.Data, func(g float32) bool { return g != 1 }) {
+					t.Errorf("%+v: a norm does not start at γ = 1 and β = 0", c)
 				}
 			}
 		}
@@ -455,6 +501,14 @@ func TestTying(t *testing.T) {
 // rounding wins and not curvature. A branch left out of Block.Backward shows an
 // error of 0.18–0.28, and at σ = 0.3 of 0.23–0.57. With dropout hold gives every
 // pass LossGrad's masks.
+//
+// The error depends on the model's seed, with either norm (step 4 of
+// tasks/11-modern.md): at seed 2 one row of E has a mean square of 1.8·10⁻⁴,
+// a quarter of the others', LN₁ scales it by r ≈ 75, and the curvature, which
+// grows as r³, takes the check over the tolerance at every L. At L = 2 that
+// error falls 2.6 to 4.0 times with each halving of h from 10⁻³ to
+// 1.25·10⁻⁴, as truncation does and a wrong gradient does not. The cases here
+// keep seed 1, as derivation 11 measured them.
 func TestGradCheck(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -463,13 +517,20 @@ func TestGradCheck(t *testing.T) {
 		{small(1), false},
 		{small(2), false},
 		{untied(small(2)), false},
+		{rms(small(1)), false},
+		{rms(small(2)), false},
+		{rms(untied(small(2))), false},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3}, false},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Norm: "rms"}, false},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true}, false},
 		{dropped(small(1)), false},
 		{dropped(small(2)), false},
 		{dropped(untied(small(2))), false},
+		{dropped(rms(small(2))), false},
 		{small(3), true},
 		{small(4), true},
+		{rms(small(3)), true},
+		{rms(small(4)), true},
 		{dropped(small(3)), true},
 		{dropped(small(4)), true},
 	} {

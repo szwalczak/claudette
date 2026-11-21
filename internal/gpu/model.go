@@ -88,6 +88,8 @@ type block struct {
 //
 // It returns an error, and moves nothing:
 //   - for a dropout above 0: the GPU runs without dropout (D7);
+//   - for a norm other than GPT-2's LayerNorm, whose kernels come in step 7 of
+//     tasks/11-modern.md (D7 there);
 //   - for parameters too many for one buffer of the device (MaxBuffer).
 //
 // The model holds the device's buffers until Release. A second NewModel of m
@@ -96,6 +98,9 @@ type block struct {
 func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	if p := m.Config.Dropout; p > 0 {
 		return nil, fmt.Errorf("gpu: a dropout of %v: the GPU runs without dropout (D7 of tasks/10b-gpu.md)", p)
+	}
+	if n := m.Config.Norm; n != "" {
+		return nil, fmt.Errorf("gpu: norm %q: the GPU runs GPT-2's LayerNorm alone until step 7 of tasks/11-modern.md (D7 there)", n)
 	}
 	ps := m.Params()
 	offs := make([]int, len(ps)+1)
@@ -123,7 +128,10 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 		in, out := l.W.W.Shape[0], l.W.W.Shape[1]
 		return linear{mat(l.W, in, out), mat(l.B, 1, out)}
 	}
-	ln := func(l *nn.LayerNorm) norm { return norm{mat(l.Gain, 1, d), mat(l.Bias, 1, d)} }
+	ln := func(n nn.Norm) norm { // a LayerNorm, the one norm the GPU runs (above)
+		l := n.(*nn.LayerNorm)
+		return norm{mat(l.Gain, 1, d), mat(l.Bias, 1, d)}
+	}
 	g.tok, g.pos = mat(m.Tok.Table, m.Config.V, d), mat(m.Pos.Table, m.Config.T, d)
 	g.head = mat(m.Head, m.Config.V, d)
 	for _, b := range m.Blocks {

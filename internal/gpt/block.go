@@ -21,9 +21,10 @@ import (
 //
 // R is the dropout of D11, at the end of each branch. The skips are tensor.AddInto, so
 // a block leaves its input as it was, and they write into the block's own buffers (D10
-// of tasks/08-tinystories.md).
+// of tasks/08-tinystories.md). LN₁ and LN₂ are LayerNorms, or RMSNorms with
+// Config.Norm "rms" (D4 of tasks/11-modern.md).
 type Block struct {
-	LN1, LN2 *nn.LayerNorm
+	LN1, LN2 nn.Norm // *nn.LayerNorm or *nn.RMSNorm, by Config.Norm
 	Attn     *nn.Attention
 	Fc1, Fc2 *nn.Linear  // d → 4d, 4d → d
 	R1, R2   *nn.Dropout // at Config.Dropout
@@ -35,7 +36,8 @@ type Block struct {
 // NewBlock returns a block of the shape c (D6), drawn from rng in the order of
 // the data, σ being the std of the matrices: Attn's Proj from N(0, σ²) and its
 // Out at the end of the branch, then Fc₁ from N(0, σ²) and Fc₂ at the end of the
-// branch, N(0, σ²/2L).
+// branch, N(0, σ²/2L). Its norms, of the kind c.Norm, start at γ = 1 and draw
+// nothing.
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func NewBlock(c Config, rng *tensor.RNG) *Block {
@@ -44,9 +46,9 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 	}
 	std, branch := c.matrixStd(), c.branchStd()
 	return &Block{
-		LN1:  nn.NewLayerNorm(c.D),
+		LN1:  c.newNorm(),
 		Attn: nn.NewAttention(c.D, c.Heads, std, branch, rng),
-		LN2:  nn.NewLayerNorm(c.D),
+		LN2:  c.newNorm(),
 		Fc1:  nn.NewLinear(c.D, 4*c.D, std, rng),
 		Fc2:  nn.NewLinear(4*c.D, c.D, branch, rng),
 		R1:   nn.NewDropout(c.Dropout),
@@ -60,7 +62,7 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 //
 // Panics as nn.Attention.Forward does.
 func (b *Block) Forward(x *tensor.Tensor, t int, drop *tensor.RNG) *tensor.Tensor {
-	return b.rest(x, b.Attn.Forward(b.LN1.Forward(x, true), t), drop) // LayerNorm ignores the mode
+	return b.rest(x, b.Attn.Forward(b.LN1.Forward(x, true), t), drop) // a GPT's norms ignore the mode
 }
 
 // Extend is Forward on r new rows x (r×d) of one sequence, the positions
@@ -104,8 +106,9 @@ func (b *Block) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	return b.dx
 }
 
-// Params returns the parameters in the order of the data: LN₁'s, Attn's (Proj,
-// Out), LN₂'s, then the weights and biases of Fc₁ and Fc₂.
+// Params returns the parameters in the order of the data: LN₁'s (its gain, and
+// a LayerNorm's bias), Attn's (Proj, Out), LN₂'s, then the weights and biases
+// of Fc₁ and Fc₂.
 func (b *Block) Params() []*nn.Param {
 	return slices.Concat(b.LN1.Params(), b.Attn.Params(), b.LN2.Params(), b.Fc1.Params(), b.Fc2.Params())
 }

@@ -9,8 +9,21 @@ import (
 
 // NormEps is the ε of a normalization, GPT-2's (D5 of tasks/05-deep.md). It
 // keeps r = 1/√(σ² + ε) finite for a row whose numbers are all equal, and
-// below it a row is not scaled up all the way to unit variance.
+// below it a row is not scaled up all the way to unit variance. RMSNorm keeps
+// it, so that ε is not a second change (D4 of tasks/11-modern.md).
 const NormEps = 1e-5
+
+// Norm is a normalization, the one kind of layer that a model's configuration
+// chooses among several: LayerNorm, RMSNorm or BatchNorm, or mlp's identity
+// (D4 of tasks/11-modern.md, moved here from mlp so that mlp and gpt share
+// it). Forward takes the mode, training or evaluation, which only a BatchNorm
+// tells apart. Params are its gain γ, and its bias β if it has one, in that
+// order.
+type Norm interface {
+	Forward(x *tensor.Tensor, train bool) *tensor.Tensor
+	Backward(dy *tensor.Tensor) *tensor.Tensor
+	Params() []*Param
+}
 
 // LayerNorm normalizes each row of a batch, derivation 5 of tasks/05-deep.md.
 // A row x of H numbers, the pre-activations of one example, gives
@@ -150,6 +163,138 @@ func (l *LayerNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 		for j := lo; j < hi; j++ {
 			l.Gain.Grad.Data[j] += float32(dgamma[j-lo])
 			l.Bias.Grad.Data[j] += float32(dbeta[j-lo])
+		}
+	})
+	return dx
+}
+
+// RMSNorm scales each row of a batch to a unit root mean square, without
+// centering it (Zhang & Sennrich 2019), derivation 1 of tasks/11-modern.md. A
+// row x of H numbers gives
+//
+//	ms = (1/H) Σⱼ xⱼ²,   r = 1/√(ms + ε),   x̂ⱼ = xⱼ·r,   yⱼ = γⱼ·x̂ⱼ
+//
+// with ε = NormEps and the gain γ learned, one per column, and no bias (D4).
+// Given dY = ∂L/∂Y, with dx̂ = dY ⊙ γ in each row,
+//
+//	dγⱼ = Σ_rows dyⱼ·x̂ⱼ
+//	dxⱼ = r·(dx̂ⱼ − x̂ⱼ·mean(dx̂ ⊙ x̂))
+//
+// LayerNorm's dx without its middle term, −mean(dx̂), which came from the mean
+// that RMSNorm no longer takes away. So a row of dx does not sum to 0: RMSNorm
+// is invariant to a scale of its row, up to ε, and not to a shift. dx is still
+// orthogonal to x̂ up to ε, Σⱼ x̂ⱼ·dxⱼ = r·(Σⱼ x̂ⱼ·dx̂ⱼ)·ε/(ms + ε).
+//
+// It computes as LayerNorm does: each row in float64, rounded once to
+// float32, ignoring the mode, so the same in training and in evaluation at
+// any B. Y and dX run in blocks of rows, and the sums of dγ in blocks of
+// columns, each column summed over the rows in order: on every core for a
+// large batch, to the same bits (D8 and D9 of tasks/08-tinystories.md).
+type RMSNorm struct {
+	Gain *Param         // γ, H
+	xhat *tensor.Tensor // x̂ of the last Forward, B×H, for Backward
+	r    []float64      // r of every row of the last Forward
+
+	// The buffers of D10 of tasks/08-tinystories.md, kept from call to call.
+	y, dx *tensor.Tensor // the results of Forward and Backward
+	dg    []float64      // the column sums of dγ
+}
+
+// NewRMSNorm returns an RMSNorm of rows of h numbers with γ = 1 (D4 of
+// tasks/11-modern.md), so that it starts as the plain scaling to a unit root
+// mean square.
+//
+// Panics unless h ≥ 1.
+func NewRMSNorm(h int) *RMSNorm {
+	if h < 1 {
+		panic(fmt.Sprintf("nn: NewRMSNorm: h = %d, want ≥ 1", h))
+	}
+	gain := tensor.New(h)
+	for j := range gain.Data {
+		gain.Data[j] = 1
+	}
+	return &RMSNorm{Gain: NewParam(gain)}
+}
+
+// Params returns γ, its one parameter.
+func (l *RMSNorm) Params() []*Param { return []*Param{l.Gain} }
+
+// Forward returns Y (B×H) for x (B×H), each row scaled, the layer's own tensor
+// until the next Forward, and keeps x̂ and r for Backward. train is ignored, as
+// LayerNorm ignores it. A view is read through Contiguous. A row of zeros
+// gives zeros. A row with a NaN gives NaN in every entry. A row with an
+// infinity has ms = +Inf and r = 0, so it gives NaN at the infinity, ∞·0, and
+// a signed 0 at every finite entry: the limit there as the entry grows. No
+// finite float32 row overflows, since a square of one is below 2²⁵⁶.
+//
+// Panics unless x is a B×H matrix.
+func (l *RMSNorm) Forward(x *tensor.Tensor, train bool) *tensor.Tensor {
+	h := l.Gain.W.Size()
+	if len(x.Shape) != 2 || x.Shape[1] != h {
+		panic(fmt.Sprintf("nn: RMSNorm.Forward: x has shape %v, want B×%d", x.Shape, h))
+	}
+	b := x.Shape[0]
+	xs := x.Contiguous().Data
+	l.y, l.xhat, l.r = tensor.Reuse(l.y, b, h), tensor.Reuse(l.xhat, b, h), reuse(l.r, b)
+	y, xhat, r := l.y, l.xhat, l.r
+	gamma := l.Gain.W.Data
+	byRows(b, h, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			row := xs[i*h : (i+1)*h]
+			var ms float64
+			for _, v := range row {
+				ms += float64(v) * float64(v)
+			}
+			r[i] = 1 / math.Sqrt(ms/float64(h)+NormEps)
+			for j, v := range row {
+				n := float64(v) * r[i]
+				xhat.Data[i*h+j] = float32(n)
+				y.Data[i*h+j] = float32(float64(gamma[j]) * n)
+			}
+		}
+	})
+	return y
+}
+
+// Backward takes dy = ∂L/∂Y (B×H) for the input of the last Forward, adds
+// Σ_rows dY ⊙ x̂ into Gain.Grad, and returns dX (B×H), the layer's own tensor
+// until the next Backward. The sums run in float64 and are rounded once
+// before they are added; gradients accumulate (D3 of tasks/04-mlp.md). dx̂ is
+// computed twice in each row, for the mean and for dx, to the same float64,
+// so that a row needs no scratch. A view is read through Contiguous.
+//
+// Panics if no Forward came before, or unless dy has the shape of that
+// Forward's x; both are checked before anything is added.
+func (l *RMSNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	g := checkedDY("RMSNorm", l.xhat, dy)
+	b, h := l.xhat.Shape[0], l.xhat.Shape[1]
+	gamma, xhat := l.Gain.W.Data, l.xhat.Data
+	l.dx = tensor.Reuse(l.dx, b, h)
+	dx := l.dx
+	byRows(b, h, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			var meanDX float64 // mean(dx̂ ⊙ x̂)
+			for j := range h {
+				meanDX += float64(g[i*h+j]) * float64(gamma[j]) * float64(xhat[i*h+j])
+			}
+			meanDX /= float64(h)
+			for j := range h {
+				k := i*h + j
+				dx.Data[k] = float32(l.r[i] * (float64(g[k])*float64(gamma[j]) - float64(xhat[k])*meanDX))
+			}
+		}
+	})
+	l.dg = reuse(l.dg, h)
+	byCols(b, h, func(lo, hi int) {
+		dgamma := l.dg[lo:hi] // of the columns [lo, hi)
+		clear(dgamma)
+		for i := range b {
+			for j := lo; j < hi; j++ {
+				dgamma[j-lo] += float64(g[i*h+j]) * float64(xhat[i*h+j])
+			}
+		}
+		for j := lo; j < hi; j++ {
+			l.Gain.Grad.Data[j] += float32(dgamma[j-lo])
 		}
 	})
 	return dx

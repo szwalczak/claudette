@@ -61,11 +61,14 @@ const (
 // Recipe is what fixes a training run: one field per flag of cmd/mlp or
 // cmd/train that does, whose JSON key is the flag's name; Model is which of the
 // two programs. A field that the choice of model, optimizer or schedule does
-// not read is 0: Hidden, Norm, Residual, Gain and Act for a GPT, Vocab, Heads,
+// not read is 0: Hidden, Residual, Gain and Act for a GPT, Vocab, Heads,
 // Untied and Dropout for an MLP, Momentum for adam and adamw, Beta2 for sgd, L2
 // for adamw, WD for sgd and adam, Drop for cosine and Warmup for drop (Check refuses
 // anything else, so that a recipe says only what it does). Context, Emb and
-// Layers mean T, d and L for a GPT.
+// Layers mean T, d and L for a GPT. Norm is both models': an MLP's none, layer
+// or batch, and a GPT's "", GPT-2's LayerNorm, or rms (D3 of
+// tasks/11-modern.md). "" is the one spelling of a GPT's LayerNorm, which the
+// JSON of every checkpoint of phases 7 to 10 holds.
 type Recipe struct {
 	Corpus    string  `json:"corpus"`     // shakespeare or pan-tadeusz
 	Cut       int     `json:"cut"`        // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
@@ -79,7 +82,7 @@ type Recipe struct {
 	Untied    bool    `json:"untied"`     // a GPT's: the head has a table of its own (D5 of tasks/07-gpt.md)
 	Dropout   float64 `json:"dropout"`    // a GPT's p, in [0, 1) in float32 (D11 of tasks/07-gpt.md)
 	Hidden    int     `json:"hidden"`     // H
-	Norm      string  `json:"norm"`       // none, layer or batch
+	Norm      string  `json:"norm"`       // an MLP's none, layer or batch; a GPT's "" (LayerNorm) or rms
 	Residual  bool    `json:"residual"`   // the skips of derivation 7 of tasks/05-deep.md; needs L ≥ 2
 	Gain      float64 `json:"gain"`       // the g of W₂ … W_L; 0: the activation's own; needs L ≥ 2 if above 0
 	Act       string  `json:"act"`        // tanh or gelu
@@ -152,7 +155,7 @@ func (r Recipe) config(v int) mlp.Config {
 // gptConfig returns the shape of r's GPT over a vocabulary of v ids, at the
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
-	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout)}
+	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout), Norm: r.Norm}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -166,10 +169,10 @@ func (r Recipe) Pad() int {
 }
 
 // checkModel returns an error unless r's model is one that New can build: an
-// unknown model; a shape that mlp.Config.Check or gpt.Config.Check refuses (D5);
-// a field that the model does not read and is not 0; a Vocab that is not 0 or the
-// 256 bytes and more, which is what cmd/tokenize writes; and a Cut on tokens,
-// since a Cut counts characters.
+// unknown model; a shape that mlp.Config.Check or gpt.Config.Check refuses
+// (D5), a GPT's norm among it; a field that the model does not read and is not
+// 0; a Vocab that is not 0 or the 256 bytes and more, which is what
+// cmd/tokenize writes; and a Cut on tokens, since a Cut counts characters.
 func (r Recipe) checkModel() error {
 	// The vocabulary is the corpus's, which has at least one id once Load has
 	// split it, so any V ≥ 1 checks the rest of the shape.
@@ -190,8 +193,6 @@ func (r Recipe) checkModel() error {
 		switch {
 		case r.Hidden != 0:
 			return fmt.Errorf("hidden = %d with model gpt: H is an MLP's", r.Hidden)
-		case r.Norm != "":
-			return fmt.Errorf("norm = %q with model gpt: a GPT's norm is fixed", r.Norm)
 		case r.Residual:
 			return errors.New("residual = true with model gpt: a GPT's skips are fixed")
 		case r.Gain != 0:
@@ -373,8 +374,10 @@ func g(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
 // phase 4's (one layer, no skip, the activation's own gain, no norm), so that
 // phase 4's report stays as it was; and the activation. For example "n = 8,
 // d = 16, H = 128, L = 8, residual, LayerNorm, gelu" or "…, L = 8, BatchNorm,
-// tanh". A GPT: T, d, h and L, V on tokens, "untied" for an untied head and the
-// dropout if any, as "T = 64, d = 128, h = 4, L = 4, V = 1024, untied, dropout 0.2".
+// tanh". A GPT: T, d, h and L, V on tokens, "untied" for an untied head, the
+// dropout if any, and the options of phase 11 where they are not GPT-2's, so
+// that the reports of phases 7 to 10 stay as they were, as "T = 64, d = 128,
+// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm".
 func (r Recipe) Shape() string {
 	if r.Model == GPT {
 		s := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d", r.Context, r.Emb, r.Heads, r.Layers)
@@ -386,6 +389,9 @@ func (r Recipe) Shape() string {
 		}
 		if r.Dropout > 0 {
 			s += fmt.Sprintf(", dropout %v", r.Dropout)
+		}
+		if r.Norm == "rms" {
+			s += ", RMSNorm"
 		}
 		return s
 	}
