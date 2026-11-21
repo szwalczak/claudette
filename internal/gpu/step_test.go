@@ -12,6 +12,7 @@ import (
 	"llm/internal/gpt"
 	"llm/internal/nn"
 	"llm/internal/optim"
+	"llm/internal/scaling"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/trainer"
@@ -115,25 +116,20 @@ func BenchmarkStep(b *testing.B) {
 	}
 }
 
-// family is the model k of phase 11's family (D10 of tasks/11-modern.md):
-// d = 32k, L = k and k heads of 32, at V = 4096 and T = 256. k = 4 is S, and
-// k = 6 the deeper M.
-func family(k int) gpt.Config { return gpt.Config{V: 4096, T: 256, D: 32 * k, Heads: k, L: k} }
-
-// BenchmarkRunStep times a run's step of each model of phase 11's family on
-// the GPU, k = 2 to 8 (step 1 of tasks/11-modern.md): 32 windows of 256 in
-// 4 micro-batches of 8, as phase 8's recipe takes a step (stepper at
-// micro = 4). It reports tokens a second, 8,192 over a step's time, from
-// which that plan's Results take the family's FLOPS and the time of each
-// budget of D10. k = 4 is S's step, which ran at 97,486 tokens a second
-// through phase 10b's run (step 9 of tasks/10b-gpu.md):
+// BenchmarkRunStep times a run's step of each model of phase 11's family
+// (scaling.Family) on the GPU, k = 2 to 8 (step 1 of tasks/11-modern.md):
+// 32 windows of 256 in 4 micro-batches of 8, as phase 8's recipe takes a
+// step (stepper at micro = 4). It reports tokens a second, 8,192 over a
+// step's time, from which that plan's Results take the family's FLOPS and
+// the time of each budget of D10. k = 4 is S's step, which ran at 97,486
+// tokens a second through phase 10b's run (step 9 of tasks/10b-gpu.md):
 //
 //	go test -run '^$' -bench RunStep -benchtime 10x ./internal/gpu
 func BenchmarkRunStep(b *testing.B) {
 	const windows = 32 // a step's
 	ctx := testContext(b)
 	for k := 2; k <= 8; k++ {
-		c := family(k)
+		c := scaling.Family(k)
 		b.Run(fmt.Sprintf("k=%d", k), func(b *testing.B) {
 			st := newStepper(b, ctx, c, windows, true)
 			st.micro = 4

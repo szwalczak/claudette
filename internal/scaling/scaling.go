@@ -1,7 +1,15 @@
 // Package scaling is the arithmetic of phase 11's experiments
 // (tasks/11-modern.md), which compare recipes and sizes of the GPT by runs of
-// phase 8's recipe on TinyStories: the mean and the standard deviation of the
-// final losses of a few runs (MeanSD, derivation 5). It knows no GPU.
+// phase 8's recipe on TinyStories. It knows no GPU.
+//   - Two recipes over paired seeds (D9, derivation 5): the mean and the
+//     standard deviation of a few final losses (MeanSD), Student's quantile
+//     (TQuantile), and the interval of the paired differences with D9's rule
+//     (Compare).
+//   - The cost of a GPT (derivation 4): the FLOPs of a token (Forward), and
+//     the family of sizes of the isoFLOP runs (Family, FamilySize, D10).
+//   - The fits of derivation 6: a parabola and a line of least squares
+//     (Parabola, Line), and Chinchilla's law L(N, D) over a grid of its
+//     exponents (FitLaw).
 //
 // Its tests run the experiments (D15), on the GPU through internal/gpu and
 // with the recipes of internal/recipe, as cmd/train -gpu runs them. Each run
@@ -41,4 +49,120 @@ func MeanSD(xs []float64) (mean, sd float64) {
 		ss += (x - mean) * (x - mean)
 	}
 	return mean, math.Sqrt(ss / float64(n-1))
+}
+
+// TQuantile returns t_p, the quantile p of Student's t with dof = ν degrees
+// of freedom: the t at which its distribution function F(t) is p
+// (derivation 5 of tasks/11-modern.md). Its density is
+//
+//	f(t) = c·(1 + t²/ν)^(−(ν+1)/2),   c = Γ((ν+1)/2) / (√(νπ)·Γ(ν/2))
+//
+// and F(t) = ½ + ∫₀ᵗ f for t ≥ 0. Above p = ½ it inverts tHalf, F − ½, by
+// bisection, in θ = atan(t/√ν) on [0, π/2), and returns t_p = √ν·tan θ_p.
+// Below, t_p is −t_(1−p), since f is even.
+//
+// Panics unless 0 < p < 1 and dof ≥ 1.
+func TQuantile(p float64, dof int) float64 {
+	if !(p > 0 && p < 1) || dof < 1 {
+		panic(fmt.Sprintf("scaling: TQuantile(%v, %d), want 0 < p < 1 and dof ≥ 1", p, dof))
+	}
+	if p < 0.5 {
+		return -TQuantile(1-p, dof)
+	}
+	q := p - 0.5 // exact, for p ≥ ½
+	// tHalf(lo) < q ≤ tHalf(hi), but at q = 0, where lo stays at 0.
+	lo, hi := 0.0, math.Pi/2
+	for {
+		mid := lo + (hi-lo)/2
+		if mid == lo || mid == hi { // no float64 between them
+			return math.Sqrt(float64(dof)) * math.Tan(lo)
+		}
+		if tHalf(mid, dof) < q {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+}
+
+// tHalf returns F(t) − ½ of Student's t with ν degrees of freedom at t ≥ 0,
+// given as θ = atan(t/√ν) in [0, π/2]. The substitution t = √ν·tan φ, under
+// which 1 + t²/ν = 1/cos²φ and dt = √ν·dφ/cos²φ, turns F's integral of a
+// density with long tails into one of a bounded function on a finite
+// interval:
+//
+//	F(t) − ½ = c·√ν·∫₀^θ cos^(ν−1)φ dφ,   c·√ν = Γ((ν+1)/2) / (√π·Γ(ν/2))
+//
+// Simpson's rule integrates it on n = 1,024 intervals of h = θ/n, its Γ by
+// math.Lgamma. Its error is at most θ·h⁴·max|g⁗|/180 for g = cos^(ν−1): 0
+// at ν = 1, Cauchy's, where g is 1 and F − ½ = θ/π, and 10⁻¹² at ν = 4,
+// where g⁗ = (3cos φ + 81cos 3φ)/4 is at most 21. It is returned without
+// the ½, so that near t = 0 it keeps the digits that ½ + it would round away.
+func tHalf(theta float64, nu int) float64 {
+	const n = 1024 // Simpson's intervals, an even number
+	v := float64(nu)
+	lnum, _ := math.Lgamma((v + 1) / 2)
+	lden, _ := math.Lgamma(v / 2)
+	g := func(phi float64) float64 { return math.Pow(math.Cos(phi), v-1) }
+	h := theta / n
+	s := g(0) + g(theta)
+	for i := 1; i < n; i++ {
+		w := 2.0 // the weights 1, 4, 2, 4, …, 2, 4, 1
+		if i%2 == 1 {
+			w = 4
+		}
+		s += w * g(float64(i)*h)
+	}
+	return math.Exp(lnum-lden) / math.SqrtPi * s * h / 3
+}
+
+// Paired is the paired comparison of a variant against a baseline over N
+// seeds (D9, derivation 5): the mean Mean of the differences
+// dₛ = variant(s) − base(s), its standard error SE = s_d/√N, and the 95%
+// interval [Lo, Hi] = Mean ∓ t·SE, t being Student's quantile 0.975 at N − 1
+// degrees of freedom: 2.776 at N = 5.
+type Paired struct {
+	N                int
+	Mean, SE, Lo, Hi float64
+}
+
+// Compare returns the paired comparison of variant against base, the final
+// losses of runs paired by seed: variant[s] and base[s] ran on the same
+// seed s, which drew their batches, and for some variants their weights too
+// (D8). Pairing takes out of dₛ what the two runs of a seed share, so s_d is
+// below the spread of either (derivation 5).
+//
+// Panics unless len(base) = len(variant) ≥ 2.
+func Compare(base, variant []float64) Paired {
+	if len(base) != len(variant) || len(base) < 2 {
+		panic(fmt.Sprintf("scaling: Compare of %d runs against %d, want as many, at least 2", len(variant), len(base)))
+	}
+	d := make([]float64, len(base))
+	for s := range d {
+		d[s] = variant[s] - base[s]
+	}
+	mean, sd := MeanSD(d)
+	n := len(d)
+	se := sd / math.Sqrt(float64(n))
+	half := TQuantile(0.975, n-1) * se
+	return Paired{N: n, Mean: mean, SE: se, Lo: mean - half, Hi: mean + half}
+}
+
+// Verdict returns D9's rule, written before any run. A lower loss is better,
+// so the variant:
+//   - "helps" if its interval lies below 0;
+//   - "hurts" if its interval lies above 0;
+//   - is "within the noise" if its interval holds 0.
+//
+// A NaN, a run that diverged, gives "no verdict".
+func (p Paired) Verdict() string {
+	switch {
+	case p.Hi < 0:
+		return "helps"
+	case p.Lo > 0:
+		return "hurts"
+	case p.Lo <= 0 && p.Hi >= 0:
+		return "within the noise"
+	}
+	return "no verdict"
 }
