@@ -4,12 +4,16 @@
 //   - Two recipes over paired seeds (D9, derivation 5): the mean and the
 //     standard deviation of a few final losses (MeanSD), Student's quantile
 //     (TQuantile), and the interval of the paired differences with D9's rule
-//     (Compare).
+//     (Compare). The noise of a budget's runs, pooled over its sizes
+//     (PooledSD, derivation 6).
 //   - The cost of a GPT (derivation 4): the FLOPs of a token (Forward), and
-//     the family of sizes of the isoFLOP runs (Family, FamilySize, D10).
+//     the family of sizes of the isoFLOP runs (Family, FamilySize, D10), the
+//     tokens that a budget trains a size on (Tokens), and the two counts of
+//     its parameters, Chinchilla's and Kaplan's, with their inverse (Count).
 //   - The fits of derivation 6: a parabola and a line of least squares
-//     (Parabola, Line), and Chinchilla's law L(N, D) over a grid of its
-//     exponents (FitLaw).
+//     (Parabola, Line), an isoFLOP curve's vertex (IsoVertex), Chinchilla's
+//     law L(N, D) over a grid of its exponents (FitLaw), and the law's best
+//     size of the family at a budget (Optimum).
 //
 // Its tests run the experiments (D15), on the GPU through internal/gpu and
 // with the recipes of internal/recipe, as cmd/train -gpu runs them. Each run
@@ -18,7 +22,9 @@
 // than training it again: an interrupted test resumes at its first run
 // without a result, and an analysis can be computed again without training.
 // TestNoise (step 1) measures the noise of S's run by its source: the seed of
-// the initialization and the seed of the order of the data.
+// the initialization and the seed of the order of the data. TestIsoFLOP
+// (step 3) trains the family at three budgets of FLOPs and fits the scaling
+// law on its runs.
 package scaling
 
 import (
@@ -40,15 +46,51 @@ func MeanSD(xs []float64) (mean, sd float64) {
 	if n < 2 {
 		panic(fmt.Sprintf("scaling: MeanSD of %d numbers, want at least 2", n))
 	}
+	mean, ss := deviations(xs)
+	return mean, math.Sqrt(ss / float64(n-1))
+}
+
+// deviations returns the mean of xs, at least one number, and the sum of
+// the squares of their deviations from it, Σ (xᵢ − x̄)², in two passes
+// (MeanSD).
+func deviations(xs []float64) (mean, ss float64) {
 	for _, x := range xs {
 		mean += x
 	}
-	mean /= float64(n)
-	var ss float64 // Σ (xᵢ − x̄)²
+	mean /= float64(len(xs))
 	for _, x := range xs {
 		ss += (x - mean) * (x - mean)
 	}
-	return mean, math.Sqrt(ss / float64(n-1))
+	return mean, ss
+}
+
+// PooledSD returns the pooled standard deviation of groups that share one
+// variance σ² but not one mean, and its degrees of freedom:
+//
+//	s² = Σ_g Σᵢ (x_gi − x̄_g)² / Σ_g (n_g − 1),   dof = Σ_g (n_g − 1),
+//
+// the noise of a budget's runs from their seeds, whose sizes differ in
+// their mean loss (derivation 6 of tasks/11-modern.md). A pair gives
+// (x₁ − x₂)²/2 and one degree of freedom. Each group's squares are taken
+// about its own mean, in MeanSD's two passes; a group of one number, or of
+// none, has no spread and adds nothing to either sum. A NaN in a group of two or more
+// gives NaN.
+//
+// Panics unless dof ≥ 1: no group has two numbers.
+func PooledSD(groups [][]float64) (sd float64, dof int) {
+	var ss float64 // Σ_g Σᵢ (x_gi − x̄_g)²
+	for _, g := range groups {
+		if len(g) < 2 {
+			continue
+		}
+		_, s := deviations(g)
+		ss += s
+		dof += len(g) - 1
+	}
+	if dof < 1 {
+		panic(fmt.Sprintf("scaling: PooledSD of %d groups, none of two numbers or more", len(groups)))
+	}
+	return math.Sqrt(ss / float64(dof)), dof
 }
 
 // TQuantile returns t_p, the quantile p of Student's t with dof = ν degrees

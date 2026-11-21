@@ -48,9 +48,7 @@ func TestNoise(t *testing.T) {
 	testutil.LongExperiment(t)
 	h := newHarness(t, "noise", s27())
 	run := func(init, data uint64) result {
-		r := s27()
-		r.Seed = init
-		res := h.must(t, job{Name: fmt.Sprintf("init%d-data%d", init, data), Recipe: r, Data: data})
+		res := h.must(t, noiseJob(init, data))
 		if res.Diverged {
 			t.Fatalf("the run (%d, %d) diverged at step %d", init, data, res.Taken)
 		}
@@ -97,6 +95,14 @@ func TestNoise(t *testing.T) {
 	t.Logf("the data's seeds 2 to 6, initialization 1: mean %.4f, σ_data %.4f", md, sd)
 	t.Logf("√(σ_init² + σ_data²) = %.4f, against phase 8's 0.039 at 10M tokens; σ_init²/σ_data² = %.2f",
 		math.Hypot(si, sd), si*si/(sd*sd))
+}
+
+// noiseJob returns TestNoise's run of S27 with the initialization's seed
+// init and the data's seed data, named init<init>-data<data>.
+func noiseJob(init, data uint64) job {
+	r := s27()
+	r.Seed = init
+	return job{Name: fmt.Sprintf("init%d-data%d", init, data), Recipe: r, Data: data}
 }
 
 // sameFile returns "" if the files a and b hold the same bytes, and

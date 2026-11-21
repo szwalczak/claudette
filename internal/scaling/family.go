@@ -2,6 +2,7 @@ package scaling
 
 import (
 	"fmt"
+	"math"
 
 	"llm/internal/gpt"
 )
@@ -70,4 +71,75 @@ func FamilySize(k float64) (n, nonEmb, fwd float64) {
 	nonEmb = l * (12*d*d + 13*d)
 	n = (familyV+familyT)*d + 2*d + nonEmb
 	return n, nonEmb, forward(familyV, familyT, d, l)
+}
+
+// Tokens returns D = c/(3·fwd(k)), the tokens that a budget of c FLOPs
+// trains the family's model k on, at a real k > 0 (D10, derivation 6): a
+// training token costs 3·fwd (Forward).
+func Tokens(c, k float64) float64 {
+	_, _, fwd := FamilySize(k)
+	return c / (3 * fwd)
+}
+
+// Count is a way to count the parameters of the family's model, and so the
+// N of an isoFLOP curve and of a law (derivation 6): Chinchilla's, every
+// parameter, or Kaplan's, the blocks' alone. At a small size the embedding
+// is much of N, 74% at k = 2 and 15% at k = 8, so the two counts put the
+// optimum at other sizes and give the power laws other exponents.
+type Count int
+
+const (
+	Chinchilla Count = iota // every parameter: FamilySize's n
+	Kaplan                  // the blocks' alone: FamilySize's nonEmb
+)
+
+// String names the count as Results does: Chinchilla's count or Kaplan's.
+func (c Count) String() string {
+	if c == Kaplan {
+		return "Kaplan's count"
+	}
+	return "Chinchilla's count"
+}
+
+// N returns the parameters of the family's model at a real k ≥ 0 in the
+// count c, FamilySize's n or nonEmb.
+func (c Count) N(k float64) float64 {
+	n, nonEmb, _ := FamilySize(k)
+	if c == Kaplan {
+		return nonEmb
+	}
+	return n
+}
+
+// K returns the real k at which the family's model has n parameters in the
+// count c: N's inverse, by bisection (derivation 6). It is how a vertex's
+// N_opt, which falls between two sizes, becomes a size k* and its D_opt.
+//
+// Both counts are polynomials in k with coefficients ≥ 0 and a positive
+// term of degree 1 or 2 (FamilySize), so N is 0 at k = 0 and grows with k,
+// and one k has N(k) = n. K brackets it in [0, hi], doubling hi from 1 until
+// N(hi) ≥ n, and halves the bracket until no float64 lies between its ends.
+// It returns the upper end: a k with N(k) ≥ n and N(k⁻) < n, where k⁻ is
+// the float64 below k, so N(k) is n to the rounding of N.
+//
+// Panics unless n is finite and above 0.
+func (c Count) K(n float64) float64 {
+	if !(n > 0 && n <= math.MaxFloat64) {
+		panic(fmt.Sprintf("scaling: Count.K(%v), want a finite n > 0", n))
+	}
+	lo, hi := 0.0, 1.0
+	for c.N(hi) < n {
+		lo, hi = hi, 2*hi
+	}
+	for {
+		mid := lo + (hi-lo)/2
+		if mid <= lo || mid >= hi {
+			return hi
+		}
+		if c.N(mid) < n {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
 }

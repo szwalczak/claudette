@@ -1,6 +1,7 @@
 package scaling
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -37,6 +38,41 @@ func TestMeanSD(t *testing.T) {
 	}
 	for _, xs := range [][]float64{nil, {1.96}} {
 		testutil.MustPanicWith(t, "MeanSD of one number", "scaling: MeanSD of", func() { MeanSD(xs) })
+	}
+}
+
+// TestPooledSD: PooledSD on cases worked by hand.
+//   - Three pairs, (1, 3), (2, 2) and (5, 7): squares 2, 0 and 2 about the
+//     pairs' means, so s² = 4/3 at 3 degrees of freedom.
+//   - Groups of three, one, none and two, (1, 2, 3), (10), () and (4, 6):
+//     squares 2 and 2 at 2 and 1 degrees of freedom, and the groups of one
+//     and of none add nothing: s² = 4/3 at 3, though 10 lies far from every
+//     other number.
+//   - One group is MeanSD's: 1 to 4 give 5/3 at 3.
+//   - Pairs of one shift each, (1, 3) and (101, 103): the means do not
+//     enter, s² = (2 + 2)/2.
+//   - A NaN gives NaN.
+//   - No group of two numbers or more panics.
+func TestPooledSD(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		groups [][]float64
+		sd     float64
+		dof    int
+	}{
+		{"pairs", [][]float64{{1, 3}, {2, 2}, {5, 7}}, math.Sqrt(4.0 / 3), 3},
+		{"three, one, none, two", [][]float64{{1, 2, 3}, {10}, {}, {4, 6}}, math.Sqrt(4.0 / 3), 3},
+		{"one group", [][]float64{{1, 2, 3, 4}}, math.Sqrt(5.0 / 3), 3},
+		{"far apart", [][]float64{{1, 3}, {101, 103}}, math.Sqrt(2), 2},
+		{"NaN", [][]float64{{1, math.NaN()}, {2, 3}}, math.NaN(), 2},
+	} {
+		sd, dof := PooledSD(tt.groups)
+		if !testutil.Same(sd, tt.sd) || dof != tt.dof {
+			t.Errorf("%s: PooledSD = %v at %d degrees of freedom, want %v at %d", tt.name, sd, dof, tt.sd, tt.dof)
+		}
+	}
+	for _, groups := range [][][]float64{nil, {{1}, {2}}} {
+		testutil.MustPanicWith(t, fmt.Sprintf("PooledSD(%v)", groups), "scaling: PooledSD of", func() { PooledSD(groups) })
 	}
 }
 

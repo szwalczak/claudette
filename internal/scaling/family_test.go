@@ -1,6 +1,9 @@
 package scaling
 
 import (
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"llm/internal/gpt"
@@ -27,6 +30,18 @@ func products(m *gpt.Model) int64 {
 		n += heads * (2*t*dh + 2*t*dh) // Q·Kᵀ and A·V
 	}
 	matrix(m.Head)
+	return n
+}
+
+// blockParams returns the parameters of m's blocks, all of N but the
+// embeddings and the last LayerNorm: N in Kaplan's count.
+func blockParams(m *gpt.Model) int {
+	var n int
+	for _, b := range m.Blocks {
+		for _, p := range b.Params() {
+			n += len(p.W.Data)
+		}
+	}
 	return n
 }
 
@@ -88,15 +103,11 @@ func TestFamily(t *testing.T) {
 			continue
 		}
 		m := gpt.New(c, tensor.NewRNG(1))
-		var whole, blocks int
+		var whole int
 		for _, p := range m.Params() {
 			whole += len(p.W.Data)
 		}
-		for _, b := range m.Blocks {
-			for _, p := range b.Params() {
-				blocks += len(p.W.Data)
-			}
-		}
+		blocks := blockParams(m)
 		n, nonEmb, fwd := FamilySize(float64(tt.k))
 		if n != float64(whole) || n != float64(m.NumParams()) || nonEmb != float64(blocks) || fwd != float64(Forward(c)) {
 			t.Errorf("FamilySize(%d) = %v, %v, %v; gpt.New draws %d (NumParams %d), %d in its blocks, and Forward = %d",
@@ -124,4 +135,54 @@ func TestFamily(t *testing.T) {
 		}
 	}
 	testutil.MustPanicWith(t, "Family(0)", "scaling: Family(0)", func() { Family(0) })
+}
+
+// TestTokens: a budget's tokens, D = C/(3·fwd(k)), at S's 3,145,728 FLOPs a
+// token and at a k between two sizes, where fwd is derivation 6's
+// polynomial.
+func TestTokens(t *testing.T) {
+	if got, want := Tokens(1e14, 4), 1e14/(3*3_145_728.0); got != want {
+		t.Errorf("Tokens(1e14, 4) = %v, want %v", got, want)
+	}
+	k := 4.5
+	if got, want := Tokens(3e14, k), 3e14/(3*(24576*k*k*k+32768*k*k+262144*k)); got != want {
+		t.Errorf("Tokens(3e14, 4.5) = %v, want %v", got, want)
+	}
+}
+
+// TestCount: the two counts of N and K, N's inverse.
+//   - N is FamilySize's n in Chinchilla's count and its nonEmb in Kaplan's,
+//     and each count has its name.
+//   - At every k of the family, K(N(k)) is k exactly: N is exact there, and
+//     at the float64 below k it is lower.
+//   - At other n, from 10⁻³ (k far below 1) to 10³⁰⁰ (past the bracket's
+//     first doublings), K returns the k of its contract: N(k) ≥ n and
+//     N(k⁻) < n, so N(k) is n to 10⁻¹⁴ of it.
+//   - It panics on n that is not finite and above 0.
+func TestCount(t *testing.T) {
+	if Chinchilla.String() == Kaplan.String() || !strings.Contains(Kaplan.String(), "Kaplan") || !strings.Contains(Chinchilla.String(), "Chinchilla") {
+		t.Errorf("the counts' names %q and %q, want each its author's", Chinchilla, Kaplan)
+	}
+	for k := 1; k <= 8; k++ {
+		n, nonEmb, _ := FamilySize(float64(k))
+		if Chinchilla.N(float64(k)) != n || Kaplan.N(float64(k)) != nonEmb {
+			t.Errorf("N(%d) = %v and %v, want FamilySize's %v and %v", k, Chinchilla.N(float64(k)), Kaplan.N(float64(k)), n, nonEmb)
+		}
+		for _, c := range []Count{Chinchilla, Kaplan} {
+			if got := c.K(c.N(float64(k))); got != float64(k) {
+				t.Errorf("%s: K(N(%d)) = %v, want %d", c, k, got, k)
+			}
+		}
+	}
+	for _, c := range []Count{Chinchilla, Kaplan} {
+		for _, n := range []float64{1e-3, 1, 1e3, 5e5, 1.4e6, 2.5e6, 1e9, 1e300} {
+			k := c.K(n)
+			if below := math.Nextafter(k, 0); !(c.N(k) >= n && c.N(below) < n) || !near(c.N(k), n, 1e-14) {
+				t.Errorf("%s: K(%v) = %v, where N = %v and below it %v; want N(k) ≥ n > N(k⁻)", c, n, k, c.N(k), c.N(below))
+			}
+		}
+		for _, n := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+			testutil.MustPanicWith(t, fmt.Sprintf("%s: K(%v)", c, n), "scaling: Count.K", func() { c.K(n) })
+		}
+	}
 }

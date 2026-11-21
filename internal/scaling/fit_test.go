@@ -22,8 +22,7 @@ func near(got, want, tol float64) bool {
 func isoX() []float64 {
 	var x []float64
 	for k := 2; k <= 6; k++ {
-		n, _, _ := FamilySize(float64(k))
-		x = append(x, math.Log(n))
+		x = append(x, math.Log(Chinchilla.N(float64(k))))
 	}
 	return x
 }
@@ -174,17 +173,18 @@ func TestRegress(t *testing.T) {
 }
 
 // isoBudgets are D10's budgets, in FLOPs, each with the first k of the five
-// sizes that it trains: k = 2–6, 3–7 and 4–8.
+// sizes that it trains, k = 2–6, 3–7 and 4–8, and its name in a chart's
+// legend.
 var isoBudgets = []struct {
-	c  float64
-	k0 int
-}{{1e14, 2}, {3e14, 3}, {1e15, 4}}
+	c     float64
+	k0    int
+	label string
+}{{1e14, 2, "10¹⁴ FLOPs"}, {3e14, 3, "3·10¹⁴ FLOPs"}, {1e15, 4, "10¹⁵ FLOPs"}}
 
 // isoSize returns the size k of the budget c: N, FamilySize(k)'s n, and D =
-// c/(3·fwd), the tokens that c trains it on.
+// Tokens(c, k), the tokens that c trains it on.
 func isoSize(c float64, k int) (n, d float64) {
-	n, _, fwd := FamilySize(float64(k))
-	return n, c / (3 * fwd)
+	return Chinchilla.N(float64(k)), Tokens(c, float64(k))
 }
 
 // isoPoints returns the points of D10's isoFLOP grid made by the law l: each
@@ -384,6 +384,20 @@ func features(ps []Point, alpha, beta float64) (f, g, y []float64) {
 	return f, g, y
 }
 
+// optimumSlope returns the slope of ln N_opt against ln C across D10's
+// budgets, where N_opt is the law l's own optimum over the family, in
+// Chinchilla's count (Optimum): the a_N that the vertices of l's isoFLOP
+// curves should give.
+func optimumSlope(l Law) float64 {
+	var lnC, lnN []float64
+	for _, b := range isoBudgets {
+		k, _ := Optimum(l, Chinchilla, b.c)
+		lnC, lnN = append(lnC, math.Log(b.c)), append(lnN, math.Log(Chinchilla.N(k)))
+	}
+	a, _ := Line(lnC, lnN)
+	return a
+}
+
 // TestFitNoise rehearses step 3's fits (derivation 6) on points of a known
 // law before any run: D10's grid of 3 budgets × 5 sizes × 2 seeds, made by
 // gridLaw, L = 1.2 + 40/N^0.34 + 60/D^0.28, whose losses, 1.8 to 2.2, are
@@ -391,14 +405,17 @@ func features(ps []Point, alpha, beta float64) (f, g, y []float64) {
 // reference, step 1's σ of a run at 27M tokens, 0.0094, and phase 8's at
 // 10M, 0.039. At each σ and each of 10 seeds of the noise, it fits:
 //   - each budget's parabola in ln N, on its 10 points, and its vertex
-//     N_opt, when the parabola opens upward;
+//     N_opt (IsoVertex), when the parabola opens upward;
 //   - the line of ln N_opt against ln C, whose slope is a_N;
 //   - the law, whose own exponent of N_opt is β/(α + β).
 //
 // It logs each σ's mean and standard deviation of a_N, α, β and β/(α + β)
 // over the seeds, and how many of the 30 parabolas opened downward, against
 // the reference. It checks that the reference finds the law, and that its
-// three parabolas open upward.
+// three parabolas open upward. Without noise, the vertices' a_N is 0.480,
+// not the law's 0.452: it checks that the law's own optimum over the family
+// (Optimum) gives the same slope to 0.005. So the parabola finds the
+// optimum, and the gap is the exact C, which is not 6ND (derivation 4).
 func TestFitNoise(t *testing.T) {
 	testutil.Experiment(t)
 	// fit returns a_N, the law, and how many parabolas open downward.
@@ -406,21 +423,22 @@ func TestFitNoise(t *testing.T) {
 		var ps []Point
 		var lnC, lnN []float64
 		for _, b := range isoBudgets {
-			var x, y []float64
+			var ks []int
+			var vals []float64
 			for k := b.k0; k < b.k0+5; k++ {
 				n, d := isoSize(b.c, k)
 				for range 2 {
 					p := Point{N: n, D: d, Val: gridLaw.Loss(n, d) + sigma*rng.Normal()}
 					ps = append(ps, p)
-					x, y = append(x, math.Log(n)), append(y, p.Val)
+					ks, vals = append(ks, k), append(vals, p.Val)
 				}
 			}
-			a, bb, _ := Parabola(x, y)
-			if !(a > 0) {
+			v, ok := IsoVertex(b.c, Chinchilla, ks, vals)
+			if !ok {
 				down++
 				continue
 			}
-			lnC, lnN = append(lnC, math.Log(b.c)), append(lnN, -bb/(2*a))
+			lnC, lnN = append(lnC, math.Log(b.c)), append(lnN, math.Log(v.N))
 		}
 		aN = math.NaN()
 		if len(lnC) >= 2 {
@@ -432,7 +450,12 @@ func TestFitNoise(t *testing.T) {
 	if !isLaw(refLaw, gridLaw) || refDown != 0 {
 		t.Errorf("without noise: the law %+v and %d parabolas downward, want %+v and none", refLaw, refDown, gridLaw)
 	}
-	t.Logf("without noise: a_N %.3f; law α %.2f, β %.2f, β/(α+β) %.3f", ref, refLaw.Alpha, refLaw.Beta, refLaw.Beta/(refLaw.Alpha+refLaw.Beta))
+	own := optimumSlope(gridLaw)
+	if !(math.Abs(ref-own) <= 0.005) {
+		t.Errorf("without noise: the vertices' a_N %.4f, the law's optimum's over the family %.4f; want them within 0.005", ref, own)
+	}
+	t.Logf("without noise: a_N %.3f, and %.3f by the law's optimum over the family (Optimum); law α %.2f, β %.2f, β/(α+β) %.3f",
+		ref, own, refLaw.Alpha, refLaw.Beta, refLaw.Beta/(refLaw.Alpha+refLaw.Beta))
 	for _, sigma := range []float64{0.0094, 0.039} {
 		var aNs, alphas, betas, exps []float64
 		down := 0
