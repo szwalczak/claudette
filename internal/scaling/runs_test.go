@@ -1,0 +1,462 @@
+package scaling
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"llm/internal/cli"
+	"llm/internal/gpt"
+	"llm/internal/gpu"
+	"llm/internal/metal"
+	"llm/internal/optim"
+	"llm/internal/recipe"
+	"llm/internal/tensor"
+	"llm/internal/testutil"
+	"llm/internal/trainer"
+)
+
+// The runs of phase 11's experiments (D15 of tasks/11-modern.md), which
+// steps 1, 3, 8 and 10 share: a recipe trained on the GPU as cmd/train -gpu
+// trains it, its files in a directory of its experiment under
+// checkpoints/phase11/, and its result read back from there once it is
+// written.
+
+// runsDir is the directory of phase 11's runs, seen from this package's
+// tests as testutil.CheckpointDir is. It is not in git.
+var runsDir = filepath.Join(testutil.CheckpointDir, "phase11")
+
+// s27 returns phase 8's run of S, S27 of D1 of tasks/11-modern.md, as phase
+// 8 and phase 10b's step 9 ran it: cmd/train's defaults, phase 7's GPT of
+// d = 128, h = 4 and L = 4 with AdamW at 3·10⁻³, clipped at norm 2, 32
+// windows a step and seed 1, on TinyStories' tokens at V = 4096 and
+// T = 256, without dropout, with β₂ = 0.95 and a decay of 0.1, a warmup of
+// 330 steps of 3300, in 4 micro-batches, a point every 250 steps on samples
+// of 524,288 positions (D2).
+func s27() recipe.Recipe {
+	r := recipe.Phase7()
+	r.Corpus, r.Vocab, r.Context, r.Dropout = "tinystories", 4096, 256, 0
+	r.Beta2, r.WD, r.Warmup = 0.95, 0.1, 330
+	r.Accum, r.Steps, r.Every, r.Eval = 4, 3300, 250, 524288
+	return r
+}
+
+// job is one run of an experiment: Recipe, whose Seed draws the
+// initialization, with its batches drawn from Data, the seed of trainer.Run
+// (trainer.Config.Seed), which recipe.New sets to Recipe.Seed + 1 and job
+// sets apart (step 1 of tasks/11-modern.md). Data draws nothing else: at
+// Eval > 0 the log's samples are drawn from Recipe.Seed + 3 and + 4, and at
+// Eval = 0 recipe.New has drawn the train column before Data is set. Name
+// names the run's files, unique in its experiment.
+type job struct {
+	Name   string        `json:"name"`
+	Recipe recipe.Recipe `json:"recipe"`
+	Data   uint64        `json:"data"`
+}
+
+// result is what a run of a job leaves in its JSON file.
+type result struct {
+	Job       job     `json:"job"`
+	Params    int     `json:"params"`
+	Taken     int     `json:"taken"`     // the steps taken: Recipe.Steps, or fewer for a run that stopped
+	Diverged  bool    `json:"diverged"`  // the last point's (trainer.Point.Diverged)
+	Val       float64 `json:"val"`       // all of val at S = T/2, in nats, the run's number (D2); 0 if Diverged
+	Steps     float64 `json:"steps"`     // seconds of the steps, the time between evaluations (clocked)
+	Evals     float64 `json:"evals"`     // seconds of the evaluations, the log's points and the last val
+	Evaluated int     `json:"evaluated"` // positions scored by those evaluations
+	Device    string  `json:"device"`
+}
+
+// speed returns the tokens a second of r's steps: the windows of every step
+// taken, Batch·T ids each, over the steps' time.
+func (r result) speed() float64 {
+	return float64(r.Taken*r.Job.Recipe.Batch*r.Job.Recipe.Context) / r.Steps
+}
+
+// clocked runs a GPT's passes and steps its optimizer as Passes and
+// Optimizer do, and times them by now as TrainAndReport's timer does (D16 of
+// tasks/08-tinystories.md): a step's time runs from the end of the step or
+// evaluation before it to the end of its optimizer's Step, and an
+// evaluation's is Loss's own, of which it counts the positions. trainer.Run
+// evaluates before its first step, whose time so has a start. It keeps the
+// last loss that Loss returned and how many positions it scored: at the end
+// of TrainAndReport's run that is all of val (run).
+type clocked struct {
+	recipe.Passes
+	optim.Optimizer
+	now          func() time.Time // the clock: time.Now in a run
+	mark         time.Time        // the end of the last step or evaluation
+	steps, evals time.Duration
+	evaluated    int
+	last         float64 // the last Loss, of lastN positions
+	lastN        int
+}
+
+// Loss returns the passes' Loss of pos, and times it.
+func (c *clocked) Loss(ids []uint16, pos []int) float64 {
+	start := c.now()
+	c.last, c.lastN = c.Passes.Loss(ids, pos), len(pos)
+	c.mark = c.now()
+	c.evals += c.mark.Sub(start)
+	c.evaluated += len(pos)
+	return c.last
+}
+
+// Step steps the optimizer at the rate lr, and ends the time of a step.
+func (c *clocked) Step(lr float32) {
+	c.Optimizer.Step(lr)
+	now := c.now()
+	c.steps += now.Sub(c.mark)
+	c.mark = now
+}
+
+// harness runs the jobs of one experiment on the GPU of ctx, on the corpus
+// c, and keeps their files in dir.
+type harness struct {
+	ctx     *gpu.Context
+	c       *recipe.Corpus
+	dir     string
+	trained int       // the jobs that run has trained, not read back
+	log     io.Writer // where a report also goes as it is written; nil: nowhere
+}
+
+// gpuContext returns the GPU's Context, or skips t where there is no Metal,
+// with its error, as the tests of internal/gpu skip (D3 of
+// tasks/10b-gpu.md); any other error of gpu.New fails t.
+func gpuContext(t *testing.T) *gpu.Context {
+	t.Helper()
+	ctx, err := gpu.New()
+	if errors.Is(err, metal.ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
+
+// newHarness returns the harness of the experiment name, its files in
+// runsDir/name, on the corpus that r names in testutil.DataDir, its
+// report's lines in t's log. It skips t where there is no Metal
+// (gpuContext), and without the corpus's files, with the command that
+// writes them (recipe.Load); any other error fails t. It makes the
+// directory if it is missing. Every job of the experiment must then read
+// the same corpus: the same Corpus, Vocab, Cut and TrainFrac as r.
+func newHarness(t *testing.T, name string, r recipe.Recipe) *harness {
+	t.Helper()
+	ctx := gpuContext(t)
+	c, err := recipe.Load(testutil.DataDir, r)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(runsDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &harness{ctx: ctx, c: c, dir: dir, log: logWriter{t}}
+}
+
+// logWriter writes what is written to it into t's log, a line of a report
+// at a time, so that a long run shows its progress under go test -v.
+type logWriter struct{ t *testing.T }
+
+func (w logWriter) Write(b []byte) (int, error) {
+	w.t.Log(strings.TrimSuffix(string(b), "\n"))
+	return len(b), nil
+}
+
+// load returns the result that path.json holds, a run of j. Its error wraps
+// fs.ErrNotExist if there is no such file. It is also an error if the file
+// cannot be read, does not parse, or holds a run of another job: the
+// experiment's jobs changed, and its old results are removed by hand rather
+// than mixed with new ones.
+func load(path string, j job) (result, error) {
+	b, err := os.ReadFile(path + ".json")
+	if err != nil {
+		return result{}, err
+	}
+	var res result
+	if err := json.Unmarshal(b, &res); err != nil {
+		return result{}, fmt.Errorf("%s.json: %w", path, err)
+	}
+	if res.Job != j {
+		return result{}, fmt.Errorf("%s.json holds a run of %+v, not of %+v: remove it to run the job", path, res.Job, j)
+	}
+	return res, nil
+}
+
+// run returns the result of j: read back from dir/<j.Name>.json if a run of
+// j wrote it (load), or else j trained. j.Recipe is a GPT's, which
+// gpu.NewModel takes.
+//
+// To train j it builds recipe.New's run of j.Recipe on c, sets its batches'
+// seed to j.Data, moves the model onto the GPU (gpu.NewModel, released at
+// the end), and trains it with TrainAndReport as cmd/train -gpu does: the
+// passes on the GPU, the optimizer and the clipping on the CPU, the report
+// timed by the clock. Its passes and optimizer are clocked's, which time
+// them and keep the last Loss. The run's number is that last Loss, which
+// TrainAndReport takes over all of val at S = T/2 at the end of a run that
+// did not diverge (at Eval = 0 its last point's val is that). The report
+// goes to dir/<j.Name>.log as it is written, and to h.log; then the log to
+// <j.Name>.csv (trainer.WriteCSV) and the result to <j.Name>.json, each
+// through a .part file renamed once written (cli.ReplaceFile), the JSON
+// last. So a run interrupted anywhere leaves no result, and is trained
+// again from its start (D15).
+//
+// It returns load's error, and trains nothing, if j's JSON file is there
+// but is not a result of j. It also returns the error of gpu.NewModel, of
+// the report's file or of writing the others, and an error if the run's
+// last Loss was not all of val.
+func (h *harness) run(j job) (result, error) {
+	path := filepath.Join(h.dir, j.Name)
+	if res, err := load(path, j); !errors.Is(err, fs.ErrNotExist) {
+		return res, err
+	}
+
+	x := recipe.New(j.Recipe, h.c)
+	x.TC.Seed = j.Data
+	g, err := gpu.NewModel(h.ctx, x.Model.(*gpt.Model))
+	if err != nil {
+		return result{}, err
+	}
+	defer g.Release()
+	cl := &clocked{Passes: g, Optimizer: x.Opt, now: time.Now}
+	x.Passes, x.Opt, x.Clock = cl, cl, time.Now
+	f, err := os.Create(path + ".log")
+	if err != nil {
+		return result{}, err
+	}
+	w := io.Writer(f)
+	if h.log != nil {
+		w = io.MultiWriter(f, h.log)
+	}
+	out := cli.NewPrinter(w)
+	out.Printf("job %s: the initialization's seed %d, the data's %d\n", j.Name, j.Recipe.Seed, j.Data)
+	log := x.TrainAndReport(out, h.c)
+	if err := errors.Join(out.Err(), f.Close()); err != nil {
+		return result{}, err
+	}
+	h.trained++
+
+	last := log[len(log)-1]
+	res := result{Job: j, Params: x.Model.NumParams(), Taken: last.Step, Diverged: last.Diverged(),
+		Steps: cl.steps.Seconds(), Evals: cl.evals.Seconds(), Evaluated: cl.evaluated, Device: g.Device()}
+	if !res.Diverged {
+		if all := h.c.Split.Val.Len(); cl.lastN != all {
+			return result{}, fmt.Errorf("%s: the run's last Loss scored %d positions, not all %d of val", j.Name, cl.lastN, all)
+		}
+		res.Val = cl.last
+	}
+	if err := cli.ReplaceFile(path+".csv", func(w io.Writer) error { return trainer.WriteCSV(w, log) }); err != nil {
+		return result{}, err
+	}
+	b, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return result{}, err
+	}
+	return res, cli.ReplaceFile(path+".json", func(w io.Writer) error {
+		_, err := w.Write(append(b, '\n'))
+		return err
+	})
+}
+
+// must returns the result of j (run), and fails t with run's error.
+func (h *harness) must(t *testing.T, j job) result {
+	t.Helper()
+	res, err := h.run(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// TestS27: s27 is phase 8's command of S, whose flags cmd/train takes
+// (CLAUDE.md), and a recipe that passes Check.
+func TestS27(t *testing.T) {
+	r := s27()
+	want := "-corpus tinystories -vocab 4096 -context 256 -dropout 0 -beta2 0.95 -wd 0.1 -warmup 330 -accum 4 -steps 3300 -every 250 -eval 524288"
+	if got := strings.Join(r.Args(), " "); got != want {
+		t.Errorf("s27().Args() = %s, want %s", got, want)
+	}
+	if err := r.Check(); err != nil {
+		t.Error(err)
+	}
+}
+
+// smallJob is a job of a small GPT on the characters of the corpus in a data
+// directory of TestHarness: T = 8, d = 8, two heads and one block, 6 steps of
+// 4 windows in 2 micro-batches, a point every 3 steps, and the log's columns
+// at eval: all of val at 0, samples of whole chunks above it.
+func smallJob(name string, init, data uint64, eval int) job {
+	r := recipe.Phase7()
+	r.Vocab, r.Context, r.Emb, r.Heads, r.Layers, r.Dropout = 0, 8, 8, 2, 1, 0
+	r.Batch, r.Accum, r.Steps, r.Warmup, r.Every, r.Eval, r.Seed = 4, 2, 6, 2, 3, eval, init
+	return job{Name: name, Recipe: r, Data: data}
+}
+
+// TestHarness: what harness.run does with a job, on the GPU, on small GPTs
+// (smallJob) trained on 40,000 random letters and newlines, 40 chunks.
+//   - The first run of a job trains it and writes its report, its log and
+//     its result, and leaves no .part file.
+//   - Its result: every step taken, not diverged, the model's parameters,
+//     the steps' and the evaluations' times above 0, the positions scored by
+//     the log's three points, and at Eval > 0 by all of val at the end, the
+//     speed of 6 steps of 32 ids, and the GPU's name. The report starts with
+//     the job's two seeds. At Eval = 0 its Val is the log's last val, to the
+//     bit, which is all of val; at Eval > 0 the log's val is a sample's, and
+//     Val, which run checks to be a Loss of all of val, is not it.
+//   - A second run of the job reads its result back, the same to the bit,
+//     and trains nothing.
+//   - Another seed of the initialization, and another seed of the data, each
+//     give another Val: the data's seed reaches the batches.
+//   - A run that diverges, at a rate of 10⁹, stops before its sixth step and
+//     has no Val; its speed counts the steps it took.
+//   - A job of the same name with another recipe is an error, as is a JSON
+//     file that does not parse, and neither trains.
+func TestHarness(t *testing.T) {
+	ctx := gpuContext(t)
+	rng := tensor.NewRNG(7)
+	text := []byte(strings.Repeat(" ", 40000))
+	for i := range text {
+		if c := rng.IntN(27); c < 26 {
+			text[i] = byte('a' + c)
+		} else {
+			text[i] = '\n'
+		}
+	}
+	c, err := recipe.Load(testutil.CorpusDir(t, string(text)), smallJob("", 1, 2, 0).Recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{ctx: ctx, c: c, dir: t.TempDir()}
+	params := gpt.New(gpt.Config{V: c.Tok.Size(), T: 8, D: 8, Heads: 2, L: 1}, tensor.NewRNG(1)).NumParams()
+
+	vals := map[string]float64{} // the Val of each job, by name
+	for _, j := range []job{smallJob("all", 1, 2, 0), smallJob("sampled", 1, 2, 100), smallJob("init", 2, 2, 0), smallJob("data", 1, 3, 0)} {
+		res := h.must(t, j)
+		vals[j.Name] = res.Val
+		if h.trained != len(vals) {
+			t.Fatalf("%s: %d jobs trained, want %d", j.Name, h.trained, len(vals))
+		}
+		x := recipe.New(j.Recipe, c)
+		evaluated := 3 * (len(x.TC.Sample(x.Train, x.Val)) + len(x.Val))
+		if j.Recipe.Eval > 0 {
+			evaluated += c.Split.Val.Len()
+		}
+		if res.Job != j || res.Taken != 6 || res.Diverged || res.Params != params || !(res.Steps > 0) || !(res.Evals > 0) ||
+			res.Evaluated != evaluated || res.speed() != 6*32/res.Steps || res.Device == "" {
+			t.Errorf("%s: result %+v, want job %+v, 6 steps, not diverged, %d parameters, times above 0, %d positions scored, a device",
+				j.Name, res, j, params, evaluated)
+		}
+		path := filepath.Join(h.dir, j.Name)
+		for _, ext := range []string{".log", ".csv", ".json"} {
+			if _, err := os.Stat(path + ext); err != nil {
+				t.Errorf("%s: %v", j.Name, err)
+			}
+			if _, err := os.Stat(path + ext + ".part"); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s: %s.part is left: %v", j.Name, ext, err)
+			}
+		}
+		seeds := fmt.Sprintf("job %s: the initialization's seed %d, the data's %d\n", j.Name, j.Recipe.Seed, j.Data)
+		if b, err := os.ReadFile(path + ".log"); err != nil || !strings.HasPrefix(string(b), seeds) {
+			t.Errorf("%s: the report does not start with the job's seeds: %.80q, %v", j.Name, b, err)
+		}
+		b, err := os.ReadFile(path + ".csv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := trainer.ReadCSV(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last := log[len(log)-1]; (last.Val == res.Val) != (j.Recipe.Eval == 0) || len(log) != 3 {
+			t.Errorf("%s: %d points, the last val %v and Val %v; want 3, the same at Eval = 0 and not above it", j.Name, len(log), last.Val, res.Val)
+		}
+		if again := h.must(t, j); again != res || h.trained != len(vals) {
+			t.Errorf("%s: read back %+v, %d jobs trained; want %+v, %d", j.Name, again, h.trained, res, len(vals))
+		}
+	}
+	if vals["init"] == vals["all"] || vals["data"] == vals["all"] {
+		t.Errorf("Val %v, at another init %v, at another data seed %v: want each apart from the first", vals["all"], vals["init"], vals["data"])
+	}
+
+	blown := smallJob("diverged", 1, 2, 0)
+	blown.Recipe.LR = 1e9
+	if res := h.must(t, blown); !res.Diverged || res.Taken >= 6 || res.Val != 0 || res.speed() != float64(res.Taken*32)/res.Steps {
+		t.Errorf("a run at a rate of 1e9: result %+v, want diverged before step 6 and no Val", res)
+	}
+	vals[blown.Name] = 0
+
+	other := smallJob("all", 1, 2, 0)
+	other.Recipe.Steps = 7
+	if _, err := h.run(other); err == nil || !strings.Contains(err.Error(), "remove it") {
+		t.Errorf("a job of another recipe under a written name: error %v, want one that says to remove the file", err)
+	}
+	if err := os.WriteFile(filepath.Join(h.dir, "broken.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var syntax *json.SyntaxError
+	if _, err := h.run(smallJob("broken", 1, 2, 0)); !errors.As(err, &syntax) {
+		t.Errorf("a JSON file that does not parse: error %v, want json's syntax error", err)
+	}
+	if h.trained != len(vals) {
+		t.Errorf("%d jobs trained, want %d", h.trained, len(vals))
+	}
+}
+
+// ticking is passes whose Loss moves the clock by loss and returns the
+// number of its positions, and an optimizer whose Step moves it by step;
+// nothing else of them is called.
+type ticking struct {
+	recipe.Passes
+	clock      *time.Time
+	loss, step time.Duration
+}
+
+func (s ticking) Loss(ids []uint16, pos []int) float64 {
+	*s.clock = s.clock.Add(s.loss)
+	return float64(len(pos))
+}
+
+func (s ticking) Step(float32) { *s.clock = s.clock.Add(s.step) }
+
+// TestClocked: clocked's times by a clock that only the test moves. An
+// evaluation takes 10 ms, a step of the optimizer 50 ms (ticking), and the
+// trainer's work before it, the batch, ZeroGrad, LossGrad and the norm,
+// 7 ms. Loss, work, Step, work, Step, Loss of 5 positions, work, Step: the
+// evaluations take 20 ms and the steps 3·57 = 171 ms, exactly, each step
+// from the end of the call before it. A step timed from the last
+// evaluation would make the steps 228 ms, and one timed by its optimizer
+// alone 150 ms. The last loss is the last Loss's, of 5 positions, and the
+// evaluations scored 3 + 5.
+func TestClocked(t *testing.T) {
+	clock := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	s := ticking{clock: &clock, loss: 10 * time.Millisecond, step: 50 * time.Millisecond}
+	c := &clocked{Passes: s, Optimizer: s, now: func() time.Time { return clock }}
+	work := func() { clock = clock.Add(7 * time.Millisecond) }
+	c.Loss(nil, make([]int, 3))
+	work()
+	c.Step(1)
+	work()
+	c.Step(1)
+	c.Loss(nil, make([]int, 5))
+	work()
+	c.Step(1)
+	if c.steps != 171*time.Millisecond || c.evals != 20*time.Millisecond {
+		t.Errorf("steps %v, evaluations %v; want 171ms, 20ms", c.steps, c.evals)
+	}
+	if c.last != 5 || c.lastN != 5 || c.evaluated != 8 {
+		t.Errorf("last %v of %d positions, %d evaluated; want 5 of 5, 8", c.last, c.lastN, c.evaluated)
+	}
+}

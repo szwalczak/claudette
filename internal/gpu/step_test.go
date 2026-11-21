@@ -44,13 +44,16 @@ var stepShapes = []struct {
 // on b windows of a random text, on the CPU or on the GPU, as trainer.Run
 // takes a step and gpt's BenchmarkStep times it: ZeroGrad, LossGrad, the
 // global norm clipped at 2, and a step of AdamW at phase 7's recipe
-// (η = 3·10⁻³, λ = 0.01). Every step takes the same batch, and costs what
-// any other does.
+// (η = 3·10⁻³, λ = 0.01). At micro = k > 1 it is a step of k micro-batches
+// of b/k windows, trainer.Run's own at Accum = k (trainer.Accumulate): k
+// LossGrads, then the summed gradient divided by k. Every step takes the
+// same batch, and costs what any other does.
 type stepper struct {
 	m      trainer.Model // the gpt.Model, or g
 	g      *Model        // the GPU's model over the gpt.Model; nil on the CPU
 	ids    []uint16
 	ends   []int
+	micro  int // the micro-batches of a step, which divide b; 0 and 1 are the batch whole
 	params []*nn.Param
 	opt    optim.Optimizer
 }
@@ -75,7 +78,7 @@ func newStepper(tb testing.TB, ctx *Context, c gpt.Config, b int, gpu bool) step
 // step takes one step.
 func (s stepper) step() {
 	s.m.ZeroGrad()
-	s.m.LossGrad(s.ids, s.ends)
+	trainer.Accumulate(s.m, s.ids, s.ends, s.micro, s.params)
 	optim.ClipGradNorm(s.params, 2)
 	s.opt.Step(3e-3)
 }
@@ -112,6 +115,66 @@ func BenchmarkStep(b *testing.B) {
 	}
 }
 
+// family is the model k of phase 11's family (D10 of tasks/11-modern.md):
+// d = 32k, L = k and k heads of 32, at V = 4096 and T = 256. k = 4 is S, and
+// k = 6 the deeper M.
+func family(k int) gpt.Config { return gpt.Config{V: 4096, T: 256, D: 32 * k, Heads: k, L: k} }
+
+// BenchmarkRunStep times a run's step of each model of phase 11's family on
+// the GPU, k = 2 to 8 (step 1 of tasks/11-modern.md): 32 windows of 256 in
+// 4 micro-batches of 8, as phase 8's recipe takes a step (stepper at
+// micro = 4). It reports tokens a second, 8,192 over a step's time, from
+// which that plan's Results take the family's FLOPS and the time of each
+// budget of D10. k = 4 is S's step, which ran at 97,486 tokens a second
+// through phase 10b's run (step 9 of tasks/10b-gpu.md):
+//
+//	go test -run '^$' -bench RunStep -benchtime 10x ./internal/gpu
+func BenchmarkRunStep(b *testing.B) {
+	const windows = 32 // a step's
+	ctx := testContext(b)
+	for k := 2; k <= 8; k++ {
+		c := family(k)
+		b.Run(fmt.Sprintf("k=%d", k), func(b *testing.B) {
+			st := newStepper(b, ctx, c, windows, true)
+			st.micro = 4
+			st.step() // which grows the buffers, outside the time
+			for b.Loop() {
+				st.step()
+			}
+			b.ReportMetric(float64(b.N*windows*c.T)/b.Elapsed().Seconds(), "tokens/s")
+		})
+	}
+}
+
+// parts is a model that keeps the number of windows of each LossGrad.
+type parts struct {
+	trainer.Model
+	windows *[]int
+}
+
+func (p parts) LossGrad(ids []uint16, ends []int) float64 {
+	*p.windows = append(*p.windows, len(ends))
+	return p.Model.LossGrad(ids, ends)
+}
+
+// TestStepperMicro: a stepper of 32 windows, on the CPU, takes its step in
+// one LossGrad of 32 at micro = 0 and 1, and in four of 8 at micro = 4, the
+// step that BenchmarkRunStep times.
+func TestStepperMicro(t *testing.T) {
+	for _, tt := range []struct {
+		micro int
+		want  []int
+	}{{0, []int{32}}, {1, []int{32}}, {4, []int{8, 8, 8, 8}}} {
+		st := newStepper(t, nil, gpt.Config{V: 16, T: 32, D: 8, Heads: 2, L: 1}, 32, false)
+		var got []int
+		st.m, st.micro = parts{st.m, &got}, tt.micro
+		st.step()
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("micro = %d: LossGrads of %v windows, want %v", tt.micro, got, tt.want)
+		}
+	}
+}
+
 // kindOf is the kind of kernel of a dispatch of the pipeline name over the
 // threadgroups groups, as TestStepCost times them: each kernel by its
 // pipeline, and the products in two kinds, attention's, which run by window
@@ -138,8 +201,9 @@ type stepParts struct {
 }
 
 // measure takes one step of s, which grows the buffers, then steps for at
-// least d and two steps, timing each part of every step by the CPU's clock
-// and its pass by the GPU's (Model.last), and returns their means.
+// least d and two steps, each of one micro-batch whatever s.micro is, timing
+// each part of every step by the CPU's clock and its pass by the GPU's
+// (Model.last), and returns their means.
 func measure(s stepper, d time.Duration) stepParts {
 	s.step()
 	var p stepParts

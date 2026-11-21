@@ -178,7 +178,7 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 //	draw Batch positions of train, uniformly and with replacement (draw)
 //	ZeroGrad;  ℓₛ = LossGrad(ids, batch)            at Accum = k ≤ 1, or
 //	ZeroGrad;  ℓⱼ = LossGrad(ids, batch[j·B/k : (j+1)·B/k]) for j = 0 … k−1,
-//	    ℓₛ = (1/k) Σⱼ ℓⱼ and g ← g/k (accumulate)    at k > 1
+//	    ℓₛ = (1/k) Σⱼ ℓⱼ and g ← g/k (Accumulate)    at k > 1
 //	nₛ = ‖g‖, the global norm of the gradient (optim.GradNorm), and if
 //	    Clip > 0 and nₛ > Clip, g ← g·Clip/nₛ (optim.ClipGradNorm; D10 there)
 //	opt.Step(LR(s))
@@ -304,7 +304,7 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 	for step < c.Steps && !closed(c.Done) {
 		draw(rng, train, batch)
 		m.ZeroGrad()
-		loss := accumulate(m, ids, batch, c.Accum, params)
+		loss := Accumulate(m, ids, batch, c.Accum, params)
 		var norm float64
 		if c.Clip > 0 {
 			norm = optim.ClipGradNorm(params, c.Clip)
@@ -334,16 +334,22 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 	return log
 }
 
-// accumulate leaves in the gradients of params, those of m, which the caller has
+// Accumulate leaves in the gradients of params, those of m, which the caller has
 // zeroed, the gradient of the mean loss of batch, and returns that loss, as one
 // LossGrad of batch would (D11 and derivation 4 of tasks/08-tinystories.md). At
 // k ≤ 1 it is that LossGrad. At k > 1, a divisor of len(batch), it calls
 // LossGrad on the k consecutive parts of len(batch)/k in order, divides the
 // summed gradient by k entry by entry in float32, a correctly rounded quotient,
 // and returns the mean of the k losses: L = (1/k) Σⱼ Lⱼ and ∇L = (1/k) Σⱼ ∇Lⱼ.
-func accumulate(m Model, ids []uint16, batch []int, k int, params []*nn.Param) float64 {
+// It is Run's step at Accum = k, which gpu's BenchmarkRunStep times (phase 11).
+// Panics if k > 1 does not divide len(batch), before any LossGrad, or as
+// LossGrad does.
+func Accumulate(m Model, ids []uint16, batch []int, k int, params []*nn.Param) float64 {
 	if k <= 1 {
 		return m.LossGrad(ids, batch)
+	}
+	if len(batch)%k != 0 {
+		panic(fmt.Sprintf("trainer: Accumulate: %d positions in %d parts, want a k that divides them", len(batch), k))
 	}
 	var loss float64
 	for part := range slices.Chunk(batch, len(batch)/k) {

@@ -143,3 +143,11 @@ func TestAccumIsTheBatch(t *testing.T) {
 		})
 	}
 }
+
+// TestAccumulatePanics: Accumulate of 6 positions in 4 parts panics before it
+// calls the model, which is nil here.
+func TestAccumulatePanics(t *testing.T) {
+	testutil.MustPanicWith(t, "6 positions in 4 parts", "trainer: Accumulate: 6 positions in 4 parts", func() {
+		Accumulate(nil, nil, make([]int, 6), 4, nil)
+	})
+}
