@@ -98,12 +98,10 @@
 // stay on the CPU, on the same numbers, so a checkpoint resumes on either
 // device whichever wrote it, and -gpu, like -data, does not fix a run. The
 // GPU runs without dropout (D7 there), so it takes -dropout 0, which phase
-// 7's defaults are not, and runs GPT-2's LayerNorm, GELU and table of
-// positions alone until step 7 of tasks/11-modern.md, so not -norm rms, -act
-// swiglu or -pos rope yet. Its losses lie
-// within the noise floor of the CPU's
-// (derivation 6 there), not on their bits, and two runs on the GPU give the
-// same bits. The report says where the passes ran. For example:
+// 7's defaults are not; it runs -norm rms, -act swiglu and -pos rope too
+// (step 7 of tasks/11-modern.md). Its losses lie within the noise floor of
+// the CPU's (derivation 6 there), not on their bits, and two runs on the GPU
+// give the same bits. The report says where the passes ran. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg

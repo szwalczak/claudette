@@ -338,9 +338,47 @@ func TestRotaryTable(t *testing.T) {
 	}
 }
 
+// TestRotaryTableIsForward: Table(n) holds n·d_h/2 entries of each, and they
+// are what Forward turns by: at every position p < n, pair i of (1, 0) turns
+// to the float32 of (cos, sin) at p·d_h/2 + i, and pair i of (0, 1) to that
+// of (−sin, cos), to the bit. Table grows the table as a turn does, so a
+// Table of fewer positions afterwards is a prefix of the same numbers, and
+// Table(0) is empty.
+func TestRotaryTableIsForward(t *testing.T) {
+	const dh, n = 6, 9
+	r := NewRotary(dh)
+	cos, sin := r.Table(n)
+	if len(cos) != n*dh/2 || len(sin) != n*dh/2 || cap(cos) != len(cos) || cap(sin) != len(sin) {
+		t.Fatalf("Table(%d) holds %d and %d entries, capacities %d and %d, want %d each, capped", n, len(cos), len(sin), cap(cos), cap(sin), n*dh/2)
+	}
+	for k := range n {
+		rows := tensor.New(2, dh) // two windows of t = 1 at position k: every pair (1, 0), then every pair (0, 1)
+		for i := range dh / 2 {
+			rows.Data[2*i], rows.Data[dh+2*i+1] = 1, 1
+		}
+		r.Forward(rows, dh, 1, k)
+		for i := range dh / 2 {
+			c, s := float32(cos[k*dh/2+i]), float32(sin[k*dh/2+i])
+			got := [4]float32{rows.Data[2*i], rows.Data[2*i+1], rows.Data[dh+2*i], rows.Data[dh+2*i+1]}
+			if want := [4]float32{c, s, -s, c}; got != want {
+				t.Errorf("position %d, pair %d: (1, 0) and (0, 1) turn to %v, want the table's %v", k, i, got, want)
+			}
+		}
+	}
+	short, _ := r.Table(3)
+	if !slices.Equal(short, cos[:3*dh/2]) {
+		t.Errorf("Table(3) after Table(%d): %v, want its prefix %v", n, short, cos[:3*dh/2])
+	}
+	if c, s := r.Table(0); len(c) != 0 || len(s) != 0 {
+		t.Errorf("Table(0) holds %d and %d entries", len(c), len(s))
+	}
+}
+
 // TestRotaryBadInputPanics: NewRotary of an odd or too small d_h, and either
-// pass of a z, cols, t or n₀ that does not fit, by the method's own message.
+// pass of a z, cols, t or n₀ that does not fit, by the method's own message;
+// and Table of fewer than 0 positions.
 func TestRotaryBadInputPanics(t *testing.T) {
+	testutil.MustPanicWith(t, "Table(−1)", "nn: Rotary.Table", func() { NewRotary(2).Table(-1) })
 	for _, dh := range []int{-2, 0, 1, 3, 7} {
 		testutil.MustPanicWith(t, fmt.Sprintf("NewRotary(%d)", dh), "nn: NewRotary", func() { NewRotary(dh) })
 	}

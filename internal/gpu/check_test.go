@@ -110,10 +110,10 @@ func (a *arena) run(t testing.TB, c *Context, rec func(b *metal.Batch)) {
 }
 
 // TestChecks: each rule of check.go panics, in the methods of steps 5 and 7,
-// before anything is recorded (D2), and the operands at the edges of the
-// rules pass: in place where a kernel may work in place, and with no entry,
-// where nothing is recorded. The matrices lie in one buffer of 100 float32s,
-// and another where a rule needs two.
+// and of step 7 of tasks/11-modern.md, before anything is recorded (D2), and
+// the operands at the edges of the rules pass: in place where a kernel may
+// work in place, and with no entry, where nothing is recorded. The matrices
+// lie in one buffer of 100 float32s, and another where a rule needs two.
 func TestChecks(t *testing.T) {
 	c := testContext(t)
 	buf, other := c.Device().NewBuffer(4*100), c.Device().NewBuffer(4*100)
@@ -243,6 +243,46 @@ func TestChecks(t *testing.T) {
 			func() { normBack(Dense(buf, 0, 2, 3), Dense(buf, 61, 1, 3)) }},
 		{"dγ of another width", "gpu: dgamma is 1×2, want 1×3",
 			func() { normBack(Dense(buf, 0, 2, 3), Dense(buf, 10, 1, 2)) }},
+		{"r over x, RMSNorm", "gpu: r shares float32s with x",
+			func() {
+				c.RMSNorm(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), Dense(buf, 30, 1, 2), Dense(buf, 30, 2, 3), Dense(buf, 40, 1, 3))
+			}},
+		{"γ of another width, RMSNorm", "gpu: gamma is 1×2, want 1×3",
+			func() {
+				c.RMSNorm(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), Dense(buf, 20, 1, 2), Dense(buf, 30, 2, 3), Dense(buf, 40, 1, 2))
+			}},
+		{"dγ over dy, RMSNormBackward", "gpu: dgamma shares float32s with dy",
+			func() {
+				c.RMSNormBackward(b, Dense(buf, 0, 2, 3), Dense(buf, 31, 1, 3), Dense(buf, 30, 2, 3), Dense(buf, 40, 2, 3),
+					Dense(buf, 50, 1, 2), Dense(buf, 60, 1, 3))
+			}},
+		{"dx over x̂, RMSNormBackward", "gpu: dx shares float32s with xhat",
+			func() {
+				c.RMSNormBackward(b, Dense(buf, 36, 2, 3), Dense(buf, 10, 1, 3), Dense(buf, 30, 2, 3), Dense(buf, 40, 2, 3),
+					Dense(buf, 50, 1, 2), Dense(buf, 60, 1, 3))
+			}},
+		{"y over x, SwiGLU", "gpu: y shares float32s with x",
+			func() { c.SwiGLU(b, Dense(buf, 5, 2, 3), Dense(buf, 0, 2, 6)) }},
+		{"an x of the width of y, SwiGLU", "gpu: x is 2×3, want 2×6",
+			func() { c.SwiGLU(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3)) }},
+		{"dx over dy, SwiGLUBackward", "gpu: dx shares float32s with dy",
+			func() { c.SwiGLUBackward(b, Dense(buf, 0, 2, 6), Dense(buf, 11, 2, 3), Dense(buf, 20, 2, 6)) }},
+		{"dx over x, not x, SwiGLUBackward", "gpu: dx shares float32s with x",
+			func() { c.SwiGLUBackward(b, Dense(buf, 0, 2, 6), Dense(buf, 40, 2, 3), Dense(buf, 1, 2, 6)) }},
+		{"cols of no whole head, Rotary", "gpu: Rotary of cols = 6 of 12, want a multiple of d_h = 4 up to 12",
+			func() { c.Rotary(b, Dense(buf, 0, 4, 12), 6, 2, Dense(buf, 60, 2, 2), Dense(buf, 70, 2, 2)) }},
+		{"cols past z, Rotary", "gpu: Rotary of cols = 16 of 12",
+			func() { c.Rotary(b, Dense(buf, 0, 4, 12), 16, 2, Dense(buf, 60, 2, 2), Dense(buf, 70, 2, 2)) }},
+		{"no cols, RotaryBackward", "gpu: RotaryBackward of cols = 0 of 12",
+			func() { c.RotaryBackward(b, Dense(buf, 0, 4, 12), 0, 2, Dense(buf, 60, 2, 2), Dense(buf, 70, 2, 2)) }},
+		{"a window past the table, Rotary", "gpu: Rotary of 4 rows in windows of t = 4, want 1 ≤ t ≤ 2",
+			func() { c.Rotary(b, Dense(buf, 0, 4, 12), 8, 4, Dense(buf, 60, 2, 2), Dense(buf, 70, 2, 2)) }},
+		{"a part of a window, RotaryBackward", "gpu: RotaryBackward of 3 rows in windows of t = 2",
+			func() { c.RotaryBackward(b, Dense(buf, 0, 3, 12), 8, 2, Dense(buf, 60, 2, 2), Dense(buf, 70, 2, 2)) }},
+		{"a sin of another shape, Rotary", "gpu: sin is 3×2, want 2×2",
+			func() { c.Rotary(b, Dense(buf, 0, 4, 12), 8, 2, Dense(buf, 60, 2, 2), Dense(buf, 70, 3, 2)) }},
+		{"z over sin, Rotary", "gpu: z shares float32s with sin",
+			func() { c.Rotary(b, Dense(buf, 30, 4, 12), 8, 2, Dense(buf, 10, 2, 2), Dense(buf, 70, 2, 2)) }},
 		{"p over dA", "gpu: da shares float32s with p",
 			func() { c.SoftmaxBackward(b, Dense(buf, 0, 3, 3), Dense(buf, 8, 3, 3)) }},
 		{"a target past V", "gpu: y holds 3 at 3, want below 3",
@@ -282,5 +322,11 @@ func TestChecks(t *testing.T) {
 	c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 0, 3), Dense(buf, 20, 1, 0))
 	copy(other.Uint32s(), []uint32{1, 0, 0, 1})
 	c.ScatterAdd(b, Dense(buf, 0, 2, 0), Dense(buf, 10, 2, 0), Dense(other, 0, 1, 4))
+	c.RMSNorm(b, Dense(buf, 0, 0, 3), Dense(buf, 0, 0, 3), Dense(buf, 0, 1, 0), Dense(buf, 0, 0, 3), Dense(buf, 40, 1, 3))
+	c.RMSNormBackward(b, Dense(buf, 0, 0, 3), Dense(buf, 40, 1, 3), Dense(buf, 0, 0, 3), Dense(buf, 0, 0, 3),
+		Dense(buf, 0, 1, 0), Dense(buf, 50, 1, 3))
+	c.SwiGLU(b, Dense(buf, 0, 0, 3), Dense(buf, 0, 0, 6))
+	c.SwiGLUBackward(b, Dense(buf, 0, 2, 6), Dense(buf, 20, 2, 3), Dense(buf, 0, 2, 6))
+	c.Rotary(b, Dense(buf, 0, 0, 12), 8, 2, Dense(buf, 60, 2, 2), Dense(buf, 70, 2, 2))
 	end(t, b)
 }

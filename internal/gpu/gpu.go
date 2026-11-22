@@ -11,19 +11,23 @@
 //     kept as its reference.
 //   - check.go: the checks of the other kernels' operands (step 5).
 //   - ops.go and ops.metal: the ops of one entry at a time: the residual
-//     add, the bias, GELU, the embedding and the gather of chosen rows.
+//     add, the bias, GELU, the embedding and the gather of chosen rows; and
+//     those of phase 11's options (step 7 of tasks/11-modern.md, D7 and
+//     derivation 10 there): SwiGLU, and RoPE's turn of Q and K.
 //   - sums.go and sums.metal: the sums that give the CPU's bits: the column
 //     sums of a bias's gradient and of LayerNorm's γ and β, in float64 by
 //     integers, all of a pass's in one dispatch (step 7), and the scatter of
 //     the embedding's gradient (D12, derivations 8 and 10).
 //   - rows.go and rows.metal: the ops of one row at a time, a SIMD group
 //     each: LayerNorm, attention's masked softmax (D11) and the
-//     cross-entropy, within derivation 10's bounds of the CPU's.
+//     cross-entropy, within derivation 10's bounds of the CPU's; and
+//     RMSNorm (step 7 of tasks/11-modern.md).
 //   - model.go: the GPT on the GPU, over the memory of the CPU's gpt.Model
 //     (D7, D8): its evaluation's passes, Forward, LogitsAt and the losses
 //     (step 6), and its training pass, LossGrad (step 7), which cmd/train
 //     -gpu trains with, and whose time a profile reads by kind of kernel
-//     (step 8).
+//     (step 8); with phase 11's RMSNorm, SwiGLU and rotary positions, each
+//     alone or together (step 7 of tasks/11-modern.md).
 //   - arena.go: the matrices of a pass, laid out in one buffer that grows to
 //     the largest pass (derivation 9).
 //
@@ -67,12 +71,13 @@ type Context struct {
 	ops                   // the other kernels of a step (step 5)
 }
 
-// ops are the pipelines of step 5's kernels, one each, named as in their
-// MSL.
+// ops are the pipelines of step 5's kernels and of step 7 of
+// tasks/11-modern.md's, one each, named as in their MSL.
 type ops struct {
 	add, addBias, gelu, geluBackward, embed, gather            *metal.Pipeline
 	colSums, scatterAdd                                        *metal.Pipeline
 	layerNorm, layerNormBackward, softmax, softmaxBackward, ce *metal.Pipeline
+	rmsNorm, rmsNormBackward, swiglu, swigluBackward, rotary   *metal.Pipeline // step 7 of tasks/11-modern.md
 }
 
 // pipes are o's pipelines by their kernels' names, as open makes them.
@@ -83,6 +88,8 @@ func (o *ops) pipes() map[string]**metal.Pipeline {
 		"col_sums": &o.colSums, "scatter_add": &o.scatterAdd,
 		"layernorm": &o.layerNorm, "layernorm_backward": &o.layerNormBackward,
 		"softmax": &o.softmax, "softmax_backward": &o.softmaxBackward, "cross_entropy": &o.ce,
+		"rmsnorm": &o.rmsNorm, "rmsnorm_backward": &o.rmsNormBackward,
+		"swiglu": &o.swiglu, "swiglu_backward": &o.swigluBackward, "rotary": &o.rotary,
 	}
 }
 

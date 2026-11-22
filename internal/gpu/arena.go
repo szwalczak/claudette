@@ -39,7 +39,7 @@ type acts struct {
 
 	// The backward pass's, in training only.
 	coef           Mat // 1×n: each row's coefficient in the mean loss
-	orderC, orderP Mat // 1×2n: the orders of the scatters of dC and dP (SortRows)
+	orderC, orderP Mat // 1×2n: the orders of the scatters of dC and dP (SortRows); no orderP with RoPE, which has no P
 	da             Mat // as a layer's s: dA, then dS in its place
 	dyf, de        Mat // n×d: dY = dZ·H, LN_f's output gradient, and dE, the embedding's
 }
@@ -53,7 +53,8 @@ type layer struct {
 	qkv                  Mat // n×3d: Proj's output
 	s                    Mat // (n·heads)×t: the scores of each window and head, then the weights P
 	o                    Mat // n×d: attention's output O, Out's input; dO in its place
-	h, f                 Mat // n×4d: Fc₁'s output and GELU's of it; dh and df in their places
+	h                    Mat // n×w: Fc₁'s output, the activation's input, w = Config.Fc1Out(); dh in its place
+	f                    Mat // n×Config.Hidden(): the activation's output, Fc₂'s input; df in its place
 
 	// The backward pass's, in training only, which its column sums read at
 	// its end.
@@ -73,12 +74,13 @@ const lineFloats = 32
 //
 // In evaluation the blocks share one layer, since no backward pass reads it
 // (derivation 9). Its x̂, r and outputs are LN_f's, as is a.branch: each
-// matrix is read before the next of them writes it. Its h is f: GELU works in
-// place. In training each block has a layer of its own, with the backward
-// pass's matrices.
+// matrix is read before the next of them writes it. Its h is f for GELU,
+// which works in place; SwiGLU takes each row of h to one half as wide, so
+// its f is a matrix of its own. In training each block has a layer of its
+// own, with the backward pass's matrices.
 func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 	c := g.m.Config
-	d := c.D
+	d, w, hidden := c.D, c.Fc1Out(), c.Hidden()
 	end := 0
 	mat := func(rows, cols int) Mat {
 		m := Dense(buf, end, rows, cols)
@@ -90,9 +92,13 @@ func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 		rows: mat(1, k), targets: mat(1, k), loss: mat(1, k), picked: mat(k, d), z: mat(k, c.V),
 	}
 	if !train {
-		f := mat(n, 4*d)
+		h := mat(n, w)
+		f := h
+		if c.Act == "swiglu" {
+			f = mat(n, hidden)
+		}
 		l := layer{xhat1: a.xhatf, y1: a.yf, xhat2: a.xhatf, y2: a.yf, r1: a.rf, r2: a.rf,
-			qkv: mat(n, 3*d), s: mat(n*c.Heads, t), o: mat(n, d), h: f, f: f}
+			qkv: mat(n, 3*d), s: mat(n*c.Heads, t), o: mat(n, d), h: h, f: f}
 		a.branch = a.yf
 		for range c.L {
 			a.layers = append(a.layers, l)
@@ -103,11 +109,14 @@ func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 	for range c.L {
 		a.layers = append(a.layers, layer{
 			xhat1: mat(n, d), y1: mat(n, d), xhat2: mat(n, d), y2: mat(n, d), r1: mat(1, n), r2: mat(1, n),
-			qkv: mat(n, 3*d), s: mat(n*c.Heads, t), o: mat(n, d), h: mat(n, 4*d), f: mat(n, 4*d),
+			qkv: mat(n, 3*d), s: mat(n*c.Heads, t), o: mat(n, d), h: mat(n, w), f: mat(n, hidden),
 			dqkv: mat(n, 3*d), du: mat(n, d), dy: mat(n, d),
 		})
 	}
-	a.coef, a.orderC, a.orderP = mat(1, n), mat(1, 2*n), mat(1, 2*n)
+	a.coef, a.orderC = mat(1, n), mat(1, 2*n)
+	if g.rope == nil {
+		a.orderP = mat(1, 2*n)
+	}
 	a.da, a.dyf, a.de = mat(n*c.Heads, t), mat(n, d), mat(n, d)
 	return a, end
 }

@@ -145,7 +145,10 @@ func TestModelGrad(t *testing.T) {
 				sameFloats(t, fmt.Sprintf("two runs, gradient %d", i), gr, once[i])
 			}
 			g.LossGrad(ids, ends)
-			tables := map[*nn.Param]bool{m.Tok.Table: true, m.Pos.Table: true}
+			tables := map[*nn.Param]bool{m.Tok.Table: true}
+			if m.Pos != nil {
+				tables[m.Pos.Table] = true
+			}
 			for i, p := range m.Params() {
 				for j, x := range p.Grad.Data {
 					want := 2 * once[i][j]
@@ -168,19 +171,26 @@ func TestModelGrad(t *testing.T) {
 // tasks/07-gpt.md) on the GPU: the gradient of LossGrad against the central
 // difference of the GPU's own loss of the same windows, over every entry of
 // every parameter, at GradStepGPT, against GradTolDeep. The models are gpt's
-// TestGradCheck's at L = 3, tied and untied, with gpt.New's weights: V = 7,
-// T = 5, d = 12 and 3 heads. They take 4.5 s each, so under -short one runs
-// at L = 1, untied, as gpt's deeper checks run only without it. The loss
-// differentiated is LossGrad's without its backward pass, in an evaluation's
-// layout, which gives LossGrad's loss to the bit. No gradient is 0.
+// TestGradCheck's at L = 3, with gpt.New's weights: V = 7, T = 5, d = 12 and
+// 3 heads; tied and untied, and with each of phase 11's options and all
+// three (step 7 of tasks/11-modern.md), at GradStepSwiGLU with SwiGLU, as
+// gpt's check takes it. They take 4.5 s each, so under -short two run at
+// L = 1, untied, GPT-2's layout and all three options, as gpt's deeper checks
+// run only without it. The loss differentiated is LossGrad's without its
+// backward pass, in an evaluation's layout, which gives LossGrad's loss to
+// the bit. No gradient is 0.
 func TestModelGradCheck(t *testing.T) {
 	ctx := testContext(t)
 	small := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 3}
-	cs := []gpt.Config{small, small}
-	cs[1].Untied = true
+	untied, rms, swiglu, rope, all := small, small, small, small, allThree(small)
+	untied.Untied, rms.Norm, swiglu.Act, rope.Pos = true, "rms", "swiglu", "rope"
+	cs := []gpt.Config{small, untied, rms, swiglu, rope, all}
 	if testing.Short() {
-		cs = cs[1:]
-		cs[0].L = 1
+		all.Untied = true
+		cs = []gpt.Config{untied, all}
+		for i := range cs {
+			cs[i].L = 1
+		}
 	}
 	for _, c := range cs {
 		t.Run(shapeName(c, 3, c.T), func(t *testing.T) {
@@ -195,9 +205,13 @@ func TestModelGradCheck(t *testing.T) {
 			if loss, alone := g.LossGrad(ids, ends), f(); loss != alone {
 				t.Fatalf("LossGrad's loss %v, and %v without the backward pass", loss, alone)
 			}
+			h := testutil.GradStepGPT
+			if c.Act == "swiglu" {
+				h = testutil.GradStepSwiGLU
+			}
 			var worst float64
 			for i, p := range m.Params() {
-				err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepGPT)
+				err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, h)
 				if testutil.Larger(err, worst) {
 					worst = err
 				}
@@ -216,26 +230,33 @@ func TestModelGradCheck(t *testing.T) {
 // TestModelDiverged: a NaN or an infinity in any parameter gives LossGrad a
 // loss that is not finite, and no panic, as on the CPU (gpt's TestDiverged):
 // that loss is how trainer.Run learns that a run diverged. The cross-entropy
-// kernel's max passes over a NaN, and its sum of exponentials takes it.
+// kernel's max passes over a NaN, and its sum of exponentials takes it. So it
+// is with phase 11's three options too (step 7 of tasks/11-modern.md):
+// RMSNorm's r is 0 for a row with an infinity, which gives NaN there, and
+// SiLU of ±∞ is +∞ or NaN.
 func TestModelDiverged(t *testing.T) {
 	ctx := testContext(t)
 	c := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 2}
-	m := gpt.New(c, tensor.NewRNG(1))
-	g, err := NewModel(ctx, m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer g.Release()
-	ids, ends := ends(1, c, 2)
-	for _, bad := range []float64{math.NaN(), math.Inf(1)} {
-		for i, p := range m.Params() {
-			w := p.W.Data[0]
-			p.W.Data[0] = float32(bad)
-			if loss := g.LossGrad(ids, ends); !math.IsNaN(loss) && !math.IsInf(loss, 0) {
-				t.Errorf("%v in parameter %d: loss %v, want one that is not finite", bad, i, loss)
+	for _, c := range []gpt.Config{c, allThree(c)} {
+		t.Run(shapeName(c, 2, c.T), func(t *testing.T) {
+			m := gpt.New(c, tensor.NewRNG(1))
+			g, err := NewModel(ctx, m)
+			if err != nil {
+				t.Fatal(err)
 			}
-			p.W.Data[0] = w
-		}
+			defer g.Release()
+			ids, ends := ends(1, c, 2)
+			for _, bad := range []float64{math.NaN(), math.Inf(1)} {
+				for i, p := range m.Params() {
+					w := p.W.Data[0]
+					p.W.Data[0] = float32(bad)
+					if loss := g.LossGrad(ids, ends); !math.IsNaN(loss) && !math.IsInf(loss, 0) {
+						t.Errorf("%v in parameter %d: loss %v, want one that is not finite", bad, i, loss)
+					}
+					p.W.Data[0] = w
+				}
+			}
+		})
 	}
 }
 

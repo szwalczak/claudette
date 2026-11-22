@@ -364,3 +364,293 @@ func TestGather(t *testing.T) {
 		})
 	}
 }
+
+// sigmoidsE is σ(a) and 1 − σ(a) by sigmoids' operations in ops.metal, with
+// derivation 10's bounds (of tasks/11-modern.md): e = exp(−|a|), p = 1 + e,
+// q = 1/p and s = e/p; σ is q and 1 − σ is s for a ≥ 0, and the other way
+// for a < 0.
+func sigmoidsE(a float32) (sigma, rest ev) {
+	e := in(-float32(math.Abs(float64(a)))).exp()
+	p := konst(1).add(e)
+	q, s := konst(1).div(p), e.div(p)
+	if a >= 0 {
+		return q, s
+	}
+	return s, q
+}
+
+// swigluE is y = (a·σ)·b by swiglu's operations, with derivation 10's bound.
+func swigluE(a, b float32) ev {
+	sigma, _ := sigmoidsE(a)
+	return in(a).mul(sigma).mul(in(b))
+}
+
+// swigluBackwardE is dA = (dy·b)·(σ·fma(a, 1 − σ, 1)) and dB = dy·(a·σ) by
+// swiglu_backward's operations, with derivation 10's bounds.
+func swigluBackwardE(dy, a, b float32) (da, db ev) {
+	sigma, rest := sigmoidsE(a)
+	silu := in(a).mul(sigma)
+	return in(dy).mul(in(b)).mul(sigma.mul(fmaE(in(a), rest, konst(1)))), in(dy).mul(silu)
+}
+
+// finite says whether every x is finite.
+func finite(xs ...float32) bool {
+	for _, x := range xs {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameKind fails t, naming what, unless got and the CPU's want are both NaN,
+// or the same infinity, or both finite: what an input that is not finite
+// gives on each device (nn.SwiGLU's contract).
+func sameKind(t *testing.T, what string, got, want float32) {
+	t.Helper()
+	g, w := float64(got), float64(want)
+	if math.IsNaN(g) != math.IsNaN(w) || (math.IsInf(w, 0) || math.IsInf(g, 0)) && got != want {
+		t.Errorf("%s = %g, want the CPU's %g", what, got, want)
+	}
+}
+
+// TestSwiGLU (step 7 of tasks/11-modern.md): SwiGLU and SwiGLUBackward
+// against nn.SwiGLU, each entry within derivation 10's bound of the CPU's,
+// at gates of N(0, 3²) and values and dY of N(0, 1), and at gates where it is
+// hardest: 0, ±1, ±10, SiLU's minimum −1.2785, where SiLU′ is 0, ±40, where
+// σ rounds to 1 or e^a to below 2⁻¹²⁶, ±200 and ±10⁴, where exp(−|a|) is 0.
+// Where a gate or a value is ±∞ or NaN, each output is NaN, or the same
+// infinity, or finite, as on the CPU (nn.SwiGLU's contract), and a finite
+// output within its bound. dx in x's place gives the bits of dx. It logs the
+// largest ratio of an error to its bound.
+func TestSwiGLU(t *testing.T) {
+	c := testContext(t)
+	inf, nan := float32(math.Inf(1)), float32(math.NaN())
+	gates := []float32{0, 1, -1, 10, -10, -1.2785, -1.27846, 40, -40, 200, -200, 1e4, -1e4, inf, -inf, nan, 1, 0, -1.2785}
+	values := []float32{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, nan, inf, -inf}
+	for _, s := range shapes2 {
+		t.Run(fmt.Sprintf("%dx%d", s[0], s[1]), func(t *testing.T) {
+			n, h := s[0], s[1]
+			a := newArena(t, c, spec{n, 2 * h, false}, spec{n, h, false}, // x, dy
+				spec{n, h, true}, spec{n, 2 * h, true}, spec{n, 2 * h, true}) // y, dx, x then dx in its place
+			x, dy, y, dx, inPlace := a.mats[0], a.mats[1], a.mats[2], a.mats[3], a.mats[4]
+			r := tensor.NewRNG(18)
+			for i := range n {
+				for j := range h {
+					a.f(0)[i*2*h+j] = float32(3 * r.Normal())
+					a.f(0)[i*2*h+h+j] = float32(r.Normal())
+				}
+			}
+			for k := range min(len(gates), n*h) { // the k-th entry's gate and value
+				i, j := k/h, k%h
+				a.f(0)[i*2*h+j], a.f(0)[i*2*h+h+j] = gates[k], values[k]
+			}
+			a.normal(1, r, 1)
+			copy(a.f(4), a.f(0))
+			var sw nn.SwiGLU
+			wantY := sw.Forward(tensorOf(a.f(0), n, 2*h))
+			wantDX := sw.Backward(tensorOf(a.f(1), n, h))
+			a.run(t, c, func(b *metal.Batch) {
+				c.SwiGLU(b, y, x)
+				c.SwiGLUBackward(b, dx, dy, x)
+				c.SwiGLUBackward(b, inPlace, dy, inPlace)
+			})
+			var wy, wda, wdb worst
+			for i := range n {
+				for j := range h {
+					ga, gb, d := a.f(0)[i*2*h+j], a.f(0)[i*2*h+h+j], a.f(1)[i*h+j]
+					ka, kb := i*2*h+j, i*2*h+h+j
+					got := [3]float32{a.f(2)[i*h+j], a.f(3)[ka], a.f(3)[kb]}
+					want := [3]float32{wantY.Data[i*h+j], wantDX.Data[ka], wantDX.Data[kb]}
+					fa, fb := swigluBackwardE(d, ga, gb)
+					for o, e := range []struct {
+						name string
+						x    ev
+						w    *worst
+					}{{"y", swigluE(ga, gb), &wy}, {"dA", fa, &wda}, {"dB", fb, &wdb}} {
+						what := fmt.Sprintf("%s at a = %g, b = %g, dy = %g", e.name, ga, gb, d)
+						if !finite(ga, gb) {
+							sameKind(t, what, got[o], want[o])
+							if !finite(got[o]) {
+								continue
+							}
+						}
+						if !e.w.within(got[o], float64(want[o]), e.x) {
+							t.Errorf("%s: %g, want %g within %g", what, got[o], want[o], e.x.e)
+						}
+					}
+				}
+			}
+			sameFloats(t, "dx in x's place", a.f(4), a.f(3))
+			t.Logf("the largest error against its bound: y %v, dA %v, dB %v", wy, wda, wdb)
+		})
+	}
+}
+
+// TestSwiGLUGradCheck: SwiGLUBackward is the gradient of SwiGLU in the gate
+// and the value, by testutil.GradCheck on the GPU (GradStep32, GradTol32:
+// SwiGLU rounds to float32, as on the CPU).
+func TestSwiGLUGradCheck(t *testing.T) {
+	c := testContext(t)
+	const n, h = 3, 11
+	a := newArena(t, c, spec{n, 2 * h, false}, spec{n, h, true}, spec{n, h, false}, spec{n, 2 * h, true}) // x, y, r, dx
+	x, y, rm, dx := a.mats[0], a.mats[1], a.mats[2], a.mats[3]
+	r := tensor.NewRNG(19)
+	a.normal(0, r, 2)
+	a.normal(2, r, 1)
+	b := c.Device().Begin()
+	c.SwiGLUBackward(b, dx, rm, x)
+	end(t, b)
+	err := gradCheck(t, c, func(b *metal.Batch) { c.SwiGLU(b, y, x) }, nil, a.f(1), a.f(2), a.f(0), a.f(3), testutil.GradStep32)
+	t.Logf("SwiGLU: error %.3g", err)
+	if !(err <= testutil.GradTol32) {
+		t.Errorf("SwiGLUBackward against SwiGLU: error %g, want %g at most", err, testutil.GradTol32)
+	}
+}
+
+// rotaryE is the pair (x₀, x₁) turned by rotary's operations in ops.metal,
+// with derivation 10's bounds (of tasks/11-modern.md), from the CPU's float64
+// cos c and signed sin s, which the GPU reads rounded to float32:
+// x′₀ = fma(x₀, c, (−x₁)·s) and x′₁ = fma(x₀, s, x₁·c). The CPU's own float64
+// table and products add up to 10⁻¹⁵·(|x₀| + |x₁|), as nn's
+// TestRotaryIsDerivation allows them.
+func rotaryE(x0, x1 float32, c, s float64) (ev, ev) {
+	ce, se := ev{c, math.Abs(float64(float32(c)) - c)}, ev{s, math.Abs(float64(float32(s)) - s)}
+	y0 := fmaE(in(x0), ce, in(-x1).mul(se))
+	y1 := fmaE(in(x0), se, in(x1).mul(ce))
+	cpu := 1e-15 * (math.Abs(float64(x0)) + math.Abs(float64(x1)))
+	y0.e += cpu
+	y1.e += cpu
+	return y0, y1
+}
+
+// rotaryShapes are the tests' turns: heads of d_h, rows of the heads' Q, K
+// and V side by side as in Proj's output (3d), windows of t and their count,
+// and the table's T ≥ t.
+var rotaryShapes = []struct{ heads, dh, t, b, tt int }{
+	{1, 2, 1, 1, 1}, {4, 8, 16, 3, 16}, {3, 6, 33, 2, 40}, {2, 64, 64, 2, 64},
+}
+
+// TestRotary (step 7 of tasks/11-modern.md): Rotary and RotaryBackward
+// against nn.Rotary's Forward and Backward from position 0, over the Q and K
+// columns of rows laid out as Proj's output, from nn.Rotary.Table rounded to
+// float32:
+//   - each turned entry within derivation 10's bound of the CPU's;
+//   - V's columns keep their bits, and so does every entry of a row at
+//     position 0, where cos is 1 and sin 0;
+//   - the canaries around the table, and two runs to the same bits.
+//
+// It logs the largest ratio of an error to its bound.
+func TestRotary(t *testing.T) {
+	c := testContext(t)
+	for _, s := range rotaryShapes {
+		t.Run(fmt.Sprintf("H%d_dh%d_t%d_B%d_T%d", s.heads, s.dh, s.t, s.b, s.tt), func(t *testing.T) {
+			d, n, half := s.heads*s.dh, s.b*s.t, s.dh/2
+			a := newArena(t, c, spec{s.tt, half, false}, spec{s.tt, half, false}, // cos, sin
+				spec{n, 3 * d, true}, spec{n, 3 * d, true}) // z, dz
+			cosm, sinm, z, dz := a.mats[0], a.mats[1], a.mats[2], a.mats[3]
+			rot := nn.NewRotary(s.dh)
+			cos, sin := rot.Table(s.tt)
+			for i := range cos {
+				a.f(0)[i], a.f(1)[i] = float32(cos[i]), float32(sin[i])
+			}
+			r := tensor.NewRNG(20)
+			a.normal(2, r, 3)
+			a.normal(3, r, 1)
+			x, dx := slices.Clone(a.f(2)), slices.Clone(a.f(3))
+			want, wantD := tensorOf(x, n, 3*d), tensorOf(dx, n, 3*d)
+			rot.Forward(want, 2*d, s.t, 0)
+			rot.Backward(wantD, 2*d, s.t, 0)
+			a.run(t, c, func(b *metal.Batch) {
+				c.Rotary(b, z, 2*d, s.t, cosm, sinm)
+				c.RotaryBackward(b, dz, 2*d, s.t, cosm, sinm)
+			})
+			var wf, wb worst
+			for k := range n {
+				p := k % s.t
+				for q := range d { // the pairs of Q and K
+					at := p*half + q%half
+					for _, e := range []struct {
+						name    string
+						in, got []float32
+						want    []float32
+						sign    float64
+						w       *worst
+					}{{"forward", x, a.f(2), want.Data, 1, &wf}, {"backward", dx, a.f(3), wantD.Data, -1, &wb}} {
+						o := k*3*d + 2*q
+						y0, y1 := rotaryE(e.in[o], e.in[o+1], cos[at], e.sign*sin[at])
+						for j, y := range []ev{y0, y1} {
+							if !e.w.within(e.got[o+j], float64(e.want[o+j]), y) {
+								t.Errorf("%s, row %d, column %d: %g, want %g within %g", e.name, k, 2*q+j, e.got[o+j], e.want[o+j], y.e)
+							}
+						}
+					}
+				}
+				sameFloats(t, fmt.Sprintf("row %d's V", k), a.f(2)[k*3*d+2*d:(k+1)*3*d], x[k*3*d+2*d:(k+1)*3*d])
+				if p == 0 {
+					sameFloats(t, fmt.Sprintf("row %d, at position 0", k), a.f(2)[k*3*d:(k+1)*3*d], x[k*3*d:(k+1)*3*d])
+				}
+			}
+			t.Logf("the largest error against its bound: forward %v, backward %v", wf, wb)
+		})
+	}
+}
+
+// TestRotaryGradCheck: RotaryBackward is the gradient of Rotary, by
+// testutil.GradCheck on the GPU at h = 1, the turn being linear in z: the
+// probe reads every column, V's too, whose gradient is the probe's own, and
+// Rotary turns in place, so each run starts from z again.
+func TestRotaryGradCheck(t *testing.T) {
+	c := testContext(t)
+	const heads, dh, tt, nb = 2, 4, 5, 2
+	const d, n = heads * dh, tt * nb
+	a := newArena(t, c, spec{tt, dh / 2, false}, spec{tt, dh / 2, false}, // cos, sin
+		spec{n, 3 * d, true}, spec{n, 3 * d, false}, spec{n, 3 * d, true}) // z, the probe's r, dz
+	m := a.mats
+	cos, sin := nn.NewRotary(dh).Table(tt)
+	for i := range cos {
+		a.f(0)[i], a.f(1)[i] = float32(cos[i]), float32(sin[i])
+	}
+	r := tensor.NewRNG(21)
+	a.normal(2, r, 1)
+	a.normal(3, r, 1)
+	z := slices.Clone(a.f(2))
+	copy(a.f(4), a.f(3))
+	b := c.Device().Begin()
+	c.RotaryBackward(b, m[4], 2*d, tt, m[0], m[1])
+	end(t, b)
+	err := gradCheck(t, c, func(b *metal.Batch) { c.Rotary(b, m[2], 2*d, tt, m[0], m[1]) }, func() { copy(a.f(2), z) },
+		a.f(2), a.f(3), z, a.f(4), 1)
+	t.Logf("z: error %.3g", err)
+	if !(err <= testutil.GradTol32) {
+		t.Errorf("RotaryBackward against Rotary: error %g, want %g at most", err, testutil.GradTol32)
+	}
+}
+
+// TestGatherGradCheck: the embedding without P is Gather of C's rows by the
+// ids (step 7 of tasks/11-modern.md), and ScatterAdd by the ids is its
+// gradient in C, by testutil.GradCheck on the GPU at h = 1, Gather being
+// linear in C.
+func TestGatherGradCheck(t *testing.T) {
+	c := testContext(t)
+	const v, d, n = 6, 4, 9
+	a := newArena(t, c, spec{1, n, false}, spec{v, d, false}, spec{n, d, false}, // ids, C, r
+		spec{1, 2 * n, false}, spec{n, d, true}, spec{v, d, true}) // the order, E, dC
+	m := a.mats
+	r := tensor.NewRNG(22)
+	for k := range n {
+		a.u(0)[k] = uint32(r.IntN(v))
+	}
+	a.normal(1, r, 1)
+	a.normal(2, r, 1)
+	SortRows(a.u(3), a.u(0), v)
+	clear(a.f(5))
+	b := c.Device().Begin()
+	c.ScatterAdd(b, m[5], m[2], m[3])
+	end(t, b)
+	err := gradCheck(t, c, func(b *metal.Batch) { c.Gather(b, m[4], m[1], m[0]) }, nil, a.f(4), a.f(2), a.f(1), a.f(5), 1)
+	t.Logf("C: error %.3g", err)
+	if !(err <= testutil.GradTol32) {
+		t.Errorf("ScatterAdd against Gather in C: error %g, want %g at most", err, testutil.GradTol32)
+	}
+}

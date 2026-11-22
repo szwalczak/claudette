@@ -187,12 +187,16 @@ kernel void fns(device const float *x [[buffer(0)]],
 // 10), on 2²⁰ points of its range in those kernels and a few more near
 // where it is hardest:
 //   - exp over [−104, 0], the arguments s − m ≤ 0 of a softmax, down to
-//     where it is 0 in float32;
+//     where it is 0 in float32, and below it to −∞, where SiLU's −|a| goes
+//     (step 7 of tasks/11-modern.md);
 //   - tanh over [−20, 20], where it reaches ±1, and near 0;
 //   - log over [1, 2¹⁷], the sums of a softmax's terms, the largest of which
 //     is 1, up to V terms; and near 1;
 //   - rsqrt over [2⁻³⁰, 2⁶⁰], the variances of LayerNorm;
-//   - division, x/y at random magnitudes within 2³⁰ of 1.
+//   - division, x/y at random magnitudes within 2³⁰ of 1;
+//   - SiLU's division, 1/(1 + e) and e/(1 + e) for e = exp(−|a|) from 2⁻¹²⁶
+//     to 1, its σ(a) and 1 − σ(a) (derivation 10 of tasks/11-modern.md),
+//     where e reaches far below the other division's range.
 //
 // Each must lie within its constant, which derivation 10's bounds use.
 func TestMath(t *testing.T) {
@@ -210,6 +214,10 @@ func TestMath(t *testing.T) {
 	const n = 1 << 20
 	r := tensor.NewRNG(1)
 	logUniform := func(lo, hi float64) float32 { return float32(math.Exp2(lo + (hi-lo)*r.Float64())) }
+	silus, rs := make([]float32, n), tensor.NewRNG(2) // e = exp(−|a|) of SiLU's division, at the odd indices, which the even ones share
+	for i := 1; i < n; i += 2 {
+		silus[i] = float32(math.Exp2(-126 * rs.Float64()))
+	}
 	for _, f := range []struct {
 		name     string
 		which    uint32
@@ -220,7 +228,8 @@ func TestMath(t *testing.T) {
 		extremes []float32
 	}{
 		{"exp", 0, func(i int) float32 { return -104 * float32(i) / n }, nil,
-			func(x, _ float64) float64 { return math.Exp(x) }, ulpExp, []float32{0, -1e-30, -87.33655, -103.27893}},
+			func(x, _ float64) float64 { return math.Exp(x) }, ulpExp,
+			[]float32{0, -1e-30, -87.33655, -103.27893, -200, -math.MaxFloat32, float32(math.Inf(-1))}},
 		{"tanh", 1, func(i int) float32 {
 			if i%4 == 0 {
 				return float32(r.Float64()*2e-3 - 1e-3)
@@ -237,6 +246,12 @@ func TestMath(t *testing.T) {
 			func(x, _ float64) float64 { return 1 / math.Sqrt(x) }, ulpRsqrt, []float32{1e-5, 1, 4}},
 		{"division", 4, func(int) float32 { return logUniform(-30, 30) * float32(1-2*r.IntN(2)) },
 			func(int) float32 { return logUniform(-30, 30) }, func(x, y float64) float64 { return x / y }, ulpDiv, nil},
+		{"SiLU's division", 4, func(i int) float32 {
+			if i%2 == 0 {
+				return 1
+			}
+			return silus[i]
+		}, func(i int) float32 { return 1 + silus[i|1] }, func(x, y float64) float64 { return x / y }, ulpDiv, nil},
 	} {
 		t.Run(f.name, func(t *testing.T) {
 			m := n + len(f.extremes)

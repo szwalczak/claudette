@@ -1,9 +1,10 @@
 // The kernels of gpu's row ops (step 5 of tasks/10b-gpu.md): LayerNorm, the
 // masked softmax of attention (D11), and the cross-entropy, each forward and
-// backward. One SIMD group a row, and as many rows a threadgroup as it has
-// SIMD groups (gpu.rowsPerGroup): lane l of the 32 takes the entries l,
-// l + 32, … of its row in order, and simd_sum and simd_max, fixed
-// operations of the hardware, join the lanes (derivation 5).
+// backward; and RMSNorm (step 7 of tasks/11-modern.md). One SIMD group a
+// row, and as many rows a threadgroup as it has SIMD groups
+// (gpu.rowsPerGroup): lane l of the 32 takes the entries l, l + 32, … of its
+// row in order, and simd_sum and simd_max, fixed operations of the hardware,
+// join the lanes (derivation 5).
 // So a row's bits depend on that row alone, and on its length, never on the
 // other rows or their count (D6). A SIMD group past the last row returns
 // whole; the kernels have no threadgroup barrier that it would miss, and
@@ -96,6 +97,78 @@ kernel void layernorm_backward(device const float *dy [[buffer(0)]],
     for (uint j = lane; j < p.d; j += 32) {
         float h = dy[o + j] * gamma[j];
         dx[o + j] = rs * fma(-xhat[o + j], b, h - a);
+    }
+}
+
+// rmsnorm scales each row x of x (n×d) to a unit root mean square, as
+// nn.RMSNorm does in float64 (derivation 10 of tasks/11-modern.md bounds the
+// difference): layernorm without the mean and without β,
+//
+//   ms = Σ_j x_j² / d,   r = rsqrt(ms + ε),   x̂_j = x_j·r,   y_j = γ_j·x̂_j
+//
+// with Σ x_j² by fused multiply-adds. It writes y, x̂ (n×d each) and r (n),
+// which rmsnorm_backward reads.
+kernel void rmsnorm(device const float *x [[buffer(0)]],
+                    device const float *gamma [[buffer(1)]],
+                    device float *y [[buffer(2)]],
+                    device float *xhat [[buffer(3)]],
+                    device float *r [[buffer(4)]],
+                    constant NormParams &p [[buffer(5)]],
+                    uint g [[threadgroup_position_in_grid]],
+                    uint sgs [[simdgroups_per_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = g * sgs + sg;
+    if (row >= p.n) {
+        return;
+    }
+    uint o = row * p.d;
+    float s = 0;
+    for (uint j = lane; j < p.d; j += 32) {
+        float v = x[o + j];
+        s = fma(v, v, s);
+    }
+    float rs = rsqrt(simd_sum(s) / float(p.d) + p.eps);
+    for (uint j = lane; j < p.d; j += 32) {
+        float h = x[o + j] * rs;
+        xhat[o + j] = h;
+        y[o + j] = gamma[j] * h;
+    }
+    if (lane == 0) {
+        r[row] = rs;
+    }
+}
+
+// rmsnorm_backward writes dx (n×d) for dy, from the x̂ and r of rmsnorm and
+// γ, as nn.RMSNorm.Backward does in float64 (derivation 10 of
+// tasks/11-modern.md): layernorm_backward without the mean of dx̂,
+//
+//   dx̂_j = dy_j·γ_j,   b = Σ_j dx̂_j·x̂_j / d,   dx_j = r·fma(−x̂_j, b, dx̂_j)
+//
+// dγ is col_dots, by columns.
+kernel void rmsnorm_backward(device const float *dy [[buffer(0)]],
+                             device const float *xhat [[buffer(1)]],
+                             device const float *r [[buffer(2)]],
+                             device const float *gamma [[buffer(3)]],
+                             device float *dx [[buffer(4)]],
+                             constant NormParams &p [[buffer(5)]],
+                             uint g [[threadgroup_position_in_grid]],
+                             uint sgs [[simdgroups_per_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    uint row = g * sgs + sg;
+    if (row >= p.n) {
+        return;
+    }
+    uint o = row * p.d;
+    float b = 0;
+    for (uint j = lane; j < p.d; j += 32) {
+        b = fma(dy[o + j] * gamma[j], xhat[o + j], b);
+    }
+    b = simd_sum(b) / float(p.d);
+    float rs = r[row];
+    for (uint j = lane; j < p.d; j += 32) {
+        dx[o + j] = rs * fma(-xhat[o + j], b, dy[o + j] * gamma[j]);
     }
 }
 

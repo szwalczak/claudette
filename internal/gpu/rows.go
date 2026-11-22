@@ -7,9 +7,10 @@ import (
 	"llm/internal/nn"
 )
 
-// The ops of one row at a time (step 5): a SIMD group a row, rowsPerGroup
-// rows a threadgroup (rows.metal). The CPU computes each row in float64 and
-// rounds once; the GPU has no float64, so these keep a bound, not the bits:
+// The ops of one row at a time (step 5), and RMSNorm (step 7 of
+// tasks/11-modern.md): a SIMD group a row, rowsPerGroup rows a threadgroup
+// (rows.metal). The CPU computes each row in float64 and rounds once; the GPU
+// has no float64, so these keep a bound, not the bits:
 // derivation 10's, which carries one rounding an operation of the kernel, the
 // sums' γ of derivation 5, and the errors of exp, log, rsqrt and division
 // measured in ulp (TestMath). A row's bits depend on that row alone and on
@@ -42,20 +43,53 @@ type normParams struct {
 // rounds once. y, xhat and r share no float32 with each other or with the
 // inputs.
 func (c *Context) LayerNorm(b *metal.Batch, y, xhat, r, x, gamma, beta Mat) {
+	if checkNorm(y, xhat, r, x, named{"gamma", gamma}, named{"beta", beta}) {
+		g, t := rowGrid(x.Rows)
+		b.Dispatch(c.layerNorm, g, t, arg(x), arg(gamma), arg(beta), arg(y), arg(xhat), arg(r), normArgs(x))
+	}
+}
+
+// RMSNorm records nn.RMSNorm's Forward (step 7 of tasks/11-modern.md), each
+// row of x (n×d) scaled to a unit root mean square and by gamma (1×d), in
+// float32: LayerNorm without the mean and without β,
+//
+//	ms = Σ_j x_j² / d,   r = 1/√(ms + ε),   x̂_j = x_j·r,   y_j = γ_j·x̂_j
+//
+// It writes y, xhat and r as LayerNorm does, for RMSNormBackward. Each entry
+// lies within derivation 10 of tasks/11-modern.md's bound of nn.RMSNorm's,
+// which computes in float64 and rounds once, while Σ x² stays below float32's
+// largest number. y, xhat and r share no float32 with each other or with the
+// inputs.
+func (c *Context) RMSNorm(b *metal.Batch, y, xhat, r, x, gamma Mat) {
+	if checkNorm(y, xhat, r, x, named{"gamma", gamma}) {
+		g, t := rowGrid(x.Rows)
+		b.Dispatch(c.rmsNorm, g, t, arg(x), arg(gamma), arg(y), arg(xhat), arg(r), normArgs(x))
+	}
+}
+
+// checkNorm checks the operands of a norm's forward pass, x (n×d), its
+// parameters ps (1×d each), y and xhat (n×d) and r (1×n), each dense, and
+// y, xhat and r apart from each other and from the inputs; and reports
+// whether there is an entry to compute.
+func checkNorm(y, xhat, r, x Mat, ps ...named) bool {
 	n, d := x.Rows, x.Cols
 	dense("x", x, n, d)
-	dense("gamma", gamma, 1, d)
-	dense("beta", beta, 1, d)
+	for _, p := range ps {
+		dense(p.name, p.m, 1, d)
+	}
 	dense("y", y, n, d)
 	dense("xhat", xhat, n, d)
 	dense("r", r, 1, n)
 	if n*d == 0 {
-		return
+		return false
 	}
-	apartAll([]named{{"y", y}, {"xhat", xhat}, {"r", r}}, []named{{"x", x}, {"gamma", gamma}, {"beta", beta}})
-	g, t := rowGrid(n)
-	b.Dispatch(c.layerNorm, g, t, arg(x), arg(gamma), arg(beta), arg(y), arg(xhat), arg(r),
-		metal.Bytes(normParams{uint32(n), uint32(d), nn.NormEps}))
+	apartAll([]named{{"y", y}, {"xhat", xhat}, {"r", r}}, append([]named{{"x", x}}, ps...))
+	return true
+}
+
+// normArgs is a norm kernel's NormParams for rows like those of x.
+func normArgs(x Mat) metal.Arg {
+	return metal.Bytes(normParams{uint32(x.Rows), uint32(x.Cols), nn.NormEps})
 }
 
 // LayerNormBackward records nn.LayerNorm's Backward for dy (n×d), from the
@@ -75,20 +109,28 @@ func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat,
 	apartAll([]named{{"dgamma", dgamma}, {"dbeta", dbeta}},
 		[]named{{"dx", dx}, {"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
 	c.SumColumns(b, Sum{Dst: dgamma, X: dy, Y: xhat}, Sum{Dst: dbeta, X: dy})
-	c.normDx(b, dx, dy, xhat, r, gamma)
+	c.normDx(b, c.layerNormBackward, dx, dy, xhat, r, gamma)
 }
 
-// layerNormDx records LayerNormBackward's dx alone, without dγ and dβ: the
-// backward pass of a Model sums those with every other column sum of the
-// pass, at its end (SumColumns). It checks and panics as LayerNormBackward
-// does for dx and its inputs.
-func (c *Context) layerNormDx(b *metal.Batch, dx, dy, xhat, r, gamma Mat) {
+// RMSNormBackward records nn.RMSNorm's Backward for dy (n×d), from the xhat
+// and r that RMSNorm wrote and gamma: LayerNormBackward without the mean of
+// dx̂, and without dβ,
+//
+//	dx̂_j = dy_j·γ_j,   dx_j = r·(dx̂_j − x̂_j·mean(dx̂ ⊙ x̂)),   dγ += Σ_rows dy ⊙ x̂
+//
+// dx (n×d) lies within derivation 10 of tasks/11-modern.md's bound of
+// nn.RMSNorm's on the same x̂ and r, and dgamma (1×d) gains ColDots, the
+// CPU's bits. dx shares no float32 with the others, nor does dgamma.
+func (c *Context) RMSNormBackward(b *metal.Batch, dx, dgamma, dy, xhat, r, gamma Mat) {
 	checkNormDx(dx, dy, xhat, r, gamma)
-	c.normDx(b, dx, dy, xhat, r, gamma)
+	dense("dgamma", dgamma, 1, dy.Cols)
+	apartAll([]named{{"dgamma", dgamma}}, []named{{"dx", dx}, {"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
+	c.ColDots(b, dgamma, dy, xhat)
+	c.normDx(b, c.rmsNormBackward, dx, dy, xhat, r, gamma)
 }
 
-// checkNormDx checks the operands of LayerNormBackward's dx: dy, xhat and dx
-// n×d, r 1×n and gamma 1×d, dense, and dx apart from the others.
+// checkNormDx checks the operands of a norm's dx: dy, xhat and dx n×d, r 1×n
+// and gamma 1×d, dense, and dx apart from the others.
 func checkNormDx(dx, dy, xhat, r, gamma Mat) {
 	n, d := dy.Rows, dy.Cols
 	dense("dy", dy, n, d)
@@ -99,16 +141,14 @@ func checkNormDx(dx, dy, xhat, r, gamma Mat) {
 	apartAll([]named{{"dx", dx}}, []named{{"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
 }
 
-// normDx records the kernel of LayerNormBackward's dx on operands that
-// checkNormDx has passed. Nothing is recorded for no entry.
-func (c *Context) normDx(b *metal.Batch, dx, dy, xhat, r, gamma Mat) {
-	n, d := dy.Rows, dy.Cols
-	if n*d == 0 {
+// normDx records the kernel p of a norm's dx on operands that checkNormDx
+// has passed. Nothing is recorded for no entry.
+func (c *Context) normDx(b *metal.Batch, p *metal.Pipeline, dx, dy, xhat, r, gamma Mat) {
+	if dy.Rows*dy.Cols == 0 {
 		return
 	}
-	g, t := rowGrid(n)
-	b.Dispatch(c.layerNormBackward, g, t, arg(dy), arg(xhat), arg(r), arg(gamma), arg(dx),
-		metal.Bytes(normParams{uint32(n), uint32(d), nn.NormEps}))
+	g, t := rowGrid(dy.Rows)
+	b.Dispatch(p, g, t, arg(dy), arg(xhat), arg(r), arg(gamma), arg(dx), normArgs(dy))
 }
 
 // softmaxParams is the MSL struct SoftmaxParams of rows.metal.

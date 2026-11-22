@@ -17,7 +17,8 @@ import (
 // modelShapes are the small random models of step 6's tests: tied and
 // untied heads, 1 and 4 heads of attention, 1 to 3 windows of t ≤ T ids,
 // and widths and vocabularies that are no multiple of a tile or of a SIMD
-// group.
+// group. The last four have phase 11's options (step 7 of
+// tasks/11-modern.md): each alone, then all three, RoPE at d_h = 8 and 6.
 var modelShapes = []struct {
 	c    gpt.Config
 	b, t int // windows, and their length
@@ -26,11 +27,28 @@ var modelShapes = []struct {
 	{gpt.Config{V: 37, T: 16, D: 32, Heads: 1, L: 2, Untied: true}, 1, 9},
 	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}, 2, 13},
 	{gpt.Config{V: 70, T: 24, D: 24, Heads: 1, L: 1, Untied: true}, 3, 24},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Norm: "rms"}, 3, 16},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, Act: "swiglu"}, 2, 13},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Untied: true, Pos: "rope"}, 3, 16},
+	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}), 2, 13},
 }
 
-// shapeName names a shape of modelShapes for a subtest.
+// allThree returns c with phase 11's three options, LLaMA's block: RMSNorm,
+// SwiGLU and rotary positions (D8 of tasks/11-modern.md).
+func allThree(c gpt.Config) gpt.Config {
+	c.Norm, c.Act, c.Pos = "rms", "swiglu", "rope"
+	return c
+}
+
+// shapeName names a shape of modelShapes for a subtest, with its options.
 func shapeName(c gpt.Config, b, t int) string {
-	return fmt.Sprintf("V%d_D%d_H%d_L%d_untied%v_%dx%d", c.V, c.D, c.Heads, c.L, c.Untied, b, t)
+	name := fmt.Sprintf("V%d_D%d_H%d_L%d_untied%v", c.V, c.D, c.Heads, c.L, c.Untied)
+	for _, o := range []string{c.Norm, c.Act, c.Pos} {
+		if o != "" {
+			name += "_" + o
+		}
+	}
+	return fmt.Sprintf("%s_%dx%d", name, b, t)
 }
 
 // floorFactor is derivation 6's 10: a GPU's output lies within 10·Δ of the
@@ -57,7 +75,7 @@ func floor[F float32 | float64](m *gpt.Model, run func() []F) ([]F, float64) {
 // randomModel returns gpt.New's model of the shape c from seed 1, with a
 // normal draw of 0.1 from seed 5 added to every bias, β and γ. gpt.New sets
 // them to 0 and 1, the same in every layer, so a pass that skipped a bias, or
-// read one LayerNorm's in another's place, would give its bits.
+// read one norm's in another's place, would give its bits.
 func randomModel(c gpt.Config) *gpt.Model {
 	m, rng := gpt.New(c, tensor.NewRNG(1)), tensor.NewRNG(5)
 	for _, p := range m.Params() {
@@ -237,10 +255,9 @@ func TestModelCausality(t *testing.T) {
 	}
 }
 
-// TestModelChecks: NewModel refuses a dropout above 0, naming D7, and an
-// RMSNorm until step 7 of tasks/11-modern.md, naming it; and it keeps every
-// weight's and gradient's bits, a gradient set before it too. A pass,
-// LossGrad's and ZeroGrad among them, panics before the GPU sees it (D2):
+// TestModelChecks: NewModel refuses a dropout above 0, naming D7; and it
+// keeps every weight's and gradient's bits, a gradient set before it too. A
+// pass, LossGrad's and ZeroGrad among them, panics before the GPU sees it (D2):
 // after a W.Data, a Grad.Data or a parameter is replaced, a W.Data is cut
 // short, alone or with its Grad.Data, a block is added, or a parameter at the
 // end (D8), each restored afterwards; and at the arguments that gpt.Model
@@ -256,21 +273,6 @@ func TestModelChecks(t *testing.T) {
 	drop.Dropout = 0.1
 	if _, err := NewModel(ctx, gpt.New(drop, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "D7") {
 		t.Errorf("NewModel at a dropout of 0.1: %v, want an error that names D7", err)
-	}
-	norm := c
-	norm.Norm = "rms"
-	if _, err := NewModel(ctx, gpt.New(norm, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
-		t.Errorf("NewModel with RMSNorm: %v, want an error that names step 7 of tasks/11-modern.md", err)
-	}
-	act := c
-	act.Act = "swiglu"
-	if _, err := NewModel(ctx, gpt.New(act, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
-		t.Errorf("NewModel with SwiGLU: %v, want an error that names step 7 of tasks/11-modern.md", err)
-	}
-	pos := c
-	pos.Pos = "rope"
-	if _, err := NewModel(ctx, gpt.New(pos, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
-		t.Errorf("NewModel with RoPE: %v, want an error that names step 7 of tasks/11-modern.md", err)
 	}
 
 	m := randomModel(c)

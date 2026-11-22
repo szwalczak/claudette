@@ -123,6 +123,22 @@ func (r *Rotary) turn(pass string, z *tensor.Tensor, cols, t, n0 int, sign float
 	})
 }
 
+// Table returns the cos and the sin of the angles p·θᵢ by which Forward turns
+// pair i at position p, for the positions p < n, at p·d_h/2 + i: the table,
+// grown to n positions first. The GPU's model rounds them once to float32 (D7
+// of tasks/11-modern.md). The slices are the Rotary's own, capped, to be read
+// until a call grows the table again.
+//
+// Panics unless n ≥ 0.
+func (r *Rotary) Table(n int) (cos, sin []float64) {
+	if n < 0 {
+		panic(fmt.Sprintf("nn: Rotary.Table: n = %d positions, want ≥ 0", n))
+	}
+	r.grow(n)
+	k := n * len(r.theta)
+	return r.cos[:k:k], r.sin[:k:k]
+}
+
 // grow makes the table hold the positions 0 … n−1, computing the entries of
 // those it lacks, each from its p and i alone.
 func (r *Rotary) grow(n int) {

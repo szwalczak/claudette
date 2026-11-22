@@ -153,7 +153,9 @@ func TestRunGPU(t *testing.T) {
 // TestRunGPUResume (step 8 of tasks/10b-gpu.md): a checkpoint resumes on either
 // device, whichever wrote it. The run is TestRunResume's without dropout, 12
 // steps in 2 micro-batches with a point every 3, stopped after its point at
-// step 6 on one device and resumed by -resume on the same or the other.
+// step 6 on one device and resumed by -resume on the same or the other: in
+// GPT-2's layout, and with -norm rms -act swiglu -pos rope (step 7 of
+// tasks/11-modern.md), whose checkpoint carries the options.
 //   - On the same device the resumed run's -csv and its last checkpoint are the
 //     straight run's, to the byte, on the GPU as on the CPU: its two runs give
 //     the same bits (D6).
@@ -164,14 +166,28 @@ func TestRunGPU(t *testing.T) {
 //     the CPU into the GPU's buffers, or the GPU's back, lies within the noise
 //     of the two devices, which it logs. One resumed from its initial weights,
 //     with the checkpoint's moments and batches, lies 0.016 to 0.019 away
-//     (measured once): the losses fall slowly here, from 1.0996 at step 0 to
-//     1.0698 at step 12.
+//     (measured once, in GPT-2's layout): the losses fall slowly here, from
+//     1.0996 at step 0 to 1.0698 at step 12.
+//
+// It logs how far the straight runs of the two devices lie apart.
 func TestRunGPUResume(t *testing.T) {
 	needGPU(t)
-	dir, tmp := testutil.CorpusDir(t, abText), t.TempDir()
+	dir := testutil.CorpusDir(t, abText)
+	for _, layout := range []struct{ name, norm, act, pos string }{{"GPT-2", "", "", ""}, {"rms swiglu rope", "rms", "swiglu", "rope"}} {
+		t.Run(layout.name, func(t *testing.T) {
+			resumeOnEither(t, dir, layout.norm, layout.act, layout.pos)
+		})
+	}
+}
+
+// resumeOnEither is TestRunGPUResume in one layout, the recipe's norm, act
+// and pos.
+func resumeOnEither(t *testing.T, dir, norm, act, pos string) {
+	tmp := t.TempDir()
 	file := func(name string) string { return filepath.Join(tmp, name) }
 	cfg := gpuConfig(dir)
 	cfg.recipe.Accum, cfg.recipe.Steps, cfg.recipe.Every = 2, 12, 3
+	cfg.recipe.Norm, cfg.recipe.Act, cfg.recipe.Pos = norm, act, pos
 	devices := []struct {
 		name string
 		gpu  bool
@@ -183,6 +199,7 @@ func TestRunGPUResume(t *testing.T) {
 		output(t, straight)
 		csvs[d.gpu], ckpts[d.gpu] = readFile(t, straight.csv), readFile(t, straight.save)
 	}
+	t.Logf("the straight runs of the CPU and of the GPU lie %.2g apart", apart(t, readLog(t, file("cpu.csv")), readLog(t, file("gpu.csv"))))
 	for _, from := range devices {
 		for _, to := range devices {
 			t.Run(from.name+" to "+to.name, func(t *testing.T) {
@@ -220,35 +237,20 @@ func TestRunGPUResume(t *testing.T) {
 // TestRunGPUErrors: -gpu is refused before anything is printed: where there
 // is no Metal, with its error (D3 of tasks/10b-gpu.md), and on a GPU at a
 // dropout above 0, which the GPU does not run, with the error that names D7,
-// for a new run and for the checkpoint of a run with dropout; and with
-// -norm rms, -act swiglu and -pos rope, whose kernels come in step 7 of
-// tasks/11-modern.md.
+// for a new run and for the checkpoint of a run with dropout.
 func TestRunGPUErrors(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	cfg := smallConfig(dir)
 	cfg.gpu = true
-	rms := gpuConfig(dir)
-	rms.recipe.Norm = "rms"
-	swiglu := gpuConfig(dir)
-	swiglu.recipe.Act = "swiglu"
-	rope := gpuConfig(dir)
-	rope.recipe.Pos = "rope"
 	dropout := "-gpu: gpu: a dropout of 0.1: the GPU runs without dropout (D7 of tasks/10b-gpu.md)"
-	norm := `-gpu: gpu: norm "rms": the GPU runs GPT-2's LayerNorm alone until step 7 of tasks/11-modern.md (D7 there)`
-	act := `-gpu: gpu: act "swiglu": the GPU runs GPT-2's GELU alone until step 7 of tasks/11-modern.md (D7 there)`
-	pos := `-gpu: gpu: pos "rope": the GPU runs GPT-2's table of positions alone until step 7 of tasks/11-modern.md (D7 there)`
 	if _, err := gpu.New(); err != nil {
-		dropout, norm, act, pos = "-gpu: "+err.Error(), "-gpu: "+err.Error(), "-gpu: "+err.Error(), "-gpu: "+err.Error()
+		dropout = "-gpu: " + err.Error()
 	}
 	resumed := config{data: dir, gpu: true, resume: stoppedAt(t, cfg.recipe, dir, 3, filepath.Join(t.TempDir(), "dropout.ckpt"))}
-	for _, tt := range []struct {
-		c    config
-		want string
-	}{{cfg, dropout}, {resumed, dropout}, {rms, norm}, {swiglu, act}, {rope, pos}} {
+	for _, c := range []config{cfg, resumed} {
 		var b strings.Builder
-		if err := run(&b, tt.c); err == nil || err.Error() != tt.want || b.Len() != 0 {
-			t.Errorf("-gpu with -resume %q, -norm %q, -act %q, -pos %q: %v, and printed %q; want %q, and nothing printed",
-				tt.c.resume, tt.c.recipe.Norm, tt.c.recipe.Act, tt.c.recipe.Pos, err, b.String(), tt.want)
+		if err := run(&b, c); err == nil || err.Error() != dropout || b.Len() != 0 {
+			t.Errorf("-gpu with -resume %q: %v, and printed %q; want %q, and nothing printed", c.resume, err, b.String(), dropout)
 		}
 	}
 }

@@ -185,6 +185,157 @@ func TestLayerNormGradCheck(t *testing.T) {
 	}
 }
 
+// rmsNormE is a row x of rmsnorm, by its operations in rows.metal, with
+// derivation 10's bounds (of tasks/11-modern.md, by tasks/10b-gpu.md's
+// rules): s = Σ x² by fused multiply-adds, ms = s/d, r = rsqrt(ms + ε),
+// x̂ = x·r, y = γ·x̂.
+func rmsNormE(x, gamma []float32) (y, xhat []ev, r ev) {
+	r = dotE(ins(x), ins(x)).div(in(float32(len(x)))).add(konst(nn.NormEps)).rsqrt()
+	for j := range x {
+		xhat = append(xhat, in(x[j]).mul(r))
+		y = append(y, in(gamma[j]).mul(xhat[j]))
+	}
+	return y, xhat, r
+}
+
+// rmsNormBackwardE is a row of rmsnorm_backward's dx, by its operations, with
+// derivation 10's bounds, from dy, x̂ and γ, exact, and r, which may carry an
+// error: h = dy·γ, b = Σ h·x̂/d by fused multiply-adds, dx = r·fma(−x̂, b, h).
+func rmsNormBackwardE(dy, xhat, gamma []float32, r ev) []ev {
+	h := make([]ev, len(dy))
+	for j := range dy {
+		h[j] = in(dy[j]).mul(in(gamma[j]))
+	}
+	b := dotE(h, ins(xhat)).div(in(float32(len(dy))))
+	dx := make([]ev, len(dy))
+	for j := range dy {
+		dx[j] = r.mul(fmaE(in(-xhat[j]), b, h[j]))
+	}
+	return dx
+}
+
+// exactRMS is r = 1/√(ms + ε) of the row x in float64, as nn.RMSNorm
+// computes it, up to the roundings of float64.
+func exactRMS(x []float32) float64 {
+	var ms float64
+	for _, xj := range x {
+		ms += float64(xj) * float64(xj)
+	}
+	return 1 / math.Sqrt(ms/float64(len(x))+nn.NormEps)
+}
+
+// TestRMSNorm (step 7 of tasks/11-modern.md): RMSNorm and RMSNormBackward
+// against nn.RMSNorm, as TestLayerNorm holds LayerNorm, on rows of N(μ, σ²)
+// with μ and σ drawn for each row, some far from 0, where RMSNorm does not
+// center, and a row of zeros, which gives zeros:
+//   - y, x̂ and r within derivation 10's bounds of the CPU's; its x̂ is the
+//     Y of an RMSNorm with γ = 1, float32(x̂) itself, and its r is held to
+//     the exact one;
+//   - from the CPU's x̂ and the exact r rounded to float32, which the bound
+//     carries: dx within its bound of the CPU's, and dγ the CPU's bits
+//     (ColDots), into a gradient that starts from values of its own.
+//
+// It logs the largest ratio of an error to its bound.
+func TestRMSNorm(t *testing.T) {
+	c := testContext(t)
+	for _, s := range shapes2 {
+		t.Run(fmt.Sprintf("%dx%d", s[0], s[1]), func(t *testing.T) {
+			n, d := s[0], s[1]
+			a := newArena(t, c,
+				spec{n, d, false}, spec{1, d, false}, // x, γ
+				spec{n, d, true}, spec{n, d, true}, spec{1, n, true}, // y, x̂, r
+				spec{n, d, false}, spec{n, d, false}, spec{1, n, false}, // dy, the CPU's x̂, the exact r rounded
+				spec{n, d, true}, spec{1, d, true}) // dx, dγ
+			m := a.mats
+			r := tensor.NewRNG(16)
+			for i := range n {
+				mu, sigma := 10*r.Normal(), math.Exp(2*r.Normal())
+				for j := range d {
+					a.f(0)[i*d+j] = float32(mu + sigma*r.Normal())
+					if i == 1 {
+						a.f(0)[i*d+j] = 0
+					}
+				}
+			}
+			for _, i := range []int{1, 5, 9} {
+				a.normal(i, r, 1)
+			}
+			l, unit := nn.NewRMSNorm(d), nn.NewRMSNorm(d)
+			copy(l.Gain.W.Data, a.f(1))
+			x := tensorOf(a.f(0), n, d)
+			wantY := l.Forward(x, true)
+			copy(a.f(6), unit.Forward(x, true).Data) // the CPU's x̂
+			for i := range n {
+				a.f(7)[i] = float32(exactRMS(a.f(0)[i*d : (i+1)*d]))
+			}
+			copy(unit.Gain.W.Data, a.f(1)) // its forward is done: x̂ and r do not depend on γ
+			copy(unit.Gain.Grad.Data, a.f(9))
+			wantDX := unit.Backward(tensorOf(a.f(5), n, d))
+			a.run(t, c, func(b *metal.Batch) {
+				c.RMSNorm(b, m[2], m[3], m[4], m[0], m[1])
+				c.RMSNormBackward(b, m[8], m[9], m[5], m[6], m[7], m[1])
+			})
+			var wy, wx, wr, wdx worst
+			for i := range n {
+				row := func(k int) []float32 { return a.f(k)[i*d : (i+1)*d] }
+				y, xhat, rr := rmsNormE(row(0), a.f(1))
+				if !wr.within(a.f(4)[i], rr.v, rr) {
+					t.Errorf("row %d: r = %g, want %g within %g", i, a.f(4)[i], rr.v, rr.e)
+				}
+				rIn := exactRMS(row(0))
+				dx := rmsNormBackwardE(row(5), row(6), a.f(1), ev{rIn, math.Abs(float64(a.f(7)[i]) - rIn)})
+				for j := range d {
+					k := i*d + j
+					if !wy.within(a.f(2)[k], float64(wantY.Data[k]), y[j]) {
+						t.Errorf("y[%d][%d] = %g, want %g within %g", i, j, a.f(2)[k], wantY.Data[k], y[j].e)
+					}
+					if !wx.within(a.f(3)[k], float64(a.f(6)[k]), xhat[j]) {
+						t.Errorf("x̂[%d][%d] = %g, want %g within %g", i, j, a.f(3)[k], a.f(6)[k], xhat[j].e)
+					}
+					if !wdx.within(a.f(8)[k], float64(wantDX.Data[k]), dx[j]) {
+						t.Errorf("dx[%d][%d] = %g, want %g within %g", i, j, a.f(8)[k], wantDX.Data[k], dx[j].e)
+					}
+				}
+			}
+			if n > 1 && !testutil.IsZero(a.f(2)[d:2*d]) {
+				t.Errorf("a row of zeros gives %v, want zeros", a.f(2)[d:2*d])
+			}
+			sameFloats(t, "dγ", a.f(9), unit.Gain.Grad.Data)
+			t.Logf("the largest error against its bound: y %v, x̂ %v, r %v, dx %v", wy, wx, wr, wdx)
+		})
+	}
+}
+
+// TestRMSNormGradCheck: RMSNormBackward is the gradient of RMSNorm in x and
+// γ, by testutil.GradCheck on the GPU (GradStep32, GradTol32: an RMSNorm
+// alone, as on the CPU).
+func TestRMSNormGradCheck(t *testing.T) {
+	c := testContext(t)
+	const n, d = 3, 9
+	a := newArena(t, c, spec{n, d, false}, spec{1, d, false}, // x, γ
+		spec{n, d, true}, spec{n, d, true}, spec{1, n, true}, spec{n, d, false}, // y, x̂, r, the probe's r
+		spec{n, d, true}, spec{1, d, true}) // dx, dγ
+	m := a.mats
+	r := tensor.NewRNG(17)
+	for _, i := range []int{0, 1, 5} {
+		a.normal(i, r, 1)
+	}
+	clear(a.f(7))
+	forward := func(b *metal.Batch) { c.RMSNorm(b, m[2], m[3], m[4], m[0], m[1]) }
+	b := c.Device().Begin()
+	forward(b)
+	c.RMSNormBackward(b, m[6], m[7], m[5], m[3], m[4], m[1])
+	end(t, b)
+	g := [2][]float32{slices.Clone(a.f(6)), slices.Clone(a.f(7))}
+	for k, name := range []string{"x", "γ"} {
+		err := gradCheck(t, c, forward, nil, a.f(2), a.f(5), a.f(k), g[k], testutil.GradStep32)
+		t.Logf("%s: error %.3g", name, err)
+		if !(err <= testutil.GradTol32) {
+			t.Errorf("RMSNormBackward against RMSNorm in %s: error %g, want %g at most", name, err, testutil.GradTol32)
+		}
+	}
+}
+
 // softmaxE is the weights of a row's scores s_0 … s_i, by softmax's
 // operations in rows.metal, with derivation 10's bounds: m = max, exact;
 // e_j = exp(s_j − m); z = Σ e_j; p_j = e_j/z.

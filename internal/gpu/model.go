@@ -37,6 +37,11 @@ import (
 // pass returns lie in the arena, the model's own until its next pass, as
 // gpt.Model's are.
 //
+// It runs phase 11's options of gpt.Config too, each alone or together (step
+// 7 of tasks/11-modern.md, D7 there): RMSNorm in the place of every
+// LayerNorm, SwiGLU in the place of GELU, and rotary positions in the place
+// of the table P, whose embedding is then a gather of C's rows.
+//
 // Each kernel is within its contract of the CPU op it replaces (step 5), so
 // the model's outputs and gradients lie within derivation 6's noise floor of
 // the CPU's, and two runs give the same bits. A window's rows read that
@@ -48,7 +53,8 @@ type Model struct {
 	offs           []int         // the offset of each of m.Params() in both buffers, in float32s, and the total last
 	weights, grads *metal.Buffer // every W and every Grad, in the order of m.Params()
 
-	tok, pos, head Mat     // C (V×d), P (T×d), and H (V×d): C itself unless untied
+	tok, pos, head Mat     // C (V×d), P (T×d), and H (V×d): C itself unless untied; no P with RoPE
+	rope           *rope   // RoPE's table with Config.Pos "rope", else nil
 	alpha          float32 // attention's α = 1/√d_h, as nn.Attention rounds it
 	blocks         []block
 	lnf            norm // LN_f
@@ -72,8 +78,34 @@ type passTime struct{ record, end, gpu time.Duration }
 // W (in×out) and b (1×out).
 type linear struct{ w, b Mat }
 
-// norm is an nn.LayerNorm's: γ and β (1×d).
-type norm struct{ g, b Mat }
+// norm is an nn.LayerNorm's parameters, γ and β (1×d), or an nn.RMSNorm's,
+// γ alone, b being the zero Mat.
+type norm struct {
+	g, b Mat
+	rms  bool
+}
+
+// rope is the table of RoPE's turns (D7 of tasks/11-modern.md): the cos and
+// the sin of nn.Rotary.Table's angles at the positions 0 … T−1, T×d_h/2
+// each, each rounded once to float32, in a buffer of the model's own.
+type rope struct {
+	buf      *metal.Buffer
+	cos, sin Mat
+}
+
+// newRope returns the table of rot for positions 0 … n−1 in a new buffer of
+// dev.
+func newRope(dev *metal.Device, rot *nn.Rotary, n int) *rope {
+	cos, sin := rot.Table(n)
+	k := len(cos)
+	r := &rope{buf: dev.NewBuffer(4 * 2 * k)}
+	f := r.buf.Floats()
+	for i := range k {
+		f[i], f[k+i] = float32(cos[i]), float32(sin[i])
+	}
+	r.cos, r.sin = Dense(r.buf, 0, n, rot.Dh()/2), Dense(r.buf, k, n, rot.Dh()/2)
+	return r
+}
 
 // block is a gpt.Block's.
 type block struct {
@@ -88,26 +120,15 @@ type block struct {
 //
 // It returns an error, and moves nothing:
 //   - for a dropout above 0: the GPU runs without dropout (D7);
-//   - for a norm other than GPT-2's LayerNorm, an MLP other than its GELU,
-//     or positions other than its table, whose kernels come in step 7 of
-//     tasks/11-modern.md (D7 there);
 //   - for parameters too many for one buffer of the device (MaxBuffer).
 //
-// The model holds the device's buffers until Release. A second NewModel of m
-// moves the parameters again, into buffers of its own, and the first model's
-// passes then panic (D8).
+// With rotary positions it also rounds the CPU's table of their turns to
+// float32, into a buffer of its own (rope). The model holds the device's
+// buffers until Release. A second NewModel of m moves the parameters again,
+// into buffers of its own, and the first model's passes then panic (D8).
 func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	if p := m.Config.Dropout; p > 0 {
 		return nil, fmt.Errorf("gpu: a dropout of %v: the GPU runs without dropout (D7 of tasks/10b-gpu.md)", p)
-	}
-	if n := m.Config.Norm; n != "" {
-		return nil, fmt.Errorf("gpu: norm %q: the GPU runs GPT-2's LayerNorm alone until step 7 of tasks/11-modern.md (D7 there)", n)
-	}
-	if a := m.Config.Act; a != "" {
-		return nil, fmt.Errorf("gpu: act %q: the GPU runs GPT-2's GELU alone until step 7 of tasks/11-modern.md (D7 there)", a)
-	}
-	if p := m.Config.Pos; p != "" {
-		return nil, fmt.Errorf("gpu: pos %q: the GPU runs GPT-2's table of positions alone until step 7 of tasks/11-modern.md (D7 there)", p)
 	}
 	ps := m.Params()
 	offs := make([]int, len(ps)+1)
@@ -135,12 +156,19 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 		in, out := l.W.W.Shape[0], l.W.W.Shape[1]
 		return linear{mat(l.W, in, out), mat(l.B, 1, out)}
 	}
-	ln := func(n nn.Norm) norm { // a LayerNorm, the one norm the GPU runs (above)
+	ln := func(n nn.Norm) norm { // gpt builds the one or the other, by Config.Norm
+		if l, ok := n.(*nn.RMSNorm); ok {
+			return norm{g: mat(l.Gain, 1, d), rms: true}
+		}
 		l := n.(*nn.LayerNorm)
-		return norm{mat(l.Gain, 1, d), mat(l.Bias, 1, d)}
+		return norm{g: mat(l.Gain, 1, d), b: mat(l.Bias, 1, d)}
 	}
-	g.tok, g.pos = mat(m.Tok.Table, m.Config.V, d), mat(m.Pos.Table, m.Config.T, d)
-	g.head = mat(m.Head, m.Config.V, d)
+	g.tok, g.head = mat(m.Tok.Table, m.Config.V, d), mat(m.Head, m.Config.V, d)
+	if m.Pos != nil {
+		g.pos = mat(m.Pos.Table, m.Config.T, d)
+	} else {
+		g.rope = newRope(c.dev, m.Blocks[0].Attn.Rotary, m.Config.T) // the blocks share one (D6 of tasks/11-modern.md)
+	}
 	for _, b := range m.Blocks {
 		g.blocks = append(g.blocks, block{ln1: ln(b.LN1), ln2: ln(b.LN2),
 			proj: lin(b.Attn.Proj), out: lin(b.Attn.Out), fc1: lin(b.Fc1), fc2: lin(b.Fc2)})
@@ -181,6 +209,9 @@ func (g *Model) Release() {
 	g.weights.Release()
 	g.grads.Release()
 	g.weights, g.grads = nil, nil
+	if g.rope != nil {
+		g.rope.buf.Release()
+	}
 	g.arena.release()
 }
 
@@ -309,13 +340,17 @@ func (g *Model) lossGrad(ids []uint16, ends []int, grad bool) float64 {
 // order writes what the backward pass of the training pass a, of n rows in
 // windows of t, reads beside its ids: each row's coefficient in the mean
 // loss, 1/n rounded to float32 (CrossEntropyGrad), and the orders of the
-// scatters of dC and dP (SortRows), by the rows' ids and by their positions.
+// scatters of dC and dP (SortRows), by the rows' ids and by their positions;
+// with RoPE there is no P, and no order of positions.
 func (g *Model) order(a acts, n, t int) {
 	coef := a.coef.floats()
 	for k := range coef {
 		coef[k] = float32(1 / float64(n))
 	}
 	SortRows(a.orderC.uint32s(), a.ids.uint32s(), g.m.Config.V)
+	if g.rope != nil {
+		return
+	}
 	g.keys = g.keys[:0]
 	for r := range n {
 		g.keys = append(g.keys, uint32(r%t))
@@ -424,32 +459,97 @@ func below(what, kind string, xs []int, limit int) {
 //
 //	y₁ = LN₁(x);  qkv = y₁·W + b;  S = α·Q·Kᵀ;  P = softmax(S);  O = P·V
 //	x = x + (O·W + b)
-//	y₂ = LN₂(x);  h = y₂·W + b;  f = GELU(h);  x = x + (f·W + b)
+//	y₂ = LN₂(x);  h = y₂·W + b;  f = φ(h);  x = x + (f·W + b)
 //
 // with Q, K and V read in place from qkv by window and head, and O written in
 // place into o (split), and α = 1/√d_h as nn.Attention rounds it. A branch's
-// output goes into a.branch before the stream adds it.
+// output goes into a.branch before the stream adds it. Phase 11's options
+// (D7 of tasks/11-modern.md): each LN an RMSNorm with Config.Norm "rms"
+// (normalize); φ GELU, or SwiGLU with Config.Act "swiglu" (activate); and
+// with Config.Pos "rope" E = C[x], with no P, and the Q and K columns of qkv
+// turned in place before the scores read them.
 func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 	c, ctx := g.m.Config, g.ctx
-	ctx.Embed(b, a.x, a.ids, g.tok, g.pos, t)
+	if g.rope != nil {
+		ctx.Gather(b, a.x, g.tok, a.ids)
+	} else {
+		ctx.Embed(b, a.x, a.ids, g.tok, g.pos, t)
+	}
 	for i, w := range g.blocks {
 		l := a.layers[i]
 		q, k, v, s, o := split(l.qkv, l.s, l.o, t, c.Heads)
-		ctx.LayerNorm(b, l.y1, l.xhat1, l.r1, a.x, w.ln1.g, w.ln1.b)
+		g.normalize(b, w.ln1, l.y1, l.xhat1, l.r1, a.x)
 		g.linear(b, l.qkv, l.y1, w.proj)
+		if g.rope != nil {
+			ctx.Rotary(b, l.qkv, 2*c.D, t, g.rope.cos, g.rope.sin)
+		}
 		ctx.MatMul(b, s, q, false, k, true, g.alpha, 0)
 		ctx.Softmax(b, l.s)
 		ctx.MatMul(b, o, s, false, v, false, 1, 0)
 		g.linear(b, a.branch, l.o, w.out)
 		ctx.Add(b, a.x, a.x, a.branch)
-		ctx.LayerNorm(b, l.y2, l.xhat2, l.r2, a.x, w.ln2.g, w.ln2.b)
+		g.normalize(b, w.ln2, l.y2, l.xhat2, l.r2, a.x)
 		g.linear(b, l.h, l.y2, w.fc1)
-		ctx.GELU(b, l.f, l.h)
+		g.activate(b, l.f, l.h)
 		g.linear(b, a.branch, l.f, w.fc2)
 		ctx.Add(b, a.x, a.x, a.branch)
 	}
-	ctx.LayerNorm(b, a.yf, a.xhatf, a.rf, a.x, g.lnf.g, g.lnf.b)
+	g.normalize(b, g.lnf, a.yf, a.xhatf, a.rf, a.x)
 	return a.yf
+}
+
+// normalize records the norm n of x into y, with its x̂ and r: LayerNorm, or
+// RMSNorm for an n of an nn.RMSNorm.
+func (g *Model) normalize(b *metal.Batch, n norm, y, xhat, r, x Mat) {
+	if n.rms {
+		g.ctx.RMSNorm(b, y, xhat, r, x, n.g)
+		return
+	}
+	g.ctx.LayerNorm(b, y, xhat, r, x, n.g, n.b)
+}
+
+// normDx records the dx of the norm n for dy, from its x̂ and r, alone, by
+// layernorm_backward or rmsnorm_backward: the gradients of its parameters are
+// column sums, which the backward pass sums at its end (normSums). It checks
+// and panics as LayerNormBackward does for dx and its inputs.
+func (g *Model) normDx(b *metal.Batch, n norm, dx, dy, xhat, r Mat) {
+	p := g.ctx.layerNormBackward
+	if n.rms {
+		p = g.ctx.rmsNormBackward
+	}
+	checkNormDx(dx, dy, xhat, r, n.g)
+	g.ctx.normDx(b, p, dx, dy, xhat, r, n.g)
+}
+
+// normSums are the column sums of the gradients of the parameters of the
+// norm n, for dy, from its x̂: dγ, and a LayerNorm's dβ.
+func (g *Model) normSums(n norm, dy, xhat Mat) []Sum {
+	sums := []Sum{{Dst: g.grad(n.g), X: dy, Y: xhat}}
+	if !n.rms {
+		sums = append(sums, Sum{Dst: g.grad(n.b), X: dy})
+	}
+	return sums
+}
+
+// activate records the MLP's activation f = φ(h): GELU, which may work in
+// place, or SwiGLU with Config.Act "swiglu", which takes the 2h columns of h
+// to the h of f.
+func (g *Model) activate(b *metal.Batch, f, h Mat) {
+	if g.m.Config.Act == "swiglu" {
+		g.ctx.SwiGLU(b, f, h)
+		return
+	}
+	g.ctx.GELU(b, f, h)
+}
+
+// activateBackward records the gradient of activate's h for df, into dh,
+// which may be h itself.
+func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
+	if g.m.Config.Act == "swiglu" {
+		g.ctx.SwiGLUBackward(b, dh, df, h)
+		return
+	}
+	g.ctx.GELUBackward(b, dh, df, h)
 }
 
 // backward records the backward pass of the training pass a, of windows of
@@ -458,7 +558,7 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 // tasks/07-gpt.md), each layer as the CPU's,
 //
 //	dH += dZᵀ·Y;  dY = dZ·H;  dX = LN_f′(dY)
-//	each block, from the last: dU = dX + LN₂′(Fc₁′(GELU′(Fc₂′(dX))));  dX = dU + LN₁′(Attn′(dU))
+//	each block, from the last: dU = dX + LN₂′(Fc₁′(φ′(Fc₂′(dX))));  dX = dU + LN₁′(Attn′(dU))
 //	dC += the scatter of dE = dX over the ids;  dP += its scatter over the positions
 //
 // A Linear's dW += Xᵀ·dY is a product into its gradient at β = 1, recorded
@@ -466,15 +566,17 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 // LN₁'s and LN₂'s outputs, of GELU's and of Fc₁'s, and dO go into the
 // matrices of the activations they come from, which nothing after them reads.
 // Attention's four products and its softmax run by window and head (split,
-// derivation 7). The tied head's dH goes into C's gradient before the
-// scatter, as on the CPU.
+// derivation 7). With RoPE, the dQ and dK columns of dqkv are turned back
+// before Proj's gradients read them, and there is no dP. The tied head's dH
+// goes into C's gradient before the scatter, as on the CPU.
 //
 // Every column sum, of the biases' gradients and of dγ and dβ, waits to the
 // end, in one dispatch (SumColumns): the matrices they read are their
 // blocks' own, which nothing after writes, and their gradients are read by
 // nothing in the pass. The products, the sums and the scatters give the
-// CPU's bits on the same inputs (derivation 8); LayerNorm's, GELU's and the
-// softmax's gradients lie within derivation 10's bounds of the CPU's.
+// CPU's bits on the same inputs (derivation 8); the norms', the activations',
+// RoPE's and the softmax's gradients lie within derivation 10's bounds of
+// the CPU's, and of tasks/11-modern.md's.
 func (g *Model) backward(b *metal.Batch, a acts, t int) {
 	c, ctx := g.m.Config, g.ctx
 	dxs := []Mat{a.de} // the stream's gradient below each block, and above the last: dE, then each layer's dy
@@ -483,17 +585,17 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 	}
 	ctx.MatMul(b, g.grad(g.head), a.z, true, a.yf, false, 1, 1)
 	ctx.MatMul(b, a.dyf, a.z, false, g.head, false, 1, 0)
-	ctx.layerNormDx(b, dxs[len(g.blocks)], a.dyf, a.xhatf, a.rf, g.lnf.g)
-	sums := []Sum{{Dst: g.grad(g.lnf.g), X: a.dyf, Y: a.xhatf}, {Dst: g.grad(g.lnf.b), X: a.dyf}}
+	g.normDx(b, g.lnf, dxs[len(g.blocks)], a.dyf, a.xhatf, a.rf)
+	sums := g.normSums(g.lnf, a.dyf, a.xhatf)
 	for i, w := range slices.Backward(g.blocks) {
 		l, dx := a.layers[i], dxs[i]
-		// The MLP's branch, from the block's dY in l.dy: Fc₂, GELU, Fc₁, LN₂.
+		// The MLP's branch, from the block's dY in l.dy: Fc₂, φ, Fc₁, LN₂.
 		ctx.MatMul(b, g.grad(w.fc2.w), l.f, true, l.dy, false, 1, 1)
 		ctx.MatMul(b, l.f, l.dy, false, w.fc2.w, true, 1, 0)
-		ctx.GELUBackward(b, l.h, l.f, l.h)
+		g.activateBackward(b, l.h, l.f, l.h)
 		ctx.MatMul(b, g.grad(w.fc1.w), l.y2, true, l.h, false, 1, 1)
 		ctx.MatMul(b, l.y2, l.h, false, w.fc1.w, true, 1, 0)
-		ctx.layerNormDx(b, l.du, l.y2, l.xhat2, l.r2, w.ln2.g)
+		g.normDx(b, w.ln2, l.du, l.y2, l.xhat2, l.r2)
 		ctx.Add(b, l.du, l.dy, l.du)
 		// Attention's branch, from dU: Out, the heads, Proj, LN₁.
 		ctx.MatMul(b, g.grad(w.out.w), l.o, true, l.du, false, 1, 1)
@@ -505,18 +607,23 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 		ctx.SoftmaxBackward(b, a.da, l.s)
 		ctx.MatMul(b, dq, da, false, k, false, g.alpha, 0)
 		ctx.MatMul(b, dk, da, true, q, false, g.alpha, 0)
+		if g.rope != nil {
+			ctx.RotaryBackward(b, l.dqkv, 2*c.D, t, g.rope.cos, g.rope.sin)
+		}
 		ctx.MatMul(b, g.grad(w.proj.w), l.y1, true, l.dqkv, false, 1, 1)
 		ctx.MatMul(b, l.y1, l.dqkv, false, w.proj.w, true, 1, 0)
-		ctx.layerNormDx(b, dx, l.y1, l.xhat1, l.r1, w.ln1.g)
+		g.normDx(b, w.ln1, dx, l.y1, l.xhat1, l.r1)
 		ctx.Add(b, dx, l.du, dx)
 		sums = append(sums,
 			Sum{Dst: g.grad(w.proj.b), X: l.dqkv}, Sum{Dst: g.grad(w.out.b), X: l.du},
-			Sum{Dst: g.grad(w.fc1.b), X: l.h}, Sum{Dst: g.grad(w.fc2.b), X: l.dy},
-			Sum{Dst: g.grad(w.ln1.g), X: l.y1, Y: l.xhat1}, Sum{Dst: g.grad(w.ln1.b), X: l.y1},
-			Sum{Dst: g.grad(w.ln2.g), X: l.y2, Y: l.xhat2}, Sum{Dst: g.grad(w.ln2.b), X: l.y2})
+			Sum{Dst: g.grad(w.fc1.b), X: l.h}, Sum{Dst: g.grad(w.fc2.b), X: l.dy})
+		sums = append(sums, g.normSums(w.ln1, l.y1, l.xhat1)...)
+		sums = append(sums, g.normSums(w.ln2, l.y2, l.xhat2)...)
 	}
 	ctx.ScatterAdd(b, g.grad(g.tok), a.de, a.orderC)
-	ctx.ScatterAdd(b, g.grad(g.pos), a.de, a.orderP)
+	if g.rope == nil {
+		ctx.ScatterAdd(b, g.grad(g.pos), a.de, a.orderP)
+	}
 	ctx.SumColumns(b, sums...)
 }
 

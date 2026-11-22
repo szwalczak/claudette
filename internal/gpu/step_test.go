@@ -29,7 +29,9 @@ import (
 // review of tasks/08-tinystories.md), each at its micro-batch and without
 // dropout: phase 7's main model at 32 windows of 64, and S, the deeper M and
 // the wider M at 8 windows of 256. gpt's BenchmarkStep times the first and
-// the deeper M on the CPU; D14's bar is set on the wider M.
+// the deeper M on the CPU; D14's bar is set on the wider M. The last two are
+// S and the wider M with phase 11's three options (step 7 of
+// tasks/11-modern.md).
 var stepShapes = []struct {
 	name string
 	c    gpt.Config
@@ -39,6 +41,8 @@ var stepShapes = []struct {
 	{"S", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4}, 8},
 	{"M-deeper", gpt.Config{V: 4096, T: 256, D: 192, Heads: 6, L: 6}, 8},
 	{"M-wider", gpt.Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4}, 8},
+	{"S-rms-swiglu-rope", allThree(gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4}), 8},
+	{"M-wider-rms-swiglu-rope", allThree(gpt.Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4}), 8},
 }
 
 // stepper is a whole training step of gpt.New's model of a shape, seeded 1,
@@ -96,9 +100,10 @@ func device(gpu bool) string {
 // the CPU and on the GPU (stepper), and reports its tokens per second, B·T
 // over the time of a step, as gpt's BenchmarkStep does: phase 8's table
 // again, beside the GPU's, and D14's bar of 25,350 tokens a second at the
-// wider M. The first step, which grows the buffers, runs before the loop. A
-// step of M on the CPU takes a quarter of a second, so -benchtime 10x gives
-// a steadier number than the default.
+// wider M; and S and the wider M with RMSNorm, SwiGLU and RoPE against
+// GPT-2's layout (step 7 of tasks/11-modern.md). The first step, which grows
+// the buffers, runs before the loop. A step of M on the CPU takes a quarter
+// of a second, so -benchtime 10x gives a steadier number than the default.
 func BenchmarkStep(b *testing.B) {
 	ctx := testContext(b)
 	for _, s := range stepShapes {
@@ -275,13 +280,19 @@ func kindTimes(g *Model, ids []uint16, ends []int) (times map[string]time.Durati
 }
 
 // TestPassKinds: what TestStepCost reads of a pass, on a small model of L = 2
-// blocks at 3 windows and 4 heads.
-//   - A training pass records 34·L + 10 dispatches, which kindOf sorts as
-//     step 8's Results count them: each block's 12 products of its Linears,
-//     6 of attention, 4 bias adds, 4 residual adds, 2 LayerNorms and their
-//     backward passes, and a softmax, a GELU and their backward passes; and
-//     once the head's 3 products, LN_f and its backward pass, the column
-//     sums, the cross-entropy, the 2 scatters and the embedding.
+// blocks at 3 windows and 4 heads, in GPT-2's layout and with phase 11's
+// three options (step 7 of tasks/11-modern.md).
+//   - In GPT-2's layout a training pass records 34·L + 10 dispatches, which
+//     kindOf sorts as step 8's Results count them: each block's 12 products
+//     of its Linears, 6 of attention, 4 bias adds, 4 residual adds, 2
+//     LayerNorms and their backward passes, and a softmax, a GELU and their
+//     backward passes; and once the head's 3 products, LN_f and its backward
+//     pass, the column sums, the cross-entropy, the 2 scatters and the
+//     embedding.
+//   - With the three options it records 36·L + 9: RMSNorms in the place of
+//     the LayerNorms, SwiGLU in the place of GELU, two turns a block, Q and
+//     K's and dQ and dK's, the gather of C's rows in the place of the
+//     embedding, and one scatter, with no P.
 //   - The pass keeps its times: 0 < the GPU's ≤ End's, and recording > 0.
 //   - Only cuts the model's pass: cut to the products of the Linears and the
 //     head, from zeroed gradients, it gives every matrix a gradient but P,
@@ -292,35 +303,49 @@ func kindTimes(g *Model, ids []uint16, ends []int) (times map[string]time.Durati
 func TestPassKinds(t *testing.T) {
 	ctx := testContext(t)
 	c := gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2}
-	m, g := newModel(t, ctx, c)
-	ids, ends := ends(2, c, 3)
-	l := c.L
-	want := map[string]int{
-		"products of the Linears and the head": 12*l + 3, "products of attention": 6 * l,
-		"add_bias": 4 * l, "add": 4 * l, "softmax": l, "softmax_backward": l, "gelu": l, "gelu_backward": l,
-		"layernorm": 2*l + 1, "layernorm_backward": 2*l + 1, "col_sums": 1, "cross_entropy": 1, "scatter_add": 2, "embed": 1,
-	}
-	if got := kindCounts(g, ids, ends); !maps.Equal(got, want) {
-		t.Errorf("a pass's dispatches by kind: %v, want %v", got, want)
-	}
-	if p := g.last; !(p.gpu > 0 && p.gpu <= p.end && p.record > 0) {
-		t.Errorf("the pass's times %+v, want 0 < gpu ≤ end and record > 0", p)
-	}
-	for _, kind := range []string{"products of the Linears and the head", "none"} {
-		g.ZeroGrad()
-		g.only = func(name string, groups [3]int) bool { return kindOf(name, groups) == kind }
-		g.LossGrad(ids, ends)
-		g.only = nil
-		for i, p := range m.Params() {
-			got := slices.ContainsFunc(p.Grad.Data, func(x float32) bool { return x != 0 })
-			want := kind != "none" && len(p.W.Shape) == 2 && p != m.Pos.Table
-			if got != want {
-				t.Errorf("cut to %s: parameter %d (shape %v) has a gradient: %v, want %v", kind, i, p.W.Shape, got, want)
+	all, l := allThree(c), c.L
+	for _, tt := range []struct {
+		c    gpt.Config
+		want map[string]int
+	}{
+		{c, map[string]int{
+			"products of the Linears and the head": 12*l + 3, "products of attention": 6 * l,
+			"add_bias": 4 * l, "add": 4 * l, "softmax": l, "softmax_backward": l, "gelu": l, "gelu_backward": l,
+			"layernorm": 2*l + 1, "layernorm_backward": 2*l + 1, "col_sums": 1, "cross_entropy": 1, "scatter_add": 2, "embed": 1,
+		}},
+		{all, map[string]int{
+			"products of the Linears and the head": 12*l + 3, "products of attention": 6 * l,
+			"add_bias": 4 * l, "add": 4 * l, "softmax": l, "softmax_backward": l, "swiglu": l, "swiglu_backward": l,
+			"rmsnorm": 2*l + 1, "rmsnorm_backward": 2*l + 1, "rotary": 2 * l,
+			"col_sums": 1, "cross_entropy": 1, "scatter_add": 1, "gather": 1,
+		}},
+	} {
+		t.Run(shapeName(tt.c, 3, tt.c.T), func(t *testing.T) {
+			m, g := newModel(t, ctx, tt.c)
+			ids, ends := ends(2, tt.c, 3)
+			if got := kindCounts(g, ids, ends); !maps.Equal(got, tt.want) {
+				t.Errorf("a pass's dispatches by kind: %v, want %v", got, tt.want)
 			}
-		}
-	}
-	if want := ctx.Device().Name() + "'s GPU"; g.Device() != want {
-		t.Errorf("Device() = %q, want %q", g.Device(), want)
+			if p := g.last; !(p.gpu > 0 && p.gpu <= p.end && p.record > 0) {
+				t.Errorf("the pass's times %+v, want 0 < gpu ≤ end and record > 0", p)
+			}
+			for _, kind := range []string{"products of the Linears and the head", "none"} {
+				g.ZeroGrad()
+				g.only = func(name string, groups [3]int) bool { return kindOf(name, groups) == kind }
+				g.LossGrad(ids, ends)
+				g.only = nil
+				for i, p := range m.Params() {
+					got := slices.ContainsFunc(p.Grad.Data, func(x float32) bool { return x != 0 })
+					want := kind != "none" && len(p.W.Shape) == 2 && (m.Pos == nil || p != m.Pos.Table)
+					if got != want {
+						t.Errorf("cut to %s: parameter %d (shape %v) has a gradient: %v, want %v", kind, i, p.W.Shape, got, want)
+					}
+				}
+			}
+			if want := ctx.Device().Name() + "'s GPU"; g.Device() != want {
+				t.Errorf("Device() = %q, want %q", g.Device(), want)
+			}
+		})
 	}
 }
 
