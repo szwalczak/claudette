@@ -318,16 +318,18 @@ func TestRMSNormGradCheckCatchesBugs(t *testing.T) {
 }
 
 // TestRMSNormAllocates (D10 of tasks/08-tinystories.md): after its first call,
-// a Forward and a Backward allocate no tensor. On a batch that runs on one
-// goroutine and on one that runs on every core they allocate the same bytes,
-// so no buffer grows with the batch, at most as often as LayerNorm's do, and
-// fewer bytes than the larger Y: what is left is the closures of the parallel
-// loops. Each count is the least of three measurements
-// (testutil.LeastAllocated), so that what the runtime allocates on its own
-// under load does not count.
+// a Forward and a Backward allocate no tensor. Two batches below
+// tensor.ParallelWork run on one goroutine: they allocate the same bytes, so no
+// buffer grows with the batch, and at most as often as LayerNorm's do; what is
+// left is the closures of the loops. A third, of b·h = ParallelWork, runs on
+// every core, where the goroutines of the parallel loops allocate too, by an
+// amount that varies from run to run (882 to 1,554 bytes measured): it
+// allocates fewer bytes than its Y. Each count is the least of three
+// measurements (testutil.LeastAllocated), so that what the runtime allocates
+// on its own under load does not count.
 func TestRMSNormAllocates(t *testing.T) {
 	first := -1.0
-	for _, s := range []struct{ b, h int }{{5, 6}, {parRows, parCols}} {
+	for _, s := range []struct{ b, h int }{{5, 6}, {parRows, parCols}, {64, 512}} {
 		ln, x, r := newTestLayerNorm(12, s.b, s.h)
 		rms, _, _ := newTestRMSNorm(12, s.b, s.h)
 		lnAllocs, _ := testutil.LeastAllocated(3, 10, func() {
@@ -338,13 +340,20 @@ func TestRMSNormAllocates(t *testing.T) {
 			rms.Forward(x, true)
 			rms.Backward(r)
 		})
-		t.Logf("%d rows of %d: %.0f allocations, %.0f bytes a pass; LayerNorm's %.0f allocations", s.b, s.h, allocs, bytes, lnAllocs)
+		y := float64(4 * s.b * s.h)
+		t.Logf("%d rows of %d: %.0f allocations, %.0f bytes a pass; LayerNorm's %.0f allocations; Y is %.0f bytes", s.b, s.h, allocs, bytes, lnAllocs, y)
+		if s.b*s.h >= tensor.ParallelWork {
+			if !(bytes < y) {
+				t.Errorf("%d rows of %d, on every core: %.0f bytes a pass, want fewer than a Y's %.0f", s.b, s.h, bytes, y)
+			}
+			continue
+		}
 		if first < 0 {
 			first = bytes
 		}
-		if y := float64(4 * parRows * parCols); allocs > lnAllocs || bytes != first || !(bytes < y) {
-			t.Errorf("%d rows of %d: %.0f allocations, %.0f bytes a pass; want at most LayerNorm's %.0f, the %.0f bytes of the smaller batch, under a Y's %.0f",
-				s.b, s.h, allocs, bytes, lnAllocs, first, y)
+		if allocs > lnAllocs || bytes != first {
+			t.Errorf("%d rows of %d: %.0f allocations, %.0f bytes a pass; want at most LayerNorm's %.0f, and the %.0f bytes of the smaller batch",
+				s.b, s.h, allocs, bytes, lnAllocs, first)
 		}
 	}
 }

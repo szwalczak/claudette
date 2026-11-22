@@ -733,18 +733,18 @@ func (n timedNorm) Backward(dy *tensor.Tensor) *tensor.Tensor {
 }
 
 type timedAct struct {
-	activation
+	nn.Activation
 	t *partTimes
 }
 
 func (a timedAct) Forward(x *tensor.Tensor) *tensor.Tensor {
 	defer addSince(&a.t.actFwd, time.Now())
-	return a.activation.Forward(x)
+	return a.Activation.Forward(x)
 }
 
 func (a timedAct) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	defer addSince(&a.t.actBwd, time.Now())
-	return a.activation.Backward(dy)
+	return a.Activation.Backward(dy)
 }
 
 // addSince adds the time since start to *d.

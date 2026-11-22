@@ -15,30 +15,37 @@ const (
 )
 
 // Forward returns the FLOPs of a token's forward pass through a GPT of the
-// shape c, in GPT-2's layout (derivation 4 of tasks/11-modern.md), two for
-// each multiply-add of a product:
+// shape c (derivation 4 of tasks/11-modern.md), two for each multiply-add of
+// a product, with w and h the widths of the MLP, c.Fc1Out() and c.Hidden():
 //
-//	fwd = 2·L·(3d² + d² + 4d² + 4d²) + 2·L·(2·T·d) + 2·d·V
-//	    = 24·L·d² + 4·L·T·d + 2·d·V
+//	fwd = 2·L·(3d² + d² + d·w + h·d) + 2·L·(2·T·d) + 2·d·V
+//
+// In GPT-2's layout w = h = 4d, and fwd = 24·L·d² + 4·L·T·d + 2·d·V. With
+// SwiGLU w = 2h, so the MLP's 16d² becomes 6dh: at S, 258,048 a block in the
+// place of 262,144.
 //
 // Its three terms are:
-//   - the block's four matrices: Proj d×3d, Out d×d, Fc₁ d×4d and Fc₂ 4d×d;
+//   - the block's four matrices: Proj d×3d, Out d×d, Fc₁ d×w and Fc₂ h×d;
 //   - attention: a row of Q against all T keys of each head, Q·Kᵀ, and its
 //     sum over all T values, A·V, the masked half included, as nn.Attention
 //     computes them;
 //   - the head, d×V.
 //
-// It leaves out the elementwise work of the norms, GELU and the softmax, and
-// the tables' lookups, which multiply nothing. An untied head costs what a
+// It leaves out the elementwise work of the norms, the activation, SwiGLU's
+// gate times its value among it, and the softmax, and the tables' lookups,
+// which multiply nothing. An untied head costs what a
 // tied one does, and so does dropout. A training token costs 3·fwd: the
 // backward pass makes two products for each one of the forward pass.
 func Forward(c gpt.Config) int64 {
-	return int64(forward(float64(c.V), float64(c.T), float64(c.D), float64(c.L)))
+	d := float64(c.D)
+	mlp := d*float64(c.Fc1Out()) + float64(c.Hidden())*d
+	return int64(forward(float64(c.V), float64(c.T), d, float64(c.L), mlp))
 }
 
-// forward is Forward's count at real V, T, d and L, exact in float64 at
+// forward is Forward's count at real V, T, d and L, with mlp the weights of a
+// block's MLP, d·w + h·d, 8d² in GPT-2's layout. It is exact in float64 at
 // integers below 2⁵³, which every GPT here is far below.
-func forward(v, t, d, l float64) float64 { return 24*l*d*d + 4*l*t*d + 2*d*v }
+func forward(v, t, d, l, mlp float64) float64 { return 2*l*(4*d*d+mlp) + 4*l*t*d + 2*d*v }
 
 // Family returns the model k of the family of D10: d = 32k, L = k and k
 // heads of 32, at V = 4096 and T = 256, in GPT-2's layout with a tied head
@@ -70,7 +77,7 @@ func FamilySize(k float64) (n, nonEmb, fwd float64) {
 	d, l := familyDh*k, k
 	nonEmb = l * (12*d*d + 13*d)
 	n = (familyV+familyT)*d + 2*d + nonEmb
-	return n, nonEmb, forward(familyV, familyT, d, l)
+	return n, nonEmb, forward(familyV, familyT, d, l, 8*d*d)
 }
 
 // Tokens returns D = c/(3·fwd(k)), the tokens that a budget of c FLOPs

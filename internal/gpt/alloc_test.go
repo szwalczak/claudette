@@ -132,22 +132,26 @@ func keptBy(f func()) int64 {
 
 // TestKeptPerRow (derivation 7 of tasks/10-gpt2.md): what a block keeps for a
 // window of an evaluation is what EvalWindows counts, each head's matrix A and
-// keptPerRow numbers of d for each row. At two shapes, one with more of a
-// window in its rows and one with more in A, a new block runs Forward on one
-// window and another on two. The heap that the second keeps beyond the first is
-// one window's, Δ bytes, and
+// keptPerRow numbers for each row. At two shapes, one with more of a window in
+// its rows and one with more in A, and with SwiGLU's MLP of 2h + h numbers in
+// the place of GELU's 4d + 4d (step 5 of tasks/11-modern.md), a new block runs
+// Forward on one window and another on two. The heap that the second keeps
+// beyond the first is one window's, Δ bytes, and
 //
 //	k = (Δ/(4t) − H·t) / d
 //
-// is the numbers of d a row keeps besides A. It must be keptPerRow, to half a
-// number. What else a window keeps, each head's float64 row of a softmax,
+// is the numbers of d a row keeps besides A. It must be keptPerRow/d, to half
+// a number. What else a window keeps, each head's float64 row of a softmax,
 // LayerNorm's 1/σ of each row and the tensors' headers, is 0.00–0.09 and
 // 0.18–0.21 at these shapes (step 6 of tasks/10-gpt2.md, 8 runs), and a buffer
 // that a layer adds or drops moves k by 1 or more. At a smaller shape, d = 128
 // and t = 64, the heap's own noise moved k by up to 0.8.
 func TestKeptPerRow(t *testing.T) {
-	for _, s := range []struct{ d, heads, t int }{{256, 4, 128}, {128, 8, 512}} {
-		c := Config{V: 7, T: s.t, D: s.d, Heads: s.heads, L: 1}
+	for _, s := range []struct {
+		d, heads, t int
+		act         string
+	}{{256, 4, 128, ""}, {128, 8, 512, ""}, {256, 4, 128, "swiglu"}} {
+		c := Config{V: 7, T: s.t, D: s.d, Heads: s.heads, L: 1, Act: s.act}
 		x := tensor.Randn(tensor.NewRNG(1), 2*s.t, s.d)
 		kept := func(windows int) int64 {
 			b := NewBlock(c, tensor.NewRNG(2))
@@ -160,11 +164,12 @@ func TestKeptPerRow(t *testing.T) {
 		window := kept(2) - kept(1)
 		runtime.KeepAlive(x) // no block keeps its input, so x would be freed within the last measurement
 		k := (float64(window)/float64(4*s.t) - float64(s.heads*s.t)) / float64(s.d)
-		t.Logf("d = %d, H = %d, t = %d: a block keeps %d bytes a window, %.3f numbers of d a row besides A; keptPerRow = %d",
-			s.d, s.heads, s.t, window, k, keptPerRow)
-		if !(k >= keptPerRow && k < keptPerRow+0.5) {
-			t.Errorf("d = %d, H = %d, t = %d: a row keeps %.3f numbers of d besides A, want keptPerRow = %d to half a number",
-				s.d, s.heads, s.t, k, keptPerRow)
+		want := float64(c.keptPerRow()) / float64(s.d)
+		t.Logf("d = %d, H = %d, t = %d, act %q: a block keeps %d bytes a window, %.3f numbers of d a row besides A; keptPerRow is %.3f of d",
+			s.d, s.heads, s.t, s.act, window, k, want)
+		if !(k >= want && k < want+0.5) {
+			t.Errorf("d = %d, H = %d, t = %d, act %q: a row keeps %.3f numbers of d besides A, want keptPerRow's %.3f to half a number",
+				s.d, s.heads, s.t, s.act, k, want)
 		}
 	}
 }

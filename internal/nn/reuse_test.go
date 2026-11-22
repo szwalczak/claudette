@@ -64,6 +64,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 	rng := tensor.NewRNG(1)
 	x := []*tensor.Tensor{tensor.Randn(rng, b, h), tensor.Randn(rng, b, h)}
 	dy := []*tensor.Tensor{tensor.Randn(rng, b, h), tensor.Randn(rng, b, h)}
+	half := []*tensor.Tensor{tensor.Randn(rng, b, h/2), tensor.Randn(rng, b, h/2)} // SwiGLU's dY, of h/2 columns
 	linear, _, _ := newTestLinear(2, b, h, h)
 	ln, _, _ := newTestLayerNorm(3, b, h)
 	rms, _, _ := newTestRMSNorm(3, b, h)
@@ -74,6 +75,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 	ids := [][]int{{1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2}, {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8}}
 	var tanh Tanh
 	var gelu GELU
+	var swiglu SwiGLU
 	drop := NewDropout(0.5)
 
 	for _, tt := range []struct {
@@ -84,6 +86,7 @@ func TestResultsLiveUntilTheNextCall(t *testing.T) {
 		{"Linear", func(k int) *tensor.Tensor { return linear.Forward(x[k]) }, func(k int) *tensor.Tensor { return linear.Backward(dy[k]) }},
 		{"Tanh", func(k int) *tensor.Tensor { return tanh.Forward(x[k]) }, func(k int) *tensor.Tensor { return tanh.Backward(dy[k]) }},
 		{"GELU", func(k int) *tensor.Tensor { return gelu.Forward(x[k]) }, func(k int) *tensor.Tensor { return gelu.Backward(dy[k]) }},
+		{"SwiGLU", func(k int) *tensor.Tensor { return swiglu.Forward(x[k]) }, func(k int) *tensor.Tensor { return swiglu.Backward(half[k]) }},
 		{"LayerNorm", func(k int) *tensor.Tensor { return ln.Forward(x[k], true) }, func(k int) *tensor.Tensor { return ln.Backward(dy[k]) }},
 		{"RMSNorm", func(k int) *tensor.Tensor { return rms.Forward(x[k], true) }, func(k int) *tensor.Tensor { return rms.Backward(dy[k]) }},
 		{"BatchNorm", func(k int) *tensor.Tensor { return bn.Forward(x[k], true) }, func(k int) *tensor.Tensor { return bn.Backward(dy[k]) }},

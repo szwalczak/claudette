@@ -48,11 +48,14 @@ func Random(c gpt.Config, seed uint64) *gpt.Model {
 // wte, so an untied head has no name.
 //
 // Panics for a model with an option of phase 11 (D3 of tasks/11-modern.md),
-// such as Norm "rms": GPT-2's file has no tensor of such a model, so no test
-// writes one of it.
+// such as Norm "rms" or Act "swiglu": GPT-2's file has no tensor of such a
+// model, so no test writes one of it.
 func Names(m *gpt.Model) map[*nn.Param]string {
 	if n := m.Config.Norm; n != "" {
 		panic(fmt.Sprintf("gpt2test: Names of a model with norm %q: GPT-2's file holds LayerNorms", n))
+	}
+	if a := m.Config.Act; a != "" {
+		panic(fmt.Sprintf("gpt2test: Names of a model with act %q: GPT-2's file holds GELU's MLPs", a))
 	}
 	ln := func(n nn.Norm) *nn.LayerNorm { return n.(*nn.LayerNorm) }
 	lnf, names := ln(m.Norm), map[*nn.Param]string{m.Tok.Table: "wte.weight", m.Pos.Table: "wpe.weight"}

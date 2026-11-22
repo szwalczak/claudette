@@ -88,8 +88,8 @@ type block struct {
 //
 // It returns an error, and moves nothing:
 //   - for a dropout above 0: the GPU runs without dropout (D7);
-//   - for a norm other than GPT-2's LayerNorm, whose kernels come in step 7 of
-//     tasks/11-modern.md (D7 there);
+//   - for a norm other than GPT-2's LayerNorm, or an MLP other than its GELU,
+//     whose kernels come in step 7 of tasks/11-modern.md (D7 there);
 //   - for parameters too many for one buffer of the device (MaxBuffer).
 //
 // The model holds the device's buffers until Release. A second NewModel of m
@@ -101,6 +101,9 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	}
 	if n := m.Config.Norm; n != "" {
 		return nil, fmt.Errorf("gpu: norm %q: the GPU runs GPT-2's LayerNorm alone until step 7 of tasks/11-modern.md (D7 there)", n)
+	}
+	if a := m.Config.Act; a != "" {
+		return nil, fmt.Errorf("gpu: act %q: the GPU runs GPT-2's GELU alone until step 7 of tasks/11-modern.md (D7 there)", a)
 	}
 	ps := m.Params()
 	offs := make([]int, len(ps)+1)

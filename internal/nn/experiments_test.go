@@ -178,13 +178,13 @@ func TestLinearGradCheckStep(t *testing.T) {
 // contexts of n·d = 12 inputs, H = 6, V = 7).
 type chain struct {
 	hidden, out *Linear
-	act         activation
+	act         Activation
 }
 
 // newChain returns a chain through act, an input x from N(0, 1) (the
 // embeddings of D5) and a probe r, all from seed. W₁ is N(0, 1/12) (D5), W₂
 // N(0, 0.5²) and both biases N(0, 0.3²), so that every gradient is non-zero.
-func newChain(seed uint64, act activation) (c *chain, x, r *tensor.Tensor) {
+func newChain(seed uint64, act Activation) (c *chain, x, r *tensor.Tensor) {
 	rng := tensor.NewRNG(seed)
 	c = &chain{NewLinear(12, 6, float32(1/math.Sqrt(12)), rng), NewLinear(6, 7, 0.5, rng), act}
 	copy(c.hidden.B.W.Data, tensor.Randn(rng, 6).Scale(0.3).Data)

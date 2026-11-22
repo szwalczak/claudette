@@ -11,33 +11,37 @@ import (
 // (D4). X, B windows of t rows of d numbers, gives
 //
 //	U = X + R₁(Attn(LN₁(X)))            (B·t)×d   attention communicates: a row takes from the rows before it
-//	Y = U + R₂(Fc₂(GELU(Fc₁(LN₂(U)))))  (B·t)×d   the MLP computes: each row alone, d → 4d → d
+//	Y = U + R₂(Fc₂(φ(Fc₁(LN₂(U)))))     (B·t)×d   the MLP computes: each row alone, d → w → h → d
 //
 // and, given dY = ∂L/∂Y ((B·t)×d), each skip adds the gradient that came down the
 // stream to the one that came back through its branch:
 //
-//	dU = dY + LN₂.Backward(Fc₁.Backward(GELU.Backward(Fc₂.Backward(R₂.Backward(dY)))))
+//	dU = dY + LN₂.Backward(Fc₁.Backward(φ.Backward(Fc₂.Backward(R₂.Backward(dY)))))
 //	dX = dU + LN₁.Backward(Attn.Backward(R₁.Backward(dU)))
 //
 // R is the dropout of D11, at the end of each branch. The skips are tensor.AddInto, so
 // a block leaves its input as it was, and they write into the block's own buffers (D10
 // of tasks/08-tinystories.md). LN₁ and LN₂ are LayerNorms, or RMSNorms with
-// Config.Norm "rms" (D4 of tasks/11-modern.md).
+// Config.Norm "rms" (D4 of tasks/11-modern.md). φ is GPT-2's GELU on
+// w = h = 4d units, or with Config.Act "swiglu" SwiGLU, which takes the
+// w = 2h columns of Fc₁, a gate and a value for each of its h = Config.Hidden()
+// units, to h (D5 there).
 type Block struct {
 	LN1, LN2 nn.Norm // *nn.LayerNorm or *nn.RMSNorm, by Config.Norm
 	Attn     *nn.Attention
-	Fc1, Fc2 *nn.Linear  // d → 4d, 4d → d
+	Fc1, Fc2 *nn.Linear  // d → w, h → d: d → 4d → d for GELU, d → 2h → d for SwiGLU
 	R1, R2   *nn.Dropout // at Config.Dropout
 
-	act          nn.GELU
+	act          nn.Activation  // φ: *nn.GELU or *nn.SwiGLU, by Config.Act
 	u, y, du, dx *tensor.Tensor // the skips' sums, kept from call to call
 }
 
 // NewBlock returns a block of the shape c (D6), drawn from rng in the order of
 // the data, σ being the std of the matrices: Attn's Proj from N(0, σ²) and its
 // Out at the end of the branch, then Fc₁ from N(0, σ²) and Fc₂ at the end of the
-// branch, N(0, σ²/2L). Its norms, of the kind c.Norm, start at γ = 1 and draw
-// nothing.
+// branch, N(0, σ²/2L), at the widths of c.Act, which SwiGLU keeps (D5 of
+// tasks/11-modern.md). Its norms, of the kind c.Norm, start at γ = 1 and draw
+// nothing, and so does its activation.
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func NewBlock(c Config, rng *tensor.RNG) *Block {
@@ -49,10 +53,11 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 		LN1:  c.newNorm(),
 		Attn: nn.NewAttention(c.D, c.Heads, std, branch, rng),
 		LN2:  c.newNorm(),
-		Fc1:  nn.NewLinear(c.D, 4*c.D, std, rng),
-		Fc2:  nn.NewLinear(4*c.D, c.D, branch, rng),
+		Fc1:  nn.NewLinear(c.D, c.Fc1Out(), std, rng),
+		Fc2:  nn.NewLinear(c.Hidden(), c.D, branch, rng),
 		R1:   nn.NewDropout(c.Dropout),
 		R2:   nn.NewDropout(c.Dropout),
+		act:  c.newActivation(),
 	}
 }
 
@@ -83,7 +88,7 @@ func (b *Block) Extend(x *tensor.Tensor, c *nn.KV) *tensor.Tensor {
 // MLP, with the masks of drop,
 //
 //	U = X + R₁(a)
-//	Y = U + R₂(Fc₂(GELU(Fc₁(LN₂(U)))))
+//	Y = U + R₂(Fc₂(φ(Fc₁(LN₂(U)))))
 //
 // into the block's buffers.
 func (b *Block) rest(x, a *tensor.Tensor, drop *tensor.RNG) *tensor.Tensor {

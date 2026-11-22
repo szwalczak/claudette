@@ -1,10 +1,24 @@
 package nn
 
 import (
+	"fmt"
 	"math"
 
 	"llm/internal/tensor"
 )
+
+// Activation is the nonlinearity that a model puts between two Linears: Tanh
+// or GELU, of each element, or SwiGLU, which halves the width of each row. mlp
+// and gpt choose one by a name of their Config and call it through this
+// interface, which moved here from mlp when gpt gained a second one (D5 of
+// tasks/11-modern.md). Forward keeps what Backward needs and returns the
+// layer's own tensor until its next Forward; Backward returns dX for the input
+// of the last Forward, the layer's own until its next Backward (D10 of
+// tasks/08-tinystories.md).
+type Activation interface {
+	Forward(x *tensor.Tensor) *tensor.Tensor
+	Backward(dy *tensor.Tensor) *tensor.Tensor
+}
 
 // Tanh is the activation of the main model, derivation 4 of tasks/04-mlp.md,
 // applied to every element of a tensor of any shape:
@@ -115,6 +129,95 @@ func (a *GELU) Backward(dy *tensor.Tensor) *tensor.Tensor {
 			t := geluT(v)
 			d := 0.5*(1+t) + 0.5*v*(1-t*t)*geluS*(1+3*geluK*v*v)
 			dx.Data[i] = float32(float64(g[i]) * d)
+		}
+	})
+	return dx
+}
+
+// SwiGLU is the gated activation of LLaMA's MLP (Shazeer 2020), derivation 2
+// of tasks/11-modern.md. Each row of X (B×2h) is a gate a and a value b side
+// by side, [a | b], as Fc₁ writes them, and the row of Y (B×h) is
+//
+//	Y        = SiLU(A) ⊙ B
+//	SiLU(a)  = a·σ(a),                   σ(a) = 1/(1 + e^(−a))
+//	SiLU′(a) = σ(a)·(1 + a·(1 − σ(a)))
+//
+// Given dY (B×h), dX (B×2h) is the gradient of the gate and that of the value,
+// side by side as in X:
+//
+//	dA = dY ⊙ B ⊙ SiLU′(A),   dB = dY ⊙ SiLU(A)
+//
+// The derivatives are computed from the input, which Forward keeps (D3 of
+// tasks/04-mlp.md). SiLU(0) = 0 and SiLU′(0) = ½; SiLU(a) − SiLU(−a) = a,
+// since σ(a) + σ(−a) = 1, as GELU's g does. SiLU(a) → a for large a and → 0⁻
+// for very negative a, through a minimum of −W(1/e) ≈ −0.2785 at
+// a = −1 − W(1/e), W being Lambert's. Both passes compute in float64 and round
+// once to float32, by blocks of rows on every core, each element alone, so
+// the bits do not depend on the number of cores. For every finite a, SiLU(a)
+// and SiLU′(a) are finite: below a ≈ −709.8, e^(−a) is +Inf and σ is 0, and
+// above a ≈ 36.7, σ is 1; |SiLU(a)| ≤ |a| and |SiLU′(a)| < 1.1.
+type SwiGLU struct {
+	x     *tensor.Tensor // the input of the last Forward, contiguous, for Backward
+	y, dx *tensor.Tensor // the results of Forward and Backward, kept from call to call (D10 of tasks/08-tinystories.md)
+}
+
+// sigmoid returns σ(a) = 1/(1 + e^(−a)) in float64: 0 where e^(−a)
+// overflows, below a ≈ −709.8, and 1 where e^(−a) is below half an ulp of 1,
+// above a ≈ 36.7 (53·ln 2).
+func sigmoid(a float64) float64 { return 1 / (1 + math.Exp(-a)) }
+
+// Forward returns Y = SiLU(A) ⊙ B (B×h) for x = [A | B] (B×2h), the layer's
+// own tensor until the next Forward, and keeps x for Backward, not a copy: x
+// must not change until then. A view is read through Contiguous, and its copy
+// is kept. A NaN in a or in b gives NaN; a = +Inf gives +Inf·b, and a = −Inf
+// gives NaN (a·σ(a) is then −∞·0). A product SiLU(a)·b of two large finite
+// numbers may overflow float32 to ±Inf.
+//
+// Panics unless x is a matrix of an even number of columns.
+func (a *SwiGLU) Forward(x *tensor.Tensor) *tensor.Tensor {
+	if len(x.Shape) != 2 || x.Shape[1]%2 != 0 {
+		panic(fmt.Sprintf("nn: SwiGLU.Forward: x has shape %v, want B×2h, a gate and a value of h columns each", x.Shape))
+	}
+	x = x.Contiguous()
+	b, h := x.Shape[0], x.Shape[1]/2
+	a.y = tensor.Reuse(a.y, b, h)
+	y := a.y
+	byRows(b, h, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			gate, value, out := x.Data[2*i*h:][:h], x.Data[(2*i+1)*h:][:h], y.Data[i*h:][:h]
+			for j, g := range gate {
+				v := float64(g)
+				out[j] = float32(v * sigmoid(v) * float64(value[j]))
+			}
+		}
+	})
+	a.x = x
+	return y
+}
+
+// Backward returns dX = [dA | dB] (B×2h) for the X of the last Forward, the
+// layer's own tensor until the next Backward. A view is read through
+// Contiguous. Where a is NaN, dA and dB are NaN; where a is ±Inf, dA is NaN,
+// SiLU′ being ∞·0 there, and dB is dY·SiLU(a), +∞·dY at +Inf and NaN at −Inf.
+// A NaN b makes dA NaN alone, and an infinite b makes dA infinite, or NaN
+// where SiLU′(a) is 0; dB does not read b.
+//
+// Panics if no Forward came before, or unless dy has the shape of Y.
+func (a *SwiGLU) Backward(dy *tensor.Tensor) *tensor.Tensor {
+	g := checkedDY("SwiGLU", a.y, dy)
+	b, h := a.y.Shape[0], a.y.Shape[1]
+	a.dx = tensor.Reuse(a.dx, b, 2*h)
+	x, dx := a.x, a.dx
+	byRows(b, h, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			gate, value := x.Data[2*i*h:][:h], x.Data[(2*i+1)*h:][:h]
+			dGate, dValue := dx.Data[2*i*h:][:h], dx.Data[(2*i+1)*h:][:h]
+			for j, dyj := range g[i*h:][:h] {
+				v, d := float64(gate[j]), float64(dyj)
+				s := sigmoid(v)
+				dGate[j] = float32(d * float64(value[j]) * (s * (1 + v*(1-s))))
+				dValue[j] = float32(d * (v * s))
+			}
 		}
 	})
 	return dx

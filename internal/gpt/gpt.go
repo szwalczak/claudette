@@ -11,7 +11,8 @@
 // model scores (Batches), and reads its shape as any model's (Shape)
 // (tasks/10b-gpu.md). Phase 11 makes the pieces of GPT-2's layout options of
 // Config, whose zero values are GPT-2's: an RMSNorm in the place of every
-// LayerNorm (Norm) (tasks/11-modern.md).
+// LayerNorm (Norm), and a gated MLP, SwiGLU, in the place of GELU's (Act)
+// (tasks/11-modern.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -58,21 +59,26 @@ const defaultTableStd = 0.02
 // Norm is the normalization of the 2L + 1 norms, LN₁ and LN₂ of each block and
 // LN_f (D3 and D4 of tasks/11-modern.md): "", GPT-2's LayerNorm, or "rms", an
 // RMSNorm. "" is the one spelling of GPT-2's choice, so that one model has one
-// Config, and every Config of phases 7 to 10 is GPT-2's layout as it was.
+// Config, and every Config of phases 7 to 10 is GPT-2's layout as it was. Act
+// is the MLP of every block (D3 and D5 there): "", GPT-2's GELU on 4d units,
+// or "swiglu", SwiGLU on Hidden() units, which Fc₁ feeds with a gate and a
+// value each.
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
 	Dropout           float32
 	Std               float32
 	Norm              string // "": LayerNorm, GPT-2's; "rms": RMSNorm
+	Act               string // "": GELU on 4d units, GPT-2's; "swiglu": SwiGLU on Hidden()
 }
 
 // Check returns an error unless New can build a model of the shape c: V from 1
 // to dataset.MaxVocab, whose ids a text holds, T, D and L ≥ 1, Heads ≥ 1
-// dividing D, Dropout in [0, 1), Std finite and ≥ 0, and Norm "" or "rms". It
-// names the first field that fails by the recipe's flag, as mlp.Config.Check
-// does, so that a program can pass its message on. A norm of the MLP's, such as
-// "layer", is refused with a message that names the GPT's spellings.
+// dividing D, Dropout in [0, 1), Std finite and ≥ 0, Norm "" or "rms", and Act
+// "" or "swiglu". It names the first field that fails by the recipe's flag, as
+// mlp.Config.Check does, so that a program can pass its message on. A norm or
+// an activation of the MLP's, such as "layer" or "gelu", is refused with a
+// message that names the GPT's spellings.
 func (c Config) Check() error {
 	switch {
 	case c.V < 1:
@@ -93,6 +99,8 @@ func (c Config) Check() error {
 		return fmt.Errorf("std = %v, want a finite number ≥ 0", c.Std)
 	case c.Norm != "" && c.Norm != "rms":
 		return fmt.Errorf(`norm = %q, want "" (GPT-2's LayerNorm) or rms (RMSNorm)`, c.Norm)
+	case c.Act != "" && c.Act != "swiglu":
+		return fmt.Errorf(`act = %q, want "" (GPT-2's GELU) or swiglu (SwiGLU)`, c.Act)
 	}
 	return nil
 }
@@ -116,6 +124,39 @@ func (c Config) normParams() int {
 		return c.D
 	}
 	return 2 * c.D
+}
+
+// Hidden returns h, the width of the MLP of a block, Fc₂'s input (D5 and
+// derivation 2 of tasks/11-modern.md): 4d for GELU, GPT-2's, and for SwiGLU
+// 16·max(1, round(d/6)), the multiple of 16 nearest 8d/3, which keeps the
+// parameters of GPT-2's MLP within 1.4% at d = 128 and 256, and 3.4% at
+// d = 64, and keeps NEON's blocks of 16 columns whole. round takes a half up;
+// the max is for d ≤ 2, where round(d/6) is 0.
+func (c Config) Hidden() int {
+	if c.Act == "swiglu" {
+		return 16 * max(1, (c.D+3)/6)
+	}
+	return 4 * c.D
+}
+
+// newActivation returns a new activation of the kind c.Act, which Check has
+// accepted (D5 of tasks/11-modern.md): GELU for "", and SwiGLU for "swiglu".
+// Neither draws from an RNG.
+func (c Config) newActivation() nn.Activation {
+	if c.Act == "swiglu" {
+		return &nn.SwiGLU{}
+	}
+	return &nn.GELU{}
+}
+
+// Fc1Out returns w, the width of Fc₁'s output, the activation's input: h for
+// GELU, and 2h for SwiGLU, the gate and the value of each of its h units (D5
+// of tasks/11-modern.md).
+func (c Config) Fc1Out() int {
+	if c.Act == "swiglu" {
+		return 2 * c.Hidden()
+	}
+	return c.Hidden()
 }
 
 // tableStd returns the std of C, P and an untied head.
@@ -192,8 +233,10 @@ type Model struct {
 // at the tables' std, the blocks in order as NewBlock draws them, and an untied
 // head last, at the tables' std. So a seed fixes the model, and tied and untied
 // models of one seed have the same C, P and blocks, as do models of one seed
-// with either norm, which draws nothing. The biases are 0, every norm's gain is
-// 1 and a LayerNorm's bias 0. At p > 0 one more draw, the last, seeds the
+// with either norm, which draws nothing. SwiGLU's Fc₁ and Fc₂ have other
+// shapes, so with it only C, P and the first block's attention are the draws
+// of GELU's model. The biases are 0, every norm's gain is 1 and a
+// LayerNorm's bias 0. At p > 0 one more draw, the last, seeds the
 // RNG of the masks, so dropout moves no draw of the weights, and a seed fixes the
 // masks too (D11).
 //
@@ -247,16 +290,19 @@ func (m *Model) Params() []*nn.Param {
 
 // NumParams returns the number of trained numbers (derivation 1, and
 // derivation 4 of tasks/11-modern.md), with k the numbers of one norm, 2d for
-// a LayerNorm and d for an RMSNorm:
+// a LayerNorm and d for an RMSNorm, and M those of the MLP, Fc₁ d → w and Fc₂
+// h → d with their biases, (d + 1)·w + (h + 1)·d: 8d² + 5d for GELU, where
+// w = h = 4d, and 3dh + 2h + d for SwiGLU, where w = 2h:
 //
-//	N = (V + T)·d + k + L·(12d² + 9d + 2k),   plus V·d if the head is untied
+//	N = (V + T)·d + k + L·(4d² + 4d + M + 2k),   plus V·d if the head is untied
 //
 // which at GPT-2's layout is (V + T)·d + 2d + L·(12d² + 13d). Heads do not
 // enter: they only say how the columns are cut.
 func (m *Model) NumParams() int {
 	c := m.Config
-	k := c.normParams()
-	n := (c.V+c.T)*c.D + k + c.L*(12*c.D*c.D+9*c.D+2*k)
+	k, w, h := c.normParams(), c.Fc1Out(), c.Hidden()
+	mlp := (c.D+1)*w + (h+1)*c.D
+	n := (c.V+c.T)*c.D + k + c.L*(4*c.D*c.D+4*c.D+mlp+2*k)
 	if c.Untied {
 		n += c.V * c.D
 	}

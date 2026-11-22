@@ -60,14 +60,16 @@ func stoppedOn(t *testing.T, r recipe.Recipe, dir string, stop int, path string,
 // -save its last checkpoint, to the byte. Its report is the straight run's with the
 // lines up to the checkpoint's replaced by the step it resumes at, so val at S = 1
 // and the sample are the same. Resumed from the last point, the run takes no step
-// and writes no checkpoint. With RMSNorm too: the checkpoint's recipe carries the
-// norm, and the model it builds takes the weights back (D3 of tasks/11-modern.md).
+// and writes no checkpoint. With RMSNorm and with SwiGLU too: the checkpoint's
+// recipe carries the option, and the model it builds takes the weights back (D3 of
+// tasks/11-modern.md).
 func TestRunResume(t *testing.T) {
 	dir, tmp := testutil.CorpusDir(t, abText), t.TempDir()
-	for _, norm := range []string{"", "rms"} {
+	for _, opt := range []struct{ norm, act string }{{"", ""}, {"rms", ""}, {"", "swiglu"}} {
 		cfg := smallConfig(dir)
-		cfg.recipe.Dropout, cfg.recipe.Accum, cfg.recipe.Steps, cfg.recipe.Every, cfg.recipe.Norm = 0.1, 2, 12, 3, norm
-		file := func(name string) string { return filepath.Join(tmp, norm+name) }
+		cfg.recipe.Dropout, cfg.recipe.Accum, cfg.recipe.Steps, cfg.recipe.Every = 0.1, 2, 12, 3
+		cfg.recipe.Norm, cfg.recipe.Act = opt.norm, opt.act
+		file := func(name string) string { return filepath.Join(tmp, opt.norm+opt.act+name) }
 		cfg.csv, cfg.save = file("straight.csv"), file("straight.ckpt")
 		straight := output(t, cfg)
 		wantCSV, wantCkpt := readFile(t, cfg.csv), readFile(t, cfg.save)
@@ -76,10 +78,10 @@ func TestRunResume(t *testing.T) {
 				resume: stoppedAt(t, cfg.recipe, dir, stop, file(fmt.Sprint("stopped-", stop, ".ckpt")))}
 			got := output(t, resumed)
 			if !bytes.Equal(readFile(t, resumed.csv), wantCSV) {
-				t.Errorf("norm %q, resumed at step %d, the log\n%s\nwant\n%s", norm, stop, readFile(t, resumed.csv), wantCSV)
+				t.Errorf("%+v, resumed at step %d, the log\n%s\nwant\n%s", opt, stop, readFile(t, resumed.csv), wantCSV)
 			}
 			if ckpt, err := os.ReadFile(resumed.save); stop < 12 && !bytes.Equal(ckpt, wantCkpt) || stop == 12 && !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("norm %q, resumed at step %d, the last checkpoint differs from the straight run's, or one is written at the last step (%v)", norm, stop, err)
+				t.Errorf("%+v, resumed at step %d, the last checkpoint differs from the straight run's, or one is written at the last step (%v)", opt, stop, err)
 			}
 			next := strings.Index(straight, fmt.Sprintf("\nstep %2d ", stop+3)) + 1 // the line after the checkpoint's
 			if stop == 12 {
@@ -87,7 +89,7 @@ func TestRunResume(t *testing.T) {
 			}
 			lines := straight[strings.Index(straight, "\nstep  0 ")+1 : next]
 			if want := strings.Replace(straight, lines, fmt.Sprintf("resumed at step %d\n", stop), 1); got != want {
-				t.Errorf("norm %q: the report of the run resumed at step %d\n%s\nwant\n%s", norm, stop, got, want)
+				t.Errorf("%+v: the report of the run resumed at step %d\n%s\nwant\n%s", opt, stop, got, want)
 			}
 		}
 	}

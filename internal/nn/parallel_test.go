@@ -56,6 +56,11 @@ func TestParallelOps(t *testing.T) {
 			y := a.Forward(tensor.Randn(rng, parRows, parWide).Scale(2))
 			return testutil.Float64s(y, a.Backward(tensor.Randn(rng, parRows, parWide)))
 		}},
+		{"SwiGLU", func(rng *tensor.RNG) []float64 {
+			var a SwiGLU
+			y := a.Forward(tensor.Randn(rng, parRows, 2*parWide).Scale(2))
+			return testutil.Float64s(y, a.Backward(tensor.Randn(rng, parRows, parWide)))
+		}},
 		{"SoftmaxCrossEntropy", func(rng *tensor.RNG) []float64 {
 			z := tensor.Randn(rng, parRows, parCols).Scale(3)
 			y, w := dataset.Ints(testutil.RandomText(rng, parRows, parCols)), make([]float32, parRows)

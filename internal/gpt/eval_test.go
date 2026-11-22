@@ -606,10 +606,17 @@ var evalShapes = []struct {
 // batch, ⌊2.95/1.55⌋ (step 6c), and 12 of LAMBADA's longest passage, ⌊12.5⌋.
 // A window of GPT-2's large model is past the budget alone, and still runs,
 // one a batch. GPT-2's window is derivation 7's, by hand:
-// 4·12·1024·(12·1024 + 25·768) bytes.
+// 4·12·1024·(12·1024 + 25·768) bytes; and S's with SwiGLU, whose MLP keeps
+// 2h + h numbers a row in the place of 4d + 4d (step 5 of tasks/11-modern.md):
+// 4·4·256·(4·256 + 17·128 + 3·336), at h = 336. TestKeptPerRow's measurement
+// cannot tell that from 25d, 16 numbers a row apart.
 func TestEvalWindows(t *testing.T) {
 	if got, want := gpt2Shape.windowBytes(1024), int64(49_152*31_488); got != want {
 		t.Errorf("GPT-2's window keeps %d bytes, want %d", got, want)
+	}
+	s := Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Act: "swiglu"}
+	if got, want := s.windowBytes(256), int64(4_096*4_208); got != want {
+		t.Errorf("S's window with SwiGLU keeps %d bytes, want %d", got, want)
 	}
 	for _, s := range evalShapes {
 		c := s.c
@@ -786,7 +793,8 @@ func TestSampleByHand(t *testing.T) {
 // TestGenerate: at every setting, Generate draws what full passes over its
 // windows draw, which shift by T/2 past T (D7 of tasks/09-inference.md), and at
 // a shift of 1 it is Sample, for 3T ids from prompts shorter than T, of T and
-// longer, with LayerNorm and with RMSNorm (step 4 of tasks/11-modern.md). Each
+// longer, with LayerNorm, with RMSNorm and with SwiGLU (steps 4 and 5 of
+// tasks/11-modern.md). Each
 // draws one number per id, so the generator stands where the definition's does.
 // A caller that stops after k ids leaves the generator k
 // draws on; the prompt was copied when Generate was called; and a second range
@@ -796,27 +804,25 @@ func TestGenerate(t *testing.T) {
 	c := sharp(2)
 	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 	ref := settings()
-	for _, norm := range []string{"", "rms"} {
-		c.Norm = norm
+	for _, c := range []Config{c, rms(c), swiglu(c)} {
 		m := New(c, tensor.NewRNG(1))
 		for k, s := range settings() {
 			for _, l := range []int{1, c.T, 2 * c.T} {
 				rng, other := tensor.NewRNG(3), tensor.NewRNG(3)
 				want, _ := byHand(m, other, text[:l], 3*c.T, ref[k], c.T/2)
 				if got := nn.Take(m.Generate(rng, text[:l], s), 3*c.T); !slices.Equal(got, want) {
-					t.Errorf("norm %q, %v, a prompt of %d: Generate %v, by hand %v", norm, s, l, got, want)
+					t.Errorf("%s, %v, a prompt of %d: Generate %v, by hand %v", options(c), s, l, got, want)
 				}
 				if rng.Float64() != other.Float64() {
-					t.Errorf("norm %q, %v, a prompt of %d: the generator is not where the definition's is", norm, s, l)
+					t.Errorf("%s, %v, a prompt of %d: the generator is not where the definition's is", options(c), s, l)
 				}
 				want = m.Sample(tensor.NewRNG(3), text[:l], 3*c.T, s)
 				if got := nn.Take(m.generate(tensor.NewRNG(3), text[:l], s, 1), 3*c.T); !slices.Equal(got, want) {
-					t.Errorf("norm %q, %v, a prompt of %d, a shift of 1: %v, Sample %v", norm, s, l, got, want)
+					t.Errorf("%s, %v, a prompt of %d, a shift of 1: %v, Sample %v", options(c), s, l, got, want)
 				}
 			}
 		}
 	}
-	c.Norm = ""
 	m := New(c, tensor.NewRNG(1))
 
 	// At T = 1 the window is one id, and so is the shift: every id is a prefill
@@ -856,7 +862,8 @@ func TestGenerate(t *testing.T) {
 // those of full passes over the same windows. That holds while the text fits
 // in T, where the window grows by one id a step, and past it, where it shifts
 // by T/2 (D7) or by 1. Models of L = 1 to 3 blocks and 1 to 4 heads, tied and
-// untied, with LayerNorm and with RMSNorm (step 4 of tasks/11-modern.md), at
+// untied, with LayerNorm, with RMSNorm and with SwiGLU (steps 4 and 5 of
+// tasks/11-modern.md), at
 // σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T ids. The
 // reference is a second model of the same seed: a pass of the model itself in
 // between two ids would leave the range undefined.
@@ -864,14 +871,14 @@ func TestGenerateIsForward(t *testing.T) {
 	for l := 1; l <= 3; l++ {
 		for heads := 1; heads <= 4; heads++ {
 			for _, untie := range []bool{false, true} {
-				for _, norm := range []string{"", "rms"} {
-					c := Config{V: 7, T: 8, D: 12, Heads: heads, L: l, Untied: untie, Std: 1, Norm: norm}
+				base := Config{V: 7, T: 8, D: 12, Heads: heads, L: l, Untied: untie, Std: 1}
+				for _, c := range []Config{base, rms(base), swiglu(base)} {
 					m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
 					text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 					for _, p := range []int{1, c.T - 1, c.T + 3} {
 						for _, shift := range []int{c.T / 2, 1} {
 							want, logits := byHand(ref, tensor.NewRNG(3), text[:p], 3*c.T, nil, shift)
-							drawsAsByHand(t, fmt.Sprintf("L = %d, %d heads, untied %v, norm %q, a prompt of %d, shift %d", l, heads, untie, norm, p, shift),
+							drawsAsByHand(t, fmt.Sprintf("L = %d, %d heads, untied %v, %s, a prompt of %d, shift %d", l, heads, untie, options(c), p, shift),
 								m, m.generate(tensor.NewRNG(3), text[:p], nil, shift), want, logits)
 						}
 					}

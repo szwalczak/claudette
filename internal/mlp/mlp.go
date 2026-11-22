@@ -125,24 +125,16 @@ func (cfg Config) Check() error {
 // until the model's next pass.
 type Model struct {
 	Config Config
-	Emb    *nn.Embedding // C: V×d
-	Hidden []*nn.Linear  // W₁: nd×H, then W₂ … W_L: H×H, each with its bias b_l: H
-	Out    *nn.Linear    // W_out: H×V and b_out: V
-	norms  []nn.Norm     // N_l of each hidden layer: identity, or *nn.LayerNorm or *nn.BatchNorm with γ_l and β_l: H, by Norm
-	acts   []activation  // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
+	Emb    *nn.Embedding   // C: V×d
+	Hidden []*nn.Linear    // W₁: nd×H, then W₂ … W_L: H×H, each with its bias b_l: H
+	Out    *nn.Linear      // W_out: H×V and b_out: V
+	norms  []nn.Norm       // N_l of each hidden layer: identity, or *nn.LayerNorm or *nn.BatchNorm with γ_l and β_l: H, by Norm
+	acts   []nn.Activation // φ of each hidden layer: *nn.Tanh or *nn.GELU, by Act
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
 	ctx, tgt []int          // the contexts and the targets of a batch
 	dz       *tensor.Tensor // ∂L/∂Z of LossGrad
 	ce       nn.CrossEntropy
-}
-
-// activation is what the model calls of nn.Tanh and nn.GELU, the one kind of
-// layer that Config chooses, one of them per hidden layer. The other layers
-// are called by name (D3 of tasks/04-mlp.md).
-type activation interface {
-	Forward(x *tensor.Tensor) *tensor.Tensor
-	Backward(dy *tensor.Tensor) *tensor.Tensor
 }
 
 // identity is the nn.Norm of Norm: "none", N(Z) = Z: it returns the tensor it
@@ -171,8 +163,11 @@ func newNorm(name string, h int) nn.Norm {
 
 // newActivation returns a new layer of the activation name, which Check has
 // accepted, and its gain (D3 of tasks/05-deep.md): GELU for "gelu", tanh for
-// "tanh".
-func newActivation(name string) (activation, float64) {
+// "tanh". The activation is the one kind of layer that Config chooses, one per
+// hidden layer, and the model calls it through nn.Activation, which it shares
+// with gpt since phase 11 (D5 of tasks/11-modern.md); the other layers are
+// called by name (D3 of tasks/04-mlp.md).
+func newActivation(name string) (nn.Activation, float64) {
 	if name == "gelu" {
 		return &nn.GELU{}, nn.GELUGain
 	}
@@ -200,7 +195,7 @@ func New(cfg Config, rng *tensor.RNG) *Model {
 	}
 	// One norm and one activation per layer, since each keeps what its
 	// Backward needs.
-	norms, acts := make([]nn.Norm, cfg.Layers), make([]activation, cfg.Layers)
+	norms, acts := make([]nn.Norm, cfg.Layers), make([]nn.Activation, cfg.Layers)
 	var gain float64
 	for l := range acts {
 		norms[l] = newNorm(cfg.Norm, cfg.Hidden)

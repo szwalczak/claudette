@@ -2,6 +2,7 @@ package gpt
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 
@@ -11,24 +12,30 @@ import (
 )
 
 // TestBlockShapes: Y has the shape of X, at T = 1 and at a t below the T of an
-// earlier Forward, and dX has it too.
+// earlier Forward, and dX has it too, with GELU and with SwiGLU, whose Fc₁ is
+// d → 2h and Fc₂ h → d (D5 of tasks/11-modern.md).
 func TestBlockShapes(t *testing.T) {
-	block := NewBlock(small(2), tensor.NewRNG(1))
-	rng := tensor.NewRNG(2)
-	for _, tt := range []struct{ b, n int }{{1, 1}, {3, 1}, {2, 5}, {2, 3}, {1, 8}} {
-		x := tensor.Randn(rng, tt.b*tt.n, 12)
-		y := block.Forward(x, tt.n, nil)
-		if !slices.Equal(y.Shape, x.Shape) {
-			t.Errorf("%d windows of %d: Y has shape %v, want %v", tt.b, tt.n, y.Shape, x.Shape)
+	for _, c := range []Config{small(2), swiglu(small(2))} {
+		block := NewBlock(c, tensor.NewRNG(1))
+		if w, h := block.Fc1.W.W.Shape, block.Fc2.W.W.Shape; !slices.Equal(w, []int{12, c.Fc1Out()}) || !slices.Equal(h, []int{c.Hidden(), 12}) {
+			t.Errorf("%s: Fc₁ of shape %v and Fc₂ of %v, want [12 %d] and [%d 12]", options(c), w, h, c.Fc1Out(), c.Hidden())
 		}
-		if dx := block.Backward(y); !slices.Equal(dx.Shape, x.Shape) {
-			t.Errorf("%d windows of %d: dX has shape %v, want %v", tt.b, tt.n, dx.Shape, x.Shape)
+		rng := tensor.NewRNG(2)
+		for _, tt := range []struct{ b, n int }{{1, 1}, {3, 1}, {2, 5}, {2, 3}, {1, 8}} {
+			x := tensor.Randn(rng, tt.b*tt.n, 12)
+			y := block.Forward(x, tt.n, nil)
+			if !slices.Equal(y.Shape, x.Shape) {
+				t.Errorf("%s, %d windows of %d: Y has shape %v, want %v", options(c), tt.b, tt.n, y.Shape, x.Shape)
+			}
+			if dx := block.Backward(y); !slices.Equal(dx.Shape, x.Shape) {
+				t.Errorf("%s, %d windows of %d: dX has shape %v, want %v", options(c), tt.b, tt.n, dx.Shape, x.Shape)
+			}
 		}
 	}
 }
 
-// TestBlockParams: the order of Params, with either norm, and that each is the
-// layer's own.
+// TestBlockParams: the order of Params, with either norm and with SwiGLU, which
+// has none of its own, and that each is the layer's own.
 func TestBlockParams(t *testing.T) {
 	b := NewBlock(small(1), tensor.NewRNG(1))
 	ln1, ln2 := b.LN1.(*nn.LayerNorm), b.LN2.(*nn.LayerNorm)
@@ -43,6 +50,13 @@ func TestBlockParams(t *testing.T) {
 		rms2.Gain, r.Fc1.W, r.Fc1.B, r.Fc2.W, r.Fc2.B}
 	if !slices.Equal(r.Params(), want) {
 		t.Error("with RMSNorm, Params are not γ₁, Proj, Out, γ₂, Fc₁, Fc₂, each weights first")
+	}
+	s := NewBlock(swiglu(small(1)), tensor.NewRNG(1))
+	ln1, ln2 = s.LN1.(*nn.LayerNorm), s.LN2.(*nn.LayerNorm)
+	want = []*nn.Param{ln1.Gain, ln1.Bias, s.Attn.Proj.W, s.Attn.Proj.B, s.Attn.Out.W, s.Attn.Out.B,
+		ln2.Gain, ln2.Bias, s.Fc1.W, s.Fc1.B, s.Fc2.W, s.Fc2.B}
+	if !slices.Equal(s.Params(), want) {
+		t.Error("with SwiGLU, Params are not LN₁, Proj, Out, LN₂, Fc₁, Fc₂, each weights first")
 	}
 }
 
@@ -116,7 +130,7 @@ func TestBlockLeavesItsInput(t *testing.T) {
 
 // TestBlockGradCheck: over x and over every parameter, at T = 1, at a t below T,
 // with 1 head and with 3, on the scale of the model's stream and on a larger one
-// (derivation 11), with LayerNorm and with RMSNorm.
+// (derivation 11), with LayerNorm and with RMSNorm, and with SwiGLU.
 func TestBlockGradCheck(t *testing.T) {
 	names := map[string][]string{
 		"":    {"γ₁", "β₁", "Proj's W", "Proj's b", "Out's W", "Out's b", "γ₂", "β₂", "Fc₁'s W", "Fc₁'s b", "Fc₂'s W", "Fc₂'s b"},
@@ -139,6 +153,11 @@ func TestBlockGradCheck(t *testing.T) {
 		{"RMSNorm", rms(small(2)), 2, 5, 0.03},
 		{"RMSNorm, one row", rms(small(1)), 2, 1, 0.03},
 		{"RMSNorm, x of unit scale", rms(small(2)), 2, 5, 1},
+		{"SwiGLU", swiglu(small(2)), 2, 5, 0.03},
+		{"SwiGLU, one row", swiglu(small(1)), 2, 1, 0.03},
+		{"SwiGLU, x of unit scale", swiglu(small(2)), 2, 5, 1},
+		{"SwiGLU, dropout", dropped(swiglu(small(2))), 2, 5, 0.03},
+		{"SwiGLU and RMSNorm", rms(swiglu(small(2))), 2, 5, 0.03},
 	} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(tt.c, rng)
@@ -199,11 +218,12 @@ func TestBlockBadInputPanics(t *testing.T) {
 // window of T = 5 rows run through Extend in chunks of any sizes, from an empty
 // cache, gives Forward's rows of the window, to the bit, with +0 and −0 as one
 // value, since every layer but attention works on each row alone: with
-// LayerNorm and with RMSNorm, which also scales each row alone. A Backward
+// LayerNorm and with RMSNorm, which also scales each row alone, and with
+// SwiGLU, an activation of each row alone. A Backward
 // after an Extend panics in attention, and a row past the cache's capacity
 // panics as attention's Extend does, with the cache as it was.
 func TestBlockExtend(t *testing.T) {
-	for _, c := range []Config{small(2), rms(small(2))} {
+	for _, c := range []Config{small(2), rms(small(2)), swiglu(small(2))} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(c, rng)
 		x := tensor.Randn(rng, c.T, c.D)
@@ -214,12 +234,12 @@ func TestBlockExtend(t *testing.T) {
 			lo := 0
 			for _, r := range chunks {
 				if y := block.Extend(rows(lo, lo+r), kv); !slices.Equal(y.Data, want[lo*c.D:(lo+r)*c.D]) {
-					t.Errorf("norm %q, chunks %v: rows %d … %d differ from Forward's", c.Norm, chunks, lo, lo+r-1)
+					t.Errorf("%s, chunks %v: rows %d … %d differ from Forward's", options(c), chunks, lo, lo+r-1)
 				}
 				lo += r
 			}
 			if kv.Len() != c.T {
-				t.Errorf("norm %q, chunks %v: the cache holds %d rows, want %d", c.Norm, chunks, kv.Len(), c.T)
+				t.Errorf("%s, chunks %v: the cache holds %d rows, want %d", options(c), chunks, kv.Len(), c.T)
 			}
 		}
 	}
@@ -240,5 +260,64 @@ func TestBlockExtend(t *testing.T) {
 	})
 	if kv.Len() != c.T {
 		t.Errorf("a refused Extend left the cache at %d rows, want %d", kv.Len(), c.T)
+	}
+}
+
+// TestBranchAtInit is derivation 2's initialization of tasks/11-modern.md,
+// measured on new models at S's shape (V = 4096, T = 256, d = 128, 4 heads,
+// L = 4) of seeds 1 to 4, over 8 windows of random ids each. LN₂'s output has
+// a second moment of 1 in every row, so Fc₁ at σ = 1/√d gives gates and values
+// of about N(0, 1), and the MLP's branch Fc₂(φ(Fc₁(LN₂(U)))), with Fc₂ at
+// σ²/2L, has the second moment
+//
+//	h·E[φ²]/(2L·d)
+//
+// over the draw of Fc₂, whose mean is 0: h = 4d and E[GELU(a)²] for GELU, and
+// h = Hidden() and E[(SiLU(a)·b)²] = E[SiLU(a)²] for SwiGLU, by quadrature.
+// The branch of a block is Y − U, which the block keeps. Over the 16 blocks,
+// the mean of its root mean square lies within 3% of the derivation's, and
+// SwiGLU's within 3% of √(h·E[SiLU²]/(4d·E[GELU²])) = 0.741 of GELU's at
+// h = 336: the 0.75 of D5, at h = 8d/3. Each block lies within 10%. GELU's
+// blocks spread more, 2.9% against 1.3% over 8 seeds: its output has a mean
+// of 0.28, so each column of Fc₂ adds E[φ]·Σ_j W_jk to all its rows, whose
+// square over the d columns varies with the draw, where SwiGLU's mean is 0 by
+// the sign of b.
+func TestBranchAtInit(t *testing.T) {
+	gelu := func(u float64) float64 { return 0.5 * u * (1 + math.Tanh(math.Sqrt(2/math.Pi)*(u+0.044715*u*u*u))) }
+	silu := func(u float64) float64 { return u / (1 + math.Exp(-u)) }
+	moment := func(f func(float64) float64) float64 {
+		return testutil.NormalMean(func(u float64) float64 { y := f(u); return y * y })
+	}
+	second := map[string]float64{"": moment(gelu), "swiglu": moment(silu)}
+	const seeds = 4
+	mean := map[string]float64{} // the mean over the blocks of every seed
+	for _, act := range []string{"", "swiglu"} {
+		c := Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Act: act}
+		want := math.Sqrt(float64(c.Hidden()) * second[act] / float64(2*c.L*c.D))
+		for seed := uint64(1); seed <= seeds; seed++ {
+			m := New(c, tensor.NewRNG(seed))
+			m.Forward(testutil.RandomText(tensor.NewRNG(seed+seeds), 8*c.T, c.V), c.T)
+			for l, b := range m.Blocks {
+				var sq float64
+				for i, y := range b.y.Data {
+					d := float64(y) - float64(b.u.Data[i])
+					sq += d * d
+				}
+				got := math.Sqrt(sq / float64(len(b.y.Data)))
+				if !(math.Abs(got/want-1) <= 0.10) {
+					t.Errorf("act %q, seed %d, block %d: the branch's root mean square %.4f, want %.4f within 10%%", act, seed, l+1, got, want)
+				}
+				mean[act] += got / float64(seeds*c.L)
+			}
+		}
+		t.Logf("act %q: the MLP's branch has a root mean square of %.4f; derivation 2 %.4f", act, mean[act], want)
+		if !(math.Abs(mean[act]/want-1) <= 0.03) {
+			t.Errorf("act %q: the branch's root mean square %.4f, want %.4f within 3%%", act, mean[act], want)
+		}
+	}
+	ratio, want := mean["swiglu"]/mean[""], math.Sqrt(336*second["swiglu"]/(512*second[""]))
+	t.Logf("E[GELU²] = %.4f, E[SiLU²] = %.4f; SwiGLU's branch %.3f of GELU's, derivation 2 %.3f", second[""], second["swiglu"], ratio, want)
+	if !(math.Abs(ratio/want-1) <= 0.03) {
+		t.Errorf("SwiGLU's branch is %.3f of GELU's, want %.3f within 3%%", ratio, want)
 	}
 }

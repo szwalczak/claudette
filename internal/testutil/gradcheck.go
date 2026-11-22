@@ -77,6 +77,20 @@ const GradStepBatch = 5e-4
 // stays at GradStepDeep: at this step its rounding doubles.
 const GradStepGPT = 5e-4
 
+// GradStepSwiGLU is the step of GradCheck, with GradTolDeep, for a whole GPT
+// whose MLP is SwiGLU (step 5 of tasks/11-modern.md), at its own init, with
+// tables at σ = 0.02. The branch multiplies a gate by a value, both linear in
+// LN₂'s output, and the loss is far more curved on the tables: at GradStepGPT
+// the error on C is about 17 times that of GELU's model at L = 2 with
+// dropout, and falls 4 times with each halving of h, as truncation does. Over
+// 4 seeds at L ≤ 4, with and without dropout, the worst error is 4.8·10⁻² at
+// GradStepGPT, 2.0·10⁻³ at 10⁻⁴, 4.7·10⁻⁴ at this step and 4.6·10⁻⁴ at
+// 4·10⁻⁵, the least, and grows again below it, 6.4·10⁻⁴ at 3·10⁻⁵ and 10⁻³ at
+// 2·10⁻⁵, where rounding wins: a sixth of the tolerance. With every weight at
+// σ = 0.3 such a model keeps GradStepGPT, where this step meets rounding,
+// 2.1·10⁻³. A Block alone stays at GradStepDeep, up to 10⁻³.
+const GradStepSwiGLU = 5e-5
+
 // Probe is the probe loss of D8 of tasks/04-mlp.md, f = Σᵢⱼ rᵢⱼ yᵢⱼ, summed in
 // float64: its gradient with respect to y is r exactly, so a layer's Backward(r)
 // is the gradient of f through the layer, and the only rounding in f is the

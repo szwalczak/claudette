@@ -18,8 +18,9 @@
 // through -layers blocks of -heads heads each, -heads dividing -emb, to the logits of
 // the next id; -untied gives the head a table of its own, and otherwise it is the
 // embedding's (D5). -norm rms puts an RMSNorm in the place of each of GPT-2's
-// LayerNorms (D4 of tasks/11-modern.md); its default, "", is GPT-2's layout. In
-// training a share -dropout of the entries of the stream is
+// LayerNorms (D4 of tasks/11-modern.md), and -act swiglu SwiGLU's gated MLP in
+// the place of each of its GELU MLPs (D5 there); their defaults, "", are GPT-2's
+// layout. In training a share -dropout of the entries of the stream is
 // dropped after the embeddings and at the end of each branch (D11). It decides the
 // result: D12 has 0.1 on Shakespeare's tokens and 0.2 on Pan Tadeusz's, and on
 // characters 0 and 0.1. The model is initialized with -seed by D6, which also seeds
@@ -96,8 +97,9 @@
 // stay on the CPU, on the same numbers, so a checkpoint resumes on either
 // device whichever wrote it, and -gpu, like -data, does not fix a run. The
 // GPU runs without dropout (D7 there), so it takes -dropout 0, which phase
-// 7's defaults are not, and runs GPT-2's LayerNorm alone until step 7 of
-// tasks/11-modern.md, so not -norm rms yet. Its losses lie within the noise floor of the CPU's
+// 7's defaults are not, and runs GPT-2's LayerNorm and GELU alone until step
+// 7 of tasks/11-modern.md, so not -norm rms or -act swiglu yet. Its losses lie
+// within the noise floor of the CPU's
 // (derivation 6 there), not on their bits, and two runs on the GPU give the
 // same bits. The report says where the passes ran. For example:
 //
@@ -107,6 +109,7 @@
 //	go run ./cmd/train -vocab 0 -dropout 0.1 -corpus pan-tadeusz
 //	go run ./cmd/train -untied -prompt 'ROMEO:\n' -n 200
 //	go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -norm rms   # the sweep model with RMSNorm
+//	go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -act swiglu  # and with SwiGLU
 //	go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -batch 32 -accum 4 -eval 262144 -prompt 'Once upon a time'
 //	go run ./cmd/train -accum 2 -eval 20000
 //	go run ./cmd/train -save run.ckpt && go run ./cmd/train -resume run.ckpt -save run.ckpt -csv loss.csv
@@ -213,6 +216,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.BoolVar(&r.Untied, "untied", r.Untied, "give the head a table of its own, not the embedding's")
 	fs.Float64Var(&r.Dropout, "dropout", r.Dropout, "the share p of the stream's entries dropped in training, in [0, 1)")
 	fs.StringVar(&r.Norm, "norm", r.Norm, `normalization of every norm of the model: "" for GPT-2's LayerNorm, or rms for RMSNorm`)
+	fs.StringVar(&r.Act, "act", r.Act, `activation of every block's MLP: "" for GPT-2's GELU on 4d units, or swiglu for SwiGLU on about 8d/3`)
 	fs.StringVar(&r.Opt, "opt", r.Opt, "optimizer: sgd, adam or adamw")
 	fs.Float64Var(&r.LR, "lr", r.LR, "learning rate η, the peak of the schedule")
 	fs.Float64Var(&r.Momentum, "momentum", r.Momentum, "momentum μ of sgd, in [0, 1)")
@@ -239,7 +243,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
 	fs.StringVar(&cfg.save, "save", "", "write the run's checkpoint to this file at every line of the log")
 	fs.StringVar(&cfg.resume, "resume", "", "continue the run of this checkpoint, on its recipe; with no flag that fixes a run")
-	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0 and without -norm rms; the optimizer and the samples stay on the CPU")
+	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0 and without -norm rms or -act swiglu; the optimizer and the samples stay on the CPU")
 	return fs
 }
 
@@ -255,8 +259,8 @@ func newFlags(cfg *config) *flag.FlagSet {
 // recipe.Resume refuses or that is not of a GPT, a corpus that cannot be loaded
 // (recipe.Load), -prompts on a corpus whose evaluation prompts recipe.Prompts
 // cannot give, a prompt that the vocabulary cannot encode, a CPU profile that
-// cannot start, -gpu where there is no GPU, at a dropout above 0 or with an
-// RMSNorm (onGPU), a
+// cannot start, -gpu where there is no GPU, at a dropout above 0, or with an
+// RMSNorm or SwiGLU (onGPU), a
 // checkpoint that cannot be written, which ends the run there, or the first
 // failed write. All but the last two come before anything is printed.
 func run(w io.Writer, cfg config) (err error) {
@@ -354,8 +358,8 @@ func run(w io.Writer, cfg config) (err error) {
 // computes on the same numbers: the optimizer, the samples, the prompts'
 // continuations and the checkpoints. It returns the GPU's model, which the
 // caller releases at the end. Its error is gpu.New's, metal.ErrUnsupported
-// where there is no Metal (D3), or NewModel's, for a dropout above 0 (D7) or
-// an RMSNorm (D7 of tasks/11-modern.md).
+// where there is no Metal (D3), or NewModel's, for a dropout above 0 (D7), an
+// RMSNorm or SwiGLU (D7 of tasks/11-modern.md).
 func onGPU(x *recipe.Run) (*gpu.Model, error) {
 	ctx, err := gpu.New()
 	if err != nil {

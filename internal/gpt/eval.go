@@ -24,29 +24,33 @@ const lossBatch = 32
 // that the count fits on a platform of 32 bits.
 const evalBudget int64 = 11 << 28
 
-// keptPerRow is how many numbers of d a block keeps for each row of a pass,
+// keptPerRow returns how many numbers a block keeps for each row of a pass,
 // besides attention's matrices A (derivation 7 of tasks/10-gpt2.md): the
 // buffers of D10 of tasks/08-tinystories.md that a Forward fills, each its
-// layer's own until the next one.
+// layer's own until the next one, in numbers of d but for the MLP's, whose
+// widths are w = Fc1Out() and h = Hidden():
 //
 //	LN₁'s output and x̂                                      2
 //	Proj's output, and each head's copies of Q, K and V      3 + 3
 //	each head's Kᵀ and O, and the O that Out reads           3
 //	Out's output, and the first skip's sum U                 2
 //	LN₂'s output and x̂                                      2
-//	Fc₁'s output, and GELU's                                 4 + 4
+//	Fc₁'s output, w, and the activation's, h                 w + h
 //	Fc₂'s output, and the second skip's sum Y                2
 //
-// An evaluation draws no masks, so the dropouts pass their input on and keep
-// nothing. TestKeptPerRow measures the count.
-const keptPerRow = 25
+// that is 17d + w + h: 25d in GPT-2's layout, where w = h = 4d, and 17d + 3h
+// with SwiGLU (step 5 of tasks/11-modern.md), 24.9d at d = 128 and 25.1d at
+// d = 256. An RMSNorm keeps x̂ as a LayerNorm does. An evaluation draws no
+// masks, so the dropouts pass their input on and keep nothing.
+// TestKeptPerRow measures the count.
+func (c Config) keptPerRow() int { return 17*c.D + c.Fc1Out() + c.Hidden() }
 
 // windowBytes returns the bytes that the blocks keep for one window of t rows
 // of an evaluation (derivation 7 of tasks/10-gpt2.md): in each of the L blocks,
-// the matrix A of each head, t×t, and keptPerRow numbers of d for each row, in
+// the matrix A of each head, t×t, and keptPerRow numbers for each row, in
 // float32:
 //
-//	windowBytes = 4·L·t·(H·t + keptPerRow·d)
+//	windowBytes = 4·L·t·(H·t + keptPerRow)
 //
 // The rest is not counted: the weights, their gradients and Hᵀ, which do not
 // grow with the batch, and the model's buffers of a batch, the embedding, LN_f
@@ -55,7 +59,7 @@ const keptPerRow = 25
 // it the logits. It is an int64, as evalBudget is: a window of GPT-2's large
 // model is 7.7 GB.
 func (c Config) windowBytes(t int) int64 {
-	return 4 * int64(c.L) * int64(t) * int64(c.Heads*t+keptPerRow*c.D)
+	return 4 * int64(c.L) * int64(t) * int64(c.Heads*t+c.keptPerRow())
 }
 
 // EvalWindows returns how many windows of t ids an evaluation runs at once

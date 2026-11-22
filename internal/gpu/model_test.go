@@ -262,6 +262,11 @@ func TestModelChecks(t *testing.T) {
 	if _, err := NewModel(ctx, gpt.New(norm, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
 		t.Errorf("NewModel with RMSNorm: %v, want an error that names step 7 of tasks/11-modern.md", err)
 	}
+	act := c
+	act.Act = "swiglu"
+	if _, err := NewModel(ctx, gpt.New(act, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
+		t.Errorf("NewModel with SwiGLU: %v, want an error that names step 7 of tasks/11-modern.md", err)
+	}
 
 	m := randomModel(c)
 	var before [][]float32

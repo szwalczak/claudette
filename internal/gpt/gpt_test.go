@@ -30,6 +30,16 @@ func rms(c Config) Config {
 	return c
 }
 
+// swiglu returns c with SwiGLU's MLP in the place of GELU's (D5 of
+// tasks/11-modern.md).
+func swiglu(c Config) Config {
+	c.Act = "swiglu"
+	return c
+}
+
+// options names the options of phase 11 that c takes, for a test's message.
+func options(c Config) string { return fmt.Sprintf("norm %q, act %q", c.Norm, c.Act) }
+
 // mainModel is the model of D12 at a vocabulary of v.
 func mainModel(v int) Config { return Config{V: v, T: 64, D: 128, Heads: 4, L: 4} }
 
@@ -75,6 +85,9 @@ func TestConfigCheck(t *testing.T) {
 		{"the main model", mainModel(65), ""},
 		{"untied", untied(good), ""},
 		{"RMSNorm", rms(good), ""},
+		{"the smallest with SwiGLU", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1, Act: "swiglu"}, ""},
+		{"SwiGLU", swiglu(good), ""},
+		{"SwiGLU and RMSNorm", rms(swiglu(good)), ""},
 		{"dropout", dropped(good), ""},
 		{"the largest dropout", with(func(c *Config) { c.Dropout = math.Nextafter32(1, 0) }), ""},
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
@@ -100,6 +113,9 @@ func TestConfigCheck(t *testing.T) {
 		{"an infinite std", with(func(c *Config) { c.Std = float32(math.Inf(1)) }), "std = +Inf, want a finite number ≥ 0"},
 		{"an MLP's norm", with(func(c *Config) { c.Norm = "layer" }), `norm = "layer", want "" (GPT-2's LayerNorm) or rms (RMSNorm)`},
 		{"another spelling of RMSNorm", with(func(c *Config) { c.Norm = "RMS" }), `norm = "RMS", want "" (GPT-2's LayerNorm) or rms (RMSNorm)`},
+		{"an MLP's activation", with(func(c *Config) { c.Act = "gelu" }), `act = "gelu", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
+		{"tanh", with(func(c *Config) { c.Act = "tanh" }), `act = "tanh", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
+		{"another spelling of SwiGLU", with(func(c *Config) { c.Act = "SwiGLU" }), `act = "SwiGLU", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
 	} {
 		err := tt.c.Check()
 		switch {
@@ -142,7 +158,8 @@ func TestNewPanics(t *testing.T) {
 
 // TestNumParams: N of derivation 1, the numbers of D12 among them, is what Params
 // holds, a block has 12d² + 13d, and the number of heads does not enter. With
-// RMSNorm each of the 2L + 1 norms has d numbers fewer: derivation 4 of
+// RMSNorm each of the 2L + 1 norms has d numbers fewer, and with SwiGLU each
+// MLP has 3dh + 2h + d in the place of 8d² + 5d: derivation 4 of
 // tasks/11-modern.md, whose table has S and the wider M of phase 8.
 func TestNumParams(t *testing.T) {
 	for _, tt := range []struct {
@@ -164,6 +181,10 @@ func TestNumParams(t *testing.T) {
 		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms"}, 1_349_248},
 		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4}, 4_273_664},
 		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Norm: "rms"}, 4_271_360},
+		{swiglu(small(1)), (7+5)*12 + 2*12 + 4*144 + 4*12 + 3*12*32 + 2*32 + 12 + 4*12},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Act: "swiglu"}, 1_342_848},
+		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Act: "swiglu"}, 4_291_456},
+		{untied(rms(swiglu(small(2)))), (7+5)*12 + 12 + 2*(4*144+4*12+3*12*32+2*32+12+2*12) + 7*12},
 	} {
 		m := New(tt.c, tensor.NewRNG(1))
 		if got := m.NumParams(); got != tt.want {
@@ -193,11 +214,47 @@ func TestNumParams(t *testing.T) {
 	}
 }
 
+// TestHidden is derivation 2's table: with SwiGLU, h = Hidden() is the
+// multiple of 16 nearest 8d/3, and a block's MLP, Fc₁ and Fc₂ with their
+// biases, holds 3dh + 2h + d numbers against GELU's 8d² + 5d on 4d units. A
+// half rounds up, and below d = 3, where round(d/6) is 0, h is 16.
+func TestHidden(t *testing.T) {
+	mlp := func(c Config) int {
+		b := NewBlock(c, tensor.NewRNG(1))
+		var n int
+		for _, p := range slices.Concat(b.Fc1.Params(), b.Fc2.Params()) {
+			n += p.W.Size()
+		}
+		return n
+	}
+	for _, tt := range []struct{ d, h, gelu, swiglu int }{
+		{64, 176, 33_088, 34_208},
+		{128, 336, 131_712, 129_824},
+		{192, 512, 295_872, 296_128},
+		{256, 688, 525_568, 530_016},
+	} {
+		c := Config{V: 7, T: 5, D: tt.d, Heads: 1, L: 1}
+		if h, n := c.Hidden(), mlp(c); h != 4*tt.d || n != tt.gelu {
+			t.Errorf("GELU at d = %d: h = %d and %d numbers, want %d and %d", tt.d, h, n, 4*tt.d, tt.gelu)
+		}
+		c.Act = "swiglu"
+		if h, n := c.Hidden(), mlp(c); h != tt.h || n != tt.swiglu {
+			t.Errorf("SwiGLU at d = %d: h = %d and %d numbers, want %d and %d", tt.d, h, n, tt.h, tt.swiglu)
+		}
+		t.Logf("d = %d: h = %d, 8d/3 = %.1f; the MLP %+.1f%% of GELU's", tt.d, tt.h, 8*float64(tt.d)/3, 100*(float64(tt.swiglu)/float64(tt.gelu)-1))
+	}
+	for d, h := range map[int]int{1: 16, 2: 16, 3: 16, 8: 16, 9: 32, 12: 32, 15: 48, 16: 48} {
+		if got := swiglu(Config{D: d}).Hidden(); got != h {
+			t.Errorf("SwiGLU at d = %d: h = %d, want %d", d, got, h)
+		}
+	}
+}
+
 // TestParams: the order of derivation 1, the tied table once and an untied head
 // last, and LN_f's gain and bias, or with RMSNorm its gain alone. Each is the
 // layer's own, so that an update reaches the model.
 func TestParams(t *testing.T) {
-	for _, c := range []Config{small(2), untied(small(2)), rms(small(2)), rms(untied(small(2)))} {
+	for _, c := range []Config{small(2), untied(small(2)), rms(small(2)), rms(untied(small(2))), swiglu(small(2))} {
 		m := New(c, tensor.NewRNG(1))
 		want := []*nn.Param{m.Tok.Table, m.Pos.Table}
 		for _, b := range m.Blocks {
@@ -245,6 +302,8 @@ func TestNewDraws(t *testing.T) {
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true}, 0.3, 0.3, 0.15},
 		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Norm: "rms"}, 0.02, 0.25, 0.125},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true, Norm: "rms"}, 0.3, 0.3, 0.15},
+		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Act: "swiglu"}, 0.02, 0.25, 0.125},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true, Norm: "rms", Act: "swiglu"}, 0.3, 0.3, 0.15},
 	} {
 		c := tt.c
 		m := New(c, tensor.NewRNG(7))
@@ -254,7 +313,10 @@ func TestNewDraws(t *testing.T) {
 		want := [][]float32{draw(c.V, c.D, tt.table), draw(c.T, c.D, tt.table)}
 		for _, b := range m.Blocks {
 			got = append(got, b.Attn.Proj.W.W.Data, b.Attn.Out.W.W.Data, b.Fc1.W.W.Data, b.Fc2.W.W.Data)
-			want = append(want, draw(c.D, 3*c.D, tt.std), draw(c.D, c.D, tt.ends), draw(c.D, 4*c.D, tt.std), draw(4*c.D, c.D, tt.ends))
+			want = append(want, draw(c.D, 3*c.D, tt.std), draw(c.D, c.D, tt.ends), draw(c.D, c.Fc1Out(), tt.std), draw(c.Hidden(), c.D, tt.ends))
+			if _, ok := b.act.(*nn.SwiGLU); ok != (c.Act == "swiglu") {
+				t.Errorf("%+v: an activation of type %T", c, b.act)
+			}
 		}
 		if c.Untied {
 			got = append(got, m.Head.W.Data)
@@ -509,6 +571,13 @@ func TestTying(t *testing.T) {
 // error falls 2.6 to 4.0 times with each halving of h from 10⁻³ to
 // 1.25·10⁻⁴, as truncation does and a wrong gradient does not. The cases here
 // keep seed 1, as derivation 11 measured them.
+//
+// A model with SwiGLU (step 5) at its own init is checked at
+// testutil.GradStepSwiGLU, a tenth of GradStepGPT: its loss is far more curved
+// on the tables of σ = 0.02, and at GradStepGPT its error reaches 4·10⁻³ at
+// L = 2 with dropout and 5·10⁻³ at L = 4, falling 4 times with each halving
+// of h. At σ = 0.3 it keeps GradStepGPT, 2.5·10⁻⁴, where every weight is large
+// and the smaller step meets rounding: 2.1·10⁻³.
 func TestGradCheck(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -527,10 +596,18 @@ func TestGradCheck(t *testing.T) {
 		{dropped(small(2)), false},
 		{dropped(untied(small(2))), false},
 		{dropped(rms(small(2))), false},
+		{swiglu(small(1)), false},
+		{swiglu(small(2)), false},
+		{swiglu(untied(small(2))), false},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Act: "swiglu"}, false},
+		{dropped(swiglu(small(2))), false},
+		{rms(swiglu(small(2))), false},
 		{small(3), true},
 		{small(4), true},
 		{rms(small(3)), true},
 		{rms(small(4)), true},
+		{swiglu(small(3)), true},
+		{swiglu(small(4)), true},
 		{dropped(small(3)), true},
 		{dropped(small(4)), true},
 	} {
@@ -545,9 +622,13 @@ func TestGradCheck(t *testing.T) {
 			hold(m)
 			return lossOf(m, ids, ends)
 		}
+		h := testutil.GradStepGPT
+		if tt.c.Act == "swiglu" && tt.c.Std == 0 {
+			h = testutil.GradStepSwiGLU
+		}
 		var worst float64
 		for i, p := range m.Params() {
-			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, testutil.GradStepGPT)
+			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, h)
 			if testutil.Larger(err, worst) {
 				worst = err
 			}
