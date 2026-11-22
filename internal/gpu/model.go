@@ -40,11 +40,16 @@ import (
 // It runs phase 11's options of gpt.Config too, each alone or together (step
 // 7 of tasks/11-modern.md, D7 there): RMSNorm in the place of every
 // LayerNorm, SwiGLU in the place of GELU, and rotary positions in the place
-// of the table P, whose embedding is then a gather of C's rows.
+// of the table P, whose embedding is then a gather of C's rows; and with
+// BF16 every product of every pass reads its operands rounded to bf16, by
+// MatMulBF16 (step 10 there, D12).
 //
 // Each kernel is within its contract of the CPU op it replaces (step 5), so
 // the model's outputs and gradients lie within derivation 6's noise floor of
-// the CPU's, and two runs give the same bits. A window's rows read that
+// the CPU's, and two runs give the same bits. With BF16, the floor is that of
+// the CPU's model with BF16, which the roundings of the other kernels reach
+// through the rare operand that they move across a midpoint between two bf16
+// numbers (derivation 11 of tasks/11-modern.md). A window's rows read that
 // window alone, and row i reads rows ≤ i, to the bit (causality, derivation
 // 5). A Model is used from one goroutine at a time, as the CPU's is.
 type Model struct {
@@ -224,7 +229,7 @@ func (g *Model) Release() {
 func (g *Model) Forward(ids []uint16, t int) *tensor.Tensor {
 	g.windows("Forward", ids, t)
 	a := g.eval(ids, t, len(ids))
-	g.run(func(b *metal.Batch) { g.ctx.MatMul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0) })
+	g.run(func(b *metal.Batch) { g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0) })
 	return a.logits()
 }
 
@@ -326,7 +331,7 @@ func (g *Model) lossGrad(ids []uint16, ends []int, grad bool) float64 {
 		g.order(a, n, c.T)
 	}
 	g.run(func(b *metal.Batch) {
-		g.ctx.MatMul(b, a.z, g.stream(b, a, c.T), false, g.head, true, 1, 0)
+		g.matmul(b, a.z, g.stream(b, a, c.T), false, g.head, true, 1, 0)
 		if !grad {
 			g.ctx.CrossEntropy(b, a.loss, a.z, a.targets)
 			return
@@ -483,9 +488,9 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 		if g.rope != nil {
 			ctx.Rotary(b, l.qkv, 2*c.D, t, g.rope.cos, g.rope.sin)
 		}
-		ctx.MatMul(b, s, q, false, k, true, g.alpha, 0)
+		g.matmul(b, s, q, false, k, true, g.alpha, 0)
 		ctx.Softmax(b, l.s)
-		ctx.MatMul(b, o, s, false, v, false, 1, 0)
+		g.matmul(b, o, s, false, v, false, 1, 0)
 		g.linear(b, a.branch, l.o, w.out)
 		ctx.Add(b, a.x, a.x, a.branch)
 		g.normalize(b, w.ln2, l.y2, l.xhat2, l.r2, a.x)
@@ -583,35 +588,35 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 	for _, l := range a.layers {
 		dxs = append(dxs, l.dy)
 	}
-	ctx.MatMul(b, g.grad(g.head), a.z, true, a.yf, false, 1, 1)
-	ctx.MatMul(b, a.dyf, a.z, false, g.head, false, 1, 0)
+	g.matmul(b, g.grad(g.head), a.z, true, a.yf, false, 1, 1)
+	g.matmul(b, a.dyf, a.z, false, g.head, false, 1, 0)
 	g.normDx(b, g.lnf, dxs[len(g.blocks)], a.dyf, a.xhatf, a.rf)
 	sums := g.normSums(g.lnf, a.dyf, a.xhatf)
 	for i, w := range slices.Backward(g.blocks) {
 		l, dx := a.layers[i], dxs[i]
 		// The MLP's branch, from the block's dY in l.dy: Fc₂, φ, Fc₁, LN₂.
-		ctx.MatMul(b, g.grad(w.fc2.w), l.f, true, l.dy, false, 1, 1)
-		ctx.MatMul(b, l.f, l.dy, false, w.fc2.w, true, 1, 0)
+		g.matmul(b, g.grad(w.fc2.w), l.f, true, l.dy, false, 1, 1)
+		g.matmul(b, l.f, l.dy, false, w.fc2.w, true, 1, 0)
 		g.activateBackward(b, l.h, l.f, l.h)
-		ctx.MatMul(b, g.grad(w.fc1.w), l.y2, true, l.h, false, 1, 1)
-		ctx.MatMul(b, l.y2, l.h, false, w.fc1.w, true, 1, 0)
+		g.matmul(b, g.grad(w.fc1.w), l.y2, true, l.h, false, 1, 1)
+		g.matmul(b, l.y2, l.h, false, w.fc1.w, true, 1, 0)
 		g.normDx(b, w.ln2, l.du, l.y2, l.xhat2, l.r2)
 		ctx.Add(b, l.du, l.dy, l.du)
 		// Attention's branch, from dU: Out, the heads, Proj, LN₁.
-		ctx.MatMul(b, g.grad(w.out.w), l.o, true, l.du, false, 1, 1)
-		ctx.MatMul(b, l.o, l.du, false, w.out.w, true, 1, 0)
+		g.matmul(b, g.grad(w.out.w), l.o, true, l.du, false, 1, 1)
+		g.matmul(b, l.o, l.du, false, w.out.w, true, 1, 0)
 		q, k, v, p, do := split(l.qkv, l.s, l.o, t, c.Heads)
 		dq, dk, dv, da, _ := split(l.dqkv, a.da, l.o, t, c.Heads)
-		ctx.MatMul(b, dv, p, true, do, false, 1, 0)
-		ctx.MatMul(b, da, do, false, v, true, 1, 0)
+		g.matmul(b, dv, p, true, do, false, 1, 0)
+		g.matmul(b, da, do, false, v, true, 1, 0)
 		ctx.SoftmaxBackward(b, a.da, l.s)
-		ctx.MatMul(b, dq, da, false, k, false, g.alpha, 0)
-		ctx.MatMul(b, dk, da, true, q, false, g.alpha, 0)
+		g.matmul(b, dq, da, false, k, false, g.alpha, 0)
+		g.matmul(b, dk, da, true, q, false, g.alpha, 0)
 		if g.rope != nil {
 			ctx.RotaryBackward(b, l.dqkv, 2*c.D, t, g.rope.cos, g.rope.sin)
 		}
-		ctx.MatMul(b, g.grad(w.proj.w), l.y1, true, l.dqkv, false, 1, 1)
-		ctx.MatMul(b, l.y1, l.dqkv, false, w.proj.w, true, 1, 0)
+		g.matmul(b, g.grad(w.proj.w), l.y1, true, l.dqkv, false, 1, 1)
+		g.matmul(b, l.y1, l.dqkv, false, w.proj.w, true, 1, 0)
 		g.normDx(b, w.ln1, dx, l.y1, l.xhat1, l.r1)
 		ctx.Add(b, dx, l.du, dx)
 		sums = append(sums,
@@ -651,10 +656,21 @@ func split(qkv, s, o Mat, t, heads int) (q, k, v, sv, ov Mat) {
 	return q, k, v, sv, ov
 }
 
+// matmul records a product of the model's passes: MatMul, or with
+// Config.BF16 MatMulBF16, whose operands round to bf16 as they load (D12 of
+// tasks/11-modern.md), every product of the CPU's model's with it.
+func (g *Model) matmul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+	if g.m.Config.BF16 {
+		g.ctx.MatMulBF16(b, dst, a, ta, bm, tb, alpha, beta)
+		return
+	}
+	g.ctx.MatMul(b, dst, a, ta, bm, tb, alpha, beta)
+}
+
 // linear records y = x·W + b, nn.Linear's Forward, whose bits MatMul and
 // AddBias give (step 5).
 func (g *Model) linear(b *metal.Batch, y, x Mat, l linear) {
-	g.ctx.MatMul(b, y, x, false, l.w, false, 1, 0)
+	g.matmul(b, y, x, false, l.w, false, 1, 0)
 	g.ctx.AddBias(b, y, l.b)
 }
 
@@ -666,7 +682,7 @@ func (g *Model) rows(b *metal.Batch, a acts, t int, rows, targets []int) {
 	put(a.rows, rows)
 	y := g.stream(b, a, t)
 	g.ctx.Gather(b, a.picked, y, a.rows)
-	g.ctx.MatMul(b, a.z, a.picked, false, g.head, true, 1, 0)
+	g.matmul(b, a.z, a.picked, false, g.head, true, 1, 0)
 	if targets != nil {
 		put(a.targets, targets)
 		g.ctx.CrossEntropy(b, a.loss, a.z, a.targets)

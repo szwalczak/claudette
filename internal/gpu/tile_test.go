@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"llm/internal/metal"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
 )
@@ -118,7 +119,7 @@ func TestTileSweep(t *testing.T) {
 				best := time.Duration(math.MaxInt64)
 				for range 5 {
 					b := c.Device().Begin()
-					k.matmul(b, p.c, p.a, p.ta, p.b, p.tb, 1, 0)
+					k.matmul(b, p.c, p.a, p.ta, p.b, p.tb, 1, 0, false)
 					best = min(best, end(t, b))
 				}
 				got := p.c.Buf.Uint32s()
@@ -189,7 +190,9 @@ func TestTiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer k.release()
-			productTable(t, c, k.matmul)
+			productTable(t, c, func(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+				k.matmul(b, dst, a, ta, bm, tb, alpha, beta, false)
+			})
 		})
 	}
 }

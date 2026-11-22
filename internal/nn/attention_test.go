@@ -616,13 +616,15 @@ func TestAttentionOneRow(t *testing.T) {
 // are read here entry by entry, not with cut. One head is attend on all of each
 // third of Z, and heads = d is the smallest head there is. With a Rotary, Z is
 // Proj's output with its Q and K columns turned, each window from position 0
-// (D6 of tasks/11-modern.md), by a Rotary of the test's own.
+// (D6 of tasks/11-modern.md), by a Rotary of the test's own. With BF16, each
+// head is an attend with bf16 (D12 there), as TestAttendBF16 checks it.
 func TestAttentionIsItsHeads(t *testing.T) {
 	const windows, n, d = 2, 5, 12
 	for _, tt := range []struct {
-		heads int
-		rope  bool
-	}{{1, false}, {2, false}, {3, false}, {12, false}, {1, true}, {2, true}, {3, true}, {6, true}} {
+		heads      int
+		rope, bf16 bool
+	}{{1, false, false}, {2, false, false}, {3, false, false}, {12, false, false}, {1, true, false}, {2, true, false}, {3, true, false}, {6, true, false},
+		{2, false, true}, {3, true, true}} {
 		heads := tt.heads
 		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
 		clear(a.Out.W.W.Data)
@@ -634,6 +636,7 @@ func TestAttentionIsItsHeads(t *testing.T) {
 		if tt.rope {
 			a.Rotary = NewRotary(dh)
 		}
+		a.BF16 = tt.bf16
 		y := a.Forward(x, n)
 		z := a.Proj.Forward(x)
 		if tt.rope {
@@ -650,17 +653,17 @@ func TestAttentionIsItsHeads(t *testing.T) {
 					}
 					return m
 				}
-				var one attend
+				one := attend{bf16: tt.bf16}
 				o := one.forward(part(0), part(1), part(2))
 				for i := range n {
 					for j := range dh {
 						if got, want := y.At(b*n+i, h*dh+j), o.At(i, j); got != want {
-							t.Errorf("heads = %d, RoPE %t, window %d, head %d: O[%d][%d] = %v, want %v", heads, tt.rope, b, h, i, j, got, want)
+							t.Errorf("heads = %d, RoPE %t, BF16 %t, window %d, head %d: O[%d][%d] = %v, want %v", heads, tt.rope, tt.bf16, b, h, i, j, got, want)
 						}
 					}
 				}
 				if got := a.Weights(b, h); !slices.Equal(got.Data, one.a.Data) {
-					t.Errorf("heads = %d, RoPE %t: Weights(%d, %d) = %v, want %v", heads, tt.rope, b, h, got, one.a)
+					t.Errorf("heads = %d, RoPE %t, BF16 %t: Weights(%d, %d) = %v, want %v", heads, tt.rope, tt.bf16, b, h, got, one.a)
 				}
 			}
 		}

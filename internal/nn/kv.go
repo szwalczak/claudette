@@ -105,7 +105,9 @@ func (c *KV) append(z *tensor.Tensor) {
 //
 // attend reads K⁽ʰ⁾ as c keeps it, Kᵀ⁽ʰ⁾, in place (attend.forwardT). With a
 // Rotary, c keeps the keys turned at their positions, as Forward turns them
-// (D6 of tasks/11-modern.md).
+// (D6 of tasks/11-modern.md). With BF16, c keeps K and V as Proj gives them,
+// and the heads' products round them as they read them, as in Forward (D12
+// there), so the contract below holds with it too.
 //
 // Contract:
 //   - Extend is Forward a few rows at a time: from an empty c, Extend of the t
@@ -150,6 +152,7 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 	o := a.o
 	a.eachHead(a.Heads, a.Heads*r*c.n, func(_, h int) {
 		col, head := h*dh, &heads[h]
+		head.bf16 = a.BF16
 		head.cq = cut(head.cq, z, 0, col, r, dh)
 		paste(o, 0, col, head.forwardT(head.cq, c.kT[h], c.v[h]))
 	})

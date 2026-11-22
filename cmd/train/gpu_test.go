@@ -154,8 +154,12 @@ func TestRunGPU(t *testing.T) {
 // device, whichever wrote it. The run is TestRunResume's without dropout, 12
 // steps in 2 micro-batches with a point every 3, stopped after its point at
 // step 6 on one device and resumed by -resume on the same or the other: in
-// GPT-2's layout, and with -norm rms -act swiglu -pos rope (step 7 of
-// tasks/11-modern.md), whose checkpoint carries the options.
+// GPT-2's layout, with -norm rms -act swiglu -pos rope (step 7 of
+// tasks/11-modern.md), whose checkpoint carries the options, and with
+// -precision bf16 and bf16-weights-sr (step 10 there). The bf16 products
+// flip a few operands between the devices (derivation 11 there), so their
+// straight runs lie 4.5·10⁻⁶ apart against 10⁻⁷ in float32, still well
+// within 10⁻⁴.
 //   - On the same device the resumed run's -csv and its last checkpoint are the
 //     straight run's, to the byte, on the GPU as on the CPU: its two runs give
 //     the same bits (D6).
@@ -173,21 +177,24 @@ func TestRunGPU(t *testing.T) {
 func TestRunGPUResume(t *testing.T) {
 	needGPU(t)
 	dir := testutil.CorpusDir(t, abText)
-	for _, layout := range []struct{ name, norm, act, pos string }{{"GPT-2", "", "", ""}, {"rms swiglu rope", "rms", "swiglu", "rope"}} {
+	for _, layout := range []struct{ name, norm, act, pos, precision string }{
+		{"GPT-2", "", "", "", ""}, {"rms swiglu rope", "rms", "swiglu", "rope", ""},
+		{"bf16", "", "", "", "bf16"}, {"bf16-weights-sr", "", "", "", "bf16-weights-sr"},
+	} {
 		t.Run(layout.name, func(t *testing.T) {
-			resumeOnEither(t, dir, layout.norm, layout.act, layout.pos)
+			resumeOnEither(t, dir, layout.norm, layout.act, layout.pos, layout.precision)
 		})
 	}
 }
 
-// resumeOnEither is TestRunGPUResume in one layout, the recipe's norm, act
-// and pos.
-func resumeOnEither(t *testing.T, dir, norm, act, pos string) {
+// resumeOnEither is TestRunGPUResume in one layout, the recipe's norm, act,
+// pos and precision.
+func resumeOnEither(t *testing.T, dir, norm, act, pos, precision string) {
 	tmp := t.TempDir()
 	file := func(name string) string { return filepath.Join(tmp, name) }
 	cfg := gpuConfig(dir)
 	cfg.recipe.Accum, cfg.recipe.Steps, cfg.recipe.Every = 2, 12, 3
-	cfg.recipe.Norm, cfg.recipe.Act, cfg.recipe.Pos = norm, act, pos
+	cfg.recipe.Norm, cfg.recipe.Act, cfg.recipe.Pos, cfg.recipe.Precision = norm, act, pos, precision
 	devices := []struct {
 		name string
 		gpu  bool

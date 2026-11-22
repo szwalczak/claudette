@@ -219,6 +219,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&r.Norm, "norm", r.Norm, `normalization of every norm of the model: "" for GPT-2's LayerNorm, or rms for RMSNorm`)
 	fs.StringVar(&r.Act, "act", r.Act, `activation of every block's MLP: "" for GPT-2's GELU on 4d units, or swiglu for SwiGLU on about 8d/3`)
 	fs.StringVar(&r.Pos, "pos", r.Pos, `positions: "" for GPT-2's learned table, or rope for rotary positions in every head's queries and keys`)
+	fs.StringVar(&r.Precision, "precision", r.Precision, `numbers of training, with -opt adamw: "" for float32, bf16 for every product's operands rounded to bf16, bf16-weights for every parameter stored in bf16, rounded to nearest after each step, or bf16-weights-sr, rounded stochastically`)
 	fs.StringVar(&r.Opt, "opt", r.Opt, "optimizer: sgd, adam or adamw")
 	fs.Float64Var(&r.LR, "lr", r.LR, "learning rate η, the peak of the schedule")
 	fs.Float64Var(&r.Momentum, "momentum", r.Momentum, "momentum μ of sgd, in [0, 1)")
@@ -245,7 +246,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
 	fs.StringVar(&cfg.save, "save", "", "write the run's checkpoint to this file at every line of the log")
 	fs.StringVar(&cfg.resume, "resume", "", "continue the run of this checkpoint, on its recipe; with no flag that fixes a run")
-	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0, with any of -norm rms, -act swiglu and -pos rope; the optimizer and the samples stay on the CPU")
+	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0, with any of -norm rms, -act swiglu, -pos rope and -precision; the optimizer and the samples stay on the CPU")
 	return fs
 }
 

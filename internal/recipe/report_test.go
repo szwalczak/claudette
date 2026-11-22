@@ -121,6 +121,33 @@ func TestReportNotes(t *testing.T) {
 	}
 }
 
+// TestReportHook (step 10 of tasks/11-modern.md): a Report that the caller
+// sets in x.TC is called at every point of the log, with the log's points in
+// order, each after the point's line is written.
+func TestReportHook(t *testing.T) {
+	c, err := Load(testutil.CorpusDir(t, abText), smallGPT())
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := New(smallGPT(), c)
+	var b strings.Builder
+	var hooked []int
+	x.TC.Report = func(p trainer.Point) {
+		if lines := strings.Count("\n"+b.String(), "\nstep "); lines != len(hooked)+1 {
+			t.Errorf("the hook at step %d follows %d lines of the log, want %d", p.Step, lines, len(hooked)+1)
+		}
+		hooked = append(hooked, p.Step)
+	}
+	log := x.TrainAndReport(cli.NewPrinter(&b), c)
+	var steps []int
+	for _, p := range log {
+		steps = append(steps, p.Step)
+	}
+	if !slices.Equal(hooked, steps) {
+		t.Errorf("the hook saw the steps %v, want the log's %v", hooked, steps)
+	}
+}
+
 // TestReportDiverges: a run that diverges says where it stopped, and gives no sample.
 func TestReportDiverges(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)

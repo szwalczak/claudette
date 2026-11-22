@@ -143,33 +143,46 @@ func chunkings(t int, rng *tensor.RNG) [][]int {
 // columns left over, with Kᵀ read in place from the cache. With a Rotary (D6
 // of tasks/11-modern.md) a chunk's rows turn at the positions after those the
 // cache holds, so the same holds, and the cache holds the keys turned, as
-// Forward turns them.
+// Forward turns them. With BF16 in the layer, Proj and Out (D12 there) the
+// same holds too. Forward runs on a layer of the same weights, and Extend on
+// one that no Forward has run for the first chunking, whose heads Extend
+// makes, and after a Forward of its own for every other chunking, whose heads
+// Extend reuses: each takes the layer's BF16.
 func TestExtendIsForward(t *testing.T) {
-	for _, rope := range []bool{false, true} {
-		for _, heads := range []int{1, 2, 4} {
-			for _, n := range []int{1, 7, 64} {
-				extendIsForward(t, heads, n, rope)
+	for _, bf16 := range []bool{false, true} {
+		for _, rope := range []bool{false, true} {
+			for _, heads := range []int{1, 2, 4} {
+				for _, n := range []int{1, 7, 64} {
+					extendIsForward(t, heads, n, rope, bf16)
+				}
 			}
 		}
 	}
 }
 
-// extendIsForward is TestExtendIsForward for one layer, of the given heads
-// and a Rotary if rope, on a window of n rows.
-func extendIsForward(t *testing.T, heads, n int, rope bool) {
+// extendIsForward is TestExtendIsForward for one layer, of the given heads,
+// a Rotary if rope and its products in bf16 if bf16, on a window of n rows.
+func extendIsForward(t *testing.T, heads, n int, rope, bf16 bool) {
 	t.Helper()
-	a, x, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
+	ref, x, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
+	a, _, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
 	dh := extendD / heads
-	if rope {
-		a.Rotary = NewRotary(dh)
+	for _, l := range []*Attention{ref, a} {
+		l.BF16, l.Proj.BF16, l.Out.BF16 = bf16, bf16, bf16
+		if rope {
+			l.Rotary = NewRotary(dh)
+		}
 	}
-	want := clone(a.Forward(x, n))
-	z := clone(a.Proj.Forward(x))
+	want := clone(ref.Forward(x, n))
+	z := clone(ref.Proj.Forward(x))
 	if rope {
 		NewRotary(dh).Forward(z, 2*extendD, n, 0)
 	}
-	for _, chunks := range chunkings(n, tensor.NewRNG(uint64(n))) {
-		name := fmt.Sprintf("%d heads, t = %d, RoPE %t, chunks %v", heads, n, rope, chunks)
+	for k, chunks := range chunkings(n, tensor.NewRNG(uint64(n))) {
+		name := fmt.Sprintf("%d heads, t = %d, RoPE %t, BF16 %t, chunks %v", heads, n, rope, bf16, chunks)
+		if k%2 == 1 {
+			a.Forward(x, n)
+		}
 		c := NewKV(extendD, heads, n+1)
 		lo := 0
 		for _, r := range chunks {

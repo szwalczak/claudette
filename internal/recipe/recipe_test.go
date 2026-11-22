@@ -264,6 +264,14 @@ func TestCheckModel(t *testing.T) {
 		{smallGPT, func(r *Recipe) { r.Sched = "drop" }, "drop = 0, want a share"},
 		{smallGPT, func(r *Recipe) { r.Sched, r.Drop, r.Warmup = "drop", 0.5, 0 }, ""},
 		{smallGPT, func(r *Recipe) { r.Batch = 0 }, "batch = 0, want ≥ 1"},
+		{smallGPT, func(r *Recipe) { r.Precision = "bf16" }, ""},
+		{smallGPT, func(r *Recipe) { r.Precision = "bf16-weights" }, ""},
+		{smallGPT, func(r *Recipe) { r.Precision = "bf16-weights-sr" }, ""},
+		{smallGPT, func(r *Recipe) { r.Precision = "fp16" }, `precision = "fp16", want "" (float32), bf16 (the products)`},
+		{smallGPT, func(r *Recipe) { r.Precision = "fp32" }, `precision = "fp32", want "" (float32)`},
+		{small, func(r *Recipe) { r.Precision = "bf16" }, `precision = "bf16" with model mlp`},
+		{smallGPT, func(r *Recipe) { r.Precision, r.Opt, r.WD, r.L2 = "bf16", "adam", 0, 0 }, "precision = bf16 with -opt adam: training in bf16 is measured under adamw"},
+		{smallGPT, func(r *Recipe) { r.Precision, r.Opt, r.Beta2, r.WD = "bf16-weights-sr", "sgd", 0, 0 }, "precision = bf16-weights-sr with -opt sgd"},
 	}
 	for _, tt := range tests {
 		r := tt.base()
@@ -330,6 +338,7 @@ func TestArgsGPT(t *testing.T) {
 		{func(r *Recipe) { r.Act = "swiglu" }, "-act swiglu"},
 		{func(r *Recipe) { r.Pos = "rope" }, "-pos rope"},
 		{func(r *Recipe) { r.Norm, r.Act, r.Pos = "rms", "swiglu", "rope" }, "-norm rms -act swiglu -pos rope"},
+		{func(r *Recipe) { r.Pos, r.Precision = "rope", "bf16-weights-sr" }, "-pos rope -precision bf16-weights-sr"},
 	}
 	for _, tt := range tests {
 		r := Phase7()
@@ -342,7 +351,8 @@ func TestArgsGPT(t *testing.T) {
 
 // TestShape: the parts of Shape beyond phase 4's appear only where they are
 // not its own, in a fixed order, and a GPT says T, d, h and L, and V, an untied
-// head, dropout, RMSNorm, SwiGLU and RoPE where it has them.
+// head, dropout, RMSNorm, SwiGLU, RoPE and bf16 products where it has them:
+// the precision bf16, and not the weights', which are the optimizer's.
 func TestShape(t *testing.T) {
 	r := small()
 	r.Layers, r.Residual, r.Gain, r.Norm = 3, true, 1, "batch"
@@ -372,6 +382,16 @@ func TestShape(t *testing.T) {
 	g.Norm, g.Act = "", ""
 	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g.Precision = "bf16"
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE, bf16 products"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	for _, p := range []string{"bf16-weights", "bf16-weights-sr"} {
+		g.Precision = p
+		if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE"; got != want {
+			t.Errorf("precision %s: Shape = %q, want %q", p, got, want)
+		}
 	}
 }
 
@@ -443,6 +463,73 @@ func TestNew(t *testing.T) {
 		}
 	}()
 	New(bad, c)
+}
+
+// TestNewPrecision (D12 of tasks/11-modern.md): the precision of a GPT's
+// recipe builds its model and its optimizer.
+//   - "" and bf16: an AdamW over the weights that the seed draws, with the
+//     products of the model in bf16 for bf16 alone.
+//   - bf16-weights and bf16-weights-sr: an optim.BF16 over that AdamW, which
+//     has rounded every weight to nearest, and after each step of a run every
+//     weight is still a bf16 number. Its name says how it rounds, and its
+//     run is that of an optim.BF16 over a model of the recipe, to the bit:
+//     to nearest, or stochastically by bits drawn from Seed + 5.
+func TestNewPrecision(t *testing.T) {
+	dir := testutil.CorpusDir(t, abText)
+	for _, tt := range []struct {
+		precision, name string
+		bf16, wrapped   bool
+	}{
+		{"", "AdamW, β₂ 0.999", false, false},
+		{"bf16", "AdamW, β₂ 0.999", true, false},
+		{"bf16-weights", "AdamW, β₂ 0.999, bf16 weights", false, true},
+		{"bf16-weights-sr", "AdamW, β₂ 0.999, bf16 weights rounded stochastically", false, true},
+	} {
+		r := smallGPT()
+		r.Precision, r.Seed = tt.precision, 7
+		c, err := Load(dir, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := New(r, c)
+		m := x.Model.(*gpt.Model)
+		_, wrapped := x.Opt.(*optim.BF16)
+		if m.Config.BF16 != tt.bf16 || wrapped != tt.wrapped || x.Name != tt.name {
+			t.Errorf("precision %q: BF16 %t, an optim.BF16 %t, named %q; want %t, %t, %q", tt.precision, m.Config.BF16, wrapped, x.Name, tt.bf16, tt.wrapped, tt.name)
+		}
+		seeds := gpt.New(m.Config, tensor.NewRNG(7))
+		for i, p := range m.Params() {
+			want := slices.Clone(seeds.Params()[i].W.Data)
+			if tt.wrapped {
+				for j, w := range want {
+					want[j] = tensor.RoundBF16(w)
+				}
+			}
+			if !testutil.SameBits(p.W.Data, want) {
+				t.Errorf("precision %q: parameter %d is not the seed's, rounded to nearest for bf16 weights: %t", tt.precision, i, tt.wrapped)
+			}
+		}
+		if !tt.wrapped {
+			continue
+		}
+		trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, x.TC)
+		for i, p := range m.Params() {
+			for _, w := range p.W.Data {
+				if w != tensor.RoundBF16(w) {
+					t.Fatalf("precision %q: parameter %d holds %v after training, not a bf16 number", tt.precision, i, w)
+				}
+			}
+		}
+		sr := tt.precision == "bf16-weights-sr"
+		y := New(r, c)
+		y.Opt = optim.NewBF16(optim.NewAdamW(y.Model.Params(), optim.AdamBeta1, r.Beta2, r.WD), sr, r.Seed+5)
+		trainer.Run(y.Model, c.IDs, y.Train, y.Val, y.Opt, y.TC)
+		for i, p := range y.Model.Params() {
+			if !testutil.SameBits(p.W.Data, m.Params()[i].W.Data) {
+				t.Errorf("precision %q: parameter %d differs from a run of an optim.BF16, stochastic %t, of the seed %d", tt.precision, i, sr, r.Seed+5)
+			}
+		}
+	}
 }
 
 // TestNewGPT: a run of a GPT recipe is the model of its shape over the corpus's

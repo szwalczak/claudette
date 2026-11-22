@@ -39,7 +39,8 @@ func noTensor(t *testing.T, what string, allocs, bytes float64, c Config, b, row
 // all, at every shape of allocShapes. What is left is the goroutines and
 // closures of the parallel ops and the lists of the parameters, which grow with
 // L, and not with B or T. With RoPE (D6 of tasks/11-modern.md) too, at the
-// first shape: the table of its turns grows in the first step alone.
+// first shape: the table of its turns grows in the first step alone; and with
+// BF16 (D12 there), whose rounded operands are buffers that the layers keep.
 func TestStepAllocatesNoTensor(t *testing.T) {
 	for _, s := range allocShapes {
 		c := allocConfig(s.t, s.l)
@@ -47,9 +48,10 @@ func TestStepAllocatesNoTensor(t *testing.T) {
 		noTensor(t, "a step", allocs, bytes, c, s.b, s.b*s.t)
 	}
 	s := allocShapes[0]
-	c := rope(allocConfig(s.t, s.l))
-	allocs, bytes := testutil.Allocated(2, newStep(c, s.b))
-	noTensor(t, "a step with RoPE", allocs, bytes, c, s.b, s.b*s.t)
+	for _, c := range []Config{rope(allocConfig(s.t, s.l)), bf16(allocConfig(s.t, s.l))} {
+		allocs, bytes := testutil.Allocated(2, newStep(c, s.b))
+		noTensor(t, "a step with "+options(c), allocs, bytes, c, s.b, s.b*s.t)
+	}
 }
 
 // TestTrainAndEvaluateAllocateNoTensor (D10): training and evaluation alternate
@@ -86,9 +88,10 @@ func TestTrainAndEvaluateAllocateNoTensor(t *testing.T) {
 // what the runtime allocates on its own under load does not count. A shift
 // allocates no tensor of its rows either: at a shift of 1 every id past T is
 // one, a prefill of T rows. So with RoPE too, whose table holds every
-// position of the window once it is full (D6 of tasks/11-modern.md).
+// position of the window once it is full (D6 of tasks/11-modern.md), and with
+// BF16, whose rounded operands are buffers too (D12 there).
 func TestGenerateAllocatesNoTensor(t *testing.T) {
-	for _, c := range []Config{allocConfig(256, 2), rope(allocConfig(256, 2))} {
+	for _, c := range []Config{allocConfig(256, 2), rope(allocConfig(256, 2)), bf16(allocConfig(256, 2))} {
 		generateAllocatesNoTensor(t, c)
 	}
 }

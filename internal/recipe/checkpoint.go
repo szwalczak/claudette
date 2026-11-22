@@ -36,7 +36,8 @@ type ckptHeader struct {
 }
 
 // stateful is what a checkpoint asks of an optimizer: its state as bytes.
-// optim.Adam and optim.SGD, which New builds, have it.
+// optim.Adam, optim.SGD and optim.BF16, whose state is its Adam's, which New
+// builds, have it.
 type stateful interface {
 	encoding.BinaryMarshaler
 	encoding.BinaryUnmarshaler

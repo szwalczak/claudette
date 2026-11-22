@@ -44,8 +44,17 @@ func rope(c Config) Config {
 	return c
 }
 
+// bf16 returns c with every product's operands in bf16 (D12 of
+// tasks/11-modern.md).
+func bf16(c Config) Config {
+	c.BF16 = true
+	return c
+}
+
 // options names the options of phase 11 that c takes, for a test's message.
-func options(c Config) string { return fmt.Sprintf("norm %q, act %q, pos %q", c.Norm, c.Act, c.Pos) }
+func options(c Config) string {
+	return fmt.Sprintf("norm %q, act %q, pos %q, bf16 %t", c.Norm, c.Act, c.Pos, c.BF16)
+}
 
 // mainModel is the model of D12 at a vocabulary of v.
 func mainModel(v int) Config { return Config{V: v, T: 64, D: 128, Heads: 4, L: 4} }

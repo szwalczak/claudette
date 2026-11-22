@@ -109,6 +109,11 @@ func (o *Adam) Step(lr float32) {
 	}
 }
 
+// Steps returns t, the steps taken: those of Step, and of the state that
+// UnmarshalBinary set. BF16's stochastic bits read it (D12 of
+// tasks/11-modern.md).
+func (o *Adam) Steps() int { return o.t }
+
 // adamPrefix starts the state of an Adam.
 const adamPrefix = "adam:"
 

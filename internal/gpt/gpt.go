@@ -13,7 +13,7 @@
 // Config, whose zero values are GPT-2's: an RMSNorm in the place of every
 // LayerNorm (Norm), a gated MLP, SwiGLU, in the place of GELU's (Act), and
 // rotary positions, RoPE, in the place of the learned table (Pos)
-// (tasks/11-modern.md).
+// (tasks/11-modern.md), and every product with its operands in bf16 (BF16).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -67,6 +67,13 @@ const defaultTableStd = 0.02
 // there): "", GPT-2's learned table P, added to the embedding, or "rope",
 // rotary positions, which turn the queries and keys of every head of every
 // block, with no table.
+//
+// BF16 rounds the two operands of every product of every pass to bf16, to
+// nearest, and sums in float32 (D12 of tasks/11-modern.md): the three of each
+// Linear, the six of attention's heads and the three of the head. Everything
+// else, the norms, the softmax, the activations, the loss, the residual adds
+// and the embedding's lookup, stays float32, and so do the parameters. Off,
+// the zero value, every bit is as before.
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
@@ -75,6 +82,7 @@ type Config struct {
 	Norm              string // "": LayerNorm, GPT-2's; "rms": RMSNorm
 	Act               string // "": GELU on 4d units, GPT-2's; "swiglu": SwiGLU on Hidden()
 	Pos               string // "": a learned table P, GPT-2's; "rope": rotary positions, no P
+	BF16              bool   // the products read their operands in bf16 (D12 of tasks/11-modern.md)
 }
 
 // Check returns an error unless New can build a model of the shape c: V from 1
@@ -216,10 +224,12 @@ func (c Config) branchStd() float32 {
 // attention turns its queries and keys by their positions in the window
 // instead, through one nn.Rotary that the blocks share (D6 of
 // tasks/11-modern.md). The head H is C itself, or with Untied a V×d table of
-// its own, and has no bias (D5). LN_f is a LayerNorm, or with Norm "rms" an
-// RMSNorm, as is every norm of the blocks. Backward runs the layers' Backward
-// in reverse order. Each layer keeps what its Backward needs, and the model
-// keeps Y. Config is a field, not embedded, as in mlp.Model.
+// its own, and has no bias (D5). With BF16, Z = bf(Y)·bf(H)ᵀ, and its
+// backward's products read bf(dZ), bf(Y) and bf(H). LN_f is a LayerNorm, or
+// with Norm "rms" an RMSNorm, as is every norm of the blocks. Backward runs
+// the layers' Backward in reverse order. Each layer keeps what its Backward
+// needs, and the model keeps Y. Config is a field, not embedded, as in
+// mlp.Model.
 //
 // Every layer keeps its results from one pass to the next, and so does the model
 // (D10 of tasks/08-tinystories.md): a training step allocates no tensor after its
@@ -248,6 +258,7 @@ type Model struct {
 	z, dz           *tensor.Tensor // the logits and ∂L/∂Z
 	dzT             *tensor.Tensor // dZᵀ, the copy that dH reads
 	dh, dy          *tensor.Tensor // dZᵀ·Y before it is added into Head.Grad, and dY = dZ·H
+	yr, dzr, hr     *tensor.Tensor // with BF16, the rounded Y (or picked rows), dZ and H that the head's products read
 	ce              nn.CrossEntropy
 	kv              []*nn.KV // Generate's cache: one per block, of capacity T (D6 of tasks/09-inference.md)
 }
@@ -402,17 +413,27 @@ func (m *Model) forward(ids []int, t int, drop *tensor.RNG, trace []Trace) *tens
 }
 
 // transposeHead makes Hᵀ (d×V), the copy of the head that the logits read,
-// from H as it is now. A pass of training or of an evaluation makes it again,
-// since the weights change between steps. A sample makes it once, at its
-// start, since they do not change during it (D6 of tasks/09-inference.md).
-func (m *Model) transposeHead() { m.hT = tensor.TransposeInto(m.hT, m.Head.W) }
+// from H as it is now, rounded to bf16 with BF16. A pass of training or of an
+// evaluation makes it again, since the weights change between steps. A sample
+// makes it once, at its start, since they do not change during it (D6 of
+// tasks/09-inference.md).
+func (m *Model) transposeHead() {
+	m.hT = tensor.TransposeInto(m.hT, m.Head.W)
+	m.bf(&m.hT, m.hT)
+}
 
 // head returns Z = Y·Hᵀ for the rows of y, in the model's buffer of the logits,
 // through the Hᵀ of the last transposeHead: the last line of forward, of logits
-// and of next.
+// and of next. With BF16 it reads bf(Y), a copy, and y stays as it is.
 func (m *Model) head(y *tensor.Tensor) *tensor.Tensor {
-	m.z = tensor.MatMulInto(m.z, y, m.hT)
+	m.z = tensor.MatMulInto(m.z, m.bf(&m.yr, y), m.hT)
 	return m.z
+}
+
+// bf returns what a product of the head reads of x, through *buf, a buffer of
+// the model's: nn.Operand at Config.BF16 (D12 of tasks/11-modern.md).
+func (m *Model) bf(buf **tensor.Tensor, x *tensor.Tensor) *tensor.Tensor {
+	return nn.Operand(m.Config.BF16, buf, x)
 }
 
 // embed returns E = C[x] + P[p] (r×d) for r ids x at the positions p, in the
@@ -482,7 +503,7 @@ func (m *Model) pick(y *tensor.Tensor, rows []int) *tensor.Tensor {
 // of the loss into the Grad of every parameter (derivations 6 and 7):
 //
 //	dH += dZᵀ·Y            V×d: with a tied head, the same Grad as C's
-//	dY  = dZ·H             (B·t)×d
+//	dY  = dZ·H             (B·t)×d; with BF16 both read bf(dZ), bf(Y) and bf(H)
 //	dX_L = LN_f.Backward(dY)
 //	dX_{ℓ−1} = Block.Backward(dX_ℓ),   ℓ = L … 1
 //	dE  = R.Backward(dX₀)
@@ -503,11 +524,11 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 		panic(fmt.Sprintf("gpt: Backward: dz has shape %v, want %d×%d", dz.Shape, m.y.Shape[0], m.Config.V))
 	}
 	m.dzT = tensor.TransposeInto(m.dzT, dz)
-	m.dh = tensor.MatMulInto(m.dh, m.dzT, m.y)
+	m.dh = tensor.MatMulInto(m.dh, m.bf(&m.dzT, m.dzT), m.bf(&m.yr, m.y))
 	for i, g := range m.dh.Data {
 		m.Head.Grad.Data[i] += g
 	}
-	m.dy = tensor.MatMulInto(m.dy, dz, m.Head.W)
+	m.dy = tensor.MatMulInto(m.dy, m.bf(&m.dzr, dz), m.bf(&m.hr, m.Head.W))
 	dx := m.Norm.Backward(m.dy)
 	for l, b := range slices.Backward(m.Blocks) {
 		if trace != nil {

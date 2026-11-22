@@ -9,9 +9,10 @@
 // derived for the bigram model of phase 3 (tasks/03-bigram.md, derivations
 // 4–6), and moved here when the MLP became their second user. The losses of
 // every row of a batch in one call came with GPT-2's evaluation (phase 10,
-// tasks/10-gpt2.md). RMSNorm, SwiGLU and rotary positions (Rotary), and the
-// Norm and Activation interfaces that the models share, are phase 11's
-// (tasks/11-modern.md).
+// tasks/10-gpt2.md). RMSNorm, SwiGLU and rotary positions (Rotary), the Norm
+// and Activation interfaces that the models share, and the products of a
+// Linear and of attention's heads with their operands in bf16 (BF16), are
+// phase 11's (tasks/11-modern.md).
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in

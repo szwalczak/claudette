@@ -795,7 +795,8 @@ func TestSampleByHand(t *testing.T) {
 // a shift of 1 it is Sample, for 3T ids from prompts shorter than T, of T and
 // longer, with LayerNorm, with RMSNorm, with SwiGLU and with RoPE, whose
 // windows start again from position 0 at each shift, and with all three
-// (steps 4 to 6 of tasks/11-modern.md). Each
+// (steps 4 to 6 of tasks/11-modern.md); and with every product in bf16, alone
+// and with the three (step 10 there). Each
 // draws one number per id, so the generator stands where the definition's does.
 // A caller that stops after k ids leaves the generator k
 // draws on; the prompt was copied when Generate was called; and a second range
@@ -805,7 +806,7 @@ func TestGenerate(t *testing.T) {
 	c := sharp(2)
 	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 	ref := settings()
-	for _, c := range []Config{c, rms(c), swiglu(c), rope(c), rms(swiglu(rope(c)))} {
+	for _, c := range []Config{c, rms(c), swiglu(c), rope(c), rms(swiglu(rope(c))), bf16(c), bf16(rms(swiglu(rope(c))))} {
 		m := New(c, tensor.NewRNG(1))
 		for k, s := range settings() {
 			for _, l := range []int{1, c.T, 2 * c.T} {

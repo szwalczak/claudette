@@ -391,13 +391,17 @@ func TestPageContrast(t *testing.T) {
 
 // kinds returns the fields of recipe.Recipe as logic.mjs's fields has them:
 // for each, in order, its JSON key and the kind of its value, "int" for a
-// whole number, "float", "bool", or "choice" for a string.
+// whole number, "float", "bool", or "choice" for a string. A field whose JSON
+// is left out at its zero value (omitempty) is not the page's: the precision,
+// which stays out of the studio (D16 of tasks/11-modern.md).
 func kinds() [][2]string {
 	kind := map[reflect.Kind]string{reflect.Int: "int", reflect.Uint64: "int", reflect.Float64: "float",
 		reflect.Bool: "bool", reflect.String: "choice"}
 	var fields [][2]string
 	for f := range reflect.TypeFor[recipe.Recipe]().Fields() {
-		fields = append(fields, [2]string{f.Tag.Get("json"), kind[f.Type.Kind()]})
+		if key, opt, _ := strings.Cut(f.Tag.Get("json"), ","); opt != "omitempty" {
+			fields = append(fields, [2]string{key, kind[f.Type.Kind()]})
+		}
 	}
 	return fields
 }

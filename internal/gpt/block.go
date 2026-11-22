@@ -44,7 +44,8 @@ type Block struct {
 // tasks/11-modern.md). Its norms, of the kind c.Norm, start at γ = 1 and draw
 // nothing, and so does its activation. With c.Pos "rope" its attention turns
 // by an nn.Rotary of its own, which draws nothing either (D6 there); a model's
-// blocks share one.
+// blocks share one. With c.BF16 its four Linears and its attention's heads
+// read the operands of their products in bf16 (D12 there).
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func NewBlock(c Config, rng *tensor.RNG) *Block {
@@ -69,6 +70,7 @@ func newBlock(c Config, rng *tensor.RNG, rot *nn.Rotary) *Block {
 		act:  c.newActivation(),
 	}
 	b.Attn.Rotary = rot
+	b.Attn.BF16, b.Attn.Proj.BF16, b.Attn.Out.BF16, b.Fc1.BF16, b.Fc2.BF16 = c.BF16, c.BF16, c.BF16, c.BF16, c.BF16
 	return b
 }
 

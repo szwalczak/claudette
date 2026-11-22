@@ -25,15 +25,30 @@ import (
 // for a large batch, to the same bits (D8 and D9 of tasks/08-tinystories.md).
 // A forward and a backward pass cost 6 FLOPs per weight per example: 2·B·I·O
 // for the product, and 4·B·I·O for the two of Backward.
+//
+// With BF16, each of the three products reads its two operands rounded to
+// bf16, to nearest (tensor.RoundBF16), and sums in float32 as before, its
+// result float32 (D12 and derivation 7 of tasks/11-modern.md):
+//
+//	Y  = bf(X)·bf(W) + 1·bᵀ,   dW = bf(X)ᵀ·bf(dY),   dX = bf(dY)·bf(W)ᵀ
+//
+// A product of two bf16 numbers is exact in float32, so each sum adds the
+// exact products of the rounded operands, in the order of the float32 kernel.
+// The bias and its column sums do not multiply, and stay as they are: db
+// sums dY itself. The layer keeps its rounded copies as buffers. W is not
+// changed: the master weights stay float32, as mixed precision keeps them.
 type Linear struct {
 	W, B *Param
+	BF16 bool           // round the operands of the three products to bf16 (D12 of tasks/11-modern.md)
 	x    *tensor.Tensor // the input of the last Forward, for Backward (D3)
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from call to call.
 	y, dx  *tensor.Tensor // the results of Forward and Backward
-	xT, wT *tensor.Tensor // Xᵀ and Wᵀ, the copies that the products of Backward read
+	xT, wT *tensor.Tensor // Xᵀ and Wᵀ, the copies that the products of Backward read, rounded with BF16
 	dw     *tensor.Tensor // Xᵀ·dY, before it is added into W.Grad
 	sums   []float64      // the column sums of dY
+	xr, wr *tensor.Tensor // with BF16, X and W rounded for Forward's product
+	dyr    *tensor.Tensor // with BF16, dY rounded for Backward's two
 }
 
 // NewLinear returns a layer with in inputs and out outputs: W (in×out) drawn
@@ -57,7 +72,8 @@ func (l *Linear) Params() []*Param { return []*Param{l.W, l.B} }
 
 // Forward returns Y = X·W + 1·bᵀ (B×O) for x (B×I), the layer's own tensor
 // until the next Forward, and keeps x, not a copy, for Backward: x must not
-// change until then. A view is read through MatMul, which copies it.
+// change until then. A view is read through MatMul, which copies it, or with
+// BF16 through its rounding. With BF16 the product reads bf(X) and bf(W).
 //
 // Panics unless x is a B×I matrix.
 func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
@@ -65,7 +81,7 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 	if len(x.Shape) != 2 || x.Shape[1] != in {
 		panic(fmt.Sprintf("nn: Linear.Forward: x has shape %v, want B×%d", x.Shape, in))
 	}
-	l.y = tensor.MatMulInto(l.y, x, l.W.W)
+	l.y = tensor.MatMulInto(l.y, Operand(l.BF16, &l.xr, x), Operand(l.BF16, &l.wr, l.W.W))
 	y, rows := l.y, x.Shape[0]
 	byRows(rows, out, func(lo, hi int) {
 		for r := lo; r < hi; r++ {
@@ -84,7 +100,8 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 // dX = dY·Wᵀ (B×I), the layer's own tensor until the next Backward. The column
 // sums run in float64 and are rounded once before they are added. Gradients
 // accumulate (D3): two calls with the same dy add twice, exactly. A view is read
-// through Contiguous.
+// through Contiguous. With BF16 the products read bf(X)ᵀ, bf(dY) and bf(W)ᵀ, and
+// the column sums dY itself.
 //
 // Panics if no Forward came before, or unless dy is B×O for the B of that
 // Forward; both are checked before anything is added.
@@ -99,7 +116,9 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	dy = dy.Contiguous()
 
 	l.xT = tensor.TransposeInto(l.xT, l.x)
-	l.dw = tensor.MatMulInto(l.dw, l.xT, dy)
+	Operand(l.BF16, &l.xT, l.xT)
+	dyr := Operand(l.BF16, &l.dyr, dy)
+	l.dw = tensor.MatMulInto(l.dw, l.xT, dyr)
 	for i, g := range l.dw.Data {
 		l.W.Grad.Data[i] += g
 	}
@@ -117,6 +136,23 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 		}
 	})
 	l.wT = tensor.TransposeInto(l.wT, l.W.W)
-	l.dx = tensor.MatMulInto(l.dx, dy, l.wT)
+	Operand(l.BF16, &l.wT, l.wT)
+	l.dx = tensor.MatMulInto(l.dx, dyr, l.wT)
 	return l.dx
+}
+
+// Operand returns what a product reads of its operand x (D12 of
+// tasks/11-modern.md): x itself, or with bf16 x rounded to bf16 to nearest, in
+// *buf, a buffer that the caller keeps, which it sets to tensor.RoundBF16Into's
+// result. *buf may be x itself, a contiguous copy that the caller owns, which
+// is then rounded in place. Without bf16 *buf is left as it is. The rounding
+// runs on every core above tensor.ParallelWork entries: it is for a product
+// of tensor.MatMulInto, outside a parallel loop's unit, as Linear's three and
+// a GPT's head's are (attention's heads round on their own goroutine).
+func Operand(bf16 bool, buf **tensor.Tensor, x *tensor.Tensor) *tensor.Tensor {
+	if !bf16 {
+		return x
+	}
+	*buf = tensor.RoundBF16Into(*buf, x)
+	return *buf
 }

@@ -32,6 +32,15 @@ func ckptRecipes() []Recipe {
 	return []Recipe{g, m}
 }
 
+// bf16Weights is ckptRecipes' GPT without dropout, its weights stored in bf16
+// and rounded stochastically (D12 of tasks/11-modern.md): the precision whose
+// rounding draws bits, from the steps of its AdamW.
+func bf16Weights() Recipe {
+	r := ckptRecipes()[0]
+	r.Dropout, r.Precision = 0, "bf16-weights-sr"
+	return r
+}
+
 // trained trains x on c by trainer.Run with x.TC, writing its checkpoint at every
 // point into path, and closing Done after the point at step stop (−1: never). It
 // returns the log as CSV.
@@ -57,13 +66,16 @@ func trained(t *testing.T, x *Run, c *Corpus, path string, stop int) []byte {
 // checkpoint written there, writes the CSV of the run straight through, to the
 // byte, and the checkpoint it writes at the end is that run's, to the byte: the
 // same weights, moments, generators and log. It holds for a GPT with dropout in
-// 2 micro-batches under AdamW and for an MLP with BatchNorm under SGD with
-// momentum. The header says the recipe, the step and the log so far as CSV. A run
-// resumed from its last point takes no step and writes no checkpoint.
+// 2 micro-batches under AdamW, for an MLP with BatchNorm under SGD with
+// momentum, and for a GPT whose weights are stored in bf16 and rounded
+// stochastically, by bits of AdamW's step count (step 10 of
+// tasks/11-modern.md). The header says the recipe, the step and the log so far
+// as CSV. A run resumed from its last point takes no step and writes no
+// checkpoint.
 func TestResume(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
-	for _, r := range ckptRecipes() {
-		t.Run(r.Model, func(t *testing.T) {
+	for _, r := range append(ckptRecipes(), bf16Weights()) {
+		t.Run(r.Model+r.Precision, func(t *testing.T) {
 			c, err := Load(dir, r)
 			if err != nil {
 				t.Fatal(err)

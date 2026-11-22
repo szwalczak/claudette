@@ -24,7 +24,9 @@
 // outside a report (Corpus.MeanError, report.go). tasks/10b-gpu.md added a GPT's
 // passes on another device, over the model's own parameters, which a run trains
 // and scores with (Passes, Scorer): the GPU's, which cmd/train -gpu sets, while
-// the package itself knows no GPU.
+// the package itself knows no GPU. tasks/11-modern.md added a GPT's norm,
+// activation and positions (Norm, Act, Pos), and its precision, the
+// products or the weights in bf16 (Precision).
 package recipe
 
 import (
@@ -71,41 +73,49 @@ const (
 // GELU, or swiglu. Pos is a GPT's alone: "", GPT-2's learned table, or rope.
 // "" is the one spelling of each of GPT-2's choices, which the JSON of every
 // checkpoint of phases 7 to 10 holds in norm and act, and reads as "" in a pos
-// it does not hold.
+// it does not hold. Precision is a GPT's too, under AdamW (D12 of
+// tasks/11-modern.md): "", float32; bf16, every product's operands rounded to
+// bf16 (gpt.Config.BF16); bf16-weights, every parameter stored in bf16,
+// rounded to nearest after each step (optim.BF16); or bf16-weights-sr, the
+// same, rounded stochastically by bits drawn from Seed + 5. Its JSON leaves
+// it out at "", so that a recipe in float32 writes the JSON of every
+// checkpoint before it, and the studio's page, which has no field for it
+// (D16 there), reads and sends a recipe's JSON as before.
 type Recipe struct {
-	Corpus    string  `json:"corpus"`     // shakespeare or pan-tadeusz
-	Cut       int     `json:"cut"`        // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
-	TrainFrac float64 `json:"train-frac"` // the share of the train chunks trained on, in (0, 1], drawn whole
-	Vocab     int     `json:"vocab"`      // a GPT's: the V of a BPE tokenizer that cmd/tokenize wrote; 0: characters
-	Model     string  `json:"model"`      // mlp or gpt
-	Context   int     `json:"context"`    // n, 1 to mlp.MaxContext; a GPT's T
-	Emb       int     `json:"emb"`        // d
-	Layers    int     `json:"layers"`     // L
-	Heads     int     `json:"heads"`      // a GPT's h, a divisor of d
-	Untied    bool    `json:"untied"`     // a GPT's: the head has a table of its own (D5 of tasks/07-gpt.md)
-	Dropout   float64 `json:"dropout"`    // a GPT's p, in [0, 1) in float32 (D11 of tasks/07-gpt.md)
-	Hidden    int     `json:"hidden"`     // H
-	Norm      string  `json:"norm"`       // an MLP's none, layer or batch; a GPT's "" (LayerNorm) or rms
-	Residual  bool    `json:"residual"`   // the skips of derivation 7 of tasks/05-deep.md; needs L ≥ 2
-	Gain      float64 `json:"gain"`       // the g of W₂ … W_L; 0: the activation's own; needs L ≥ 2 if above 0
-	Act       string  `json:"act"`        // an MLP's tanh or gelu; a GPT's "" (GELU) or swiglu
-	Pos       string  `json:"pos"`        // a GPT's "" (a learned table) or rope (D6 of tasks/11-modern.md)
-	Opt       string  `json:"opt"`        // sgd, adam or adamw
-	LR        float64 `json:"lr"`         // η, the peak of the schedule
-	Momentum  float64 `json:"momentum"`   // sgd's μ, in [0, 1)
-	Beta2     float64 `json:"beta2"`      // adam's and adamw's β₂, in [0, 1); their β₁ is optim.AdamBeta1
-	L2        float64 `json:"l2"`         // sgd's and adam's λ, on the weights and embeddings
-	WD        float64 `json:"wd"`         // adamw's decoupled λ, on the weights and embeddings
-	Sched     string  `json:"sched"`      // drop or cosine
-	Drop      float64 `json:"drop"`       // drop's share of the steps at η before η/10, in (0, 1]
-	Warmup    int     `json:"warmup"`     // cosine's steps of warmup, 0 to Steps
-	Clip      float64 `json:"clip"`       // the global norm of the gradient's clipping; 0: never
-	Batch     int     `json:"batch"`      // B
-	Accum     int     `json:"accum"`      // k, the micro-batches of a step's B, a divisor of B; 1: the batch whole (D11 of tasks/08-tinystories.md)
-	Steps     int     `json:"steps"`      // the steps of training
-	Every     int     `json:"every"`      // the steps between two points of the log
-	Eval      int     `json:"eval"`       // the positions of each column of the log, in whole chunks or stories drawn at random; 0: all of val (D13 of tasks/08-tinystories.md)
-	Seed      uint64  `json:"seed"`       // draws the initialization and a GPT's masks, Seed + 1 the batches, a report's sample Seed + 2, and at eval > 0 the val column Seed + 3 and the train column Seed + 4
+	Corpus    string  `json:"corpus"`              // shakespeare or pan-tadeusz
+	Cut       int     `json:"cut"`                 // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
+	TrainFrac float64 `json:"train-frac"`          // the share of the train chunks trained on, in (0, 1], drawn whole
+	Vocab     int     `json:"vocab"`               // a GPT's: the V of a BPE tokenizer that cmd/tokenize wrote; 0: characters
+	Model     string  `json:"model"`               // mlp or gpt
+	Context   int     `json:"context"`             // n, 1 to mlp.MaxContext; a GPT's T
+	Emb       int     `json:"emb"`                 // d
+	Layers    int     `json:"layers"`              // L
+	Heads     int     `json:"heads"`               // a GPT's h, a divisor of d
+	Untied    bool    `json:"untied"`              // a GPT's: the head has a table of its own (D5 of tasks/07-gpt.md)
+	Dropout   float64 `json:"dropout"`             // a GPT's p, in [0, 1) in float32 (D11 of tasks/07-gpt.md)
+	Hidden    int     `json:"hidden"`              // H
+	Norm      string  `json:"norm"`                // an MLP's none, layer or batch; a GPT's "" (LayerNorm) or rms
+	Residual  bool    `json:"residual"`            // the skips of derivation 7 of tasks/05-deep.md; needs L ≥ 2
+	Gain      float64 `json:"gain"`                // the g of W₂ … W_L; 0: the activation's own; needs L ≥ 2 if above 0
+	Act       string  `json:"act"`                 // an MLP's tanh or gelu; a GPT's "" (GELU) or swiglu
+	Pos       string  `json:"pos"`                 // a GPT's "" (a learned table) or rope (D6 of tasks/11-modern.md)
+	Precision string  `json:"precision,omitempty"` // a GPT's "" (float32), bf16, bf16-weights or bf16-weights-sr (D12 of tasks/11-modern.md); needs adamw
+	Opt       string  `json:"opt"`                 // sgd, adam or adamw
+	LR        float64 `json:"lr"`                  // η, the peak of the schedule
+	Momentum  float64 `json:"momentum"`            // sgd's μ, in [0, 1)
+	Beta2     float64 `json:"beta2"`               // adam's and adamw's β₂, in [0, 1); their β₁ is optim.AdamBeta1
+	L2        float64 `json:"l2"`                  // sgd's and adam's λ, on the weights and embeddings
+	WD        float64 `json:"wd"`                  // adamw's decoupled λ, on the weights and embeddings
+	Sched     string  `json:"sched"`               // drop or cosine
+	Drop      float64 `json:"drop"`                // drop's share of the steps at η before η/10, in (0, 1]
+	Warmup    int     `json:"warmup"`              // cosine's steps of warmup, 0 to Steps
+	Clip      float64 `json:"clip"`                // the global norm of the gradient's clipping; 0: never
+	Batch     int     `json:"batch"`               // B
+	Accum     int     `json:"accum"`               // k, the micro-batches of a step's B, a divisor of B; 1: the batch whole (D11 of tasks/08-tinystories.md)
+	Steps     int     `json:"steps"`               // the steps of training
+	Every     int     `json:"every"`               // the steps between two points of the log
+	Eval      int     `json:"eval"`                // the positions of each column of the log, in whole chunks or stories drawn at random; 0: all of val (D13 of tasks/08-tinystories.md)
+	Seed      uint64  `json:"seed"`                // draws the initialization and a GPT's masks, Seed + 1 the batches, a report's sample Seed + 2, at eval > 0 the val column Seed + 3 and the train column Seed + 4, and bf16-weights-sr's bits Seed + 5
 }
 
 // Phase4 returns phase 4's main model (D6 of tasks/04-mlp.md), which is
@@ -160,7 +170,7 @@ func (r Recipe) config(v int) mlp.Config {
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
 	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout),
-		Norm: r.Norm, Act: r.Act, Pos: r.Pos}
+		Norm: r.Norm, Act: r.Act, Pos: r.Pos, BF16: r.Precision == "bf16"}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -176,7 +186,8 @@ func (r Recipe) Pad() int {
 // checkModel returns an error unless r's model is one that New can build: an
 // unknown model; a shape that mlp.Config.Check or gpt.Config.Check refuses
 // (D5), a GPT's norm, activation and positions among it; a field that the
-// model does not read and is not 0, or "" for an MLP's pos; a Vocab that is
+// model does not read and is not 0, or "" for an MLP's pos and precision; a
+// GPT's precision that is not one of D12's; a Vocab that is
 // not 0 or the 256 bytes and more, which is what
 // cmd/tokenize writes; and a Cut on tokens, since a Cut counts characters.
 func (r Recipe) checkModel() error {
@@ -195,6 +206,8 @@ func (r Recipe) checkModel() error {
 			return fmt.Errorf("dropout = %v with model mlp: dropout is a GPT's", r.Dropout)
 		case r.Pos != "":
 			return fmt.Errorf("pos = %q with model mlp: the positions of a window are a GPT's", r.Pos)
+		case r.Precision != "":
+			return fmt.Errorf("precision = %q with model mlp: training in bf16 is a GPT's", r.Precision)
 		}
 		return r.config(1).Check()
 	case GPT:
@@ -209,6 +222,8 @@ func (r Recipe) checkModel() error {
 			return fmt.Errorf("vocab = %d, want 0 for characters, or at least the 256 bytes", r.Vocab)
 		case r.Vocab != 0 && r.Cut != 0:
 			return fmt.Errorf("cut = %d with vocab = %d: a cut counts characters", r.Cut, r.Vocab)
+		case r.Precision != "" && r.Precision != "bf16" && r.Precision != "bf16-weights" && r.Precision != "bf16-weights-sr":
+			return fmt.Errorf(`precision = %q, want "" (float32), bf16 (the products), bf16-weights or bf16-weights-sr (the weights, to nearest or stochastically)`, r.Precision)
 		}
 		return r.gptConfig(1).Check()
 	}
@@ -226,7 +241,8 @@ func (r Recipe) checkModel() error {
 // that is not a finite norm ≥ 0; a setting of the optimizer or the schedule
 // out of its range if it is read, and not 0 if it is not; and a schedule that
 // gives some step a rate that is 0 in float32, such as the first of a long
-// warmup from a tiny rate.
+// warmup from a tiny rate. A precision other than "" needs adamw (D12 of
+// tasks/11-modern.md).
 func (r Recipe) Check() error {
 	if err := r.checkModel(); err != nil {
 		return err
@@ -234,6 +250,8 @@ func (r Recipe) Check() error {
 	switch {
 	case r.Opt != "sgd" && r.Opt != "adam" && r.Opt != "adamw":
 		return fmt.Errorf("unknown optimizer %q: want sgd, adam or adamw", r.Opt)
+	case r.Precision != "" && r.Opt != "adamw":
+		return fmt.Errorf("precision = %s with -opt %s: training in bf16 is measured under adamw (D12 of tasks/11-modern.md)", r.Precision, r.Opt)
 	case r.Sched != "drop" && r.Sched != "cosine":
 		return fmt.Errorf("unknown schedule %q: want drop or cosine", r.Sched)
 	case r.Batch < 1:
@@ -345,6 +363,7 @@ func (r Recipe) Args() []string {
 		{"gain", g(r.Gain), g(d.Gain)},
 		{"act", r.Act, d.Act},
 		{"pos", r.Pos, d.Pos},
+		{"precision", r.Precision, d.Precision},
 		{"opt", r.Opt, d.Opt},
 		{"lr", g(r.LR), lr},
 		{"momentum", g(r.Momentum), g(d.Momentum)},
@@ -384,7 +403,8 @@ func g(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
 // tanh". A GPT: T, d, h and L, V on tokens, "untied" for an untied head, the
 // dropout if any, and the options of phase 11 where they are not GPT-2's, so
 // that the reports of phases 7 to 10 stay as they were, as "T = 64, d = 128,
-// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE".
+// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE", and
+// ", bf16 products" for the precision bf16, which is the model's.
 func (r Recipe) Shape() string {
 	if r.Model == GPT {
 		s := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d", r.Context, r.Emb, r.Heads, r.Layers)
@@ -405,6 +425,9 @@ func (r Recipe) Shape() string {
 		}
 		if r.Pos == "rope" {
 			s += ", RoPE"
+		}
+		if r.Precision == "bf16" {
+			s += ", bf16 products"
 		}
 		return s
 	}
@@ -431,13 +454,25 @@ func (r Recipe) Shape() string {
 // its name and its regularization as a report gives them: the name
 // "momentum 0.9", "Adam, β₂ 0.999" or "AdamW, β₂ 0.999", and "" for SGD
 // without momentum, so that phase 4's report and chart stay as they were;
-// and "l2 0.01" or, for AdamW, "weight decay 0.01".
+// and "l2 0.01" or, for AdamW, "weight decay 0.01". With the precision
+// bf16-weights or bf16-weights-sr, the AdamW stores its parameters in bf16
+// (optim.BF16), which rounds them at once, and its name says so: "AdamW,
+// β₂ 0.95, bf16 weights" and "…, bf16 weights rounded stochastically" (D12
+// of tasks/11-modern.md).
 func (r Recipe) optimizer(params []*nn.Param) (opt optim.Optimizer, name, decay string) {
 	switch r.Opt {
 	case "adam":
 		return optim.NewAdam(params, optim.AdamBeta1, r.Beta2, r.L2), fmt.Sprintf("Adam, β₂ %v", r.Beta2), fmt.Sprintf("l2 %v", r.L2)
 	case "adamw":
-		return optim.NewAdamW(params, optim.AdamBeta1, r.Beta2, r.WD), fmt.Sprintf("AdamW, β₂ %v", r.Beta2), fmt.Sprintf("weight decay %v", r.WD)
+		o := optim.NewAdamW(params, optim.AdamBeta1, r.Beta2, r.WD)
+		name, decay = fmt.Sprintf("AdamW, β₂ %v", r.Beta2), fmt.Sprintf("weight decay %v", r.WD)
+		switch r.Precision {
+		case "bf16-weights":
+			return optim.NewBF16(o, false, r.Seed+5), name + ", bf16 weights", decay
+		case "bf16-weights-sr":
+			return optim.NewBF16(o, true, r.Seed+5), name + ", bf16 weights rounded stochastically", decay
+		}
+		return o, name, decay
 	}
 	if r.Momentum != 0 {
 		name = fmt.Sprintf("momentum %v", r.Momentum)

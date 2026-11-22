@@ -60,10 +60,14 @@ func grads(m *gpt.Model) [][]float32 {
 // over the whole (step 6's Results): the gradients of the parameters differ
 // in size by orders. m's gradients end at 0.
 func gradFloor(m *gpt.Model, ids []uint16, ends []int) (cpu [][]float32, deltas []float64) {
-	ws := weights(m)
-	nudged := testutil.Nudged(ws, 3)
+	return gradFloorOver(m, ids, ends, []uint64{3})
+}
+
+// gradFloorOver is gradFloor with the weights nudged from each of seeds in
+// turn, each Δ the largest of theirs (derivation 11 of tasks/11-modern.md).
+func gradFloorOver(m *gpt.Model, ids []uint16, ends []int, seeds []uint64) (cpu [][]float32, deltas []float64) {
 	for _, p := range m.Params() {
-		g, delta := testutil.Floor(ws, nudged, func() []float32 {
+		g, delta := floorOver(m, seeds, func() []float32 {
 			m.ZeroGrad()
 			m.LossGrad(ids, ends)
 			return p.Grad.Data

@@ -200,29 +200,9 @@ func kernels(c *Context) []kernel { return []kernel{{"tiled", c.MatMul}, {"plain
 // the runs; t's cleanup releases the buffer.
 func checkProducts(t *testing.T, c *Context, mul mulFunc, ps []product) ([]placed, []float32) {
 	t.Helper()
-	pl, size := place(ps)
-	buf := c.Device().NewBuffer(4 * size)
-	t.Cleanup(buf.Release)
+	pl, buf, isC := operands(t, c, ps)
+	size := len(isC)
 	f, u := buf.Floats(), buf.Uint32s()
-	for i := range u {
-		u[i] = canary
-	}
-	isC := make([]bool, size)
-	r := tensor.NewRNG(1)
-	for i := range pl {
-		p := &pl[i]
-		p.a.Buf, p.b.Buf, p.c.Buf = buf, buf, buf
-		for _, m := range []Mat{p.a, p.b} {
-			each(m, func(i1, i2, i, j int) { f[at(m, i1, i2, i, j)] = float32(r.Normal()) })
-		}
-		each(p.c, func(i1, i2, i, j int) {
-			x := at(p.c, i1, i2, i, j)
-			isC[x] = true
-			if p.beta != 0 {
-				f[x] = float32(r.Normal())
-			}
-		})
-	}
 	before := slices.Clone(u)
 	run := func() time.Duration {
 		b := c.Device().Begin()
@@ -270,6 +250,40 @@ func checkProducts(t *testing.T, c *Context, mul mulFunc, ps []product) ([]place
 	t.Logf("%d products, %v of the GPU's time; the largest error of an entry against its bound: %s",
 		len(ps), gpu, strings.Join(ratios, ", "))
 	return pl, f
+}
+
+// operands places the products ps in a buffer of c's device (place), whose
+// every float32 is a canary but the entries of the operands: those of A and
+// B drawn from N(0, 1), and those of C drawn too where β ≠ 0, so that a C
+// read at β = 0 gives a NaN. It returns the products, with the buffer in
+// each Mat, the buffer, which t's cleanup releases, and which of its
+// float32s are an entry of a C.
+func operands(t *testing.T, c *Context, ps []product) ([]placed, *metal.Buffer, []bool) {
+	t.Helper()
+	pl, size := place(ps)
+	buf := c.Device().NewBuffer(4 * size)
+	t.Cleanup(buf.Release)
+	f, u := buf.Floats(), buf.Uint32s()
+	for i := range u {
+		u[i] = canary
+	}
+	isC := make([]bool, size)
+	r := tensor.NewRNG(1)
+	for i := range pl {
+		p := &pl[i]
+		p.a.Buf, p.b.Buf, p.c.Buf = buf, buf, buf
+		for _, m := range []Mat{p.a, p.b} {
+			each(m, func(i1, i2, i, j int) { f[at(m, i1, i2, i, j)] = float32(r.Normal()) })
+		}
+		each(p.c, func(i1, i2, i, j int) {
+			x := at(p.c, i1, i2, i, j)
+			isC[x] = true
+			if p.beta != 0 {
+				f[x] = float32(r.Normal())
+			}
+		})
+	}
+	return pl, buf, isC
 }
 
 // shapeProducts are every m, n and k of sizes, dense, with each pair of

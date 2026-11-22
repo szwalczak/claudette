@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -61,17 +62,28 @@ type job struct {
 	Data   uint64        `json:"data"`
 }
 
+// lostPoint is what an optimizer that stores the weights in bf16 counts
+// between two points of a run's log (optim.BF16.Lost, step 10 of
+// tasks/11-modern.md): the point's step, the numbers that AdamW's steps since
+// the point before moved, and those of them that the rounding put back.
+type lostPoint struct {
+	Step  int `json:"step"`
+	Lost  int `json:"lost"`
+	Moved int `json:"moved"`
+}
+
 // result is what a run of a job leaves in its JSON file.
 type result struct {
-	Job       job     `json:"job"`
-	Params    int     `json:"params"`
-	Taken     int     `json:"taken"`     // the steps taken: Recipe.Steps, or fewer for a run that stopped
-	Diverged  bool    `json:"diverged"`  // the last point's (trainer.Point.Diverged)
-	Val       float64 `json:"val"`       // all of val at S = T/2, in nats, the run's number (D2); 0 if Diverged
-	Steps     float64 `json:"steps"`     // seconds of the steps, the time between evaluations (clocked)
-	Evals     float64 `json:"evals"`     // seconds of the evaluations, the log's points and the last val
-	Evaluated int     `json:"evaluated"` // positions scored by those evaluations
-	Device    string  `json:"device"`
+	Job       job         `json:"job"`
+	Params    int         `json:"params"`
+	Taken     int         `json:"taken"`     // the steps taken: Recipe.Steps, or fewer for a run that stopped
+	Diverged  bool        `json:"diverged"`  // the last point's (trainer.Point.Diverged)
+	Val       float64     `json:"val"`       // all of val at S = T/2, in nats, the run's number (D2); 0 if Diverged
+	Steps     float64     `json:"steps"`     // seconds of the steps, the time between evaluations (clocked)
+	Evals     float64     `json:"evals"`     // seconds of the evaluations, the log's points and the last val
+	Evaluated int         `json:"evaluated"` // positions scored by those evaluations
+	Device    string      `json:"device"`
+	Lost      []lostPoint `json:"lost,omitempty"` // at each point of the log, if the optimizer counts its lost updates
 }
 
 // speed returns the tokens a second of r's steps: the windows of every step
@@ -216,7 +228,10 @@ func readLog(path string) ([]trainer.Point, error) {
 // timed by the clock. Its passes and optimizer are clocked's, which time
 // them and keep the last Loss. The run's number is that last Loss, which
 // TrainAndReport takes over all of val at S = T/2 at the end of a run that
-// did not diverge (at Eval = 0 its last point's val is that). The report
+// did not diverge (at Eval = 0 its last point's val is that). If its
+// optimizer counts the updates that bf16 weights lose (optim.BF16), a hook
+// reads the counts at each point of the log into the result's Lost (step 10
+// of tasks/11-modern.md). The report
 // goes to dir/<j.Name>.log as it is written, and to h.log; then the log to
 // <j.Name>.csv (trainer.WriteCSV) and the result to <j.Name>.json, each
 // through a .part file renamed once written (cli.ReplaceFile), the JSON
@@ -235,6 +250,13 @@ func (h *harness) run(j job) (result, error) {
 
 	x := recipe.New(j.Recipe, h.c)
 	x.TC.Seed = j.Data
+	var lost []lostPoint
+	if o, ok := x.Opt.(interface{ Lost() (lost, moved int) }); ok {
+		x.TC.Report = func(p trainer.Point) {
+			l, m := o.Lost()
+			lost = append(lost, lostPoint{Step: p.Step, Lost: l, Moved: m})
+		}
+	}
 	g, err := gpu.NewModel(h.ctx, x.Model.(*gpt.Model))
 	if err != nil {
 		return result{}, err
@@ -260,7 +282,7 @@ func (h *harness) run(j job) (result, error) {
 
 	last := log[len(log)-1]
 	res := result{Job: j, Params: x.Model.NumParams(), Taken: last.Step, Diverged: last.Diverged(),
-		Steps: cl.steps.Seconds(), Evals: cl.evals.Seconds(), Evaluated: cl.evaluated, Device: g.Device()}
+		Steps: cl.steps.Seconds(), Evals: cl.evals.Seconds(), Evaluated: cl.evaluated, Device: g.Device(), Lost: lost}
 	if !res.Diverged {
 		if all := h.c.Split.Val.Len(); cl.lastN != all {
 			return result{}, fmt.Errorf("%s: the run's last Loss scored %d positions, not all %d of val", j.Name, cl.lastN, all)
@@ -329,6 +351,10 @@ func smallJob(name string, init, data uint64, eval int) job {
 //     and trains nothing.
 //   - Another seed of the initialization, and another seed of the data, each
 //     give another Val: the data's seed reaches the batches.
+//   - A run in float32 counts no lost updates, and one whose weights are
+//     stored in bf16 counts them at each point of its log: none at step 0,
+//     and after it some of the parameters' numbers moved by the steps since
+//     the point before, and at most those lost (optim.BF16).
 //   - A run that diverges, at a rate of 10⁹, stops before its sixth step and
 //     has no Val; its speed counts the steps it took.
 //   - A job of the same name with another recipe is an error, as is a JSON
@@ -388,12 +414,28 @@ func TestHarness(t *testing.T) {
 		if last := log[len(log)-1]; (last.Val == res.Val) != (j.Recipe.Eval == 0) || len(log) != 3 {
 			t.Errorf("%s: %d points, the last val %v and Val %v; want 3, the same at Eval = 0 and not above it", j.Name, len(log), last.Val, res.Val)
 		}
-		if again := h.must(t, j); again != res || h.trained != len(vals) {
+		if again := h.must(t, j); !reflect.DeepEqual(again, res) || h.trained != len(vals) {
 			t.Errorf("%s: read back %+v, %d jobs trained; want %+v, %d", j.Name, again, h.trained, res, len(vals))
 		}
 	}
 	if vals["init"] == vals["all"] || vals["data"] == vals["all"] {
 		t.Errorf("Val %v, at another init %v, at another data seed %v: want each apart from the first", vals["all"], vals["init"], vals["data"])
+	}
+
+	if res := h.must(t, smallJob("all", 1, 2, 0)); res.Lost != nil {
+		t.Errorf("a run in float32 counted lost updates: %v", res.Lost)
+	}
+	weights := smallJob("bf16-weights", 1, 2, 0)
+	weights.Recipe.Precision = "bf16-weights"
+	res := h.must(t, weights)
+	vals[weights.Name] = res.Val
+	if len(res.Lost) != 3 || res.Lost[0] != (lostPoint{}) {
+		t.Fatalf("bf16 weights: lost updates %+v, want a count at each of the 3 points, 0 at step 0", res.Lost)
+	}
+	for k, p := range res.Lost[1:] {
+		if p.Step != 3*(k+1) || !(p.Moved > 0 && p.Moved <= 3*params) || p.Lost > p.Moved {
+			t.Errorf("bf16 weights: lost updates %+v at point %d, want step %d, some of 3·%d numbers moved, and at most those lost", p, k+1, 3*(k+1), params)
+		}
 	}
 
 	blown := smallJob("diverged", 1, 2, 0)

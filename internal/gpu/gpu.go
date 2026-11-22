@@ -8,7 +8,8 @@
 //   - matmul.go and matmul.metal: one general matrix product, which serves
 //     every product of the model (D10, derivation 7), by a tiled kernel in
 //     8×8 matrices at the tile of step 4's sweep, with step 3's plain one
-//     kept as its reference.
+//     kept as its reference; and the same with its operands rounded to bf16
+//     as they load (MatMulBF16, step 10 of tasks/11-modern.md).
 //   - check.go: the checks of the other kernels' operands (step 5).
 //   - ops.go and ops.metal: the ops of one entry at a time: the residual
 //     add, the bias, GELU, the embedding and the gather of chosen rows; and
@@ -27,7 +28,8 @@
 //     (step 6), and its training pass, LossGrad (step 7), which cmd/train
 //     -gpu trains with, and whose time a profile reads by kind of kernel
 //     (step 8); with phase 11's RMSNorm, SwiGLU and rotary positions, each
-//     alone or together (step 7 of tasks/11-modern.md).
+//     alone or together (step 7 of tasks/11-modern.md), and with every
+//     product in bf16 (step 10 there).
 //   - arena.go: the matrices of a pass, laid out in one buffer that grows to
 //     the largest pass (derivation 9).
 //

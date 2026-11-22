@@ -65,11 +65,22 @@ func weights(m *gpt.Model) []*[]float32 {
 	return ws
 }
 
-// floor is testutil.Floor of run over the weights of m, nudged from seed 3:
-// run's outputs and their Δ.
+// floor is floorOver at seed 3 alone: derivation 6's nudge.
 func floor[F float32 | float64](m *gpt.Model, run func() []F) ([]F, float64) {
+	return floorOver(m, []uint64{3}, run)
+}
+
+// floorOver is testutil.Floor of run over the weights of m, nudged from each
+// of seeds in turn: run's outputs and the largest of their Δ, as the bf16
+// model's floor takes it (derivation 11 of tasks/11-modern.md).
+func floorOver[F float32 | float64](m *gpt.Model, seeds []uint64, run func() []F) (outputs []F, delta float64) {
 	ws := weights(m)
-	return testutil.Floor(ws, testutil.Nudged(ws, 3), run)
+	for _, seed := range seeds {
+		var d float64
+		outputs, d = testutil.Floor(ws, testutil.Nudged(ws, seed), run)
+		delta = max(delta, d)
+	}
+	return outputs, delta
 }
 
 // randomModel returns gpt.New's model of the shape c from seed 1, with a

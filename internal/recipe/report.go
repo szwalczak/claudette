@@ -174,9 +174,11 @@ func (x *Run) named() string {
 // Eval > 0 the last val is a sample's, and the report ends with all of val,
 // once (D13 of tasks/08-tinystories.md), for a model trained to its last
 // step that did not diverge: not after a Save that failed or a Done. It trains
-// with a copy of x.TC whose Report it sets, and with x.Clock its Tick, in place
-// of any the caller set there; x.TC.From resumes the run, and x.TC.Save is
-// called, as trainer.Run says (D12 there). The passes of training and of the
+// with a copy of x.TC whose Report writes a point's line and then calls the
+// caller's x.TC.Report, if any, such as an experiment's hook (step 10 of
+// tasks/11-modern.md), and with x.Clock its Tick, in place of any the caller
+// set there; x.TC.From resumes the run, and x.TC.Save is called, as
+// trainer.Run says (D12 there). The passes of training and of the
 // log, and that last val, are x.Passes' if it is set, and the model's own
 // otherwise (step 8 of tasks/10b-gpu.md).
 //
@@ -241,6 +243,9 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 			line += fmt.Sprintf("  norm %6.3f  max %6.3f  clipped %d", p.Norm, p.MaxNorm, p.Clipped)
 		}
 		out.Printf("%s%s\n", line, timed(p.Step))
+		if x.TC.Report != nil {
+			x.TC.Report(p)
+		}
 	}
 	log := trainer.Run(x.passes(), c.IDs, x.Train, x.Val, x.Opt, tc)
 	last := log[len(log)-1]

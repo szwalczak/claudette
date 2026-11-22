@@ -6,7 +6,9 @@
 // (tasks/04-mlp.md, D7 and derivation 8), moved here from internal/mlp when
 // phase 5 came to need more than one optimizer: SGD with momentum, Adam with
 // L2, and AdamW with decoupled weight decay; and more than one schedule: a
-// warmup and a cosine decay.
+// warmup and a cosine decay. Phase 11 stores an Adam's parameters in bf16,
+// rounded to nearest or stochastically after each step (BF16, D12 of
+// tasks/11-modern.md).
 //
 // Conventions:
 //   - An optimizer is built from the parameters it updates, as PyTorch's are,

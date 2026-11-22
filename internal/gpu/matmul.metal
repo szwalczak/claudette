@@ -51,9 +51,34 @@ kernel void matmul_plain(device const float *a [[buffer(0)]],
 }
 
 // The tiled kernel's variants, chosen when its pipeline is made, so that no
-// branch on them is left in its loops (step 4): A stored transposed, and B.
+// branch on them is left in its loops (step 4): A stored transposed, and B;
+// and both operands rounded to bf16 as they load (D12 of
+// tasks/11-modern.md).
 constant uint TA [[function_constant(0)]];
 constant uint TB [[function_constant(1)]];
+constant uint BF16 [[function_constant(2)]];
+
+// round_bf16 is tensor.RoundBF16 (D11 of tasks/11-modern.md): x rounded to
+// the nearest bf16 number, ties to even, as a float whose low 16 bits are 0,
+// by integer arithmetic on its bits, (b + 0x7FFF + bit 16 of b) with the low
+// half cleared. A NaN keeps its sign and the high half of its payload, made
+// quiet. Integer operations touch no subnormal, which the GPU's arithmetic
+// would flush.
+inline float round_bf16(float x) {
+    uint b = as_type<uint>(x);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) {
+        return as_type<float>((b & 0xFFFF0000u) | 0x00400000u);
+    }
+    return as_type<float>((b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u);
+}
+
+// round_all rounds the N registers v to bf16 (round_bf16).
+template <uint N>
+inline void round_all(thread float *v) {
+    for (uint s = 0; s < N; s++) {
+        v[s] = round_bf16(v[s]);
+    }
+}
 
 // cmax is the larger of x and y, as a constant expression: the size of A's
 // tile, which also holds the 8×8 matrices of C at the end.
@@ -114,6 +139,9 @@ inline void put(threadgroup float *t, thread const float *v, uint l) {
 // 8×8 into its accumulators, and a second barrier lets the next copy begin.
 // The next blocks are read from the operands into registers before the
 // products of these begin, so that their reads wait while the products run.
+// With BF16 the registers are rounded to bf16 as they are read: the
+// products then read bf(A) and bf(B), and the operands in memory stay as
+// they are.
 // At the edges of C and of k the blocks are filled with zeros, which add
 // nothing to a sum: a tile past m or n is computed and thrown away.
 //
@@ -162,6 +190,10 @@ kernel void matmul_tiled(device const float *a [[buffer(0)]],
             fetch<BN, BK, NT>(vb, b + q0, p.ldb, nc, kc, l);
         } else {
             fetch<BK, BN, NT>(vb, b + q0 * p.ldb, p.ldb, kc, nc, l);
+        }
+        if (BF16) {
+            round_all<(BM * BK + NT - 1) / NT>(va);
+            round_all<(BK * BN + NT - 1) / NT>(vb);
         }
     };
 

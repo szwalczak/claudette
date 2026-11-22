@@ -242,11 +242,13 @@ func TestBlockBadInputPanics(t *testing.T) {
 // value, since every layer but attention works on each row alone: with
 // LayerNorm and with RMSNorm, which also scales each row alone, with SwiGLU,
 // an activation of each row alone, and with RoPE, whose attention turns a
-// chunk's rows at the positions after the cache's. A Backward
+// chunk's rows at the positions after the cache's, and with every product in
+// bf16, alone and with the three (D12 of tasks/11-modern.md). A Backward
 // after an Extend panics in attention, and a row past the cache's capacity
 // panics as attention's Extend does, with the cache as it was.
 func TestBlockExtend(t *testing.T) {
-	for _, c := range []Config{small(2), rms(small(2)), swiglu(small(2)), rope(small(2)), rms(swiglu(rope(small(2))))} {
+	for _, c := range []Config{small(2), rms(small(2)), swiglu(small(2)), rope(small(2)), rms(swiglu(rope(small(2)))),
+		bf16(small(2)), bf16(rms(swiglu(rope(small(2)))))} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(c, rng)
 		x := tensor.Randn(rng, c.T, c.D)

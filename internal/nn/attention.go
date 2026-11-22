@@ -40,6 +40,10 @@ import (
 //     on m and n only through n − m, up to rounding (derivation 3 of
 //     tasks/11-modern.md). Without one it reads no position at all (no order,
 //     above), and a model adds the positions to X
+//   - with BF16, each of the heads' six products reads its operands rounded
+//     to bf16 (attend), as Proj and Out do with their own BF16 (D12 of
+//     tasks/11-modern.md). The layer's BF16 is the heads' alone: a model sets
+//     all three
 //
 // The heads cost 12·B·T²·d FLOPs per forward and backward pass, and Proj and Out
 // 24·B·T·d² (derivation 10). Each (window, head) is one unit of
@@ -56,6 +60,7 @@ type Attention struct {
 	Proj, Out *Linear // d → 3d (GPT-2's c_attn), d → d (c_proj)
 	Heads     int
 	Rotary    *Rotary // nil: none; else RoPE on Q and K, of d_h = d/Heads (D6 of tasks/11-modern.md), which a caller sets
+	BF16      bool    // the heads' products read their operands in bf16 (D12 of tasks/11-modern.md); Proj's and Out's are theirs
 
 	t       int            // T of the last Forward; 0 before one, and after an Extend
 	attends []attend       // one per (window, head) of the last Forward, none after an Extend: see head; beyond them, those of more windows before
@@ -99,6 +104,7 @@ func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 	o := a.o
 	a.eachHead(units, units*t*t, func(b, h int) {
 		r, c, head := b*t, h*dh, a.head(b, h)
+		head.bf16 = a.BF16
 		head.cq = cut(head.cq, z, r, c, t, dh)
 		head.ck = cut(head.ck, z, r, d+c, t, dh)
 		head.cv = cut(head.cv, z, r, 2*d+c, t, dh)
@@ -260,6 +266,12 @@ func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
 //     in float64 and round once (derivation 3)
 //   - from a cache: forwardT takes Kᵀ in place of K, as a cache keeps it, and
 //     gives forward's O and A to the bit (step 7 of tasks/09-inference.md)
+//   - with bf16, each of the six products reads its two operands rounded to
+//     bf16, to nearest, and sums in float32 (D12 of tasks/11-modern.md):
+//     S = bf(Q)·bf(K)ᵀ·c, O = bf(A)·bf(V), and backward's bf(A)ᵀ·bf(dO),
+//     bf(dO)·bf(V)ᵀ, bf(dS)·bf(K) and bf(dS)ᵀ·bf(Q). The softmax and its
+//     backward read A, dA and S unrounded. Q, K, V, A and dO stay as they
+//     are: the rounded operands are copies (bf), as Kᵀ is
 //
 // The zero value is ready to use, and a forward pass replaces all it holds, so
 // r, n and d_h may change from one call to the next. Its results and its
@@ -268,14 +280,17 @@ type attend struct {
 	q, k, v *tensor.Tensor // the inputs of the last forward, for backward: r×d_h, and n×d_h each for K and V; no K after a forwardT
 	a       *tensor.Tensor // A of the last forward, r×n
 	c       float32        // 1/√d_h
+	bf16    bool           // round the operands of every product to bf16, as Attention.BF16 says
 
 	cq, ck, cv    *tensor.Tensor // Q, K and V as Attention cuts them for it, in its own memory; v is the cache's V after an Extend, which no cut may overwrite
 	o, dq, dk, dv *tensor.Tensor // the results of forward and backward, r×d_h each
 	do            *tensor.Tensor // dO, which Attention cuts for backward
 	kT, vT        *tensor.Tensor // Kᵀ and Vᵀ, d_h×n, the copies that the products read
 	tT            *tensor.Tensor // Aᵀ, then dSᵀ: a T×T copy for a product, one after the other
-	ds            *tensor.Tensor // dA, then dS in its place, T×T
+	ds            *tensor.Tensor // dA, then dS in its place, T×T; with bf16 dS is rounded in place
 	e             []float64      // the softmax's terms of a row of A, n of them
+
+	rq, rk, ra, rv, rdo *tensor.Tensor // with bf16, the rounded Q, Kᵀ (K in backward), A, V and dO that the products read
 }
 
 // forward returns O = A·V (r×d_h) for q (r×d_h), and k and v (n×d_h each), the
@@ -308,11 +323,11 @@ func (h *attend) forward(q, k, v *tensor.Tensor) *tensor.Tensor {
 func (h *attend) forwardT(q, kT, v *tensor.Tensor) *tensor.Tensor {
 	h.q, h.k, h.v = q, nil, v
 	h.c = float32(1 / math.Sqrt(float64(q.Shape[1])))
-	h.a = tensor.MatMulSerialInto(h.a, q, kT)
+	h.a = tensor.MatMulSerialInto(h.a, h.bf(&h.rq, q), h.bf(&h.rk, kT))
 	scale(h.a, h.c)
 	h.e = reuse(h.e, kT.Shape[1])
 	causalSoftmax(h.a, h.e)
-	h.o = tensor.MatMulSerialInto(h.o, h.a, v)
+	h.o = tensor.MatMulSerialInto(h.o, h.bf(&h.ra, h.a), h.bf(&h.rv, v))
 	return h.o
 }
 
@@ -333,16 +348,44 @@ func (h *attend) backward(do *tensor.Tensor) (dq, dk, dv *tensor.Tensor) {
 		panic(fmt.Sprintf("nn: attend.backward: after a forward of %d queries at the offset %d, want one at 0", h.q.Shape[0], h.k.Shape[0]-h.q.Shape[0]))
 	}
 	h.tT = tensor.TransposeInto(h.tT, h.a)
+	h.bf(&h.tT, h.tT)
+	do = h.bf(&h.rdo, do)
 	h.dv = tensor.MatMulSerialInto(h.dv, h.tT, do)
 	h.vT = tensor.TransposeInto(h.vT, h.v)
+	h.bf(&h.vT, h.vT)
 	h.ds = tensor.MatMulSerialInto(h.ds, do, h.vT) // dA
 	causalSoftmaxBackward(h.a, h.ds)               // dS, in dA's place
-	h.dq = tensor.MatMulSerialInto(h.dq, h.ds, h.k)
+	h.bf(&h.ds, h.ds)
+	h.dq = tensor.MatMulSerialInto(h.dq, h.ds, h.bf(&h.rk, h.k))
 	scale(h.dq, h.c)
 	h.tT = tensor.TransposeInto(h.tT, h.ds)
-	h.dk = tensor.MatMulSerialInto(h.dk, h.tT, h.q)
+	h.dk = tensor.MatMulSerialInto(h.dk, h.tT, h.bf(&h.rq, h.q))
 	scale(h.dk, h.c)
 	return h.dq, h.dk, h.dv
+}
+
+// bf returns what a product of the attend reads of x, an r×c matrix whose
+// rows are each contiguous, as MatMulSerialInto reads it: x itself, or with
+// bf16 x rounded to bf16 to nearest (tensor.RoundBF16), into *buf, which it
+// sets to tensor.Reuse(*buf, r, c). *buf may be x itself if x is contiguous,
+// a copy that the attend owns, which is then rounded in place. Without bf16
+// *buf is left as it is. It runs on the calling goroutine, as the products
+// do: an attend is one unit of a parallel loop, and Operand would start
+// goroutines inside it.
+func (h *attend) bf(buf **tensor.Tensor, x *tensor.Tensor) *tensor.Tensor {
+	if !h.bf16 {
+		return x
+	}
+	r, c := x.Shape[0], x.Shape[1]
+	y := tensor.Reuse(*buf, r, c)
+	for i := range r {
+		row := x.Data[i*x.Strides[0] : i*x.Strides[0]+c]
+		for j, v := range row {
+			y.Data[i*c+j] = tensor.RoundBF16(v)
+		}
+	}
+	*buf = y
+	return y
 }
 
 // scale multiplies every entry of t (contiguous) by c, in place: the products
