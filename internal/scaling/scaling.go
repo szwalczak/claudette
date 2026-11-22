@@ -24,7 +24,9 @@
 // TestNoise (step 1) measures the noise of S's run by its source: the seed of
 // the initialization and the seed of the order of the data. TestIsoFLOP
 // (step 3) trains the family at three budgets of FLOPs and fits the scaling
-// law on its runs.
+// law on its runs. TestArchitectures (step 8) sets GPT-2's layout against
+// RMSNorm, SwiGLU and RoPE, each alone and the three together, at S over
+// paired seeds.
 package scaling
 
 import (

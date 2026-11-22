@@ -1,7 +1,6 @@
 package scaling
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,6 +195,16 @@ func load(path string, j job) (result, error) {
 	return res, nil
 }
 
+// readLog returns the log that the CSV file at path holds (trainer.ReadCSV).
+func readLog(path string) ([]trainer.Point, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return trainer.ReadCSV(f)
+}
+
 // run returns the result of j: read back from dir/<j.Name>.json if a run of
 // j wrote it (load), or else j trained. j.Recipe is a GPT's, which
 // gpu.NewModel takes.
@@ -372,11 +381,7 @@ func TestHarness(t *testing.T) {
 		if b, err := os.ReadFile(path + ".log"); err != nil || !strings.HasPrefix(string(b), seeds) {
 			t.Errorf("%s: the report does not start with the job's seeds: %.80q, %v", j.Name, b, err)
 		}
-		b, err := os.ReadFile(path + ".csv")
-		if err != nil {
-			t.Fatal(err)
-		}
-		log, err := trainer.ReadCSV(bytes.NewReader(b))
+		log, err := readLog(path + ".csv")
 		if err != nil {
 			t.Fatal(err)
 		}

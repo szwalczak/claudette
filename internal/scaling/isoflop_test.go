@@ -760,9 +760,11 @@ func isoChart(runs []isoRun, count Count) func(io.Writer) error {
 //     moves k = 3 alone, by −0.05.
 //   - Each chart draws.
 //
-// It logs the whole analysis, to be read before TestIsoFLOP's own.
+// It logs the whole analysis, to be read before TestIsoFLOP's own. It draws
+// no chart into LLM_CHARTS, which would replace the experiment's.
 func TestIsoReport(t *testing.T) {
 	testutil.Experiment(t)
+	t.Setenv("LLM_CHARTS", "")
 	rng := tensor.NewRNG(5)
 	lr := s27().LR
 	var runs []isoRun

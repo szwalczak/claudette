@@ -175,6 +175,7 @@ LLM_LONG=1 go test -v -timeout 0 -run 'TestNoise$' ./internal/scaling  # S's run
 go test -v -run TestFitNoise ./internal/scaling  # step 3's fits rehearsed on points of a known law, with step 1's noise and phase 8's (phase 11 step 2, about 1 s)
 go test -v -run TestIsoReport ./internal/scaling  # step 3's whole analysis rehearsed on runs made by a known law (about 1 s)
 LLM_LONG=1 LLM_CHARTS=tasks/11-modern go test -v -timeout 0 -run 'TestIsoFLOP$' ./internal/scaling  # 3 budgets × 5 sizes × 2 seeds and the rate's 4 runs on the GPU, the law fitted on them; files in checkpoints/phase11/isoflop/ (phase 11 step 3, about 5 h; seconds once they are there)
+LLM_LONG=1 LLM_CHARTS=tasks/11-modern go test -v -timeout 0 -run 'TestArchitectures$' ./internal/scaling  # GPT-2's layout against RMSNorm, SwiGLU, RoPE and all three, 5 seeds each, paired by seed, on the GPU; files in checkpoints/phase11/architectures/ (phase 11 step 8, about 3 h; seconds once they are there)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```

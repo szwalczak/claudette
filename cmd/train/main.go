@@ -245,7 +245,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
 	fs.StringVar(&cfg.save, "save", "", "write the run's checkpoint to this file at every line of the log")
 	fs.StringVar(&cfg.resume, "resume", "", "continue the run of this checkpoint, on its recipe; with no flag that fixes a run")
-	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0 and without -norm rms, -act swiglu or -pos rope; the optimizer and the samples stay on the CPU")
+	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0, with any of -norm rms, -act swiglu and -pos rope; the optimizer and the samples stay on the CPU")
 	return fs
 }
 
@@ -261,8 +261,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 // recipe.Resume refuses or that is not of a GPT, a corpus that cannot be loaded
 // (recipe.Load), -prompts on a corpus whose evaluation prompts recipe.Prompts
 // cannot give, a prompt that the vocabulary cannot encode, a CPU profile that
-// cannot start, -gpu where there is no GPU, at a dropout above 0, or with an
-// RMSNorm, SwiGLU or RoPE (onGPU), a
+// cannot start, -gpu where there is no GPU or at a dropout above 0 (onGPU), a
 // checkpoint that cannot be written, which ends the run there, or the first
 // failed write. All but the last two come before anything is printed.
 func run(w io.Writer, cfg config) (err error) {
@@ -360,8 +359,8 @@ func run(w io.Writer, cfg config) (err error) {
 // computes on the same numbers: the optimizer, the samples, the prompts'
 // continuations and the checkpoints. It returns the GPU's model, which the
 // caller releases at the end. Its error is gpu.New's, metal.ErrUnsupported
-// where there is no Metal (D3), or NewModel's, for a dropout above 0 (D7), an
-// RMSNorm, SwiGLU or RoPE (D7 of tasks/11-modern.md).
+// where there is no Metal (D3), or NewModel's, for a dropout above 0 (D7).
+// NewModel takes RMSNorm, SwiGLU and RoPE (step 7 of tasks/11-modern.md).
 func onGPU(x *recipe.Run) (*gpu.Model, error) {
 	ctx, err := gpu.New()
 	if err != nil {
