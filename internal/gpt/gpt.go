@@ -11,7 +11,8 @@
 // model scores (Batches), and reads its shape as any model's (Shape)
 // (tasks/10b-gpu.md). Phase 11 makes the pieces of GPT-2's layout options of
 // Config, whose zero values are GPT-2's: an RMSNorm in the place of every
-// LayerNorm (Norm), and a gated MLP, SwiGLU, in the place of GELU's (Act)
+// LayerNorm (Norm), a gated MLP, SwiGLU, in the place of GELU's (Act), and
+// rotary positions, RoPE, in the place of the learned table (Pos)
 // (tasks/11-modern.md).
 //
 // Conventions:
@@ -62,7 +63,10 @@ const defaultTableStd = 0.02
 // Config, and every Config of phases 7 to 10 is GPT-2's layout as it was. Act
 // is the MLP of every block (D3 and D5 there): "", GPT-2's GELU on 4d units,
 // or "swiglu", SwiGLU on Hidden() units, which Fc₁ feeds with a gate and a
-// value each.
+// value each. Pos is how a row knows its place in the window (D3 and D6
+// there): "", GPT-2's learned table P, added to the embedding, or "rope",
+// rotary positions, which turn the queries and keys of every head of every
+// block, with no table.
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
@@ -70,15 +74,17 @@ type Config struct {
 	Std               float32
 	Norm              string // "": LayerNorm, GPT-2's; "rms": RMSNorm
 	Act               string // "": GELU on 4d units, GPT-2's; "swiglu": SwiGLU on Hidden()
+	Pos               string // "": a learned table P, GPT-2's; "rope": rotary positions, no P
 }
 
 // Check returns an error unless New can build a model of the shape c: V from 1
 // to dataset.MaxVocab, whose ids a text holds, T, D and L ≥ 1, Heads ≥ 1
-// dividing D, Dropout in [0, 1), Std finite and ≥ 0, Norm "" or "rms", and Act
-// "" or "swiglu". It names the first field that fails by the recipe's flag, as
-// mlp.Config.Check does, so that a program can pass its message on. A norm or
-// an activation of the MLP's, such as "layer" or "gelu", is refused with a
-// message that names the GPT's spellings.
+// dividing D, Dropout in [0, 1), Std finite and ≥ 0, Norm "" or "rms", Act
+// "" or "swiglu", and Pos "" or "rope", the last with an even d_h = D/Heads,
+// since RoPE turns pairs of a head's numbers. It names the first field that
+// fails by the recipe's flag, as mlp.Config.Check does, so that a program can
+// pass its message on. A norm or an activation of the MLP's, such as "layer"
+// or "gelu", is refused with a message that names the GPT's spellings.
 func (c Config) Check() error {
 	switch {
 	case c.V < 1:
@@ -101,6 +107,10 @@ func (c Config) Check() error {
 		return fmt.Errorf(`norm = %q, want "" (GPT-2's LayerNorm) or rms (RMSNorm)`, c.Norm)
 	case c.Act != "" && c.Act != "swiglu":
 		return fmt.Errorf(`act = %q, want "" (GPT-2's GELU) or swiglu (SwiGLU)`, c.Act)
+	case c.Pos != "" && c.Pos != "rope":
+		return fmt.Errorf(`pos = %q, want "" (GPT-2's learned table) or rope (rotary positions)`, c.Pos)
+	case c.Pos == "rope" && (c.D/c.Heads)%2 != 0:
+		return fmt.Errorf("pos = rope with d_h = emb/heads = %d/%d = %d, want an even d_h: RoPE turns pairs of a head's numbers", c.D, c.Heads, c.D/c.Heads)
 	}
 	return nil
 }
@@ -159,6 +169,16 @@ func (c Config) Fc1Out() int {
 	return c.Hidden()
 }
 
+// rotary returns the turns of Pos "rope", which Check has accepted, that the
+// attention of every block of one model shares (D6 of tasks/11-modern.md), of
+// d_h = D/Heads, and nil for GPT-2's table. It draws nothing.
+func (c Config) rotary() *nn.Rotary {
+	if c.Pos == "rope" {
+		return nn.NewRotary(c.D / c.Heads)
+	}
+	return nil
+}
+
 // tableStd returns the std of C, P and an untied head.
 func (c Config) tableStd() float32 {
 	if c.Std == 0 {
@@ -192,11 +212,14 @@ func (c Config) branchStd() float32 {
 //	Y   = LN_f(X_L)            (B·t)×d   Norm
 //	Z   = Y·Hᵀ                 (B·t)×V   the logits
 //
-// The head H is C itself, or with Untied a V×d table of its own, and has no
-// bias (D5). LN_f is a LayerNorm, or with Norm "rms" an RMSNorm, as is every
-// norm of the blocks. Backward runs the layers' Backward in reverse order.
-// Each layer keeps what its Backward needs, and the model keeps Y. Config is a
-// field, not embedded, as in mlp.Model.
+// With Pos "rope" the model has no P, Pos is nil and E = C[x]: every block's
+// attention turns its queries and keys by their positions in the window
+// instead, through one nn.Rotary that the blocks share (D6 of
+// tasks/11-modern.md). The head H is C itself, or with Untied a V×d table of
+// its own, and has no bias (D5). LN_f is a LayerNorm, or with Norm "rms" an
+// RMSNorm, as is every norm of the blocks. Backward runs the layers' Backward
+// in reverse order. Each layer keeps what its Backward needs, and the model
+// keeps Y. Config is a field, not embedded, as in mlp.Model.
 //
 // Every layer keeps its results from one pass to the next, and so does the model
 // (D10 of tasks/08-tinystories.md): a training step allocates no tensor after its
@@ -206,7 +229,7 @@ func (c Config) branchStd() float32 {
 // (D6 of tasks/09-inference.md).
 type Model struct {
 	Config   Config
-	Tok, Pos *nn.Embedding // C: V×d, P: T×d
+	Tok, Pos *nn.Embedding // C: V×d, P: T×d; no P with Pos "rope"
 	R        *nn.Dropout   // at Config.Dropout, on E
 	Blocks   []*Block
 	Norm     nn.Norm   // LN_f: *nn.LayerNorm, or *nn.RMSNorm by Config.Norm
@@ -233,19 +256,20 @@ type Model struct {
 // at the tables' std, the blocks in order as NewBlock draws them, and an untied
 // head last, at the tables' std. So a seed fixes the model, and tied and untied
 // models of one seed have the same C, P and blocks, as do models of one seed
-// with either norm, which draws nothing. SwiGLU's Fc₁ and Fc₂ have other
-// shapes, so with it only C, P and the first block's attention are the draws
-// of GELU's model. The biases are 0, every norm's gain is 1 and a
-// LayerNorm's bias 0. At p > 0 one more draw, the last, seeds the
-// RNG of the masks, so dropout moves no draw of the weights, and a seed fixes the
-// masks too (D11).
+// with either norm, which draws nothing. RoPE draws P too and drops it, so its
+// C and blocks are GPT-2's layout's at one seed (D6 of tasks/11-modern.md).
+// SwiGLU's Fc₁ and Fc₂ have other shapes, so with it only C, P and the first
+// block's attention are the draws of GELU's model. The biases are 0, every
+// norm's gain is 1 and a LayerNorm's bias 0. At p > 0 one more draw, the last,
+// seeds the RNG of the masks, so dropout moves no draw of the weights, and a
+// seed fixes the masks too (D11).
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func New(c Config, rng *tensor.RNG) *Model {
 	if err := c.Check(); err != nil {
 		panic("gpt: New: " + err.Error())
 	}
-	std := c.tableStd()
+	std, rot := c.tableStd(), c.rotary()
 	m := &Model{
 		Config: c,
 		Tok:    nn.NewEmbeddingStd(c.V, c.D, std, rng),
@@ -253,8 +277,11 @@ func New(c Config, rng *tensor.RNG) *Model {
 		R:      nn.NewDropout(c.Dropout),
 		Norm:   c.newNorm(),
 	}
+	if rot != nil {
+		m.Pos = nil // drawn, and dropped
+	}
 	for range c.L {
-		m.Blocks = append(m.Blocks, NewBlock(c, rng))
+		m.Blocks = append(m.Blocks, newBlock(c, rng, rot))
 	}
 	m.Head = m.Tok.Table
 	if c.Untied {
@@ -272,12 +299,16 @@ func New(c Config, rng *tensor.RNG) *Model {
 // tasks/08-tinystories.md). It is nil at p = 0, where no mask is drawn.
 func (m *Model) Masks() *tensor.RNG { return m.drop }
 
-// Params returns the parameters in the order of derivation 1: C, P, each block's
-// (Block.Params), LN_f's (its gain, and a LayerNorm's bias), and an untied head
-// last. A tied table is listed once. They are the model's own, not copies: an
-// update through them changes the model.
+// Params returns the parameters in the order of derivation 1: C, P unless the
+// model has RoPE, each block's (Block.Params), LN_f's (its gain, and a
+// LayerNorm's bias), and an untied head last. A tied table is listed once.
+// They are the model's own, not copies: an update through them changes the
+// model.
 func (m *Model) Params() []*nn.Param {
-	ps := []*nn.Param{m.Tok.Table, m.Pos.Table}
+	ps := []*nn.Param{m.Tok.Table}
+	if m.Pos != nil {
+		ps = append(ps, m.Pos.Table)
+	}
 	for _, b := range m.Blocks {
 		ps = append(ps, b.Params()...)
 	}
@@ -290,11 +321,12 @@ func (m *Model) Params() []*nn.Param {
 
 // NumParams returns the number of trained numbers (derivation 1, and
 // derivation 4 of tasks/11-modern.md), with k the numbers of one norm, 2d for
-// a LayerNorm and d for an RMSNorm, and M those of the MLP, Fc₁ d → w and Fc₂
+// a LayerNorm and d for an RMSNorm, M those of the MLP, Fc₁ d → w and Fc₂
 // h → d with their biases, (d + 1)·w + (h + 1)·d: 8d² + 5d for GELU, where
-// w = h = 4d, and 3dh + 2h + d for SwiGLU, where w = 2h:
+// w = h = 4d, and 3dh + 2h + d for SwiGLU, where w = 2h, and P's T·d unless
+// the model has RoPE:
 //
-//	N = (V + T)·d + k + L·(4d² + 4d + M + 2k),   plus V·d if the head is untied
+//	N = V·d [+ T·d] + k + L·(4d² + 4d + M + 2k),   plus V·d if the head is untied
 //
 // which at GPT-2's layout is (V + T)·d + 2d + L·(12d² + 13d). Heads do not
 // enter: they only say how the columns are cut.
@@ -302,7 +334,10 @@ func (m *Model) NumParams() int {
 	c := m.Config
 	k, w, h := c.normParams(), c.Fc1Out(), c.Hidden()
 	mlp := (c.D+1)*w + (h+1)*c.D
-	n := (c.V+c.T)*c.D + k + c.L*(4*c.D*c.D+4*c.D+mlp+2*k)
+	n := c.V*c.D + k + c.L*(4*c.D*c.D+4*c.D+mlp+2*k)
+	if c.Pos == "" {
+		n += c.T * c.D
+	}
 	if c.Untied {
 		n += c.V * c.D
 	}
@@ -381,8 +416,13 @@ func (m *Model) head(y *tensor.Tensor) *tensor.Tensor {
 }
 
 // embed returns E = C[x] + P[p] (r×d) for r ids x at the positions p, in the
-// model's buffer: the first line of every pass.
+// model's buffer: the first line of every pass. With RoPE it returns C[x],
+// the embedding's own tensor, and the blocks' attention reads the positions
+// (D6 of tasks/11-modern.md).
 func (m *Model) embed(ids, pos []int) *tensor.Tensor {
+	if m.Pos == nil {
+		return m.Tok.Forward(ids, 1)
+	}
 	m.e = tensor.AddInto(m.e, m.Tok.Forward(ids, 1), m.Pos.Forward(pos, 1))
 	return m.e
 }
@@ -447,7 +487,7 @@ func (m *Model) pick(y *tensor.Tensor, rows []int) *tensor.Tensor {
 //	dX_{ℓ−1} = Block.Backward(dX_ℓ),   ℓ = L … 1
 //	dE  = R.Backward(dX₀)
 //	dC += the scatter-add of dE over x
-//	dP += the scatter-add of dE over the positions
+//	dP += the scatter-add of dE over the positions, unless the model has RoPE
 //
 // Panics if no Forward came before, or a sample of Generate since, or unless dz
 // is (B·t)×V for that Forward; both are checked before anything is added.
@@ -477,7 +517,9 @@ func (m *Model) backward(dz *tensor.Tensor, trace []Trace) {
 	}
 	de := m.R.Backward(dx)
 	m.Tok.Backward(de)
-	m.Pos.Backward(de)
+	if m.Pos != nil {
+		m.Pos.Backward(de)
+	}
 }
 
 // LossGrad returns the mean cross-entropy over every row of the windows that

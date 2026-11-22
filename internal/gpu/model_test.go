@@ -267,6 +267,11 @@ func TestModelChecks(t *testing.T) {
 	if _, err := NewModel(ctx, gpt.New(act, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
 		t.Errorf("NewModel with SwiGLU: %v, want an error that names step 7 of tasks/11-modern.md", err)
 	}
+	pos := c
+	pos.Pos = "rope"
+	if _, err := NewModel(ctx, gpt.New(pos, tensor.NewRNG(1))); err == nil || !strings.Contains(err.Error(), "step 7 of tasks/11-modern.md") {
+		t.Errorf("NewModel with RoPE: %v, want an error that names step 7 of tasks/11-modern.md", err)
+	}
 
 	m := randomModel(c)
 	var before [][]float32

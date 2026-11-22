@@ -15,7 +15,7 @@
 export const fields = {
   corpus: "choice", cut: "int", "train-frac": "float", vocab: "int",
   model: "choice", context: "int", emb: "int", layers: "int", heads: "int", untied: "bool", dropout: "float", hidden: "int",
-  norm: "choice", residual: "bool", gain: "float", act: "choice",
+  norm: "choice", residual: "bool", gain: "float", act: "choice", pos: "choice",
   opt: "choice", lr: "float", momentum: "float", beta2: "float", l2: "float", wd: "float",
   sched: "choice", drop: "float", warmup: "int",
   clip: "float", batch: "int", accum: "int", steps: "int", every: "int", eval: "int", seed: "int",
@@ -34,6 +34,7 @@ const readBy = {
   residual: ["model", "mlp"],
   gain: ["model", "mlp"],
   act: ["model", "mlp"],
+  pos: ["model", "gpt"],
   momentum: ["opt", "sgd"],
   beta2: ["opt", "adam", "adamw"],
   l2: ["opt", "sgd", "adam"],

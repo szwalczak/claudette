@@ -124,4 +124,8 @@ func TestNamesRefusesTheOptions(t *testing.T) {
 	const act = `gpt2test: Names of a model with act "swiglu"`
 	testutil.MustPanicWith(t, "Names of a model with SwiGLU", act, func() { Names(m) })
 	testutil.MustPanicWith(t, "Of a model with SwiGLU", act, func() { Of(m) })
+	m = Random(gpt.Config{V: 260, T: 4, D: 8, Heads: 2, L: 2, Pos: "rope"}, 1)
+	const pos = `gpt2test: Names of a model with pos "rope"`
+	testutil.MustPanicWith(t, "Names of a model with RoPE", pos, func() { Names(m) })
+	testutil.MustPanicWith(t, "Of a model with RoPE", pos, func() { Of(m) })
 }

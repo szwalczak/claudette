@@ -56,16 +56,15 @@ func output(t *testing.T, cfg config) string {
 	return b.String()
 }
 
-// TestRun: the report of a small GPT, on characters and on tokens, and with RMSNorm
-// and with SwiGLU,
-// ends as a report should: val at the stride of 1, which is LossAt of the model
-// trained as recipe.New trains it, and the model's sample after the prompt, with the
-// seed + 2. Its model line names RMSNorm where the model has it, with its
-// parameters: 3·d fewer at L = 1, (V + T)·d + 2d + 12d² + 13d = 976 on
-// characters less 24. SwiGLU's MLP at d = 8 has h = 16 units, 9·32 + 17·8 = 424
-// numbers in the place of GELU's 9·32 + 33·8 = 552. The same flags give the same
-// output to the byte, and
-// another seed another.
+// TestRun: the report of a small GPT, on characters and on tokens, and with
+// RMSNorm, with SwiGLU and with RoPE, ends as a report should: val at the
+// stride of 1, which is LossAt of the model trained as recipe.New trains it,
+// and the model's sample after the prompt, with the seed + 2. Its model line
+// names RMSNorm where the model has it, with its parameters: 3·d fewer at
+// L = 1, (V + T)·d + 2d + 12d² + 13d = 976 on characters less 24. SwiGLU's MLP
+// at d = 8 has h = 16 units, 9·32 + 17·8 = 424 numbers in the place of GELU's
+// 9·32 + 33·8 = 552. RoPE has no table of T·d = 64. The same flags give the
+// same output to the byte, and another seed another.
 func TestRun(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	tokentest.Files(t, dir, abText, tokensV)
@@ -74,21 +73,24 @@ func TestRun(t *testing.T) {
 		vocab int
 		norm  string
 		act   string
+		pos   string
 		unit  string
 		first string // the report's first line
 		model string // its model line
 	}{
-		{"characters", 0, "", "", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
+		{"characters", 0, "", "", "", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
 			"model: T = 8, d = 8, h = 2, L = 1, dropout 0.1: 976 parameters\n"},
-		{"tokens", tokensV, "", "", "token", "shakespeare: ", "model: T = 8, d = 8, h = 2, L = 1, V = 258, dropout 0.1: 3016 parameters\n"},
-		{"RMSNorm", 0, "rms", "", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
+		{"tokens", tokensV, "", "", "", "token", "shakespeare: ", "model: T = 8, d = 8, h = 2, L = 1, V = 258, dropout 0.1: 3016 parameters\n"},
+		{"RMSNorm", 0, "rms", "", "", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
 			"model: T = 8, d = 8, h = 2, L = 1, dropout 0.1, RMSNorm: 952 parameters\n"},
-		{"SwiGLU", 0, "", "swiglu", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
+		{"SwiGLU", 0, "", "swiglu", "", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
 			"model: T = 8, d = 8, h = 2, L = 1, dropout 0.1, SwiGLU: 848 parameters\n"},
+		{"RoPE", 0, "", "", "rope", "character", "shakespeare: 12000 characters in 16000 bytes, V = 3 distinct (ln V = 1.0986 nats)\n",
+			"model: T = 8, d = 8, h = 2, L = 1, dropout 0.1, RoPE: 912 parameters\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := smallConfig(dir)
-			cfg.recipe.Vocab, cfg.recipe.Norm, cfg.recipe.Act = tt.vocab, tt.norm, tt.act
+			cfg.recipe.Vocab, cfg.recipe.Norm, cfg.recipe.Act, cfg.recipe.Pos = tt.vocab, tt.norm, tt.act, tt.pos
 			out := output(t, cfg)
 			if !strings.HasPrefix(out, tt.first) {
 				t.Errorf("the report starts\n%.200s\nwant %q", out, tt.first)
@@ -266,13 +268,13 @@ func TestRunProfiles(t *testing.T) {
 
 // TestRecipeArgs: Args, parsed by cmd/train's flags, gives back the recipe, which
 // Check accepts: phase 7's, none; characters and a cut, without dropout; an untied
-// head; every shape flag, with another dropout, RMSNorm and SwiGLU; sgd, adam, and a drop,
+// head; every shape flag, with another dropout, RMSNorm, SwiGLU and RoPE; sgd, adam, and a drop,
 // whose settings away from Phase7's Args has to list.
 func TestRecipeArgs(t *testing.T) {
 	chars := recipe.Phase7()
 	chars.Vocab, chars.Dropout, chars.Cut, chars.TrainFrac, chars.Corpus = 0, 0, 10003, 0.25, "pan-tadeusz"
 	shape := recipe.Phase7()
-	shape.Context, shape.Emb, shape.Layers, shape.Heads, shape.Untied, shape.Dropout, shape.Norm, shape.Act = 32, 64, 6, 8, true, 0.3, "rms", "swiglu"
+	shape.Context, shape.Emb, shape.Layers, shape.Heads, shape.Untied, shape.Dropout, shape.Norm, shape.Act, shape.Pos = 32, 64, 6, 8, true, 0.3, "rms", "swiglu", "rope"
 	sgd := recipe.Phase7()
 	sgd.Opt, sgd.Beta2, sgd.WD, sgd.Momentum, sgd.L2, sgd.LR = "sgd", 0, 0, 0.9, 1e-4, 0.1
 	adam := recipe.Phase7()

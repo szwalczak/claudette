@@ -38,13 +38,18 @@ func noTensor(t *testing.T, what string, allocs, bytes float64, c Config, b, row
 // after its first call a training step allocates no tensor, and under 1 MB in
 // all, at every shape of allocShapes. What is left is the goroutines and
 // closures of the parallel ops and the lists of the parameters, which grow with
-// L, and not with B or T.
+// L, and not with B or T. With RoPE (D6 of tasks/11-modern.md) too, at the
+// first shape: the table of its turns grows in the first step alone.
 func TestStepAllocatesNoTensor(t *testing.T) {
 	for _, s := range allocShapes {
 		c := allocConfig(s.t, s.l)
 		allocs, bytes := testutil.Allocated(2, newStep(c, s.b))
 		noTensor(t, "a step", allocs, bytes, c, s.b, s.b*s.t)
 	}
+	s := allocShapes[0]
+	c := rope(allocConfig(s.t, s.l))
+	allocs, bytes := testutil.Allocated(2, newStep(c, s.b))
+	noTensor(t, "a step with RoPE", allocs, bytes, c, s.b, s.b*s.t)
 }
 
 // TestTrainAndEvaluateAllocateNoTensor (D10): training and evaluation alternate
@@ -80,9 +85,17 @@ func TestTrainAndEvaluateAllocateNoTensor(t *testing.T) {
 // pass is the least of three measurements (testutil.LeastAllocated), so that
 // what the runtime allocates on its own under load does not count. A shift
 // allocates no tensor of its rows either: at a shift of 1 every id past T is
-// one, a prefill of T rows.
+// one, a prefill of T rows. So with RoPE too, whose table holds every
+// position of the window once it is full (D6 of tasks/11-modern.md).
 func TestGenerateAllocatesNoTensor(t *testing.T) {
-	c := allocConfig(256, 2)
+	for _, c := range []Config{allocConfig(256, 2), rope(allocConfig(256, 2))} {
+		generateAllocatesNoTensor(t, c)
+	}
+}
+
+// generateAllocatesNoTensor is TestGenerateAllocatesNoTensor on a model of c.
+func generateAllocatesNoTensor(t *testing.T, c Config) {
+	t.Helper()
 	m := New(c, tensor.NewRNG(1))
 	prompt := testutil.RandomText(tensor.NewRNG(2), c.T, c.V)
 	passAllocs, passBytes := testutil.LeastAllocated(3, 20, func() { m.Forward(prompt[:1], 1) })
@@ -102,10 +115,10 @@ func TestGenerateAllocatesNoTensor(t *testing.T) {
 				}
 			}
 			allocs, bytes := testutil.LeastAllocated(reps, runs, func() { next() })
-			t.Logf("%v, a step %s: %.0f allocations, %.0f bytes", s, at, allocs, bytes)
+			t.Logf("%s, %v, a step %s: %.0f allocations, %.0f bytes", options(c), s, at, allocs, bytes)
 			if allocs > passAllocs || !(bytes < passBytes+float64(4*c.D)) {
-				t.Errorf("%v, a step %s: %.0f allocations, %.0f bytes; a pass of one row %.0f, %.0f",
-					s, at, allocs, bytes, passAllocs, passBytes)
+				t.Errorf("%s, %v, a step %s: %.0f allocations, %.0f bytes; a pass of one row %.0f, %.0f",
+					options(c), s, at, allocs, bytes, passAllocs, passBytes)
 			}
 		}
 		stop()
@@ -113,7 +126,7 @@ func TestGenerateAllocatesNoTensor(t *testing.T) {
 	next, stop := iter.Pull(m.generate(tensor.NewRNG(3), prompt, nil, 1))
 	next()
 	allocs, bytes := testutil.Allocated(5, func() { next() })
-	noTensor(t, "a shift of T rows", allocs, bytes, c, 1, c.T)
+	noTensor(t, options(c)+", a shift of T rows", allocs, bytes, c, 1, c.T)
 	stop()
 }
 

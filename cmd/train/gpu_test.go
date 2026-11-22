@@ -221,7 +221,7 @@ func TestRunGPUResume(t *testing.T) {
 // is no Metal, with its error (D3 of tasks/10b-gpu.md), and on a GPU at a
 // dropout above 0, which the GPU does not run, with the error that names D7,
 // for a new run and for the checkpoint of a run with dropout; and with
-// -norm rms and -act swiglu, whose kernels come in step 7 of
+// -norm rms, -act swiglu and -pos rope, whose kernels come in step 7 of
 // tasks/11-modern.md.
 func TestRunGPUErrors(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
@@ -231,20 +231,24 @@ func TestRunGPUErrors(t *testing.T) {
 	rms.recipe.Norm = "rms"
 	swiglu := gpuConfig(dir)
 	swiglu.recipe.Act = "swiglu"
+	rope := gpuConfig(dir)
+	rope.recipe.Pos = "rope"
 	dropout := "-gpu: gpu: a dropout of 0.1: the GPU runs without dropout (D7 of tasks/10b-gpu.md)"
 	norm := `-gpu: gpu: norm "rms": the GPU runs GPT-2's LayerNorm alone until step 7 of tasks/11-modern.md (D7 there)`
 	act := `-gpu: gpu: act "swiglu": the GPU runs GPT-2's GELU alone until step 7 of tasks/11-modern.md (D7 there)`
+	pos := `-gpu: gpu: pos "rope": the GPU runs GPT-2's table of positions alone until step 7 of tasks/11-modern.md (D7 there)`
 	if _, err := gpu.New(); err != nil {
-		dropout, norm, act = "-gpu: "+err.Error(), "-gpu: "+err.Error(), "-gpu: "+err.Error()
+		dropout, norm, act, pos = "-gpu: "+err.Error(), "-gpu: "+err.Error(), "-gpu: "+err.Error(), "-gpu: "+err.Error()
 	}
 	resumed := config{data: dir, gpu: true, resume: stoppedAt(t, cfg.recipe, dir, 3, filepath.Join(t.TempDir(), "dropout.ckpt"))}
 	for _, tt := range []struct {
 		c    config
 		want string
-	}{{cfg, dropout}, {resumed, dropout}, {rms, norm}, {swiglu, act}} {
+	}{{cfg, dropout}, {resumed, dropout}, {rms, norm}, {swiglu, act}, {rope, pos}} {
 		var b strings.Builder
 		if err := run(&b, tt.c); err == nil || err.Error() != tt.want || b.Len() != 0 {
-			t.Errorf("-gpu with -resume %q, -norm %q, -act %q: %v, and printed %q; want %q, and nothing printed", tt.c.resume, tt.c.recipe.Norm, tt.c.recipe.Act, err, b.String(), tt.want)
+			t.Errorf("-gpu with -resume %q, -norm %q, -act %q, -pos %q: %v, and printed %q; want %q, and nothing printed",
+				tt.c.resume, tt.c.recipe.Norm, tt.c.recipe.Act, tt.c.recipe.Pos, err, b.String(), tt.want)
 		}
 	}
 }

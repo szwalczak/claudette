@@ -24,7 +24,7 @@ const {phase4, phase5, phase7} = page.presets;
 // The settings that only some optimizers or schedules read (D4), those that only
 // a GPT reads and those that only an MLP reads (D10 of tasks/07-gpt.md).
 const settings = ["momentum", "beta2", "l2", "wd", "drop", "warmup"];
-const gptOnly = ["vocab", "heads", "untied", "dropout"];
+const gptOnly = ["vocab", "heads", "untied", "dropout", "pos"];
 const mlpOnly = {hidden: 0, norm: "", residual: false, gain: 0, act: ""};
 
 test("the form's fields are those of recipe.Recipe, in its order, each of its kind", () => {
@@ -36,7 +36,7 @@ test("a recipe goes through the form and back unchanged", () => {
     ...phase4, cut: 1000, "train-frac": 0.123456789012345678, gain: 1e-7, lr: 0.1 + 0.2, clip: 1e21,
     residual: true, seed: Number.MAX_SAFE_INTEGER,
   };
-  const tokens = {...phase7, vocab: 1024, dropout: 0.1, untied: true};
+  const tokens = {...phase7, vocab: 1024, dropout: 0.1, untied: true, pos: "rope"};
   for (const r of [phase4, phase5, phase7, edges, tokens]) {
     assert.deepEqual(Object.keys(r), Object.keys(fields));
     assert.deepEqual(recipe(formValues(r)), r);
@@ -53,7 +53,7 @@ test("the form shows cmd/mlp's default in a field that its recipe does not read"
 });
 
 test("a GPT's fields are hidden from an MLP, and sent as 0", () => {
-  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true, dropout: "0.2"};
+  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true, dropout: "0.2", pos: "rope"};
   for (const key of gptOnly) {
     assert.equal(reads(key, values), false, key);
     assert.equal(reads(key, {...values, model: "gpt"}), true, key);
@@ -61,7 +61,7 @@ test("a GPT's fields are hidden from an MLP, and sent as 0", () => {
   assert.deepEqual(recipe(values), phase4);
   assert.equal(formValues(phase4).untied, false);
   assert.deepEqual(recipe({...values, model: "gpt"}),
-    {...phase4, ...mlpOnly, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2});
+    {...phase4, ...mlpOnly, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2, pos: "rope"});
 });
 
 test("an MLP's fields are hidden from a GPT, and sent as what a recipe holds there, whatever the form has", () => {
@@ -78,7 +78,7 @@ test("an MLP's fields are hidden from a GPT, and sent as what a recipe holds the
 test("choosing the other model starts from its defaults, which its inputs can hold", () => {
   const shown = (r, keys) => Object.fromEntries(keys.map((key) => [key, formValues(r)[key]]));
   assert.deepEqual(shown(phase7, Object.keys(mlpOnly)), {hidden: "256", norm: "none", residual: false, gain: "0", act: "tanh"});
-  assert.deepEqual(shown(phase4, gptOnly), {vocab: "0", heads: "4", untied: false, dropout: "0"});
+  assert.deepEqual(shown(phase4, gptOnly), {vocab: "0", heads: "4", untied: false, dropout: "0", pos: ""});
   assert.deepEqual(recipe({...formValues(phase7), model: "mlp"}),
     {...phase7, model: "mlp", vocab: 0, heads: 0, hidden: 256, norm: "none", act: "tanh"});
   assert.deepEqual(recipe({...formValues(phase4), model: "gpt"}), {...phase4, ...mlpOnly, model: "gpt", heads: 4});
@@ -113,7 +113,8 @@ test("each optimizer and schedule shows the fields it reads, and sends the other
 test("the help's line of the choices that read a field, and none for a field that every recipe reads", () => {
   const lines = {
     vocab: "Read only with model = gpt.", heads: "Read only with model = gpt.", untied: "Read only with model = gpt.",
-    dropout: "Read only with model = gpt.", hidden: "Read only with model = mlp.", norm: "Read only with model = mlp.",
+    dropout: "Read only with model = gpt.", pos: "Read only with model = gpt.", hidden: "Read only with model = mlp.",
+    norm: "Read only with model = mlp.",
     residual: "Read only with model = mlp.", gain: "Read only with model = mlp.", act: "Read only with model = mlp.",
     momentum: "Read only with opt = sgd.", beta2: "Read only with opt = adam or adamw.", l2: "Read only with opt = sgd or adam.",
     wd: "Read only with opt = adamw.", drop: "Read only with sched = drop.", warmup: "Read only with sched = cosine.",

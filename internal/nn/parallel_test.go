@@ -124,6 +124,31 @@ func TestParallelOps(t *testing.T) {
 			last := a.Extend(rowsOf(x, 8, 9), c)
 			return testutil.Float64s(append([]*tensor.Tensor{prefill, step, last}, slices.Concat(c.kT, c.v)...)...)
 		}},
+		{"Rotary", func(rng *tensor.RNG) []float64 {
+			r := NewRotary(10)
+			z, dz := tensor.Randn(rng, parRows, parWide), tensor.Randn(rng, parRows, parWide)
+			r.Forward(z, parWide-20, parRows, 5) // one window of 37 rows from position 5, its last 2 heads left alone
+			r.Backward(dz, parWide-20, parRows, 5)
+			return testutil.Float64s(z, dz)
+		}},
+		{"Attention with RoPE", func(rng *tensor.RNG) []float64 {
+			a := NewAttention(12, 3, 0.5, 0.5, rng)
+			a.Rotary = NewRotary(4)
+			x, dy := tensor.Randn(rng, 3*6, 12), tensor.Randn(rng, 3*6, 12)
+			y := a.Forward(x, 6)
+			dx := a.Backward(dy)
+			a.Backward(dy)
+			return append(testutil.Float64s(y, dx), grads(a.Params())...)
+		}},
+		{"Attention.Extend with RoPE", func(rng *tensor.RNG) []float64 {
+			a := NewAttention(12, 3, 0.5, 0.5, rng)
+			a.Rotary = NewRotary(4)
+			x, c := tensor.Randn(rng, 9, 12), NewKV(12, 3, 9)
+			prefill := clone(a.Extend(rowsOf(x, 0, 6), c))
+			step := clone(a.Extend(rowsOf(x, 6, 8), c))
+			last := a.Extend(rowsOf(x, 8, 9), c)
+			return testutil.Float64s(append([]*tensor.Tensor{prefill, step, last}, slices.Concat(c.kT, c.v)...)...)
+		}},
 		{"Dropout", func(rng *tensor.RNG) []float64 {
 			d := NewDropout(0.3)
 			y := d.Forward(tensor.Randn(rng, parRows, parWide), rng)

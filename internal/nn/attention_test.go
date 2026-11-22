@@ -614,19 +614,31 @@ func TestAttentionOneRow(t *testing.T) {
 // head) of Y is what attend gives on its own rows and columns of Z, to the bit,
 // in the order of GPT-2's split: Q, K, V, and then head 0, 1, …. The columns
 // are read here entry by entry, not with cut. One head is attend on all of each
-// third of Z, and heads = d is the smallest head there is.
+// third of Z, and heads = d is the smallest head there is. With a Rotary, Z is
+// Proj's output with its Q and K columns turned, each window from position 0
+// (D6 of tasks/11-modern.md), by a Rotary of the test's own.
 func TestAttentionIsItsHeads(t *testing.T) {
 	const windows, n, d = 2, 5, 12
-	for _, heads := range []int{1, 2, 3, 12} {
+	for _, tt := range []struct {
+		heads int
+		rope  bool
+	}{{1, false}, {2, false}, {3, false}, {12, false}, {1, true}, {2, true}, {3, true}, {6, true}} {
+		heads := tt.heads
 		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
 		clear(a.Out.W.W.Data)
 		clear(a.Out.B.W.Data)
 		for i := range d {
 			a.Out.W.W.Set(1, i, i)
 		}
+		dh := d / heads
+		if tt.rope {
+			a.Rotary = NewRotary(dh)
+		}
 		y := a.Forward(x, n)
 		z := a.Proj.Forward(x)
-		dh := d / heads
+		if tt.rope {
+			NewRotary(dh).Forward(z, 2*d, n, 0)
+		}
 		for b := range windows {
 			for h := range heads {
 				part := func(third int) *tensor.Tensor {
@@ -643,14 +655,33 @@ func TestAttentionIsItsHeads(t *testing.T) {
 				for i := range n {
 					for j := range dh {
 						if got, want := y.At(b*n+i, h*dh+j), o.At(i, j); got != want {
-							t.Errorf("heads = %d, window %d, head %d: O[%d][%d] = %v, want %v", heads, b, h, i, j, got, want)
+							t.Errorf("heads = %d, RoPE %t, window %d, head %d: O[%d][%d] = %v, want %v", heads, tt.rope, b, h, i, j, got, want)
 						}
 					}
 				}
 				if got := a.Weights(b, h); !slices.Equal(got.Data, one.a.Data) {
-					t.Errorf("heads = %d: Weights(%d, %d) = %v, want %v", heads, b, h, got, one.a)
+					t.Errorf("heads = %d, RoPE %t: Weights(%d, %d) = %v, want %v", heads, tt.rope, b, h, got, one.a)
 				}
 			}
+		}
+	}
+}
+
+// TestAttentionRotary: a Rotary turns each window from position 0 (D6 of
+// tasks/11-modern.md). So row 0 of every window, whose query and key sit at
+// position 0 and which attends to itself alone, is the layer's row without a
+// Rotary, to the bit, and every later row changes. Turned at its row of the
+// batch, the first row of every window but the first would change too.
+func TestAttentionRotary(t *testing.T) {
+	const windows, n, d, heads = 3, 4, 8, 2
+	a, x, _ := newTestAttention(7, windows, n, d, heads, attentionStd)
+	plain := clone(a.Forward(x, n)) // Out's own, until its next Forward
+	a.Rotary = NewRotary(d / heads)
+	turned := a.Forward(x, n)
+	for r := range windows * n {
+		same := slices.Equal(turned.Data[r*d:(r+1)*d], plain.Data[r*d:(r+1)*d])
+		if first := r%n == 0; same != first {
+			t.Errorf("row %d, position %d of its window: the same as without RoPE: %t", r, r%n, same)
 		}
 	}
 }
@@ -699,11 +730,19 @@ func TestAttentionNaN(t *testing.T) {
 
 // TestAttentionCausal: through the whole layer, changing rows ≥ i of a window
 // changes no row before i, to the bit, and does change row i. The change is
-// large, so that a weight that leaked would show.
+// large, so that a weight that leaked would show. A Rotary turns each row
+// alone, so it keeps that.
 func TestAttentionCausal(t *testing.T) {
 	const windows, n, d = 2, 6, 12
-	for _, heads := range []int{1, 3} {
+	for _, tt := range []struct {
+		heads int
+		rope  bool
+	}{{1, false}, {3, false}, {3, true}} {
+		heads := tt.heads
 		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
+		if tt.rope {
+			a.Rotary = NewRotary(d / heads)
+		}
 		want := clone(a.Forward(x, n)) // Out's own, until its next Forward
 		for b := range windows {
 			for i := range n {
@@ -714,11 +753,11 @@ func TestAttentionCausal(t *testing.T) {
 				got := a.Forward(changed, n)
 				first := b * n * d
 				if end := (b*n + i) * d; !slices.Equal(got.Data[first:end], want.Data[first:end]) {
-					t.Errorf("heads = %d, window %d: changing rows ≥ %d changed an earlier row", heads, b, i)
+					t.Errorf("heads = %d, RoPE %t, window %d: changing rows ≥ %d changed an earlier row", heads, tt.rope, b, i)
 				}
 				row := (b*n + i) * d
 				if slices.Equal(got.Data[row:row+d], want.Data[row:row+d]) {
-					t.Errorf("heads = %d, window %d: changing rows ≥ %d left row %d alone", heads, b, i, i)
+					t.Errorf("heads = %d, RoPE %t, window %d: changing rows ≥ %d left row %d alone", heads, tt.rope, b, i, i)
 				}
 			}
 		}
@@ -764,24 +803,39 @@ func TestAttentionHasNoOrder(t *testing.T) {
 
 // TestAttentionGradCheck: Backward against finite differences, over x and every
 // parameter, at D6's σ = 0.02 and at a larger one, with one window and several,
-// one head and several, down to heads of one column, and at T = 1.
+// one head and several, down to heads of one column, and at T = 1. With a
+// Rotary (step 6 of tasks/11-modern.md), at the same step and tolerance, down
+// to heads of one pair.
 func TestAttentionGradCheck(t *testing.T) {
 	names := []string{"Proj's W", "Proj's b", "Out's W", "Out's b"}
 	for _, tt := range []struct {
 		b, n, d, heads int
 		std            float32
+		rope           bool
 	}{
-		{1, 1, 4, 1, attentionStd},
-		{2, 1, 4, 2, attentionStd},
-		{1, 2, 4, 2, attentionStd},
-		{2, 3, 4, 2, attentionStd},
-		{2, 3, 4, 4, attentionStd},
-		{2, 5, 8, 4, attentionStd},
-		{3, 4, 12, 3, attentionStd},
-		{2, 5, 8, 4, 0.02},
-		{3, 4, 12, 3, 0.02},
+		{1, 1, 4, 1, attentionStd, false},
+		{2, 1, 4, 2, attentionStd, false},
+		{1, 2, 4, 2, attentionStd, false},
+		{2, 3, 4, 2, attentionStd, false},
+		{2, 3, 4, 4, attentionStd, false},
+		{2, 5, 8, 4, attentionStd, false},
+		{3, 4, 12, 3, attentionStd, false},
+		{2, 5, 8, 4, 0.02, false},
+		{3, 4, 12, 3, 0.02, false},
+		{2, 6, 16, 2, attentionStd, false},
+		{1, 1, 4, 1, attentionStd, true},
+		{1, 2, 4, 2, attentionStd, true},
+		{2, 3, 4, 2, attentionStd, true},
+		{2, 5, 8, 4, attentionStd, true},
+		{3, 4, 12, 3, attentionStd, true},
+		{2, 6, 16, 2, attentionStd, true},
+		{2, 5, 8, 4, 0.02, true},
+		{3, 4, 12, 3, 0.02, true},
 	} {
 		a, x, r := newTestAttention(uint64(tt.b+10*tt.n+100*tt.heads), tt.b, tt.n, tt.d, tt.heads, tt.std)
+		if tt.rope {
+			a.Rotary = NewRotary(tt.d / tt.heads)
+		}
 		a.Forward(x, tt.n)
 		checks := []checked{{"x", x.Data, a.Backward(r).Data}}
 		for i, p := range a.Params() {
@@ -901,6 +955,13 @@ func TestAttentionBadInputPanics(t *testing.T) {
 		testutil.MustPanic(t, tt.name, func() {
 			a, _ := newLayer()
 			a.Forward(tt.x, tt.t)
+		})
+	}
+	for _, dh := range []int{d, 2 * d} { // a head of two pairs, not one
+		testutil.MustPanicWith(t, fmt.Sprintf("a Rotary of d_h = %d", dh), "nn: Attention.Forward", func() {
+			a, x := newLayer()
+			a.Rotary = NewRotary(dh)
+			a.Forward(x, n)
 		})
 	}
 	testutil.MustPanic(t, "Backward before Forward", func() {

@@ -37,8 +37,15 @@ func swiglu(c Config) Config {
 	return c
 }
 
+// rope returns c with rotary positions in the place of the learned table (D6
+// of tasks/11-modern.md).
+func rope(c Config) Config {
+	c.Pos = "rope"
+	return c
+}
+
 // options names the options of phase 11 that c takes, for a test's message.
-func options(c Config) string { return fmt.Sprintf("norm %q, act %q", c.Norm, c.Act) }
+func options(c Config) string { return fmt.Sprintf("norm %q, act %q, pos %q", c.Norm, c.Act, c.Pos) }
 
 // mainModel is the model of D12 at a vocabulary of v.
 func mainModel(v int) Config { return Config{V: v, T: 64, D: 128, Heads: 4, L: 4} }
@@ -88,6 +95,9 @@ func TestConfigCheck(t *testing.T) {
 		{"the smallest with SwiGLU", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1, Act: "swiglu"}, ""},
 		{"SwiGLU", swiglu(good), ""},
 		{"SwiGLU and RMSNorm", rms(swiglu(good)), ""},
+		{"RoPE", rope(good), ""},
+		{"RoPE on heads of one pair", Config{V: 1, T: 1, D: 2, Heads: 1, L: 1, Pos: "rope"}, ""},
+		{"all three", rms(swiglu(rope(good))), ""},
 		{"dropout", dropped(good), ""},
 		{"the largest dropout", with(func(c *Config) { c.Dropout = math.Nextafter32(1, 0) }), ""},
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
@@ -116,6 +126,14 @@ func TestConfigCheck(t *testing.T) {
 		{"an MLP's activation", with(func(c *Config) { c.Act = "gelu" }), `act = "gelu", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
 		{"tanh", with(func(c *Config) { c.Act = "tanh" }), `act = "tanh", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
 		{"another spelling of SwiGLU", with(func(c *Config) { c.Act = "SwiGLU" }), `act = "SwiGLU", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
+		{"a name of the table", with(func(c *Config) { c.Pos = "learned" }), `pos = "learned", want "" (GPT-2's learned table) or rope (rotary positions)`},
+		{"another spelling of RoPE", with(func(c *Config) { c.Pos = "RoPE" }), `pos = "RoPE", want "" (GPT-2's learned table) or rope (rotary positions)`},
+		{"RoPE on the smallest", Config{V: 1, T: 1, D: 1, Heads: 1, L: 1, Pos: "rope"},
+			"pos = rope with d_h = emb/heads = 1/1 = 1, want an even d_h: RoPE turns pairs of a head's numbers"},
+		{"RoPE on heads of 3", with(func(c *Config) { c.Heads, c.Pos = 4, "rope" }),
+			"pos = rope with d_h = emb/heads = 12/4 = 3, want an even d_h: RoPE turns pairs of a head's numbers"},
+		{"RoPE on a head per column", with(func(c *Config) { c.Heads, c.Pos = 12, "rope" }),
+			"pos = rope with d_h = emb/heads = 12/12 = 1, want an even d_h: RoPE turns pairs of a head's numbers"},
 	} {
 		err := tt.c.Check()
 		switch {
@@ -158,9 +176,10 @@ func TestNewPanics(t *testing.T) {
 
 // TestNumParams: N of derivation 1, the numbers of D12 among them, is what Params
 // holds, a block has 12d² + 13d, and the number of heads does not enter. With
-// RMSNorm each of the 2L + 1 norms has d numbers fewer, and with SwiGLU each
-// MLP has 3dh + 2h + d in the place of 8d² + 5d: derivation 4 of
-// tasks/11-modern.md, whose table has S and the wider M of phase 8.
+// RMSNorm each of the 2L + 1 norms has d numbers fewer, with SwiGLU each MLP
+// has 3dh + 2h + d in the place of 8d² + 5d, and with RoPE the model has no
+// table P of T·d: derivation 4 of tasks/11-modern.md, whose table has S and
+// the wider M of phase 8 with each option and with all three.
 func TestNumParams(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -185,6 +204,12 @@ func TestNumParams(t *testing.T) {
 		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Act: "swiglu"}, 1_342_848},
 		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Act: "swiglu"}, 4_291_456},
 		{untied(rms(swiglu(small(2)))), (7+5)*12 + 12 + 2*(4*144+4*12+3*12*32+2*32+12+2*12) + 7*12},
+		{rope(small(1)), 7*12 + 2*12 + 12*144 + 13*12},
+		{untied(rope(mainModel(65))), 809_856 - 64*128 + 65*128},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Pos: "rope"}, 1_317_632},
+		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Pos: "rope"}, 4_208_128},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms", Act: "swiglu", Pos: "rope"}, 1_308_928},
+		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Norm: "rms", Act: "swiglu", Pos: "rope"}, 4_223_616},
 	} {
 		m := New(tt.c, tensor.NewRNG(1))
 		if got := m.NumParams(); got != tt.want {
@@ -251,12 +276,18 @@ func TestHidden(t *testing.T) {
 }
 
 // TestParams: the order of derivation 1, the tied table once and an untied head
-// last, and LN_f's gain and bias, or with RMSNorm its gain alone. Each is the
-// layer's own, so that an update reaches the model.
+// last, P but with RoPE, and LN_f's gain and bias, or with RMSNorm its gain
+// alone. Each is the layer's own, so that an update reaches the model.
 func TestParams(t *testing.T) {
-	for _, c := range []Config{small(2), untied(small(2)), rms(small(2)), rms(untied(small(2))), swiglu(small(2))} {
+	for _, c := range []Config{small(2), untied(small(2)), rms(small(2)), rms(untied(small(2))), swiglu(small(2)),
+		rope(small(2)), untied(rms(swiglu(rope(small(2)))))} {
 		m := New(c, tensor.NewRNG(1))
-		want := []*nn.Param{m.Tok.Table, m.Pos.Table}
+		want := []*nn.Param{m.Tok.Table}
+		if c.Pos == "" {
+			want = append(want, m.Pos.Table)
+		} else if m.Pos != nil {
+			t.Errorf("%+v: a table of positions", c)
+		}
 		for _, b := range m.Blocks {
 			want = append(want, b.Params()...)
 		}
@@ -269,7 +300,7 @@ func TestParams(t *testing.T) {
 			want = append(want, m.Head)
 		}
 		if !slices.Equal(m.Params(), want) {
-			t.Errorf("%+v: Params are not C, P, the blocks, LN_f and an untied head", c)
+			t.Errorf("%+v: Params are not C, P but with RoPE, the blocks, LN_f and an untied head", c)
 		}
 		if got := (m.Head == m.Tok.Table); got == c.Untied {
 			t.Errorf("%+v: the head is the embedding table: %v", c, got)
@@ -289,7 +320,10 @@ func TestParams(t *testing.T) {
 // Out and Fc₂ at the branch std; every bias is 0 and every gain 1. With
 // RMSNorm every norm is one, and the draws are the same, since a norm draws
 // nothing: a seed gives the model with either norm the same weights (D6 of
-// tasks/11-modern.md).
+// tasks/11-modern.md). With RoPE P is drawn and dropped, so the model's C and
+// blocks are still the seed's draws after it, the weights of GPT-2's layout,
+// and every block's attention turns by one Rotary of d_h = D/Heads, which the
+// blocks share; without it, by none.
 func TestNewDraws(t *testing.T) {
 	for _, tt := range []struct {
 		c                Config
@@ -304,14 +338,28 @@ func TestNewDraws(t *testing.T) {
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true, Norm: "rms"}, 0.3, 0.3, 0.15},
 		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Act: "swiglu"}, 0.02, 0.25, 0.125},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true, Norm: "rms", Act: "swiglu"}, 0.3, 0.3, 0.15},
+		{Config{V: 7, T: 5, D: 16, Heads: 2, L: 2, Pos: "rope"}, 0.02, 0.25, 0.125},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Untied: true, Norm: "rms", Act: "swiglu", Pos: "rope"}, 0.3, 0.3, 0.15},
 	} {
 		c := tt.c
 		m := New(c, tensor.NewRNG(7))
 		rng := tensor.NewRNG(7)
 		draw := func(rows, cols int, std float32) []float32 { return tensor.Randn(rng, rows, cols).Scale(std).Data }
-		got := [][]float32{m.Tok.Table.W.Data, m.Pos.Table.W.Data}
-		want := [][]float32{draw(c.V, c.D, tt.table), draw(c.T, c.D, tt.table)}
+		got, want := [][]float32{m.Tok.Table.W.Data}, [][]float32{draw(c.V, c.D, tt.table)}
+		if p := draw(c.T, c.D, tt.table); m.Pos != nil {
+			got, want = append(got, m.Pos.Table.W.Data), append(want, p)
+		}
+		if (m.Pos == nil) != (c.Pos == "rope") {
+			t.Errorf("%+v: a table of positions: %t", c, m.Pos != nil)
+		}
+		rot := m.Blocks[0].Attn.Rotary
+		if (rot == nil) != (c.Pos == "") || rot != nil && rot.Dh() != c.D/c.Heads {
+			t.Errorf("%+v: the first block turns by %v", c, rot)
+		}
 		for _, b := range m.Blocks {
+			if b.Attn.Rotary != rot {
+				t.Errorf("%+v: the blocks turn by Rotaries of their own", c)
+			}
 			got = append(got, b.Attn.Proj.W.W.Data, b.Attn.Out.W.W.Data, b.Fc1.W.W.Data, b.Fc2.W.W.Data)
 			want = append(want, draw(c.D, 3*c.D, tt.std), draw(c.D, c.D, tt.ends), draw(c.D, c.Fc1Out(), tt.std), draw(c.Hidden(), c.D, tt.ends))
 			if _, ok := b.act.(*nn.SwiGLU); ok != (c.Act == "swiglu") {
@@ -416,10 +464,11 @@ func TestForwardShapes(t *testing.T) {
 // TestCausal: changing token p of a window changes every row from p on in that
 // window, so each row reads all the rows before it, and no other row, to the
 // bit: not one before p, and not one of another window. In the whole model, tied
-// and untied. Overfitting one batch does not need the first half: P alone can
-// memorize 4 windows, with attention cut.
+// and untied, and with RoPE, which turns each row alone. Overfitting one batch
+// does not need the first half: P alone can memorize 4 windows, with attention
+// cut.
 func TestCausal(t *testing.T) {
-	for _, c := range []Config{small(2), untied(small(2))} {
+	for _, c := range []Config{small(2), untied(small(2)), rope(small(2))} {
 		const windows = 2
 		m := New(c, tensor.NewRNG(1))
 		ids := testutil.RandomText(tensor.NewRNG(2), windows*c.T, c.V)
@@ -602,6 +651,16 @@ func TestGradCheck(t *testing.T) {
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Act: "swiglu"}, false},
 		{dropped(swiglu(small(2))), false},
 		{rms(swiglu(small(2))), false},
+		{rope(small(1)), false},
+		{rope(small(2)), false},
+		{rope(untied(small(2))), false},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Pos: "rope"}, false},
+		{dropped(rope(small(2))), false},
+		{rms(swiglu(rope(small(1)))), false},
+		{rms(swiglu(rope(small(2)))), false},
+		{untied(rms(swiglu(rope(small(2))))), false},
+		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Norm: "rms", Act: "swiglu", Pos: "rope"}, false},
+		{dropped(rms(swiglu(rope(small(2))))), false},
 		{small(3), true},
 		{small(4), true},
 		{rms(small(3)), true},
@@ -610,6 +669,10 @@ func TestGradCheck(t *testing.T) {
 		{swiglu(small(4)), true},
 		{dropped(small(3)), true},
 		{dropped(small(4)), true},
+		{rope(small(3)), true},
+		{rope(small(4)), true},
+		{rms(swiglu(rope(small(3)))), true},
+		{rms(swiglu(rope(small(4)))), true},
 	} {
 		if tt.long && testing.Short() {
 			continue

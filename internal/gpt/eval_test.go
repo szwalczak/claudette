@@ -793,8 +793,9 @@ func TestSampleByHand(t *testing.T) {
 // TestGenerate: at every setting, Generate draws what full passes over its
 // windows draw, which shift by T/2 past T (D7 of tasks/09-inference.md), and at
 // a shift of 1 it is Sample, for 3T ids from prompts shorter than T, of T and
-// longer, with LayerNorm, with RMSNorm and with SwiGLU (steps 4 and 5 of
-// tasks/11-modern.md). Each
+// longer, with LayerNorm, with RMSNorm, with SwiGLU and with RoPE, whose
+// windows start again from position 0 at each shift, and with all three
+// (steps 4 to 6 of tasks/11-modern.md). Each
 // draws one number per id, so the generator stands where the definition's does.
 // A caller that stops after k ids leaves the generator k
 // draws on; the prompt was copied when Generate was called; and a second range
@@ -804,7 +805,7 @@ func TestGenerate(t *testing.T) {
 	c := sharp(2)
 	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 	ref := settings()
-	for _, c := range []Config{c, rms(c), swiglu(c)} {
+	for _, c := range []Config{c, rms(c), swiglu(c), rope(c), rms(swiglu(rope(c)))} {
 		m := New(c, tensor.NewRNG(1))
 		for k, s := range settings() {
 			for _, l := range []int{1, c.T, 2 * c.T} {
@@ -862,9 +863,9 @@ func TestGenerate(t *testing.T) {
 // those of full passes over the same windows. That holds while the text fits
 // in T, where the window grows by one id a step, and past it, where it shifts
 // by T/2 (D7) or by 1. Models of L = 1 to 3 blocks and 1 to 4 heads, tied and
-// untied, with LayerNorm, with RMSNorm and with SwiGLU (steps 4 and 5 of
-// tasks/11-modern.md), at
-// σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T ids. The
+// untied, with LayerNorm, with RMSNorm, with SwiGLU, and where d_h is even
+// with RoPE and with all three (steps 4 to 6 of tasks/11-modern.md), whose
+// caches hold keys turned at their positions, at σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T ids. The
 // reference is a second model of the same seed: a pass of the model itself in
 // between two ids would leave the range undefined.
 func TestGenerateIsForward(t *testing.T) {
@@ -872,7 +873,11 @@ func TestGenerateIsForward(t *testing.T) {
 		for heads := 1; heads <= 4; heads++ {
 			for _, untie := range []bool{false, true} {
 				base := Config{V: 7, T: 8, D: 12, Heads: heads, L: l, Untied: untie, Std: 1}
-				for _, c := range []Config{base, rms(base), swiglu(base)} {
+				configs := []Config{base, rms(base), swiglu(base)}
+				if (base.D/heads)%2 == 0 {
+					configs = append(configs, rope(base), rms(swiglu(rope(base))))
+				}
+				for _, c := range configs {
 					m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))
 					text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 					for _, p := range []int{1, c.T - 1, c.T + 3} {

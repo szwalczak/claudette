@@ -47,6 +47,7 @@
       <label>heads h <input name="heads" inputmode="numeric"></label>
       <label>untied <input name="untied" type="checkbox"></label>
       <label>dropout p <input name="dropout" inputmode="decimal"></label>
+      <label>pos <select name="pos"><option value="">table</option><option>rope</option></select></label>
       <label>hidden H <input name="hidden" inputmode="numeric"></label>
       <label>norm <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>
       <label>residual <input name="residual" type="checkbox"></label>
@@ -404,6 +405,15 @@
         train's loss falling while val's rises. Evaluation, samples and scores never drop anything. 0 turns it
         off, as the presets do. On tokens it decides the result: phase 7 found p = 0.1 best on Shakespeare and
         0.2 on Pan Tadeusz. Derivation 12 of <code>tasks/07-gpt.md</code>.</dd>
+      <dt>pos</dt>
+      <dd data-explains="recipe.pos">How a GPT knows where each id stands in its window. <b>table</b>, as in
+        GPT-2 and every preset: a learned row of d numbers for each of the T places, added to the id's embedding,
+        T·d parameters. <b>rope</b>,
+        <a href="https://en.wikipedia.org/wiki/Positional_encoding#RoPE" target="_blank">rotary positions</a>, as
+        in LLaMA: no table, and in every head each pair of a query's numbers, and of a key's, turns by an angle
+        that grows with its place, at a speed of its own. A query and a key then score by how far apart they
+        are, not by where. It needs an even d/h, and drops 2.4% of phase 8's S. Derivation 3 of
+        <code>tasks/11-modern.md</code>.</dd>
       <dt>hidden H</dt>
       <dd data-explains="recipe.hidden">The units of each hidden layer. Phase 4 takes 256, phase 5 128 in each
         of its 8 layers. A wider layer can learn more, and memorizes more of a small text. On one hidden layer,

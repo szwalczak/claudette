@@ -354,7 +354,10 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) [
 //     prefill of those T − S + 1 ids fills the cache again. A learned table of
 //     positions leaves nothing of the cache valid when the window moves
 //     (derivation 8), so past T an id's context is T − S + 1 to T ids, where
-//     Sample's is T (D7)
+//     Sample's is T (D7). With RoPE the keys of the first block would stay
+//     valid, but not those of the blocks after it, which read ids that left
+//     the window (derivation 9 of tasks/11-modern.md), so a shift works the
+//     same, from position 0 again
 //
 // Contract:
 //   - the logits of each id are the last row of Forward over its window, to the
@@ -440,9 +443,9 @@ func (m *Model) restart() {
 // n₀ … n₀+r−1 after the n₀ whose keys and values the caches hold, n₀ + r ≤ T,
 // and returns their Y (r×d), LN_f's tensor (D6 of tasks/09-inference.md): stream
 // a few rows at a time, with every block's Extend and without masks. The
-// embedding adds P[n₀ …], the rows' places in the window. It leaves no Forward
-// to go back through, as Attention.Extend does, so Backward panics until the
-// next Forward.
+// embedding adds P[n₀ …], the rows' places in the window, or with RoPE each
+// attention turns its rows at them. It leaves no Forward to go back through,
+// as Attention.Extend does, so Backward panics until the next Forward.
 func (m *Model) extend(ids []uint16) *tensor.Tensor {
 	n0 := m.kv[0].Len()
 	m.pos = m.pos[:0]

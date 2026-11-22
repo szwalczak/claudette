@@ -68,8 +68,10 @@ const (
 // Layers mean T, d and L for a GPT. Norm and Act are both models' (D3 of
 // tasks/11-modern.md): Norm an MLP's none, layer or batch, and a GPT's "",
 // GPT-2's LayerNorm, or rms; Act an MLP's tanh or gelu, and a GPT's "", GPT-2's
-// GELU, or swiglu. "" is the one spelling of each of GPT-2's choices, which
-// the JSON of every checkpoint of phases 7 to 10 holds.
+// GELU, or swiglu. Pos is a GPT's alone: "", GPT-2's learned table, or rope.
+// "" is the one spelling of each of GPT-2's choices, which the JSON of every
+// checkpoint of phases 7 to 10 holds in norm and act, and reads as "" in a pos
+// it does not hold.
 type Recipe struct {
 	Corpus    string  `json:"corpus"`     // shakespeare or pan-tadeusz
 	Cut       int     `json:"cut"`        // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
@@ -87,6 +89,7 @@ type Recipe struct {
 	Residual  bool    `json:"residual"`   // the skips of derivation 7 of tasks/05-deep.md; needs L ≥ 2
 	Gain      float64 `json:"gain"`       // the g of W₂ … W_L; 0: the activation's own; needs L ≥ 2 if above 0
 	Act       string  `json:"act"`        // an MLP's tanh or gelu; a GPT's "" (GELU) or swiglu
+	Pos       string  `json:"pos"`        // a GPT's "" (a learned table) or rope (D6 of tasks/11-modern.md)
 	Opt       string  `json:"opt"`        // sgd, adam or adamw
 	LR        float64 `json:"lr"`         // η, the peak of the schedule
 	Momentum  float64 `json:"momentum"`   // sgd's μ, in [0, 1)
@@ -156,7 +159,8 @@ func (r Recipe) config(v int) mlp.Config {
 // gptConfig returns the shape of r's GPT over a vocabulary of v ids, at the
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
-	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout), Norm: r.Norm, Act: r.Act}
+	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout),
+		Norm: r.Norm, Act: r.Act, Pos: r.Pos}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -171,8 +175,9 @@ func (r Recipe) Pad() int {
 
 // checkModel returns an error unless r's model is one that New can build: an
 // unknown model; a shape that mlp.Config.Check or gpt.Config.Check refuses
-// (D5), a GPT's norm and activation among it; a field that the model does not read and is not
-// 0; a Vocab that is not 0 or the 256 bytes and more, which is what
+// (D5), a GPT's norm, activation and positions among it; a field that the
+// model does not read and is not 0, or "" for an MLP's pos; a Vocab that is
+// not 0 or the 256 bytes and more, which is what
 // cmd/tokenize writes; and a Cut on tokens, since a Cut counts characters.
 func (r Recipe) checkModel() error {
 	// The vocabulary is the corpus's, which has at least one id once Load has
@@ -188,6 +193,8 @@ func (r Recipe) checkModel() error {
 			return errors.New("untied = true with model mlp: the head's table is a GPT's")
 		case r.Dropout != 0:
 			return fmt.Errorf("dropout = %v with model mlp: dropout is a GPT's", r.Dropout)
+		case r.Pos != "":
+			return fmt.Errorf("pos = %q with model mlp: the positions of a window are a GPT's", r.Pos)
 		}
 		return r.config(1).Check()
 	case GPT:
@@ -337,6 +344,7 @@ func (r Recipe) Args() []string {
 		{"residual", strconv.FormatBool(r.Residual), strconv.FormatBool(d.Residual)},
 		{"gain", g(r.Gain), g(d.Gain)},
 		{"act", r.Act, d.Act},
+		{"pos", r.Pos, d.Pos},
 		{"opt", r.Opt, d.Opt},
 		{"lr", g(r.LR), lr},
 		{"momentum", g(r.Momentum), g(d.Momentum)},
@@ -376,7 +384,7 @@ func g(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
 // tanh". A GPT: T, d, h and L, V on tokens, "untied" for an untied head, the
 // dropout if any, and the options of phase 11 where they are not GPT-2's, so
 // that the reports of phases 7 to 10 stay as they were, as "T = 64, d = 128,
-// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU".
+// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE".
 func (r Recipe) Shape() string {
 	if r.Model == GPT {
 		s := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d", r.Context, r.Emb, r.Heads, r.Layers)
@@ -394,6 +402,9 @@ func (r Recipe) Shape() string {
 		}
 		if r.Act == "swiglu" {
 			s += ", SwiGLU"
+		}
+		if r.Pos == "rope" {
+			s += ", RoPE"
 		}
 		return s
 	}

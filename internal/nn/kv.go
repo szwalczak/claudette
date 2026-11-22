@@ -97,11 +97,15 @@ func (c *KV) append(z *tensor.Tensor) {
 // Extend:
 //
 //	Z          = Proj(x)                                       (r×3d)
+//	Q, K       = turned by Rotary, if the layer has one, row i at
+//	             position n₀ + i
 //	K⁽ʰ⁾, V⁽ʰ⁾ = c's rows of head h, then those of Z after them ((n₀+r)×d_h)
 //	O⁽ʰ⁾       = attend(Q⁽ʰ⁾, K⁽ʰ⁾, V⁽ʰ⁾), at the offset n₀       (r×d_h)
 //	Y          = Out(O)                                        (r×d)
 //
-// attend reads K⁽ʰ⁾ as c keeps it, Kᵀ⁽ʰ⁾, in place (attend.forwardT).
+// attend reads K⁽ʰ⁾ as c keeps it, Kᵀ⁽ʰ⁾, in place (attend.forwardT). With a
+// Rotary, c keeps the keys turned at their positions, as Forward turns them
+// (D6 of tasks/11-modern.md).
 //
 // Contract:
 //   - Extend is Forward a few rows at a time: from an empty c, Extend of the t
@@ -109,7 +113,7 @@ func (c *KV) append(z *tensor.Tensor) {
 //     by chunk, to the bit, but that a zero may differ in sign. A row of an
 //     earlier chunk adds fewer of A's zeros in A·V than Forward does, and
 //     −0 + 0 = +0 (derivation 6). c then holds Forward's K and V of the window,
-//     to the bit
+//     to the bit, K turned by the layer's Rotary if it has one
 //   - it runs Proj, Out and the attends of window 0 of the last Forward, so it
 //     overwrites what Backward and Weights read: they panic until the next
 //     Forward, which works as on a fresh layer
@@ -123,12 +127,13 @@ func (c *KV) append(z *tensor.Tensor) {
 //
 // Panics, with nothing changed, unless x is a matrix of r ≥ 1 rows and d
 // columns, c was made for d and the layer's heads, and c has room for r more
-// positions.
+// positions, or if the layer's Rotary turns heads of another d_h than d/Heads.
 func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 	d := a.Proj.W.W.Shape[0]
 	if len(x.Shape) != 2 || x.Shape[0] < 1 || x.Shape[1] != d {
 		panic(fmt.Sprintf("nn: Attention.Extend: x has shape %v, want r×%d with r ≥ 1", x.Shape, d))
 	}
+	a.checkRotary("Extend")
 	r, dh := x.Shape[0], d/a.Heads
 	if len(c.kT) != a.Heads || c.dh != dh {
 		panic(fmt.Sprintf("nn: Attention.Extend: a cache of %d heads of %d columns, want %d heads of %d", len(c.kT), c.dh, a.Heads, dh))
@@ -137,6 +142,7 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 		panic(fmt.Sprintf("nn: Attention.Extend: %d rows after the %d of a cache of capacity %d", r, c.n, c.capacity))
 	}
 	z := a.Proj.Forward(x)
+	a.turn(z, r, c.n)
 	c.append(z)
 	heads := a.grow(a.Heads)
 	a.t, a.attends = 0, a.attends[:0] // no Forward to go back through

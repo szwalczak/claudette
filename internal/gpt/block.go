@@ -22,7 +22,8 @@ import (
 // R is the dropout of D11, at the end of each branch. The skips are tensor.AddInto, so
 // a block leaves its input as it was, and they write into the block's own buffers (D10
 // of tasks/08-tinystories.md). LN₁ and LN₂ are LayerNorms, or RMSNorms with
-// Config.Norm "rms" (D4 of tasks/11-modern.md). φ is GPT-2's GELU on
+// Config.Norm "rms" (D4 of tasks/11-modern.md). With Config.Pos "rope" Attn
+// turns its queries and keys by their positions (D6 there). φ is GPT-2's GELU on
 // w = h = 4d units, or with Config.Act "swiglu" SwiGLU, which takes the
 // w = 2h columns of Fc₁, a gate and a value for each of its h = Config.Hidden()
 // units, to h (D5 there).
@@ -41,15 +42,23 @@ type Block struct {
 // Out at the end of the branch, then Fc₁ from N(0, σ²) and Fc₂ at the end of the
 // branch, N(0, σ²/2L), at the widths of c.Act, which SwiGLU keeps (D5 of
 // tasks/11-modern.md). Its norms, of the kind c.Norm, start at γ = 1 and draw
-// nothing, and so does its activation.
+// nothing, and so does its activation. With c.Pos "rope" its attention turns
+// by an nn.Rotary of its own, which draws nothing either (D6 there); a model's
+// blocks share one.
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func NewBlock(c Config, rng *tensor.RNG) *Block {
 	if err := c.Check(); err != nil {
 		panic("gpt: NewBlock: " + err.Error())
 	}
+	return newBlock(c, rng, c.rotary())
+}
+
+// newBlock is NewBlock for a c that passes Check, whose attention turns by
+// rot, nil for GPT-2's layout: New gives every block of a model the same.
+func newBlock(c Config, rng *tensor.RNG, rot *nn.Rotary) *Block {
 	std, branch := c.matrixStd(), c.branchStd()
-	return &Block{
+	b := &Block{
 		LN1:  c.newNorm(),
 		Attn: nn.NewAttention(c.D, c.Heads, std, branch, rng),
 		LN2:  c.newNorm(),
@@ -59,6 +68,8 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 		R2:   nn.NewDropout(c.Dropout),
 		act:  c.newActivation(),
 	}
+	b.Attn.Rotary = rot
+	return b
 }
 
 // Forward returns Y ((B·t)×d) for x ((B·t)×d), B windows of t rows, the block's own

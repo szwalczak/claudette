@@ -50,7 +50,8 @@ func blockParams(m *gpt.Model) int {
 //     phase 8 the 9,437,184 of D1's table (Reference values).
 //   - With SwiGLU, each block's MLP costs 6dh in place of 16d²: 16,384 a
 //     token fewer at S, and 32,768 more at the wider M, where h = 688 is
-//     above 8d/3 (derivation 4). RMSNorm changes no product.
+//     above 8d/3 (derivation 4). RMSNorm and RoPE change no product, so all
+//     three cost SwiGLU's.
 //   - On models of several shapes, an untied head and dropout among them, it
 //     is the sum of every product of a pass, counted from the shapes of the
 //     layers that gpt.New builds (products).
@@ -67,6 +68,8 @@ func TestForward(t *testing.T) {
 		{"S with SwiGLU", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Act: "swiglu"}, 3_145_728 - 16_384},
 		{"wider M with SwiGLU", gpt.Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Act: "swiglu"}, 9_437_184 + 32_768},
 		{"S with RMSNorm", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms"}, 3_145_728},
+		{"S with RoPE", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Pos: "rope"}, 3_145_728},
+		{"S with all three", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms", Act: "swiglu", Pos: "rope"}, 3_145_728 - 16_384},
 		{"small with SwiGLU, untied", gpt.Config{V: 7, T: 5, D: 6, Heads: 3, L: 3, Untied: true, Act: "swiglu"}, 0},
 		{"one of everything", gpt.Config{V: 1, T: 1, D: 1, Heads: 1, L: 1, Dropout: 0.5}, 0},
 	} {

@@ -13,7 +13,8 @@ import (
 // X with row b·T + i for window b and position i, and with d_h = d/Heads
 //
 //	Z       = Proj(X)                                   ((B·T)×3d)
-//	Q, K, V = columns [0, d), [d, 2d) and [2d, 3d) of Z
+//	Q, K, V = columns [0, d), [d, 2d) and [2d, 3d) of Z, Q and K turned by
+//	          Rotary if the layer has one, row b·T + i at position i
 //	Q⁽ᵇʰ⁾   = the rows of window b in columns [h·d_h, (h+1)·d_h) of Q, and so
 //	          K⁽ᵇʰ⁾ and V⁽ᵇʰ⁾                           (T×d_h)
 //	O⁽ᵇʰ⁾   = attend(Q⁽ᵇʰ⁾, K⁽ᵇʰ⁾, V⁽ᵇʰ⁾)               (T×d_h)
@@ -24,7 +25,8 @@ import (
 //
 //	dO = Out.Backward(dY)                               ((B·T)×d)
 //	dQ⁽ᵇʰ⁾, dK⁽ᵇʰ⁾, dV⁽ᵇʰ⁾ = attend.backward(dO⁽ᵇʰ⁾)
-//	dZ = each of those in the place it has in Q, K or V ((B·T)×3d)
+//	dZ = each of those in the place it has in Q, K or V ((B·T)×3d), the
+//	     columns of dQ and dK turned back by Rotary if the layer has one
 //	dX = Proj.Backward(dZ)                              ((B·T)×d)
 //
 // Contract:
@@ -34,6 +36,10 @@ import (
 //     (see attend), and no other window
 //   - no order: swapping rows of X before row i changes row i by rounding only
 //   - only Forward knows T, so T and B may change from one call to the next
+//   - with a Rotary, a score of a query at position m and a key at n depends
+//     on m and n only through n − m, up to rounding (derivation 3 of
+//     tasks/11-modern.md). Without one it reads no position at all (no order,
+//     above), and a model adds the positions to X
 //
 // The heads cost 12·B·T²·d FLOPs per forward and backward pass, and Proj and Out
 // 24·B·T·d² (derivation 10). Each (window, head) is one unit of
@@ -49,14 +55,16 @@ import (
 type Attention struct {
 	Proj, Out *Linear // d → 3d (GPT-2's c_attn), d → d (c_proj)
 	Heads     int
+	Rotary    *Rotary // nil: none; else RoPE on Q and K, of d_h = d/Heads (D6 of tasks/11-modern.md), which a caller sets
 
 	t       int            // T of the last Forward; 0 before one, and after an Extend
 	attends []attend       // one per (window, head) of the last Forward, none after an Extend: see head; beyond them, those of more windows before
 	o, dz   *tensor.Tensor // O and dZ, kept from call to call (D10 of tasks/08-tinystories.md)
 }
 
-// NewAttention returns a layer of d columns and the given number of heads. Proj
-// is drawn with std and then Out with outStd, from rng, as NewLinear draws them.
+// NewAttention returns a layer of d columns and the given number of heads,
+// without a Rotary. Proj is drawn with std and then Out with outStd, from rng,
+// as NewLinear draws them.
 //
 // Panics unless heads ≥ 1 and heads divides d, and as NewLinear does.
 func NewAttention(d, heads int, std, outStd float32, rng *tensor.RNG) *Attention {
@@ -71,14 +79,18 @@ func (a *Attention) Params() []*Param { return slices.Concat(a.Proj.Params(), a.
 
 // Forward returns Y ((B·t)×d) for x ((B·t)×d), windows of t rows, Out's tensor
 // until the next Forward or Extend. It keeps x, not a copy, for Backward: x must
-// not change until then. A view is read through MatMul.
+// not change until then. A view is read through MatMul. A Rotary turns the Q
+// and K columns of Proj's output in place, before the heads cut them.
 //
-// Panics unless x is a matrix of d columns and B·t rows, with B ≥ 1 and t ≥ 1.
+// Panics unless x is a matrix of d columns and B·t rows, with B ≥ 1 and t ≥ 1,
+// or if the layer's Rotary turns heads of another d_h than d/Heads.
 func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 	if t < 1 || len(x.Shape) != 2 || x.Shape[0] < 1 || x.Shape[0]%t != 0 {
 		panic(fmt.Sprintf("nn: Attention.Forward: x has shape %v, want (B·t)×d with B ≥ 1, for t = %d", x.Shape, t))
 	}
+	a.checkRotary("Forward")
 	z := a.Proj.Forward(x)
+	a.turn(z, t, 0)
 	d, windows := x.Shape[1], x.Shape[0]/t
 	dh := d / a.Heads
 	units := windows * a.Heads
@@ -120,7 +132,30 @@ func (a *Attention) Backward(dy *tensor.Tensor) *tensor.Tensor {
 		paste(dz, r, d+c, dk)
 		paste(dz, r, 2*d+c, dv)
 	})
+	if a.Rotary != nil {
+		a.Rotary.Backward(dz, 2*d, t, 0)
+	}
 	return a.Proj.Backward(dz)
+}
+
+// checkRotary panics, naming the method pass, if the layer has a Rotary of
+// another d_h than its heads': its pairs would cross the heads, or turn at
+// other frequencies.
+func (a *Attention) checkRotary(pass string) {
+	d := a.Proj.W.W.Shape[0]
+	if a.Rotary != nil && a.Rotary.Dh() != d/a.Heads {
+		panic(fmt.Sprintf("nn: Attention.%s: a Rotary of d_h = %d in a layer of %d heads of %d", pass, a.Rotary.Dh(), a.Heads, d/a.Heads))
+	}
+}
+
+// turn turns the Q and K columns of z (Proj's output, r×3d, contiguous) in
+// place by the layer's Rotary, if it has one, row k at position n₀ + k mod t
+// (D6 of tasks/11-modern.md): windows of t rows from n₀ = 0 in Forward, and
+// the r rows of an Extend from the n₀ positions its cache holds.
+func (a *Attention) turn(z *tensor.Tensor, t, n0 int) {
+	if a.Rotary != nil {
+		a.Rotary.Forward(z, 2*z.Shape[1]/3, t, n0)
+	}
 }
 
 // grow returns the first n attends of the layer, which it grows to n if it

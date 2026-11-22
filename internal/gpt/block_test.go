@@ -34,8 +34,10 @@ func TestBlockShapes(t *testing.T) {
 	}
 }
 
-// TestBlockParams: the order of Params, with either norm and with SwiGLU, which
-// has none of its own, and that each is the layer's own.
+// TestBlockParams: the order of Params, with either norm, with SwiGLU, which
+// has none of its own, and with RoPE, whose turns hold none either, and that
+// each is the layer's own. With RoPE alone the block's attention turns, by a
+// Rotary of d_h = D/Heads (D6 of tasks/11-modern.md).
 func TestBlockParams(t *testing.T) {
 	b := NewBlock(small(1), tensor.NewRNG(1))
 	ln1, ln2 := b.LN1.(*nn.LayerNorm), b.LN2.(*nn.LayerNorm)
@@ -57,6 +59,18 @@ func TestBlockParams(t *testing.T) {
 		ln2.Gain, ln2.Bias, s.Fc1.W, s.Fc1.B, s.Fc2.W, s.Fc2.B}
 	if !slices.Equal(s.Params(), want) {
 		t.Error("with SwiGLU, Params are not LN₁, Proj, Out, LN₂, Fc₁, Fc₂, each weights first")
+	}
+	c := rope(small(1))
+	p := NewBlock(c, tensor.NewRNG(1))
+	ln1, ln2 = p.LN1.(*nn.LayerNorm), p.LN2.(*nn.LayerNorm)
+	want = []*nn.Param{ln1.Gain, ln1.Bias, p.Attn.Proj.W, p.Attn.Proj.B, p.Attn.Out.W, p.Attn.Out.B,
+		ln2.Gain, ln2.Bias, p.Fc1.W, p.Fc1.B, p.Fc2.W, p.Fc2.B}
+	if !slices.Equal(p.Params(), want) {
+		t.Error("with RoPE, Params are not LN₁, Proj, Out, LN₂, Fc₁, Fc₂, each weights first")
+	}
+	if rot := p.Attn.Rotary; rot == nil || rot.Dh() != c.D/c.Heads || b.Attn.Rotary != nil {
+		t.Errorf("the attention turns by %v with RoPE and by %v without; want a Rotary of d_h = %d, and none",
+			rot, b.Attn.Rotary, c.D/c.Heads)
 	}
 }
 
@@ -130,7 +144,8 @@ func TestBlockLeavesItsInput(t *testing.T) {
 
 // TestBlockGradCheck: over x and over every parameter, at T = 1, at a t below T,
 // with 1 head and with 3, on the scale of the model's stream and on a larger one
-// (derivation 11), with LayerNorm and with RMSNorm, and with SwiGLU.
+// (derivation 11), with LayerNorm and with RMSNorm, with SwiGLU, with RoPE, and
+// with all three.
 func TestBlockGradCheck(t *testing.T) {
 	names := map[string][]string{
 		"":    {"γ₁", "β₁", "Proj's W", "Proj's b", "Out's W", "Out's b", "γ₂", "β₂", "Fc₁'s W", "Fc₁'s b", "Fc₂'s W", "Fc₂'s b"},
@@ -158,6 +173,13 @@ func TestBlockGradCheck(t *testing.T) {
 		{"SwiGLU, x of unit scale", swiglu(small(2)), 2, 5, 1},
 		{"SwiGLU, dropout", dropped(swiglu(small(2))), 2, 5, 0.03},
 		{"SwiGLU and RMSNorm", rms(swiglu(small(2))), 2, 5, 0.03},
+		{"RoPE", rope(small(2)), 2, 5, 0.03},
+		{"RoPE, one head", Config{V: 7, T: 5, D: 12, Heads: 1, L: 1, Pos: "rope"}, 2, 5, 0.03},
+		{"RoPE, heads of one pair", Config{V: 7, T: 5, D: 12, Heads: 6, L: 1, Pos: "rope"}, 2, 5, 0.03},
+		{"RoPE, x of unit scale", rope(small(2)), 2, 5, 1},
+		{"RoPE, dropout", dropped(rope(small(2))), 2, 5, 0.03},
+		{"all three", rms(swiglu(rope(small(2)))), 2, 5, 0.03},
+		{"all three, x of unit scale", rms(swiglu(rope(small(2)))), 2, 5, 1},
 	} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(tt.c, rng)
@@ -218,12 +240,13 @@ func TestBlockBadInputPanics(t *testing.T) {
 // window of T = 5 rows run through Extend in chunks of any sizes, from an empty
 // cache, gives Forward's rows of the window, to the bit, with +0 and −0 as one
 // value, since every layer but attention works on each row alone: with
-// LayerNorm and with RMSNorm, which also scales each row alone, and with
-// SwiGLU, an activation of each row alone. A Backward
+// LayerNorm and with RMSNorm, which also scales each row alone, with SwiGLU,
+// an activation of each row alone, and with RoPE, whose attention turns a
+// chunk's rows at the positions after the cache's. A Backward
 // after an Extend panics in attention, and a row past the cache's capacity
 // panics as attention's Extend does, with the cache as it was.
 func TestBlockExtend(t *testing.T) {
-	for _, c := range []Config{small(2), rms(small(2)), swiglu(small(2))} {
+	for _, c := range []Config{small(2), rms(small(2)), swiglu(small(2)), rope(small(2)), rms(swiglu(rope(small(2))))} {
 		rng := tensor.NewRNG(5)
 		block := NewBlock(c, rng)
 		x := tensor.Randn(rng, c.T, c.D)

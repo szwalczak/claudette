@@ -140,36 +140,54 @@ func chunkings(t int, rng *tensor.RNG) [][]int {
 // pass's products of Proj and Out run on every core and its heads' on the NEON
 // kernel's blocks of 4 rows, while a chunk of one row runs on one core, on
 // NEON's path of one row (step 7 of tasks/09-inference.md) and the Go kernel's
-// columns left over, with Kᵀ read in place from the cache.
+// columns left over, with Kᵀ read in place from the cache. With a Rotary (D6
+// of tasks/11-modern.md) a chunk's rows turn at the positions after those the
+// cache holds, so the same holds, and the cache holds the keys turned, as
+// Forward turns them.
 func TestExtendIsForward(t *testing.T) {
-	for _, heads := range []int{1, 2, 4} {
-		for _, n := range []int{1, 7, 64} {
-			a, x, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
-			want := clone(a.Forward(x, n))
-			z := clone(a.Proj.Forward(x))
-			dh := extendD / heads
-			for _, chunks := range chunkings(n, tensor.NewRNG(uint64(n))) {
-				name := fmt.Sprintf("%d heads, t = %d, chunks %v", heads, n, chunks)
-				c := NewKV(extendD, heads, n+1)
-				lo := 0
-				for _, r := range chunks {
-					y := a.Extend(rowsOf(x, lo, lo+r), c)
-					if !slices.Equal(y.Data, want.Data[lo*extendD:(lo+r)*extendD]) {
-						t.Errorf("%s: rows %d … %d differ from Forward's", name, lo, lo+r-1)
-					}
-					lo += r
-					if c.Len() != lo {
-						t.Errorf("%s: Len = %d after %d rows", name, c.Len(), lo)
-					}
-				}
-				for h := range heads {
-					for i := range n {
-						row := z.Data[i*3*extendD:]
-						if !testutil.SameBits(keyOf(c, h, i), row[extendD+h*dh:extendD+(h+1)*dh]) ||
-							!testutil.SameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
-							t.Errorf("%s: head %d holds another K or V at position %d", name, h, i)
-						}
-					}
+	for _, rope := range []bool{false, true} {
+		for _, heads := range []int{1, 2, 4} {
+			for _, n := range []int{1, 7, 64} {
+				extendIsForward(t, heads, n, rope)
+			}
+		}
+	}
+}
+
+// extendIsForward is TestExtendIsForward for one layer, of the given heads
+// and a Rotary if rope, on a window of n rows.
+func extendIsForward(t *testing.T, heads, n int, rope bool) {
+	t.Helper()
+	a, x, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
+	dh := extendD / heads
+	if rope {
+		a.Rotary = NewRotary(dh)
+	}
+	want := clone(a.Forward(x, n))
+	z := clone(a.Proj.Forward(x))
+	if rope {
+		NewRotary(dh).Forward(z, 2*extendD, n, 0)
+	}
+	for _, chunks := range chunkings(n, tensor.NewRNG(uint64(n))) {
+		name := fmt.Sprintf("%d heads, t = %d, RoPE %t, chunks %v", heads, n, rope, chunks)
+		c := NewKV(extendD, heads, n+1)
+		lo := 0
+		for _, r := range chunks {
+			y := a.Extend(rowsOf(x, lo, lo+r), c)
+			if !slices.Equal(y.Data, want.Data[lo*extendD:(lo+r)*extendD]) {
+				t.Errorf("%s: rows %d … %d differ from Forward's", name, lo, lo+r-1)
+			}
+			lo += r
+			if c.Len() != lo {
+				t.Errorf("%s: Len = %d after %d rows", name, c.Len(), lo)
+			}
+		}
+		for h := range heads {
+			for i := range n {
+				row := z.Data[i*3*extendD:]
+				if !testutil.SameBits(keyOf(c, h, i), row[extendD+h*dh:extendD+(h+1)*dh]) ||
+					!testutil.SameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
+					t.Errorf("%s: head %d holds another K or V at position %d", name, h, i)
 				}
 			}
 		}
@@ -317,5 +335,11 @@ func TestKVBadInputPanics(t *testing.T) {
 		if tt.c.Len() != 0 {
 			t.Errorf("%s: the cache holds %d positions", tt.name, tt.c.Len())
 		}
+	}
+	a.Rotary = NewRotary(2 * d / heads) // the columns of two heads
+	c := NewKV(d, heads, 4)
+	testutil.MustPanicWith(t, "a Rotary of another d_h", "nn: Attention.Extend", func() { a.Extend(x, c) })
+	if c.Len() != 0 {
+		t.Errorf("a Rotary of another d_h: the cache holds %d positions", c.Len())
 	}
 }

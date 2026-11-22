@@ -97,7 +97,7 @@ func TestJSON(t *testing.T) {
 	}
 	const want = `{"corpus":"shakespeare","cut":0,"train-frac":1,"vocab":0,"model":"mlp","context":8,"emb":16,"layers":8,` +
 		`"heads":0,"untied":false,"dropout":0,"hidden":128,"norm":"layer",` +
-		`"residual":true,"gain":0,"act":"gelu","opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
+		`"residual":true,"gain":0,"act":"gelu","pos":"","opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
 		`"sched":"cosine","drop":0,"warmup":500,"clip":2,"batch":64,"accum":1,"steps":50000,"every":2500,"eval":0,"seed":1}`
 	if string(b) != want {
 		t.Errorf("JSON of Phase5:\n%s\nwant\n%s", b, want)
@@ -207,8 +207,8 @@ func TestCheck(t *testing.T) {
 
 // TestCheckModel: a recipe's model is mlp or gpt, each refuses the fields of the
 // other, naming the field and the model, a GPT's shape is gpt.Config.Check's, its
-// norm and its activation among it, where the MLP's spellings are refused and an
-// MLP refuses rms and swiglu, and
+// norm, its activation and its positions among it, where the MLP's spellings are
+// refused and an MLP refuses rms, swiglu and any pos, and
 // tokens start at the 256 bytes and take no cut. The settings of the optimizers and
 // schedules hold for a GPT as they do for an MLP.
 func TestCheckModel(t *testing.T) {
@@ -237,6 +237,10 @@ func TestCheckModel(t *testing.T) {
 		{smallGPT, func(r *Recipe) { r.Act = "gelu" }, `act = "gelu", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
 		{smallGPT, func(r *Recipe) { r.Act = "tanh" }, `act = "tanh", want "" (GPT-2's GELU) or swiglu (SwiGLU)`},
 		{small, func(r *Recipe) { r.Act = "swiglu" }, `unknown activation "swiglu"`},
+		{smallGPT, func(r *Recipe) { r.Pos = "rope" }, ""},
+		{smallGPT, func(r *Recipe) { r.Pos = "learned" }, `pos = "learned", want "" (GPT-2's learned table) or rope (rotary positions)`},
+		{smallGPT, func(r *Recipe) { r.Pos, r.Heads = "rope", 8 }, "pos = rope with d_h = emb/heads = 8/8 = 1, want an even d_h"},
+		{small, func(r *Recipe) { r.Pos = "rope" }, `pos = "rope" with model mlp`},
 		{smallGPT, func(r *Recipe) { r.Context = 0 }, "context = 0, want ≥ 1"},
 		{smallGPT, func(r *Recipe) { r.Context = 65536 }, ""},
 		{smallGPT, func(r *Recipe) { r.Emb = 0 }, "emb = 0, want ≥ 1"},
@@ -324,6 +328,8 @@ func TestArgsGPT(t *testing.T) {
 		{func(r *Recipe) { r.LR = 1e-3 }, "-lr 0.001"},
 		{func(r *Recipe) { r.Norm = "rms" }, "-norm rms"},
 		{func(r *Recipe) { r.Act = "swiglu" }, "-act swiglu"},
+		{func(r *Recipe) { r.Pos = "rope" }, "-pos rope"},
+		{func(r *Recipe) { r.Norm, r.Act, r.Pos = "rms", "swiglu", "rope" }, "-norm rms -act swiglu -pos rope"},
 	}
 	for _, tt := range tests {
 		r := Phase7()
@@ -336,7 +342,7 @@ func TestArgsGPT(t *testing.T) {
 
 // TestShape: the parts of Shape beyond phase 4's appear only where they are
 // not its own, in a fixed order, and a GPT says T, d, h and L, and V, an untied
-// head, dropout, RMSNorm and SwiGLU where it has them.
+// head, dropout, RMSNorm, SwiGLU and RoPE where it has them.
 func TestShape(t *testing.T) {
 	r := small()
 	r.Layers, r.Residual, r.Gain, r.Norm = 3, true, 1, "batch"
@@ -357,6 +363,14 @@ func TestShape(t *testing.T) {
 	}
 	g.Act = "swiglu"
 	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g.Pos = "rope"
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g.Norm, g.Act = "", ""
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
 	}
 }
