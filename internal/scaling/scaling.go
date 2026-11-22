@@ -26,7 +26,10 @@
 // (step 3) trains the family at three budgets of FLOPs and fits the scaling
 // law on its runs. TestArchitectures (step 8) sets GPT-2's layout against
 // RMSNorm, SwiGLU and RoPE, each alone and the three together, at S over
-// paired seeds.
+// paired seeds. Step 9's experiments train nothing and run on the CPU:
+// TestBF16Inference scores GPT-2 and the wider M with their weights, their
+// stream or both in bf16, and TestFP16Gradient counts what fp16's range
+// keeps of a gradient of M and of S, by the scale of the loss.
 package scaling
 
 import (

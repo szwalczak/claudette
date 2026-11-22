@@ -6,7 +6,9 @@
 // 9 gave it a path for the rows left over, a product of one row among them,
 // and let a product read B in place by its row stride (tasks/09-inference.md).
 // Phase 10 cut a B too wide for the caches into tiles of its columns
-// (tasks/10-gpt2.md).
+// (tasks/10-gpt2.md). Phase 11 gave it bf16, a format of 16 bits to store
+// numbers in, rounded to nearest or stochastically, whose arithmetic stays
+// float32's (bf16.go, tasks/11-modern.md).
 //
 // Conventions:
 //   - Row-major layout: the last index varies fastest.
