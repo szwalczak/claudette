@@ -796,7 +796,8 @@ func TestSampleByHand(t *testing.T) {
 // longer, with LayerNorm, with RMSNorm, with SwiGLU and with RoPE, whose
 // windows start again from position 0 at each shift, and with all three
 // (steps 4 to 6 of tasks/11-modern.md); and with every product in bf16, alone
-// and with the three (step 10 there). Each
+// and with the three (step 10 there); and with one head of keys and values,
+// alone and with RoPE (step 11 there). Each
 // draws one number per id, so the generator stands where the definition's does.
 // A caller that stops after k ids leaves the generator k
 // draws on; the prompt was copied when Generate was called; and a second range
@@ -806,7 +807,7 @@ func TestGenerate(t *testing.T) {
 	c := sharp(2)
 	text := testutil.RandomText(tensor.NewRNG(2), 2*c.T, c.V)
 	ref := settings()
-	for _, c := range []Config{c, rms(c), swiglu(c), rope(c), rms(swiglu(rope(c))), bf16(c), bf16(rms(swiglu(rope(c))))} {
+	for _, c := range []Config{c, rms(c), swiglu(c), rope(c), rms(swiglu(rope(c))), bf16(c), bf16(rms(swiglu(rope(c)))), grouped(c, 1), grouped(rope(c), 1)} {
 		m := New(c, tensor.NewRNG(1))
 		for k, s := range settings() {
 			for _, l := range []int{1, c.T, 2 * c.T} {
@@ -866,7 +867,10 @@ func TestGenerate(t *testing.T) {
 // by T/2 (D7) or by 1. Models of L = 1 to 3 blocks and 1 to 4 heads, tied and
 // untied, with LayerNorm, with RMSNorm, with SwiGLU, and where d_h is even
 // with RoPE and with all three (steps 4 to 6 of tasks/11-modern.md), whose
-// caches hold keys turned at their positions, at σ = 1, with prompts of 1 id, of T − 1 and of more than T, for 3T ids. The
+// caches hold keys turned at their positions, and with every divisor G < H
+// of the heads as the heads of keys and values, whose caches hold G heads
+// (step 11 there), alone and with RoPE where d_h is even, at σ = 1, with
+// prompts of 1 id, of T − 1 and of more than T, for 3T ids. The
 // reference is a second model of the same seed: a pass of the model itself in
 // between two ids would leave the range undefined.
 func TestGenerateIsForward(t *testing.T) {
@@ -877,6 +881,14 @@ func TestGenerateIsForward(t *testing.T) {
 				configs := []Config{base, rms(base), swiglu(base)}
 				if (base.D/heads)%2 == 0 {
 					configs = append(configs, rope(base), rms(swiglu(rope(base))))
+				}
+				for g := 1; g < heads; g++ {
+					if heads%g == 0 {
+						configs = append(configs, grouped(base, g))
+						if (base.D/heads)%2 == 0 {
+							configs = append(configs, grouped(rope(base), g))
+						}
+					}
 				}
 				for _, c := range configs {
 					m, ref := New(c, tensor.NewRNG(1)), New(c, tensor.NewRNG(1))

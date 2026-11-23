@@ -21,7 +21,10 @@
 // LayerNorms (D4 of tasks/11-modern.md), -act swiglu SwiGLU's gated MLP in the
 // place of each of its GELU MLPs (D5 there), and -pos rope rotary positions,
 // which turn every head's queries and keys, in the place of its learned table
-// (D6 there); their defaults, "", are GPT-2's layout. In training a share -dropout of the entries of the stream is
+// (D6 there); -kv-heads G gives each block's attention G heads of keys and
+// values, which its -heads/G heads of queries in a group share, a divisor of
+// -heads below it (derivation 8 there). Their defaults, "" and 0, are GPT-2's
+// layout. In training a share -dropout of the entries of the stream is
 // dropped after the embeddings and at the end of each branch (D11). It decides the
 // result: D12 has 0.1 on Shakespeare's tokens and 0.2 on Pan Tadeusz's, and on
 // characters 0 and 0.1. The model is initialized with -seed by D6, which also seeds
@@ -99,7 +102,7 @@
 // device whichever wrote it, and -gpu, like -data, does not fix a run. The
 // GPU runs without dropout (D7 there), so it takes -dropout 0, which phase
 // 7's defaults are not; it runs -norm rms, -act swiglu and -pos rope too
-// (step 7 of tasks/11-modern.md). Its losses lie within the noise floor of
+// (step 7 of tasks/11-modern.md), and -kv-heads (step 11 there). Its losses lie within the noise floor of
 // the CPU's (derivation 6 there), not on their bits, and two runs on the GPU
 // give the same bits. The report says where the passes ran. For example:
 //
@@ -111,6 +114,7 @@
 //	go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -norm rms   # the sweep model with RMSNorm
 //	go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -act swiglu  # and with SwiGLU
 //	go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -pos rope    # and with RoPE
+//	go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -kv-heads 1 # and with one head of keys and values
 //	go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -batch 32 -accum 4 -eval 262144 -prompt 'Once upon a time'
 //	go run ./cmd/train -accum 2 -eval 20000
 //	go run ./cmd/train -save run.ckpt && go run ./cmd/train -resume run.ckpt -save run.ckpt -csv loss.csv
@@ -219,6 +223,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&r.Norm, "norm", r.Norm, `normalization of every norm of the model: "" for GPT-2's LayerNorm, or rms for RMSNorm`)
 	fs.StringVar(&r.Act, "act", r.Act, `activation of every block's MLP: "" for GPT-2's GELU on 4d units, or swiglu for SwiGLU on about 8d/3`)
 	fs.StringVar(&r.Pos, "pos", r.Pos, `positions: "" for GPT-2's learned table, or rope for rotary positions in every head's queries and keys`)
+	fs.IntVar(&r.KVHeads, "kv-heads", r.KVHeads, "heads G of keys and values, which the heads of queries share in groups: 0 for one for each head, GPT-2's, or a divisor of -heads below it")
 	fs.StringVar(&r.Precision, "precision", r.Precision, `numbers of training, with -opt adamw: "" for float32, bf16 for every product's operands rounded to bf16, bf16-weights for every parameter stored in bf16, rounded to nearest after each step, or bf16-weights-sr, rounded stochastically`)
 	fs.StringVar(&r.Opt, "opt", r.Opt, "optimizer: sgd, adam or adamw")
 	fs.Float64Var(&r.LR, "lr", r.LR, "learning rate η, the peak of the schedule")
@@ -246,7 +251,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.memprofile, "memprofile", "", "write a profile of the run's allocations to this file at the end, for go tool pprof")
 	fs.StringVar(&cfg.save, "save", "", "write the run's checkpoint to this file at every line of the log")
 	fs.StringVar(&cfg.resume, "resume", "", "continue the run of this checkpoint, on its recipe; with no flag that fixes a run")
-	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0, with any of -norm rms, -act swiglu, -pos rope and -precision; the optimizer and the samples stay on the CPU")
+	fs.BoolVar(&cfg.gpu, "gpu", false, "run the passes of training and evaluation on the GPU, at -dropout 0, with any of -norm rms, -act swiglu, -pos rope, -kv-heads and -precision; the optimizer and the samples stay on the CPU")
 	return fs
 }
 

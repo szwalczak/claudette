@@ -7,31 +7,37 @@ import (
 )
 
 // KV is the cache of one sequence in one layer of attention (D5 of
-// tasks/09-inference.md): for each head h, the keys K⁽ʰ⁾ and the values V⁽ʰ⁾
-// of positions 0 … Len()−1, a row of d_h each, which Attention.Extend appends
-// and reads. A new position needs the keys and values of every position before
-// it, and nothing else of them (derivation 6 there), so a cache of them is all
-// that generation keeps of the sequence.
+// tasks/09-inference.md): for each head g of keys and values, the keys K⁽ᵍ⁾
+// and the values V⁽ᵍ⁾ of positions 0 … Len()−1, a row of d_h each, which
+// Attention.Extend appends and reads. A new position needs the keys and
+// values of every position before it, and nothing else of them (derivation 6
+// there), so a cache of them is all that generation keeps of the sequence. A
+// layer of GPT-2's has a head of keys and values for each of its H heads; one
+// of grouped queries has G, which its H/G heads of queries in a group share
+// (derivation 8 of tasks/11-modern.md), and its cache is H/G times smaller.
 //
-// It holds at most the capacity that NewKV gave it, whose memory, 2·capacity·d
-// float32s, NewKV allocates once. Each head keeps two buffers of its own, so
-// that both products of attention read them in place, with no copy at a step:
-//   - Kᵀ⁽ʰ⁾, d_h×capacity, a column per position. Q·Kᵀ reads its first Len()
+// It holds at most the capacity that NewKV gave it, whose memory,
+// 2·capacity·G·d_h float32s, NewKV allocates once. Each head keeps two
+// buffers of its own, so that both products of attention read them in place,
+// with no copy at a step:
+//   - Kᵀ⁽ᵍ⁾, d_h×capacity, a column per position. Q·Kᵀ reads its first Len()
 //     columns, a view whose rows are capacity apart, which tensor.MatMul reads
 //     where it is (step 7 of tasks/09-inference.md). Its transpose for every
 //     step took 14% of a cached step at GPT-2's shape (D5 there)
-//   - V⁽ʰ⁾, capacity×d_h, a row per position. A·V reads its first Len() rows
+//   - V⁽ᵍ⁾, capacity×d_h, a row per position. A·V reads its first Len() rows
 //
 // One KV holds one sequence of one layer: a model keeps one for each of its
 // blocks.
 type KV struct {
-	kT, v       []*tensor.Tensor // per head: Kᵀ⁽ʰ⁾, d_h×Len(), the first columns of a d_h×capacity buffer; V⁽ʰ⁾, Len()×d_h, the first rows of a capacity×d_h one
+	kT, v       []*tensor.Tensor // per head of keys and values: Kᵀ⁽ᵍ⁾, d_h×Len(), the first columns of a d_h×capacity buffer; V⁽ᵍ⁾, Len()×d_h, the first rows of a capacity×d_h one
 	dh          int              // d_h
 	n, capacity int              // the positions held, and the most there is room for
 }
 
-// NewKV returns an empty cache for a layer of d columns and the given number of
-// heads, with room for capacity positions.
+// NewKV returns an empty cache of the given number of heads of keys and
+// values, d columns of each in all, d/heads a head, with room for capacity
+// positions. For a layer of GPT-2's, d and heads are the layer's; for one of
+// G heads of keys and values, of d_h columns each, they are G·d_h and G.
 //
 // Panics unless d ≥ 1, heads ≥ 1 divides d, and capacity ≥ 1.
 func NewKV(d, heads, capacity int) *KV {
@@ -71,21 +77,25 @@ func firstRows(t *tensor.Tensor, n int) {
 	t.Data, t.Shape[0] = t.Data[:n*t.Shape[1]], n
 }
 
-// append adds r positions to c, whose keys and values are in z (r×3d, Proj's
-// output for them, in Attention's order of columns): for each head h, the
-// columns d + h·d_h … of K, as columns of Kᵀ, and 2d + h·d_h … of V, as rows,
-// after the Len() positions held.
+// append adds r positions to c, whose keys and values are in z
+// (r×(d + 2·G·d_h), Proj's output for them, in Attention's order of
+// columns): for each head g of the G that c holds, the columns d + g·d_h …
+// of K, as columns of Kᵀ, and d + G·d_h + g·d_h … of V, as rows, after the
+// Len() positions held. K starts after Q's d columns, at the width of z less
+// the 2·G·d_h of K and V.
 func (c *KV) append(z *tensor.Tensor) {
-	r, d, n0 := z.Shape[0], z.Shape[1]/3, c.n
+	r, w, n0 := z.Shape[0], z.Shape[1], c.n
+	kv := len(c.kT) * c.dh
+	k0 := w - 2*kv // d, where K starts
 	c.resize(n0 + r)
-	for h := range c.kT {
-		kT, v, dh := c.kT[h].Data, c.v[h].Data, c.dh
+	for g := range c.kT {
+		kT, v, dh := c.kT[g].Data, c.v[g].Data, c.dh
 		for i := range r {
-			row, at := z.Data[i*3*d:(i+1)*3*d], n0+i
-			for p, x := range row[d+h*dh : d+(h+1)*dh] {
+			row, at := z.Data[i*w:(i+1)*w], n0+i
+			for p, x := range row[k0+g*dh : k0+(g+1)*dh] {
 				kT[p*c.capacity+at] = x // Kᵀ[p, n₀+i]
 			}
-			copy(v[at*dh:(at+1)*dh], row[2*d+h*dh:])
+			copy(v[at*dh:(at+1)*dh], row[k0+kv+g*dh:])
 		}
 	}
 }
@@ -96,14 +106,17 @@ func (c *KV) append(z *tensor.Tensor) {
 // values to c, and returns Y (r×d), Out's tensor until the next Forward or
 // Extend:
 //
-//	Z          = Proj(x)                                       (r×3d)
+//	Z          = Proj(x)                                (r×(d + 2·G·d_h))
 //	Q, K       = turned by Rotary, if the layer has one, row i at
 //	             position n₀ + i
-//	K⁽ʰ⁾, V⁽ʰ⁾ = c's rows of head h, then those of Z after them ((n₀+r)×d_h)
-//	O⁽ʰ⁾       = attend(Q⁽ʰ⁾, K⁽ʰ⁾, V⁽ʰ⁾), at the offset n₀       (r×d_h)
+//	K⁽ᵍ⁾, V⁽ᵍ⁾ = c's rows of head g of keys and values, then those of Z
+//	             after them                                  ((n₀+r)×d_h)
+//	O⁽ʰ⁾       = attend(Q⁽ʰ⁾, K⁽ᵍ⁽ʰ⁾⁾, V⁽ᵍ⁽ʰ⁾⁾), at the offset n₀  (r×d_h)
 //	Y          = Out(O)                                        (r×d)
 //
-// attend reads K⁽ʰ⁾ as c keeps it, Kᵀ⁽ʰ⁾, in place (attend.forwardT). With a
+// with g(h) the group of head h (derivation 8 of tasks/11-modern.md), so the
+// r = H/G heads of a group read one head of c. attend reads K⁽ᵍ⁾ as c keeps
+// it, Kᵀ⁽ᵍ⁾, in place (attend.forwardT). With a
 // Rotary, c keeps the keys turned at their positions, as Forward turns them
 // (D6 of tasks/11-modern.md). With BF16, c keeps K and V as Proj gives them,
 // and the heads' products round them as they read them, as in Forward (D12
@@ -128,8 +141,9 @@ func (c *KV) append(z *tensor.Tensor) {
 // every core, and a step of one row on the calling goroutine.
 //
 // Panics, with nothing changed, unless x is a matrix of r ≥ 1 rows and d
-// columns, c was made for d and the layer's heads, and c has room for r more
-// positions, or if the layer's Rotary turns heads of another d_h than d/Heads.
+// columns, c was made for the layer's G heads of keys and values of d_h, and
+// c has room for r more positions, or if the layer's Rotary turns heads of
+// another d_h than d/Heads.
 func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 	d := a.Proj.W.W.Shape[0]
 	if len(x.Shape) != 2 || x.Shape[0] < 1 || x.Shape[1] != d {
@@ -137,8 +151,8 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 	}
 	a.checkRotary("Extend")
 	r, dh := x.Shape[0], d/a.Heads
-	if len(c.kT) != a.Heads || c.dh != dh {
-		panic(fmt.Sprintf("nn: Attention.Extend: a cache of %d heads of %d columns, want %d heads of %d", len(c.kT), c.dh, a.Heads, dh))
+	if len(c.kT) != a.KVHeads || c.dh != dh {
+		panic(fmt.Sprintf("nn: Attention.Extend: a cache of %d heads of %d columns, want %d heads of %d", len(c.kT), c.dh, a.KVHeads, dh))
 	}
 	if c.n+r > c.capacity {
 		panic(fmt.Sprintf("nn: Attention.Extend: %d rows after the %d of a cache of capacity %d", r, c.n, c.capacity))
@@ -150,11 +164,11 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 	a.t, a.attends = 0, a.attends[:0] // no Forward to go back through
 	a.o = tensor.Reuse(a.o, r, d)
 	o := a.o
-	a.eachHead(a.Heads, a.Heads*r*c.n, func(_, h int) {
-		col, head := h*dh, &heads[h]
+	a.each(a.Heads, a.Heads, a.Heads*r*c.n, func(_, h int) {
+		col, g, head := h*dh, a.group(h), &heads[h]
 		head.bf16 = a.BF16
 		head.cq = cut(head.cq, z, 0, col, r, dh)
-		paste(o, 0, col, head.forwardT(head.cq, c.kT[h], c.v[h]))
+		paste(o, 0, col, head.forwardT(head.cq, c.kT[g], c.v[g]))
 	})
 	return a.Out.Forward(o)
 }

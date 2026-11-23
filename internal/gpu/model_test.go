@@ -17,8 +17,10 @@ import (
 // modelShapes are the small random models of step 6's tests: tied and
 // untied heads, 1 and 4 heads of attention, 1 to 3 windows of t ≤ T ids,
 // and widths and vocabularies that are no multiple of a tile or of a SIMD
-// group. The last four have phase 11's options (step 7 of
-// tasks/11-modern.md): each alone, then all three, RoPE at d_h = 8 and 6.
+// group. The last six have phase 11's options (step 7 of
+// tasks/11-modern.md): each alone, then all three, RoPE at d_h = 8 and 6;
+// then one head of keys and values for 4 heads of queries, and two with all
+// three (step 11 there).
 var modelShapes = []struct {
 	c    gpt.Config
 	b, t int // windows, and their length
@@ -31,6 +33,8 @@ var modelShapes = []struct {
 	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, Act: "swiglu"}, 2, 13},
 	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Untied: true, Pos: "rope"}, 3, 16},
 	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}), 2, 13},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, KVHeads: 1}, 3, 16},
+	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, KVHeads: 2}), 2, 13},
 }
 
 // allThree returns c with phase 11's three options, LLaMA's block: RMSNorm,
@@ -47,6 +51,9 @@ func shapeName(c gpt.Config, b, t int) string {
 		if o != "" {
 			name += "_" + o
 		}
+	}
+	if c.KVHeads > 0 {
+		name += fmt.Sprintf("_kv%d", c.KVHeads)
 	}
 	return fmt.Sprintf("%s_%dx%d", name, b, t)
 }

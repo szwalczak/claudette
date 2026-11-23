@@ -44,6 +44,13 @@ func rope(c Config) Config {
 	return c
 }
 
+// grouped returns c with g heads of keys and values (derivation 8 of
+// tasks/11-modern.md).
+func grouped(c Config, g int) Config {
+	c.KVHeads = g
+	return c
+}
+
 // bf16 returns c with every product's operands in bf16 (D12 of
 // tasks/11-modern.md).
 func bf16(c Config) Config {
@@ -53,7 +60,7 @@ func bf16(c Config) Config {
 
 // options names the options of phase 11 that c takes, for a test's message.
 func options(c Config) string {
-	return fmt.Sprintf("norm %q, act %q, pos %q, bf16 %t", c.Norm, c.Act, c.Pos, c.BF16)
+	return fmt.Sprintf("norm %q, act %q, pos %q, kv heads %d, bf16 %t", c.Norm, c.Act, c.Pos, c.KVHeads, c.BF16)
 }
 
 // mainModel is the model of D12 at a vocabulary of v.
@@ -107,6 +114,10 @@ func TestConfigCheck(t *testing.T) {
 		{"RoPE", rope(good), ""},
 		{"RoPE on heads of one pair", Config{V: 1, T: 1, D: 2, Heads: 1, L: 1, Pos: "rope"}, ""},
 		{"all three", rms(swiglu(rope(good))), ""},
+		{"one head of keys and values", grouped(good, 1), ""},
+		{"two groups of three heads", with(func(c *Config) { c.Heads, c.KVHeads = 6, 2 }), ""},
+		{"three groups of two heads, with RoPE", with(func(c *Config) { c.Heads, c.KVHeads, c.Pos = 6, 3, "rope" }), ""},
+		{"the smallest with one head of keys and values", Config{V: 1, T: 1, D: 2, Heads: 2, L: 1, KVHeads: 1}, ""},
 		{"dropout", dropped(good), ""},
 		{"the largest dropout", with(func(c *Config) { c.Dropout = math.Nextafter32(1, 0) }), ""},
 		{"a head per column", with(func(c *Config) { c.Heads = 12 }), ""},
@@ -143,6 +154,11 @@ func TestConfigCheck(t *testing.T) {
 			"pos = rope with d_h = emb/heads = 12/4 = 3, want an even d_h: RoPE turns pairs of a head's numbers"},
 		{"RoPE on a head per column", with(func(c *Config) { c.Heads, c.Pos = 12, "rope" }),
 			"pos = rope with d_h = emb/heads = 12/12 = 1, want an even d_h: RoPE turns pairs of a head's numbers"},
+		{"kv-heads = heads", grouped(good, 3), "kv-heads = 3 = heads: GPT-2's layout, a head of keys and values for each head, is kv-heads = 0"},
+		{"negative kv-heads", grouped(good, -1), "kv-heads = -1, want 0 (GPT-2's) or a divisor of heads = 3 below it"},
+		{"kv-heads not dividing heads", with(func(c *Config) { c.Heads, c.KVHeads = 6, 4 }), "kv-heads = 4, want 0 (GPT-2's) or a divisor of heads = 6 below it"},
+		{"more kv-heads than heads", grouped(good, 6), "kv-heads = 6, want 0 (GPT-2's) or a divisor of heads = 3 below it"},
+		{"kv-heads on bad heads", with(func(c *Config) { c.Heads, c.KVHeads = 5, 5 }), "heads = 5, want a divisor of emb = 12"},
 	} {
 		err := tt.c.Check()
 		switch {
@@ -219,6 +235,15 @@ func TestNumParams(t *testing.T) {
 		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Pos: "rope"}, 4_208_128},
 		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms", Act: "swiglu", Pos: "rope"}, 1_308_928},
 		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, Norm: "rms", Act: "swiglu", Pos: "rope"}, 4_223_616},
+		// G heads of keys and values save Proj's 2·(d + 1)·(d − G·d_h) a block
+		// (derivation 8 of tasks/11-modern.md): at S, d_h = 32, 2·129·96 = 24,768
+		// at G = 1 and 2·129·64 = 16,512 at G = 2; at M, d_h = 32,
+		// 2·257·224 = 115,136 at G = 1.
+		{grouped(small(1), 1), (7+5)*12 + 2*12 + 12*144 + 13*12 - 2*13*8},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, KVHeads: 1}, 1_350_400 - 4*24_768},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, KVHeads: 2}, 1_350_400 - 4*16_512},
+		{Config{V: 4096, T: 256, D: 256, Heads: 8, L: 4, KVHeads: 1}, 4_273_664 - 4*115_136},
+		{Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, KVHeads: 1, Norm: "rms", Act: "swiglu", Pos: "rope"}, 1_308_928 - 4*24_768},
 	} {
 		m := New(tt.c, tensor.NewRNG(1))
 		if got := m.NumParams(); got != tt.want {
@@ -636,6 +661,13 @@ func TestTying(t *testing.T) {
 // L = 2 with dropout and 5·10⁻³ at L = 4, falling 4 times with each halving
 // of h. At σ = 0.3 it keeps GradStepGPT, 2.5·10⁻⁴, where every weight is large
 // and the smaller step meets rounding: 2.1·10⁻³.
+//
+// With G < H heads of keys and values (step 11) the models keep heads of
+// d_h = 4, as small's are, whose errors at seeds 1 to 4 lie from 2·10⁻⁵ to
+// 7·10⁻⁴ with G = 0, 1 and 2, with and without RoPE. Heads of one pair,
+// d = 12 and H = 6, are more curved on C with or without G: from 1.7·10⁻⁴ to
+// 1.2·10⁻² over those seeds, 3.6·10⁻³ at G = 0 and seed 2, each falling 4
+// times with each halving of h, as truncation does.
 func TestGradCheck(t *testing.T) {
 	for _, tt := range []struct {
 		c    Config
@@ -670,6 +702,15 @@ func TestGradCheck(t *testing.T) {
 		{untied(rms(swiglu(rope(small(2))))), false},
 		{Config{V: 7, T: 5, D: 12, Heads: 3, L: 2, Std: 0.3, Norm: "rms", Act: "swiglu", Pos: "rope"}, false},
 		{dropped(rms(swiglu(rope(small(2))))), false},
+		{grouped(small(1), 1), false},
+		{grouped(small(2), 1), false},
+		{grouped(untied(small(2)), 1), false},
+		{Config{V: 7, T: 5, D: 16, Heads: 4, L: 2, KVHeads: 2}, false},
+		{Config{V: 7, T: 5, D: 16, Heads: 4, L: 2, KVHeads: 2, Pos: "rope"}, false},
+		{Config{V: 7, T: 5, D: 16, Heads: 4, L: 2, KVHeads: 1, Pos: "rope"}, false},
+		{Config{V: 7, T: 5, D: 16, Heads: 4, L: 2, KVHeads: 1, Std: 0.3, Pos: "rope"}, false},
+		{dropped(grouped(small(2), 1)), false},
+		{Config{V: 7, T: 5, D: 16, Heads: 4, L: 2, KVHeads: 2, Norm: "rms", Act: "swiglu", Pos: "rope"}, false},
 		{small(3), true},
 		{small(4), true},
 		{rms(small(3)), true},
@@ -682,6 +723,8 @@ func TestGradCheck(t *testing.T) {
 		{rope(small(4)), true},
 		{rms(swiglu(rope(small(3)))), true},
 		{rms(swiglu(rope(small(4)))), true},
+		{grouped(small(3), 1), true},
+		{Config{V: 7, T: 5, D: 16, Heads: 4, L: 4, KVHeads: 2, Pos: "rope"}, true},
 	} {
 		if tt.long && testing.Short() {
 			continue

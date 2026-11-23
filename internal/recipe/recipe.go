@@ -80,7 +80,10 @@ const (
 // same, rounded stochastically by bits drawn from Seed + 5. Its JSON leaves
 // it out at "", so that a recipe in float32 writes the JSON of every
 // checkpoint before it, and the studio's page, which has no field for it
-// (D16 there), reads and sends a recipe's JSON as before.
+// (D16 there), reads and sends a recipe's JSON as before. KVHeads is a GPT's
+// too, G, the heads of keys and values of each block's attention (derivation
+// 8 there): 0, GPT-2's, or a divisor of Heads below it. Its JSON leaves it
+// out at 0, as Precision's does at "".
 type Recipe struct {
 	Corpus    string  `json:"corpus"`              // shakespeare or pan-tadeusz
 	Cut       int     `json:"cut"`                 // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
@@ -99,6 +102,7 @@ type Recipe struct {
 	Gain      float64 `json:"gain"`                // the g of W₂ … W_L; 0: the activation's own; needs L ≥ 2 if above 0
 	Act       string  `json:"act"`                 // an MLP's tanh or gelu; a GPT's "" (GELU) or swiglu
 	Pos       string  `json:"pos"`                 // a GPT's "" (a learned table) or rope (D6 of tasks/11-modern.md)
+	KVHeads   int     `json:"kv-heads,omitempty"`  // a GPT's G: 0, a head of keys and values for each head, or a divisor of heads below it (derivation 8 of tasks/11-modern.md)
 	Precision string  `json:"precision,omitempty"` // a GPT's "" (float32), bf16, bf16-weights or bf16-weights-sr (D12 of tasks/11-modern.md); needs adamw
 	Opt       string  `json:"opt"`                 // sgd, adam or adamw
 	LR        float64 `json:"lr"`                  // η, the peak of the schedule
@@ -170,7 +174,7 @@ func (r Recipe) config(v int) mlp.Config {
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
 	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout),
-		Norm: r.Norm, Act: r.Act, Pos: r.Pos, BF16: r.Precision == "bf16"}
+		Norm: r.Norm, Act: r.Act, Pos: r.Pos, KVHeads: r.KVHeads, BF16: r.Precision == "bf16"}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -206,6 +210,8 @@ func (r Recipe) checkModel() error {
 			return fmt.Errorf("dropout = %v with model mlp: dropout is a GPT's", r.Dropout)
 		case r.Pos != "":
 			return fmt.Errorf("pos = %q with model mlp: the positions of a window are a GPT's", r.Pos)
+		case r.KVHeads != 0:
+			return fmt.Errorf("kv-heads = %d with model mlp: heads are a GPT's", r.KVHeads)
 		case r.Precision != "":
 			return fmt.Errorf("precision = %q with model mlp: training in bf16 is a GPT's", r.Precision)
 		}
@@ -363,6 +369,7 @@ func (r Recipe) Args() []string {
 		{"gain", g(r.Gain), g(d.Gain)},
 		{"act", r.Act, d.Act},
 		{"pos", r.Pos, d.Pos},
+		{"kv-heads", itoa(r.KVHeads), itoa(d.KVHeads)},
 		{"precision", r.Precision, d.Precision},
 		{"opt", r.Opt, d.Opt},
 		{"lr", g(r.LR), lr},
@@ -403,8 +410,9 @@ func g(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
 // tanh". A GPT: T, d, h and L, V on tokens, "untied" for an untied head, the
 // dropout if any, and the options of phase 11 where they are not GPT-2's, so
 // that the reports of phases 7 to 10 stay as they were, as "T = 64, d = 128,
-// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE", and
-// ", bf16 products" for the precision bf16, which is the model's.
+// h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE, 1 of
+// keys and values", the last for G heads of keys and values, and ", bf16
+// products" for the precision bf16, which is the model's.
 func (r Recipe) Shape() string {
 	if r.Model == GPT {
 		s := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d", r.Context, r.Emb, r.Heads, r.Layers)
@@ -425,6 +433,9 @@ func (r Recipe) Shape() string {
 		}
 		if r.Pos == "rope" {
 			s += ", RoPE"
+		}
+		if r.KVHeads > 0 {
+			s += fmt.Sprintf(", %d of keys and values", r.KVHeads)
 		}
 		if r.Precision == "bf16" {
 			s += ", bf16 products"

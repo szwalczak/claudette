@@ -178,20 +178,22 @@ func TestModelGrad(t *testing.T) {
 // TestGradCheck's at L = 3, with gpt.New's weights: V = 7, T = 5, d = 12 and
 // 3 heads; tied and untied, and with each of phase 11's options and all
 // three (step 7 of tasks/11-modern.md), at GradStepSwiGLU with SwiGLU, as
-// gpt's check takes it. They take 4.5 s each, so under -short two run at
-// L = 1, untied, GPT-2's layout and all three options, as gpt's deeper checks
-// run only without it. The loss differentiated is LossGrad's without its
+// gpt's check takes it, and with one head of keys and values (step 11
+// there), whose dK and dV add over the heads by β = 1. They take 4.5 s
+// each, so under -short three run at L = 1, untied, GPT-2's layout, all
+// three options, and one head of keys and values, as gpt's deeper checks run
+// only without it. The loss differentiated is LossGrad's without its
 // backward pass, in an evaluation's layout, which gives LossGrad's loss to
 // the bit. No gradient is 0.
 func TestModelGradCheck(t *testing.T) {
 	ctx := testContext(t)
 	small := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 3}
-	untied, rms, swiglu, rope, all := small, small, small, small, allThree(small)
-	untied.Untied, rms.Norm, swiglu.Act, rope.Pos = true, "rms", "swiglu", "rope"
-	cs := []gpt.Config{small, untied, rms, swiglu, rope, all}
+	untied, rms, swiglu, rope, all, grouped := small, small, small, small, allThree(small), small
+	untied.Untied, rms.Norm, swiglu.Act, rope.Pos, grouped.KVHeads = true, "rms", "swiglu", "rope", 1
+	cs := []gpt.Config{small, untied, rms, swiglu, rope, all, grouped}
 	if testing.Short() {
 		all.Untied = true
-		cs = []gpt.Config{untied, all}
+		cs = []gpt.Config{untied, all, grouped}
 		for i := range cs {
 			cs[i].L = 1
 		}

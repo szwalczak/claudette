@@ -13,7 +13,9 @@
 // Config, whose zero values are GPT-2's: an RMSNorm in the place of every
 // LayerNorm (Norm), a gated MLP, SwiGLU, in the place of GELU's (Act), and
 // rotary positions, RoPE, in the place of the learned table (Pos)
-// (tasks/11-modern.md), and every product with its operands in bf16 (BF16).
+// (tasks/11-modern.md), every product with its operands in bf16 (BF16), and
+// heads of queries that share fewer heads of keys and values, GQA, with a
+// cache as many times smaller (KVHeads).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -66,7 +68,12 @@ const defaultTableStd = 0.02
 // value each. Pos is how a row knows its place in the window (D3 and D6
 // there): "", GPT-2's learned table P, added to the embedding, or "rope",
 // rotary positions, which turn the queries and keys of every head of every
-// block, with no table.
+// block, with no table. KVHeads is G, the heads of keys and values of every
+// block's attention (derivation 8 there): 0, GPT-2's, a head of keys and
+// values for each of the Heads heads; or 1 ≤ G < Heads dividing Heads, so
+// that the Heads/G heads of a group share one, grouped-query attention, and
+// at G = 1 multi-query attention. 0 is the one spelling of GPT-2's choice, as
+// "" is of the others.
 //
 // BF16 rounds the two operands of every product of every pass to bf16, to
 // nearest, and sums in float32 (D12 of tasks/11-modern.md): the three of each
@@ -82,14 +89,17 @@ type Config struct {
 	Norm              string // "": LayerNorm, GPT-2's; "rms": RMSNorm
 	Act               string // "": GELU on 4d units, GPT-2's; "swiglu": SwiGLU on Hidden()
 	Pos               string // "": a learned table P, GPT-2's; "rope": rotary positions, no P
+	KVHeads           int    // 0: a head of keys and values for each head, GPT-2's; else G, 1 ≤ G < Heads dividing Heads
 	BF16              bool   // the products read their operands in bf16 (D12 of tasks/11-modern.md)
 }
 
 // Check returns an error unless New can build a model of the shape c: V from 1
 // to dataset.MaxVocab, whose ids a text holds, T, D and L ≥ 1, Heads ≥ 1
-// dividing D, Dropout in [0, 1), Std finite and ≥ 0, Norm "" or "rms", Act
-// "" or "swiglu", and Pos "" or "rope", the last with an even d_h = D/Heads,
-// since RoPE turns pairs of a head's numbers. It names the first field that
+// dividing D, KVHeads 0 or a divisor of Heads below it, Dropout in [0, 1),
+// Std finite and ≥ 0, Norm "" or "rms", Act "" or "swiglu", and Pos "" or
+// "rope", the last with an even d_h = D/Heads, since RoPE turns pairs of a
+// head's numbers. KVHeads = Heads is refused, since 0 spells it. It names the
+// first field that
 // fails by the recipe's flag, as mlp.Config.Check does, so that a program can
 // pass its message on. A norm or an activation of the MLP's, such as "layer"
 // or "gelu", is refused with a message that names the GPT's spellings.
@@ -105,6 +115,10 @@ func (c Config) Check() error {
 		return fmt.Errorf("emb = %d, want ≥ 1", c.D)
 	case c.Heads < 1 || c.D%c.Heads != 0:
 		return fmt.Errorf("heads = %d, want a divisor of emb = %d", c.Heads, c.D)
+	case c.KVHeads == c.Heads:
+		return fmt.Errorf("kv-heads = %d = heads: GPT-2's layout, a head of keys and values for each head, is kv-heads = 0", c.KVHeads)
+	case c.KVHeads < 0 || c.KVHeads > 0 && c.Heads%c.KVHeads != 0: // G > Heads leaves Heads%G = Heads
+		return fmt.Errorf("kv-heads = %d, want 0 (GPT-2's) or a divisor of heads = %d below it", c.KVHeads, c.Heads)
 	case c.L < 1:
 		return fmt.Errorf("layers = %d, want ≥ 1", c.L)
 	case !(c.Dropout >= 0 && c.Dropout < 1): // NaN is neither
@@ -185,6 +199,19 @@ func (c Config) rotary() *nn.Rotary {
 		return nn.NewRotary(c.D / c.Heads)
 	}
 	return nil
+}
+
+// KV returns G, the heads of keys and values of every block's attention, and
+// G·d_h, the columns of its K and of its V, for a c that passes Check
+// (derivation 8 of tasks/11-modern.md): Heads and D in GPT-2's layout, where
+// KVHeads is 0. Proj's output has D + 2·G·d_h columns, and the cache of a
+// sample holds G heads.
+func (c Config) KV() (heads, cols int) {
+	heads = c.KVHeads
+	if heads == 0 {
+		heads = c.Heads
+	}
+	return heads, heads * (c.D / c.Heads)
 }
 
 // tableStd returns the std of C, P and an untied head.
@@ -331,21 +358,26 @@ func (m *Model) Params() []*nn.Param {
 }
 
 // NumParams returns the number of trained numbers (derivation 1, and
-// derivation 4 of tasks/11-modern.md), with k the numbers of one norm, 2d for
-// a LayerNorm and d for an RMSNorm, M those of the MLP, Fc₁ d → w and Fc₂
-// h → d with their biases, (d + 1)·w + (h + 1)·d: 8d² + 5d for GELU, where
+// derivations 4 and 8 of tasks/11-modern.md), with k the numbers of one norm,
+// 2d for a LayerNorm and d for an RMSNorm, A those of attention, Proj
+// d → d + 2·G·d_h and Out d → d with their biases, 2·(d + 1)·(d + G·d_h),
+// which is 4d² + 4d at G = H, M those of the MLP, Fc₁ d → w and Fc₂ h → d
+// with their biases, (d + 1)·w + (h + 1)·d: 8d² + 5d for GELU, where
 // w = h = 4d, and 3dh + 2h + d for SwiGLU, where w = 2h, and P's T·d unless
 // the model has RoPE:
 //
-//	N = V·d [+ T·d] + k + L·(4d² + 4d + M + 2k),   plus V·d if the head is untied
+//	N = V·d [+ T·d] + k + L·(A + M + 2k),   plus V·d if the head is untied
 //
-// which at GPT-2's layout is (V + T)·d + 2d + L·(12d² + 13d). Heads do not
-// enter: they only say how the columns are cut.
+// which at GPT-2's layout is (V + T)·d + 2d + L·(12d² + 13d). The heads of
+// queries do not enter, they only say how the columns are cut; the heads of
+// keys and values do, through Proj's columns.
 func (m *Model) NumParams() int {
 	c := m.Config
 	k, w, h := c.normParams(), c.Fc1Out(), c.Hidden()
+	_, kv := c.KV()
+	attn := 2 * (c.D + 1) * (c.D + kv)
 	mlp := (c.D+1)*w + (h+1)*c.D
-	n := c.V*c.D + k + c.L*(4*c.D*c.D+4*c.D+mlp+2*k)
+	n := c.V*c.D + k + c.L*(attn+mlp+2*k)
 	if c.Pos == "" {
 		n += c.T * c.D
 	}

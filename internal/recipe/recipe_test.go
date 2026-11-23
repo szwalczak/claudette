@@ -241,6 +241,10 @@ func TestCheckModel(t *testing.T) {
 		{smallGPT, func(r *Recipe) { r.Pos = "learned" }, `pos = "learned", want "" (GPT-2's learned table) or rope (rotary positions)`},
 		{smallGPT, func(r *Recipe) { r.Pos, r.Heads = "rope", 8 }, "pos = rope with d_h = emb/heads = 8/8 = 1, want an even d_h"},
 		{small, func(r *Recipe) { r.Pos = "rope" }, `pos = "rope" with model mlp`},
+		{smallGPT, func(r *Recipe) { r.KVHeads = 1 }, ""},
+		{smallGPT, func(r *Recipe) { r.KVHeads = 2 }, "kv-heads = 2 = heads: GPT-2's layout, a head of keys and values for each head, is kv-heads = 0"},
+		{smallGPT, func(r *Recipe) { r.KVHeads = 3 }, "kv-heads = 3, want 0 (GPT-2's) or a divisor of heads = 2 below it"},
+		{small, func(r *Recipe) { r.KVHeads = 1 }, "kv-heads = 1 with model mlp: heads are a GPT's"},
 		{smallGPT, func(r *Recipe) { r.Context = 0 }, "context = 0, want ≥ 1"},
 		{smallGPT, func(r *Recipe) { r.Context = 65536 }, ""},
 		{smallGPT, func(r *Recipe) { r.Emb = 0 }, "emb = 0, want ≥ 1"},
@@ -339,6 +343,8 @@ func TestArgsGPT(t *testing.T) {
 		{func(r *Recipe) { r.Pos = "rope" }, "-pos rope"},
 		{func(r *Recipe) { r.Norm, r.Act, r.Pos = "rms", "swiglu", "rope" }, "-norm rms -act swiglu -pos rope"},
 		{func(r *Recipe) { r.Pos, r.Precision = "rope", "bf16-weights-sr" }, "-pos rope -precision bf16-weights-sr"},
+		{func(r *Recipe) { r.KVHeads = 1 }, "-kv-heads 1"},
+		{func(r *Recipe) { r.Pos, r.KVHeads, r.Precision = "rope", 2, "bf16" }, "-pos rope -kv-heads 2 -precision bf16"},
 	}
 	for _, tt := range tests {
 		r := Phase7()
@@ -351,8 +357,9 @@ func TestArgsGPT(t *testing.T) {
 
 // TestShape: the parts of Shape beyond phase 4's appear only where they are
 // not its own, in a fixed order, and a GPT says T, d, h and L, and V, an untied
-// head, dropout, RMSNorm, SwiGLU, RoPE and bf16 products where it has them:
-// the precision bf16, and not the weights', which are the optimizer's.
+// head, dropout, RMSNorm, SwiGLU, RoPE, its heads of keys and values and bf16
+// products where it has them: the precision bf16, and not the weights', which
+// are the optimizer's.
 func TestShape(t *testing.T) {
 	r := small()
 	r.Layers, r.Residual, r.Gain, r.Norm = 3, true, 1, "batch"
@@ -383,6 +390,11 @@ func TestShape(t *testing.T) {
 	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
 	}
+	g.KVHeads = 1
+	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE, 1 of keys and values"; got != want {
+		t.Errorf("Shape = %q, want %q", got, want)
+	}
+	g.KVHeads = 0
 	g.Precision = "bf16"
 	if got, want := g.Shape(), "T = 8, d = 8, h = 2, L = 2, V = 1024, untied, dropout 0.2, RoPE, bf16 products"; got != want {
 		t.Errorf("Shape = %q, want %q", got, want)
@@ -536,7 +548,8 @@ func TestNewPrecision(t *testing.T) {
 // vocabulary, drawn from its seed at the model's own init, trained on the ends of the
 // windows inside the train chunks, its train column in runs from the seed of the
 // batches at Loss's stride; the same recipe gives the same model and the same log, on
-// tokens too; an untied recipe builds an untied head; and an MLP trains on the corpus's
+// tokens too; an untied recipe builds an untied head; a recipe of phase 11's
+// options builds a model of them; and an MLP trains on the corpus's
 // positions, with a random sample.
 func TestNewGPT(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
@@ -546,7 +559,12 @@ func TestNewGPT(t *testing.T) {
 		r.Dropout = 0.25
 		return r
 	}
-	for _, base := range []func() Recipe{smallGPT, smallTokens, dropped} {
+	modern := func() Recipe {
+		r := smallGPT()
+		r.Norm, r.Act, r.Pos, r.KVHeads = "rms", "swiglu", "rope", 1
+		return r
+	}
+	for _, base := range []func() Recipe{smallGPT, smallTokens, dropped, modern} {
 		r := base()
 		r.Seed = 7
 		c, err := Load(dir, r)
@@ -554,7 +572,8 @@ func TestNewGPT(t *testing.T) {
 			t.Fatal(err)
 		}
 		x := New(r, c)
-		shape := gpt.Config{V: c.Tok.Size(), T: 8, D: 8, Heads: 2, L: 2, Dropout: float32(r.Dropout)}
+		shape := gpt.Config{V: c.Tok.Size(), T: 8, D: 8, Heads: 2, L: 2, Dropout: float32(r.Dropout),
+			Norm: r.Norm, Act: r.Act, Pos: r.Pos, KVHeads: r.KVHeads}
 		m, ok := x.Model.(*gpt.Model)
 		if !ok || m.Config != shape {
 			t.Fatalf("model %T, want a GPT of the shape %+v", x.Model, shape)

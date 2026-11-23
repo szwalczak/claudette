@@ -26,8 +26,8 @@ func products(m *gpt.Model) int64 {
 			matrix(l.W)
 		}
 		heads := int64(b.Attn.Heads)
-		dh := int64(b.Attn.Proj.W.W.Shape[1]) / 3 / heads
-		n += heads * (2*t*dh + 2*t*dh) // Q·Kᵀ and A·V
+		dh := int64(b.Attn.Out.W.W.Shape[0]) / heads
+		n += heads * (2*t*dh + 2*t*dh) // Q·Kᵀ and A·V of each head of queries
 	}
 	matrix(m.Head)
 	return n
@@ -52,6 +52,10 @@ func blockParams(m *gpt.Model) int {
 //     token fewer at S, and 32,768 more at the wider M, where h = 688 is
 //     above 8d/3 (derivation 4). RMSNorm and RoPE change no product, so all
 //     three cost SwiGLU's.
+//   - With G < H heads of keys and values, Proj costs 2·d·(d + 2·G·d_h) in
+//     place of 6d², and attention's products what they cost before
+//     (derivation 8 of tasks/11-modern.md): 196,608 a token fewer at S's
+//     G = 1, and 131,072 at G = 2.
 //   - On models of several shapes, an untied head and dropout among them, it
 //     is the sum of every product of a pass, counted from the shapes of the
 //     layers that gpt.New builds (products).
@@ -72,6 +76,10 @@ func TestForward(t *testing.T) {
 		{"S with all three", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, Norm: "rms", Act: "swiglu", Pos: "rope"}, 3_145_728 - 16_384},
 		{"small with SwiGLU, untied", gpt.Config{V: 7, T: 5, D: 6, Heads: 3, L: 3, Untied: true, Act: "swiglu"}, 0},
 		{"one of everything", gpt.Config{V: 1, T: 1, D: 1, Heads: 1, L: 1, Dropout: 0.5}, 0},
+		// Proj's 2·d·(d + 2k) a block: 49,152 fewer at S's G = 1, 32,768 at G = 2
+		{"S with one head of keys and values", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, KVHeads: 1}, 3_145_728 - 4*49_152},
+		{"S with two", gpt.Config{V: 4096, T: 256, D: 128, Heads: 4, L: 4, KVHeads: 2}, 3_145_728 - 4*32_768},
+		{"small with SwiGLU, RoPE and grouped queries", gpt.Config{V: 7, T: 5, D: 12, Heads: 6, L: 2, Act: "swiglu", Pos: "rope", KVHeads: 3}, 0},
 	} {
 		got := Forward(tt.c)
 		if tt.want != 0 && got != tt.want {

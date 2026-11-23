@@ -18,6 +18,7 @@ import (
 	"llm/internal/gpu"
 	"llm/internal/metal"
 	"llm/internal/optim"
+	"llm/internal/plot"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
 	"llm/internal/testutil"
@@ -506,4 +507,93 @@ func TestClocked(t *testing.T) {
 	if c.last != 5 || c.lastN != 5 || c.evaluated != 8 {
 		t.Errorf("last %v of %d positions, %d evaluated; want 5 of 5, 8", c.last, c.lastN, c.evaluated)
 	}
+}
+
+// modeRun is a run of an experiment that sets modes of S27's run against
+// step 8's baseline at the same seeds, paired by seed (steps 10 and 11 of
+// tasks/11-modern.md): its mode, "" for the baseline, its seed, its result,
+// and its log, read back from its CSV file.
+type modeRun struct {
+	mode string
+	seed uint64
+	res  result
+	log  []trainer.Point
+}
+
+// modeVals returns the val of the baseline, by "", and of each of modes, the
+// seed s at index s − 1. It is an error if a run is of a mode not in modes,
+// or of a seed outside 1 to archSeeds, if a pair of mode and seed has two
+// runs, or if one has none.
+func modeVals(runs []modeRun, modes []string) (map[string][]float64, error) {
+	vals := map[string][]float64{"": make([]float64, archSeeds)}
+	for _, m := range modes {
+		vals[m] = make([]float64, archSeeds)
+	}
+	seen := map[[2]any]bool{}
+	for _, r := range runs {
+		key := [2]any{r.mode, r.seed}
+		if vals[r.mode] == nil || r.seed < 1 || r.seed > archSeeds || seen[key] {
+			return nil, fmt.Errorf("a run of %q at seed %d: of another mode, of a seed outside 1 to %d, or twice", r.mode, r.seed, archSeeds)
+		}
+		seen[key] = true
+		vals[r.mode][r.seed-1] = r.res.Val
+	}
+	if want := (len(modes) + 1) * archSeeds; len(seen) != want {
+		return nil, fmt.Errorf("%d runs, want %d", len(seen), want)
+	}
+	return vals, nil
+}
+
+// modeCompare logs each of modes against the baseline, named base, paired
+// by seed (derivation 5 of tasks/11-modern.md): dₛ = val_mode(s) −
+// val_base(s) by seed, their mean, standard error and 95% interval, and
+// D9's verdict (Compare). It returns the comparisons by mode. vals is
+// modeVals'.
+func modeCompare(t *testing.T, vals map[string][]float64, modes []string, base string) map[string]Paired {
+	paired := map[string]Paired{}
+	rows := []string{"mode             d by seed (nats)                                  mean     SE      95% interval         verdict"}
+	for _, mode := range modes {
+		p := Compare(vals[""], vals[mode])
+		paired[mode] = p
+		var ds []string
+		for i, x := range vals[mode] {
+			ds = append(ds, fmt.Sprintf("%+.4f", x-vals[""][i]))
+		}
+		rows = append(rows, fmt.Sprintf("%-15s  %s  %+.4f  %.4f  [%+.4f, %+.4f]  %s",
+			mode, strings.Join(ds, " "), p.Mean, p.SE, p.Lo, p.Hi, p.Verdict()))
+	}
+	t.Logf("each mode against %s, paired by seed, dₛ = val_mode(s) − val_base(s), at %d degrees of freedom (t = %.3f):\n%s",
+		base, archSeeds-1, TQuantile(0.975, archSeeds-1), strings.Join(rows, "\n"))
+	return paired
+}
+
+// modeSeries returns the steps of the runs' logs and a line for the
+// baseline and each of modes, each named by name: at each step, the mean of
+// its seeds' val there (archMeans). With gap, it returns a line for each of
+// modes alone, its mean less the baseline's, the mean of the paired dₛ along
+// the run, as archSeries does.
+func modeSeries(runs []modeRun, modes []string, name func(string) string, gap bool) ([]float64, []plot.Series, error) {
+	var as []archRun
+	for _, r := range runs {
+		as = append(as, archRun{v: archVariant{name: name(r.mode)}, seed: r.seed, res: r.res, log: r.log})
+	}
+	steps, means, err := archMeans(as)
+	if err != nil {
+		return nil, nil, err
+	}
+	all, base := append([]string{""}, modes...), means[name("")]
+	if gap {
+		all = modes
+	}
+	var series []plot.Series
+	for _, mode := range all {
+		y := append([]float64(nil), means[name(mode)]...)
+		if gap {
+			for i := range y {
+				y[i] -= base[i]
+			}
+		}
+		series = append(series, plot.Series{Name: name(mode), Y: y})
+	}
+	return steps, series, nil
 }

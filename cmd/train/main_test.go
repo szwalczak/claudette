@@ -181,11 +181,12 @@ func TestRunFiles(t *testing.T) {
 // TestRecipeFlags: the flags of cmd/train that fix a run are the JSON keys of a recipe
 // that a GPT reads: all but the model, which is the program, and an MLP's three, and
 // the others, own, are -data and those of the sample, the files, the profiles and the
-// checkpoints. The recipe has a precision, which its JSON leaves out at "". With no
+// checkpoints. The recipe has a precision and heads of keys and values, which
+// its JSON leaves out at "" and 0. With no
 // flag the recipe is phase 7's, which Check accepts, with a
 // sample of 500 ids after a line break, read from data/, and no checkpoint.
 func TestRecipeFlags(t *testing.T) {
-	b, err := json.Marshal(recipe.Recipe{Precision: "bf16"})
+	b, err := json.Marshal(recipe.Recipe{Precision: "bf16", KVHeads: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,15 +270,16 @@ func TestRunProfiles(t *testing.T) {
 
 // TestRecipeArgs: Args, parsed by cmd/train's flags, gives back the recipe, which
 // Check accepts: phase 7's, none; characters and a cut, without dropout; an untied
-// head; every shape flag, with another dropout, RMSNorm, SwiGLU, RoPE and
-// bf16 weights rounded stochastically; sgd, adam, and a drop,
+// head; every shape flag, with another dropout, RMSNorm, SwiGLU, RoPE, two
+// heads of keys and values for its eight of queries, and bf16 weights rounded
+// stochastically; sgd, adam, and a drop,
 // whose settings away from Phase7's Args has to list.
 func TestRecipeArgs(t *testing.T) {
 	chars := recipe.Phase7()
 	chars.Vocab, chars.Dropout, chars.Cut, chars.TrainFrac, chars.Corpus = 0, 0, 10003, 0.25, "pan-tadeusz"
 	shape := recipe.Phase7()
 	shape.Context, shape.Emb, shape.Layers, shape.Heads, shape.Untied, shape.Dropout, shape.Norm, shape.Act, shape.Pos = 32, 64, 6, 8, true, 0.3, "rms", "swiglu", "rope"
-	shape.Precision = "bf16-weights-sr"
+	shape.KVHeads, shape.Precision = 2, "bf16-weights-sr"
 	sgd := recipe.Phase7()
 	sgd.Opt, sgd.Beta2, sgd.WD, sgd.Momentum, sgd.L2, sgd.LR = "sgd", 0, 0, 0.9, 1e-4, 0.1
 	adam := recipe.Phase7()

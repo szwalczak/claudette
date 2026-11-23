@@ -128,4 +128,8 @@ func TestNamesRefusesTheOptions(t *testing.T) {
 	const pos = `gpt2test: Names of a model with pos "rope"`
 	testutil.MustPanicWith(t, "Names of a model with RoPE", pos, func() { Names(m) })
 	testutil.MustPanicWith(t, "Of a model with RoPE", pos, func() { Of(m) })
+	m = Random(gpt.Config{V: 260, T: 4, D: 8, Heads: 2, L: 2, KVHeads: 1}, 1)
+	const kv = `gpt2test: Names of a model of 1 heads of keys and values`
+	testutil.MustPanicWith(t, "Names of a model of grouped queries", kv, func() { Names(m) })
+	testutil.MustPanicWith(t, "Of a model of grouped queries", kv, func() { Of(m) })
 }

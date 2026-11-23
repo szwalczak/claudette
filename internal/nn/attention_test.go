@@ -517,11 +517,17 @@ const attentionStd = 0.3
 
 // newTestAttention returns a layer of d columns with weights from N(0, std²)
 // and biases from N(0, 1), and a batch x of b windows of n rows and a probe r,
-// both from N(0, 1), all from seed.
+// both from N(0, 1), all from seed: newTestGQA at kvHeads = heads.
 func newTestAttention(seed uint64, b, n, d, heads int, std float32) (a *Attention, x, r *tensor.Tensor) {
+	return newTestGQA(seed, b, n, d, heads, heads, std)
+}
+
+// newTestGQA is newTestAttention for a layer of kvHeads heads of keys and
+// values (derivation 8 of tasks/11-modern.md).
+func newTestGQA(seed uint64, b, n, d, heads, kvHeads int, std float32) (a *Attention, x, r *tensor.Tensor) {
 	rng := tensor.NewRNG(seed)
-	a = NewAttention(d, heads, std, std, rng)
-	copy(a.Proj.B.W.Data, tensor.Randn(rng, 3*d).Data)
+	a = NewGroupedAttention(d, heads, kvHeads, std, std, rng)
+	copy(a.Proj.B.W.Data, tensor.Randn(rng, len(a.Proj.B.W.Data)).Data)
 	copy(a.Out.B.W.Data, tensor.Randn(rng, d).Data)
 	return a, tensor.Randn(rng, b*n, d), tensor.Randn(rng, b*n, d)
 }
@@ -554,6 +560,36 @@ func TestNewAttention(t *testing.T) {
 	}
 	if z := NewAttention(d, heads, 0, 0, nil); !testutil.IsZero(z.Proj.W.W.Data) || !testutil.IsZero(z.Out.W.W.Data) {
 		t.Errorf("σ = 0 gave weights %v and %v", z.Proj.W.W, z.Out.W.W)
+	}
+	if a.KVHeads != heads {
+		t.Errorf("KVHeads = %d, want %d: a head of keys and values for each head", a.KVHeads, heads)
+	}
+}
+
+// TestNewGroupedAttention (derivation 8 of tasks/11-modern.md): with G heads of
+// keys and values, Proj is d → d + 2·G·d_h, drawn first, and Out d → d after
+// it, as NewLinear draws them from the same RNG. At G = H the layer is
+// NewAttention's, to the bit.
+func TestNewGroupedAttention(t *testing.T) {
+	const d, heads = 12, 6 // d_h = 2
+	for _, kv := range []int{1, 2, 3, 6} {
+		a := NewGroupedAttention(d, heads, kv, 0.5, 2, tensor.NewRNG(1))
+		rng := tensor.NewRNG(1)
+		proj, out := NewLinear(d, d+2*kv*2, 0.5, rng), NewLinear(d, d, 2, rng)
+		if a.Heads != heads || a.KVHeads != kv {
+			t.Errorf("G = %d: Heads = %d, KVHeads = %d", kv, a.Heads, a.KVHeads)
+		}
+		for i, wantP := range []*Param{proj.W, proj.B, out.W, out.B} {
+			if p := a.Params()[i]; !slices.Equal(p.W.Shape, wantP.W.Shape) || !slices.Equal(p.W.Data, wantP.W.Data) {
+				t.Errorf("G = %d: parameter %d = %v, want %v", kv, i, p.W, wantP.W)
+			}
+		}
+	}
+	gqa, mha := NewGroupedAttention(d, heads, heads, 0.5, 2, tensor.NewRNG(2)), NewAttention(d, heads, 0.5, 2, tensor.NewRNG(2))
+	for i, p := range gqa.Params() {
+		if !slices.Equal(p.W.Data, mha.Params()[i].W.Data) {
+			t.Errorf("G = H: parameter %d differs from NewAttention's", i)
+		}
 	}
 }
 
@@ -617,16 +653,20 @@ func TestAttentionOneRow(t *testing.T) {
 // third of Z, and heads = d is the smallest head there is. With a Rotary, Z is
 // Proj's output with its Q and K columns turned, each window from position 0
 // (D6 of tasks/11-modern.md), by a Rotary of the test's own. With BF16, each
-// head is an attend with bf16 (D12 there), as TestAttendBF16 checks it.
+// head is an attend with bf16 (D12 there), as TestAttendBF16 checks it. With
+// G < H heads of keys and values (derivation 8 there), Z has d + 2·G·d_h
+// columns, and head h reads the keys at d + g·d_h and the values at
+// d + G·d_h + g·d_h, g = ⌊h·G/H⌋: at G = 1 every head reads the same.
 func TestAttentionIsItsHeads(t *testing.T) {
 	const windows, n, d = 2, 5, 12
 	for _, tt := range []struct {
-		heads      int
+		heads, kv  int
 		rope, bf16 bool
-	}{{1, false, false}, {2, false, false}, {3, false, false}, {12, false, false}, {1, true, false}, {2, true, false}, {3, true, false}, {6, true, false},
-		{2, false, true}, {3, true, true}} {
-		heads := tt.heads
-		a, x, _ := newTestAttention(uint64(heads), windows, n, d, heads, attentionStd)
+	}{{1, 1, false, false}, {2, 2, false, false}, {3, 3, false, false}, {12, 12, false, false}, {1, 1, true, false}, {2, 2, true, false}, {3, 3, true, false}, {6, 6, true, false},
+		{2, 2, false, true}, {3, 3, true, true},
+		{2, 1, false, false}, {6, 1, false, false}, {6, 2, false, false}, {6, 3, false, false}, {12, 4, false, false}, {6, 2, true, false}, {6, 3, true, true}} {
+		heads, kv := tt.heads, tt.kv
+		a, x, _ := newTestGQA(uint64(heads+20*kv), windows, n, d, heads, kv, attentionStd)
 		clear(a.Out.W.W.Data)
 		clear(a.Out.B.W.Data)
 		for i := range d {
@@ -640,30 +680,31 @@ func TestAttentionIsItsHeads(t *testing.T) {
 		y := a.Forward(x, n)
 		z := a.Proj.Forward(x)
 		if tt.rope {
-			NewRotary(dh).Forward(z, 2*d, n, 0)
+			NewRotary(dh).Forward(z, d+kv*dh, n, 0)
 		}
 		for b := range windows {
 			for h := range heads {
-				part := func(third int) *tensor.Tensor {
+				part := func(col int) *tensor.Tensor {
 					m := tensor.New(n, dh)
 					for i := range n {
 						for j := range dh {
-							m.Set(z.At(b*n+i, third*d+h*dh+j), i, j)
+							m.Set(z.At(b*n+i, col+j), i, j)
 						}
 					}
 					return m
 				}
+				g := h * kv / heads
 				one := attend{bf16: tt.bf16}
-				o := one.forward(part(0), part(1), part(2))
+				o := one.forward(part(h*dh), part(d+g*dh), part(d+kv*dh+g*dh))
 				for i := range n {
 					for j := range dh {
 						if got, want := y.At(b*n+i, h*dh+j), o.At(i, j); got != want {
-							t.Errorf("heads = %d, RoPE %t, BF16 %t, window %d, head %d: O[%d][%d] = %v, want %v", heads, tt.rope, tt.bf16, b, h, i, j, got, want)
+							t.Errorf("%+v, window %d, head %d: O[%d][%d] = %v, want %v", tt, b, h, i, j, got, want)
 						}
 					}
 				}
 				if got := a.Weights(b, h); !slices.Equal(got.Data, one.a.Data) {
-					t.Errorf("heads = %d, RoPE %t, BF16 %t: Weights(%d, %d) = %v, want %v", heads, tt.rope, tt.bf16, b, h, got, one.a)
+					t.Errorf("%+v: Weights(%d, %d) = %v, want %v", tt, b, h, got, one.a)
 				}
 			}
 		}
@@ -808,34 +849,46 @@ func TestAttentionHasNoOrder(t *testing.T) {
 // parameter, at D6's σ = 0.02 and at a larger one, with one window and several,
 // one head and several, down to heads of one column, and at T = 1. With a
 // Rotary (step 6 of tasks/11-modern.md), at the same step and tolerance, down
-// to heads of one pair.
+// to heads of one pair. With G < H heads of keys and values (derivation 8
+// there), whose dK and dV add over a group's heads, at G = 1 and between, with
+// and without a Rotary.
 func TestAttentionGradCheck(t *testing.T) {
 	names := []string{"Proj's W", "Proj's b", "Out's W", "Out's b"}
 	for _, tt := range []struct {
-		b, n, d, heads int
-		std            float32
-		rope           bool
+		b, n, d, heads, kv int
+		std                float32
+		rope               bool
 	}{
-		{1, 1, 4, 1, attentionStd, false},
-		{2, 1, 4, 2, attentionStd, false},
-		{1, 2, 4, 2, attentionStd, false},
-		{2, 3, 4, 2, attentionStd, false},
-		{2, 3, 4, 4, attentionStd, false},
-		{2, 5, 8, 4, attentionStd, false},
-		{3, 4, 12, 3, attentionStd, false},
-		{2, 5, 8, 4, 0.02, false},
-		{3, 4, 12, 3, 0.02, false},
-		{2, 6, 16, 2, attentionStd, false},
-		{1, 1, 4, 1, attentionStd, true},
-		{1, 2, 4, 2, attentionStd, true},
-		{2, 3, 4, 2, attentionStd, true},
-		{2, 5, 8, 4, attentionStd, true},
-		{3, 4, 12, 3, attentionStd, true},
-		{2, 6, 16, 2, attentionStd, true},
-		{2, 5, 8, 4, 0.02, true},
-		{3, 4, 12, 3, 0.02, true},
+		{1, 1, 4, 1, 1, attentionStd, false},
+		{2, 1, 4, 2, 2, attentionStd, false},
+		{1, 2, 4, 2, 2, attentionStd, false},
+		{2, 3, 4, 2, 2, attentionStd, false},
+		{2, 3, 4, 4, 4, attentionStd, false},
+		{2, 5, 8, 4, 4, attentionStd, false},
+		{3, 4, 12, 3, 3, attentionStd, false},
+		{2, 5, 8, 4, 4, 0.02, false},
+		{3, 4, 12, 3, 3, 0.02, false},
+		{2, 6, 16, 2, 2, attentionStd, false},
+		{1, 1, 4, 1, 1, attentionStd, true},
+		{1, 2, 4, 2, 2, attentionStd, true},
+		{2, 3, 4, 2, 2, attentionStd, true},
+		{2, 5, 8, 4, 4, attentionStd, true},
+		{3, 4, 12, 3, 3, attentionStd, true},
+		{2, 6, 16, 2, 2, attentionStd, true},
+		{2, 5, 8, 4, 4, 0.02, true},
+		{3, 4, 12, 3, 3, 0.02, true},
+		{2, 1, 4, 2, 1, attentionStd, false},
+		{2, 3, 4, 4, 1, attentionStd, false},
+		{2, 5, 8, 4, 1, attentionStd, false},
+		{2, 5, 8, 4, 2, attentionStd, false},
+		{3, 4, 12, 6, 3, attentionStd, false},
+		{2, 5, 8, 4, 1, 0.02, false},
+		{2, 3, 8, 2, 1, attentionStd, true},
+		{2, 5, 8, 4, 2, attentionStd, true},
+		{3, 4, 12, 6, 2, attentionStd, true},
+		{2, 5, 8, 4, 1, 0.02, true},
 	} {
-		a, x, r := newTestAttention(uint64(tt.b+10*tt.n+100*tt.heads), tt.b, tt.n, tt.d, tt.heads, tt.std)
+		a, x, r := newTestGQA(uint64(tt.b+10*tt.n+100*tt.heads+1000*tt.kv), tt.b, tt.n, tt.d, tt.heads, tt.kv, tt.std)
 		if tt.rope {
 			a.Rotary = NewRotary(tt.d / tt.heads)
 		}
@@ -853,6 +906,56 @@ func TestAttentionGradCheck(t *testing.T) {
 			}
 			if testutil.IsZero(p.g) {
 				t.Errorf("%+v, d%s = 0", tt, p.name)
+			}
+		}
+	}
+}
+
+// TestAttentionGroupSums (derivation 8 of tasks/11-modern.md): with G < H, the
+// rows of dZ that Backward hands Proj hold, in window b, each head's dQ in its
+// own columns, and in the K and V columns of group g the sum of the dK and dV
+// of its heads, each computed by the head's attend, added in float32 in the
+// order of h from the group's first: the order that the GPU's model adds them
+// in, to the bit. At G = H each head's own, as before G.
+func TestAttentionGroupSums(t *testing.T) {
+	const windows, n, d = 3, 5, 12
+	for _, tt := range []struct{ heads, kv int }{{4, 1}, {6, 2}, {6, 3}, {3, 3}} {
+		a, x, r := newTestGQA(uint64(7*tt.heads+tt.kv), windows, n, d, tt.heads, tt.kv, attentionStd)
+		a.Forward(x, n)
+		a.Backward(r)
+		dh, per := d/tt.heads, tt.heads/tt.kv
+		kv := tt.kv * dh
+		for b := range windows {
+			for g := range tt.kv {
+				wantK, wantV := tensor.New(n, dh), tensor.New(n, dh)
+				for j := range per {
+					h := g*per + j
+					head := a.head(b, h)
+					for i := range n {
+						for c := range dh {
+							if got, want := a.dz.At(b*n+i, h*dh+c), head.dq.At(i, c); got != want {
+								t.Errorf("%+v, window %d, head %d: dQ[%d][%d] = %v, want the head's %v", tt, b, h, i, c, got, want)
+							}
+							if j == 0 {
+								wantK.Set(head.dk.At(i, c), i, c)
+								wantV.Set(head.dv.At(i, c), i, c)
+							} else {
+								wantK.Set(wantK.At(i, c)+head.dk.At(i, c), i, c)
+								wantV.Set(wantV.At(i, c)+head.dv.At(i, c), i, c)
+							}
+						}
+					}
+				}
+				for i := range n {
+					for c := range dh {
+						if got, want := a.dz.At(b*n+i, d+g*dh+c), wantK.At(i, c); math.Float32bits(got) != math.Float32bits(want) {
+							t.Errorf("%+v, window %d, group %d: dK[%d][%d] = %v, want %v", tt, b, g, i, c, got, want)
+						}
+						if got, want := a.dz.At(b*n+i, d+kv+g*dh+c), wantV.At(i, c); math.Float32bits(got) != math.Float32bits(want) {
+							t.Errorf("%+v, window %d, group %d: dV[%d][%d] = %v, want %v", tt, b, g, i, c, got, want)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -936,6 +1039,9 @@ func TestAttentionBadInputPanics(t *testing.T) {
 		testutil.MustPanic(t, tt.name, func() { NewAttention(tt.d, tt.heads, 0, 0, nil) })
 	}
 	testutil.MustPanic(t, "a negative σ", func() { NewAttention(4, 2, -1, 0, nil) })
+	for _, kv := range []int{0, -1, 3, 8} { // none, negative, not dividing 4 heads, more than them
+		testutil.MustPanicWith(t, fmt.Sprintf("kvHeads = %d", kv), "nn: NewGroupedAttention", func() { NewGroupedAttention(8, 4, kv, 0, 0, nil) })
+	}
 
 	const windows, n, d, heads = 2, 3, 4, 2
 	newLayer := func() (*Attention, *tensor.Tensor) {

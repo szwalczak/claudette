@@ -9,24 +9,34 @@ import (
 )
 
 // Attention is multi-head self-attention, in GPT-2's form (D1 and derivation 5
-// of tasks/07-gpt.md). A batch is B windows of T rows of d columns, one matrix
-// X with row b·T + i for window b and position i, and with d_h = d/Heads
+// of tasks/07-gpt.md), whose H heads of queries may share G heads of keys and
+// values, G dividing H: grouped-query attention, GQA (Ainslie et al. 2023),
+// and at G = 1 multi-query attention, MQA (Shazeer 2019), derivation 8 of
+// tasks/11-modern.md. GPT-2's layout is G = H, every head with keys and
+// values of its own. A batch is B windows of T rows of d columns, one matrix
+// X with row b·T + i for window b and position i, and with d_h = d/H, the
+// G·d_h = d·G/H columns of K and of V, and g(h) = ⌊h·G/H⌋, the group of r = H/G
+// heads that head h belongs to:
 //
-//	Z       = Proj(X)                                   ((B·T)×3d)
-//	Q, K, V = columns [0, d), [d, 2d) and [2d, 3d) of Z, Q and K turned by
-//	          Rotary if the layer has one, row b·T + i at position i
-//	Q⁽ᵇʰ⁾   = the rows of window b in columns [h·d_h, (h+1)·d_h) of Q, and so
-//	          K⁽ᵇʰ⁾ and V⁽ᵇʰ⁾                           (T×d_h)
-//	O⁽ᵇʰ⁾   = attend(Q⁽ᵇʰ⁾, K⁽ᵇʰ⁾, V⁽ᵇʰ⁾)               (T×d_h)
+//	Z       = Proj(X)                                   ((B·T)×(d + 2·G·d_h))
+//	Q, K, V = columns [0, d), [d, d + G·d_h) and [d + G·d_h, d + 2·G·d_h) of
+//	          Z, Q and K turned by Rotary if the layer has one, row b·T + i at
+//	          position i
+//	Q⁽ᵇʰ⁾   = the rows of window b in columns [h·d_h, (h+1)·d_h) of Q, and
+//	          K⁽ᵇᵍ⁾ and V⁽ᵇᵍ⁾ those of window b in columns [g·d_h, (g+1)·d_h) of
+//	          K and V                                   (T×d_h)
+//	O⁽ᵇʰ⁾   = attend(Q⁽ᵇʰ⁾, K⁽ᵇᵍ⁽ʰ⁾⁾, V⁽ᵇᵍ⁽ʰ⁾⁾)         (T×d_h)
 //	O       = each O⁽ᵇʰ⁾ in the place its Q⁽ᵇʰ⁾ had in Q ((B·T)×d)
 //	Y       = Out(O)                                    ((B·T)×d)
 //
 // and, given dY = ∂L/∂Y ((B·T)×d), backward runs the same way in reverse:
 //
 //	dO = Out.Backward(dY)                               ((B·T)×d)
-//	dQ⁽ᵇʰ⁾, dK⁽ᵇʰ⁾, dV⁽ᵇʰ⁾ = attend.backward(dO⁽ᵇʰ⁾)
-//	dZ = each of those in the place it has in Q, K or V ((B·T)×3d), the
-//	     columns of dQ and dK turned back by Rotary if the layer has one
+//	dQ⁽ᵇʰ⁾, dK⁽ᵇʰ⁾, dV⁽ᵇʰ⁾ = attend.backward(dO⁽ᵇʰ⁾), head h's own
+//	dK⁽ᵇᵍ⁾ = Σ dK⁽ᵇʰ⁾ over the r heads h of group g, in the order of h, and
+//	         so dV⁽ᵇᵍ⁾: K⁽ᵇᵍ⁾ reaches the loss through each of them
+//	dZ = each of those in the place it has in Q, K or V ((B·T)×(d + 2·G·d_h)),
+//	     the columns of dQ and dK turned back by Rotary if the layer has one
 //	dX = Proj.Backward(dZ)                              ((B·T)×d)
 //
 // Contract:
@@ -44,21 +54,27 @@ import (
 //     to bf16 (attend), as Proj and Out do with their own BF16 (D12 of
 //     tasks/11-modern.md). The layer's BF16 is the heads' alone: a model sets
 //     all three
+//   - at G = H every group is one head, whose sum is its own dK and dV: the
+//     layer of GPT-2's layout, every bit as before G
 //
-// The heads cost 12·B·T²·d FLOPs per forward and backward pass, and Proj and Out
-// 24·B·T·d² (derivation 10). Each (window, head) is one unit of
-// tensor.ForBlocks, with plain loops and serial products inside, so the B·Heads
-// units run on every core (D9 of tasks/08-tinystories.md). A unit writes only
-// its attend and its own columns of the rows of its window. Each attend keeps its
-// buffers, so the layer keeps those of the most windows it has seen (D10 there).
+// The heads cost 12·B·T²·d FLOPs per forward and backward pass whatever G is,
+// and Proj and Out 6·B·T·d·(2d + 2·G·d_h), 24·B·T·d² at G = H (derivation 10
+// of tasks/07-gpt.md, 8 of tasks/11-modern.md). Each (window, head) of
+// Forward, and each (window, group) of Backward, whose heads run one after
+// another so that their sums keep one order, is one unit of tensor.ForBlocks,
+// with plain loops and serial products inside, so the units run on every
+// core (D9 of tasks/08-tinystories.md). A unit writes only its attends and
+// its own columns of the rows of its window. Each attend keeps its buffers,
+// so the layer keeps those of the most windows it has seen (D10 there).
 //
 // Extend (kv.go) runs the same layer on one sequence a few rows at a time, for
 // generation: the keys and values of the rows before are kept in a KV, and are
 // not computed again (D5 of tasks/09-inference.md). It runs through the attends
 // of window 0, and overwrites what Backward and Weights read.
 type Attention struct {
-	Proj, Out *Linear // d → 3d (GPT-2's c_attn), d → d (c_proj)
-	Heads     int
+	Proj, Out *Linear // d → d + 2·G·d_h, 3d at G = H (GPT-2's c_attn), d → d (c_proj)
+	Heads     int     // H, the heads of queries
+	KVHeads   int     // G, the heads of keys and values, a divisor of H; H in GPT-2's layout
 	Rotary    *Rotary // nil: none; else RoPE on Q and K, of d_h = d/Heads (D6 of tasks/11-modern.md), which a caller sets
 	BF16      bool    // the heads' products read their operands in bf16 (D12 of tasks/11-modern.md); Proj's and Out's are theirs
 
@@ -68,15 +84,28 @@ type Attention struct {
 }
 
 // NewAttention returns a layer of d columns and the given number of heads,
-// without a Rotary. Proj is drawn with std and then Out with outStd, from rng,
-// as NewLinear draws them.
+// each with keys and values of its own (G = H, GPT-2's layout), without a
+// Rotary: NewGroupedAttention(d, heads, heads, std, outStd, rng).
 //
-// Panics unless heads ≥ 1 and heads divides d, and as NewLinear does.
+// Panics as NewGroupedAttention does.
 func NewAttention(d, heads int, std, outStd float32, rng *tensor.RNG) *Attention {
-	if heads < 1 || d%heads != 0 {
-		panic(fmt.Sprintf("nn: NewAttention: d = %d, heads = %d; want heads ≥ 1 dividing d", d, heads))
+	return NewGroupedAttention(d, heads, heads, std, outStd, rng)
+}
+
+// NewGroupedAttention returns a layer of d columns, heads heads of queries
+// and kvHeads heads of keys and values (derivation 8 of tasks/11-modern.md),
+// without a Rotary. Proj, d → d + 2·kvHeads·d_h, is drawn with std and then
+// Out with outStd, from rng, as NewLinear draws them. So at kvHeads = heads
+// the layer is NewAttention's, to the bit, and below it Proj has fewer
+// columns and Out draws other numbers.
+//
+// Panics unless heads ≥ 1 divides d and kvHeads ≥ 1 divides heads, and as
+// NewLinear does.
+func NewGroupedAttention(d, heads, kvHeads int, std, outStd float32, rng *tensor.RNG) *Attention {
+	if heads < 1 || d%heads != 0 || kvHeads < 1 || heads%kvHeads != 0 {
+		panic(fmt.Sprintf("nn: NewGroupedAttention: d = %d, heads = %d, kvHeads = %d; want heads ≥ 1 dividing d, and kvHeads ≥ 1 dividing heads", d, heads, kvHeads))
 	}
-	return &Attention{Proj: NewLinear(d, 3*d, std, rng), Out: NewLinear(d, d, outStd, rng), Heads: heads}
+	return &Attention{Proj: NewLinear(d, d+2*kvHeads*(d/heads), std, rng), Out: NewLinear(d, d, outStd, rng), Heads: heads, KVHeads: kvHeads}
 }
 
 // Params returns the weights and biases of Proj and of Out, in that order.
@@ -85,7 +114,8 @@ func (a *Attention) Params() []*Param { return slices.Concat(a.Proj.Params(), a.
 // Forward returns Y ((B·t)×d) for x ((B·t)×d), windows of t rows, Out's tensor
 // until the next Forward or Extend. It keeps x, not a copy, for Backward: x must
 // not change until then. A view is read through MatMul. A Rotary turns the Q
-// and K columns of Proj's output in place, before the heads cut them.
+// and K columns of Proj's output in place, before the heads cut them. Each
+// head cuts the keys and values of its group into copies of its own.
 //
 // Panics unless x is a matrix of d columns and B·t rows, with B ≥ 1 and t ≥ 1,
 // or if the layer's Rotary turns heads of another d_h than d/Heads.
@@ -97,17 +127,17 @@ func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 	z := a.Proj.Forward(x)
 	a.turn(z, t, 0)
 	d, windows := x.Shape[1], x.Shape[0]/t
-	dh := d / a.Heads
+	dh, kv := a.widths(d)
 	units := windows * a.Heads
 	a.t, a.attends = t, a.grow(units)
 	a.o = tensor.Reuse(a.o, x.Shape[0], d)
 	o := a.o
-	a.eachHead(units, units*t*t, func(b, h int) {
-		r, c, head := b*t, h*dh, a.head(b, h)
+	a.each(units, a.Heads, units*t*t, func(b, h int) {
+		r, c, g, head := b*t, h*dh, a.group(h)*dh, a.head(b, h)
 		head.bf16 = a.BF16
 		head.cq = cut(head.cq, z, r, c, t, dh)
-		head.ck = cut(head.ck, z, r, d+c, t, dh)
-		head.cv = cut(head.cv, z, r, 2*d+c, t, dh)
+		head.ck = cut(head.ck, z, r, d+g, t, dh)
+		head.cv = cut(head.cv, z, r, d+kv+g, t, dh)
 		paste(o, r, c, head.forward(head.cq, head.ck, head.cv))
 	})
 	return a.Out.Forward(o)
@@ -116,7 +146,10 @@ func (a *Attention) Forward(x *tensor.Tensor, t int) *tensor.Tensor {
 // Backward takes dy = ∂L/∂Y ((B·T)×d) for the input of the last Forward, adds
 // into the gradients of Proj and Out, and returns dX ((B·T)×d), Proj's tensor
 // until the next Backward. Gradients accumulate: two calls with the same dy add
-// twice, exactly. A view is read through Contiguous.
+// twice, exactly. A view is read through Contiguous. The dK and dV of a group
+// are its heads' in float32, added in the order of h: (dK⁽ʰ⁰⁾ + dK⁽ʰ⁰⁺¹⁾) + …
+// from its first head h₀ = g·r, which the GPU's model adds in the same order
+// (derivation 8 of tasks/11-modern.md).
 //
 // Panics, with nothing added, if no Forward came before, or an Extend came
 // after it, and, in Out, unless dy has the shape of Y.
@@ -126,20 +159,30 @@ func (a *Attention) Backward(dy *tensor.Tensor) *tensor.Tensor {
 	}
 	do := a.Out.Backward(dy)
 	d, t := do.Shape[1], a.t
-	dh := d / a.Heads
-	a.dz = tensor.Reuse(a.dz, do.Shape[0], 3*d)
+	dh, kv := a.widths(d)
+	per := a.Heads / a.KVHeads
+	a.dz = tensor.Reuse(a.dz, do.Shape[0], d+2*kv)
 	dz := a.dz
-	units := len(a.attends)
-	a.eachHead(units, units*t*t, func(b, h int) {
-		r, c, head := b*t, h*dh, a.head(b, h)
-		head.do = cut(head.do, do, r, c, t, dh)
-		dq, dk, dv := head.backward(head.do)
-		paste(dz, r, c, dq)
-		paste(dz, r, d+c, dk)
-		paste(dz, r, 2*d+c, dv)
+	units := len(a.attends) / per
+	a.each(units, a.KVHeads, units*per*t*t, func(b, g int) {
+		r := b * t
+		for j := range per {
+			h := g*per + j
+			head := a.head(b, h)
+			head.do = cut(head.do, do, r, h*dh, t, dh)
+			dq, dk, dv := head.backward(head.do)
+			paste(dz, r, h*dh, dq)
+			if j == 0 {
+				paste(dz, r, d+g*dh, dk)
+				paste(dz, r, d+kv+g*dh, dv)
+			} else {
+				add(dz, r, d+g*dh, dk)
+				add(dz, r, d+kv+g*dh, dv)
+			}
+		}
 	})
 	if a.Rotary != nil {
-		a.Rotary.Backward(dz, 2*d, t, 0)
+		a.Rotary.Backward(dz, d+kv, t, 0)
 	}
 	return a.Proj.Backward(dz)
 }
@@ -154,15 +197,30 @@ func (a *Attention) checkRotary(pass string) {
 	}
 }
 
-// turn turns the Q and K columns of z (Proj's output, r×3d, contiguous) in
-// place by the layer's Rotary, if it has one, row k at position n₀ + k mod t
-// (D6 of tasks/11-modern.md): windows of t rows from n₀ = 0 in Forward, and
-// the r rows of an Extend from the n₀ positions its cache holds.
+// turn turns the Q and K columns of z (Proj's output, r×(d + 2·G·d_h),
+// contiguous), the first d + G·d_h, in place by the layer's Rotary, if it has
+// one, row k at position n₀ + k mod t (D6 of tasks/11-modern.md): windows of
+// t rows from n₀ = 0 in Forward, and the r rows of an Extend from the n₀
+// positions its cache holds.
 func (a *Attention) turn(z *tensor.Tensor, t, n0 int) {
 	if a.Rotary != nil {
-		a.Rotary.Forward(z, 2*z.Shape[1]/3, t, n0)
+		d := a.Proj.W.W.Shape[0]
+		_, kv := a.widths(d)
+		a.Rotary.Forward(z, d+kv, t, n0)
 	}
 }
+
+// widths returns d_h = d/H and G·d_h, the columns of K and of V, for a layer
+// of d columns.
+func (a *Attention) widths(d int) (dh, kv int) {
+	dh = d / a.Heads
+	return dh, a.KVHeads * dh
+}
+
+// group returns g(h) = ⌊h·G/H⌋, the group of keys and values that head h
+// reads (derivation 8 of tasks/11-modern.md): heads g·r … g·r + r − 1 share
+// group g, r = H/G.
+func (a *Attention) group(h int) int { return h / (a.Heads / a.KVHeads) }
 
 // grow returns the first n attends of the layer, which it grows to n if it
 // keeps fewer. Those beyond n keep their buffers for a later call of more.
@@ -173,13 +231,14 @@ func (a *Attention) grow(n int) []attend {
 	return a.attends[:n]
 }
 
-// eachHead runs fn(b, h) for the windows b and heads h of units = windows·Heads
-// pairs, as one unit each of tensor.ForBlocks. work is the entries of their
-// matrices A: B·Heads of T×T for Forward, Heads of r×n for Extend.
-func (a *Attention) eachHead(units, work int, fn func(b, h int)) {
+// each runs fn(b, i) for the windows b and the i < n of units = windows·n
+// pairs, as one unit each of tensor.ForBlocks: the heads of Forward and
+// Extend, n = H, and the groups of Backward, n = G. work is the entries of
+// their matrices A: B·H of T×T for Forward and Backward, H of r×n for Extend.
+func (a *Attention) each(units, n, work int, fn func(b, i int)) {
 	tensor.ForBlocks(units, 1, work, func(lo, hi int) {
 		for u := lo; u < hi; u++ {
-			fn(u/a.Heads, u%a.Heads)
+			fn(u/n, u%n)
 		}
 	})
 }
@@ -218,6 +277,18 @@ func paste(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
 	t, w, n := y.Shape[0], y.Shape[1], z.Shape[1]
 	for i := range t {
 		copy(z.Data[(r+i)*n+c:], y.Data[i*w:(i+1)*w])
+	}
+}
+
+// add adds y (t×w, contiguous) into z (contiguous) at row r and column c,
+// each entry in float32: paste, adding to what is there.
+func add(z *tensor.Tensor, r, c int, y *tensor.Tensor) {
+	t, w, n := y.Shape[0], y.Shape[1], z.Shape[1]
+	for i := range t {
+		row := z.Data[(r+i)*n+c : (r+i)*n+c+w]
+		for j, x := range y.Data[i*w : (i+1)*w] {
+			row[j] += x
+		}
 	}
 }
 

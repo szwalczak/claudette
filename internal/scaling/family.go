@@ -16,19 +16,24 @@ const (
 
 // Forward returns the FLOPs of a token's forward pass through a GPT of the
 // shape c (derivation 4 of tasks/11-modern.md), two for each multiply-add of
-// a product, with w and h the widths of the MLP, c.Fc1Out() and c.Hidden():
+// a product, with w and h the widths of the MLP, c.Fc1Out() and c.Hidden(),
+// and k = G·d_h the columns of K and of V (c.KV(), derivation 8 there):
 //
-//	fwd = 2·L·(3d² + d² + d·w + h·d) + 2·L·(2·T·d) + 2·d·V
+//	fwd = 2·L·(d·(d + 2k) + d² + d·w + h·d) + 2·L·(2·T·d) + 2·d·V
 //
-// In GPT-2's layout w = h = 4d, and fwd = 24·L·d² + 4·L·T·d + 2·d·V. With
-// SwiGLU w = 2h, so the MLP's 16d² becomes 6dh: at S, 258,048 a block in the
-// place of 262,144.
+// In GPT-2's layout k = d and w = h = 4d, and fwd = 24·L·d² + 4·L·T·d +
+// 2·d·V. With SwiGLU w = 2h, so the MLP's 16d² becomes 6dh: at S, 258,048 a
+// block in the place of 262,144. With G < H heads of keys and values Proj's
+// 6d² becomes 2d·(d + 2k): at S, 2·128·(128 + 64) = 49,152 at G = 1, in the
+// place of 98,304.
 //
 // Its three terms are:
-//   - the block's four matrices: Proj d×3d, Out d×d, Fc₁ d×w and Fc₂ h×d;
+//   - the block's four matrices: Proj d×(d + 2k), Out d×d, Fc₁ d×w and Fc₂
+//     h×d;
 //   - attention: a row of Q against all T keys of each head, Q·Kᵀ, and its
 //     sum over all T values, A·V, the masked half included, as nn.Attention
-//     computes them;
+//     computes them, whatever G is, since each head of queries reads its
+//     group's keys and values;
 //   - the head, d×V.
 //
 // It leaves out the elementwise work of the norms, the activation, SwiGLU's
@@ -39,14 +44,16 @@ const (
 // backward pass makes two products for each one of the forward pass.
 func Forward(c gpt.Config) int64 {
 	d := float64(c.D)
-	mlp := d*float64(c.Fc1Out()) + float64(c.Hidden())*d
-	return int64(forward(float64(c.V), float64(c.T), d, float64(c.L), mlp))
+	_, k := c.KV()
+	block := d*(d+2*float64(k)) + d*d + d*float64(c.Fc1Out()) + float64(c.Hidden())*d
+	return int64(forward(float64(c.V), float64(c.T), d, float64(c.L), block))
 }
 
-// forward is Forward's count at real V, T, d and L, with mlp the weights of a
-// block's MLP, d·w + h·d, 8d² in GPT-2's layout. It is exact in float64 at
-// integers below 2⁵³, which every GPT here is far below.
-func forward(v, t, d, l, mlp float64) float64 { return 2*l*(4*d*d+mlp) + 4*l*t*d + 2*d*v }
+// forward is Forward's count at real V, T, d and L, with block the weights
+// of a block's four matrices, d·(d + 2k) + d² + d·w + h·d, 12d² in GPT-2's
+// layout. It is exact in float64 at integers below 2⁵³, which every GPT here
+// is far below.
+func forward(v, t, d, l, block float64) float64 { return 2*l*block + 4*l*t*d + 2*d*v }
 
 // Family returns the model k of the family of D10: d = 32k, L = k and k
 // heads of 32, at V = 4096 and T = 256, in GPT-2's layout with a tied head
@@ -78,7 +85,7 @@ func FamilySize(k float64) (n, nonEmb, fwd float64) {
 	d, l := familyDh*k, k
 	nonEmb = l * (12*d*d + 13*d)
 	n = (familyV+familyT)*d + 2*d + nonEmb
-	return n, nonEmb, forward(familyV, familyT, d, l, 8*d*d)
+	return n, nonEmb, forward(familyV, familyT, d, l, 12*d*d)
 }
 
 // Tokens returns D = c/(3·fwd(k)), the tokens that a budget of c FLOPs

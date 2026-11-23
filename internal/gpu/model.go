@@ -40,9 +40,11 @@ import (
 // It runs phase 11's options of gpt.Config too, each alone or together (step
 // 7 of tasks/11-modern.md, D7 there): RMSNorm in the place of every
 // LayerNorm, SwiGLU in the place of GELU, and rotary positions in the place
-// of the table P, whose embedding is then a gather of C's rows; and with
-// BF16 every product of every pass reads its operands rounded to bf16, by
-// MatMulBF16 (step 10 there, D12).
+// of the table P, whose embedding is then a gather of C's rows; with BF16
+// every product of every pass reads its operands rounded to bf16, by
+// MatMulBF16 (step 10 there, D12); and with KVHeads G heads of keys and
+// values, which the heads of queries share in groups (step 11 there,
+// derivation 8), each product of attention's heads in H/G dispatches.
 //
 // Each kernel is within its contract of the CPU op it replaces (step 5), so
 // the model's outputs and gradients lie within derivation 6's noise floor of
@@ -467,7 +469,9 @@ func below(what, kind string, xs []int, limit int) {
 //	y₂ = LN₂(x);  h = y₂·W + b;  f = φ(h);  x = x + (f·W + b)
 //
 // with Q, K and V read in place from qkv by window and head, and O written in
-// place into o (split), and α = 1/√d_h as nn.Attention rounds it. A branch's
+// place into o (split), and α = 1/√d_h as nn.Attention rounds it. With G < H
+// heads of keys and values, each of the two products runs once for each
+// member j of a group, over every window and group (split). A branch's
 // output goes into a.branch before the stream adds it. Phase 11's options
 // (D7 of tasks/11-modern.md): each LN an RMSNorm with Config.Norm "rms"
 // (normalize); φ GELU, or SwiGLU with Config.Act "swiglu" (activate); and
@@ -480,17 +484,23 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 	} else {
 		ctx.Embed(b, a.x, a.ids, g.tok, g.pos, t)
 	}
+	_, kv := c.KV()
 	for i, w := range g.blocks {
 		l := a.layers[i]
-		q, k, v, s, o := split(l.qkv, l.s, l.o, t, c.Heads)
 		g.normalize(b, w.ln1, l.y1, l.xhat1, l.r1, a.x)
 		g.linear(b, l.qkv, l.y1, w.proj)
 		if g.rope != nil {
-			ctx.Rotary(b, l.qkv, 2*c.D, t, g.rope.cos, g.rope.sin)
+			ctx.Rotary(b, l.qkv, c.D+kv, t, g.rope.cos, g.rope.sin)
 		}
-		g.matmul(b, s, q, false, k, true, g.alpha, 0)
+		for j := range g.members() {
+			q, k, _, s, _ := g.split(l.qkv, l.s, l.o, t, j)
+			g.matmul(b, s, q, false, k, true, g.alpha, 0)
+		}
 		ctx.Softmax(b, l.s)
-		g.matmul(b, o, s, false, v, false, 1, 0)
+		for j := range g.members() {
+			_, _, v, s, o := g.split(l.qkv, l.s, l.o, t, j)
+			g.matmul(b, o, s, false, v, false, 1, 0)
+		}
 		g.linear(b, a.branch, l.o, w.out)
 		ctx.Add(b, a.x, a.x, a.branch)
 		g.normalize(b, w.ln2, l.y2, l.xhat2, l.r2, a.x)
@@ -571,7 +581,10 @@ func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
 // LN₁'s and LN₂'s outputs, of GELU's and of Fc₁'s, and dO go into the
 // matrices of the activations they come from, which nothing after them reads.
 // Attention's four products and its softmax run by window and head (split,
-// derivation 7). With RoPE, the dQ and dK columns of dqkv are turned back
+// derivation 7). With G < H heads of keys and values (derivation 8 of
+// tasks/11-modern.md), each product runs once for each member j of a group,
+// and dK and dV of a group add its members' in the order of j by β = 1,
+// fl(dK + fl(α·dSⱼᵀ·Qⱼ)): the sums of nn.Attention, in its order. With RoPE, the dQ and dK columns of dqkv are turned back
 // before Proj's gradients read them, and there is no dP. The tied head's dH
 // goes into C's gradient before the scatter, as on the CPU.
 //
@@ -584,6 +597,7 @@ func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
 // the CPU's, and of tasks/11-modern.md's.
 func (g *Model) backward(b *metal.Batch, a acts, t int) {
 	c, ctx := g.m.Config, g.ctx
+	_, kv := c.KV()
 	dxs := []Mat{a.de} // the stream's gradient below each block, and above the last: dE, then each layer's dy
 	for _, l := range a.layers {
 		dxs = append(dxs, l.dy)
@@ -605,15 +619,21 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 		// Attention's branch, from dU: Out, the heads, Proj, LN₁.
 		g.matmul(b, g.grad(w.out.w), l.o, true, l.du, false, 1, 1)
 		g.matmul(b, l.o, l.du, false, w.out.w, true, 1, 0)
-		q, k, v, p, do := split(l.qkv, l.s, l.o, t, c.Heads)
-		dq, dk, dv, da, _ := split(l.dqkv, a.da, l.o, t, c.Heads)
-		g.matmul(b, dv, p, true, do, false, 1, 0)
-		g.matmul(b, da, do, false, v, true, 1, 0)
+		for j := range g.members() {
+			_, _, v, p, do := g.split(l.qkv, l.s, l.o, t, j)
+			_, _, dv, da, _ := g.split(l.dqkv, a.da, l.o, t, j)
+			g.matmul(b, dv, p, true, do, false, 1, sum(j))
+			g.matmul(b, da, do, false, v, true, 1, 0)
+		}
 		ctx.SoftmaxBackward(b, a.da, l.s)
-		g.matmul(b, dq, da, false, k, false, g.alpha, 0)
-		g.matmul(b, dk, da, true, q, false, g.alpha, 0)
+		for j := range g.members() {
+			q, k, _, _, _ := g.split(l.qkv, l.s, l.o, t, j)
+			dq, dk, _, da, _ := g.split(l.dqkv, a.da, l.o, t, j)
+			g.matmul(b, dq, da, false, k, false, g.alpha, 0)
+			g.matmul(b, dk, da, true, q, false, g.alpha, sum(j))
+		}
 		if g.rope != nil {
-			ctx.RotaryBackward(b, l.dqkv, 2*c.D, t, g.rope.cos, g.rope.sin)
+			ctx.RotaryBackward(b, l.dqkv, c.D+kv, t, g.rope.cos, g.rope.sin)
 		}
 		g.matmul(b, g.grad(w.proj.w), l.y1, true, l.dqkv, false, 1, 1)
 		g.matmul(b, l.y1, l.dqkv, false, w.proj.w, true, 1, 0)
@@ -639,21 +659,45 @@ func (g *Model) grad(m Mat) Mat {
 	return m
 }
 
-// split returns attention's matrices by window and head (derivation 7),
-// each n/t windows × heads matrices read in place: Q, K and V, t×d_h, the
-// columns of each head in qkv (n×3d) from 0, d and 2d; S, t×t, those of s
-// ((n·heads)×t), one after another; and O, t×d_h, the columns of each head
-// in o (n×d). The backward pass reads dQ, dK, dV, dA and dO by the same
-// views of its matrices.
-func split(qkv, s, o Mat, t, heads int) (q, k, v, sv, ov Mat) {
-	n, d := o.Rows, o.Cols
-	windows, dh := n/t, d/heads
-	q = Mat{Buf: qkv.Buf, Off: qkv.Off, Rows: t, Cols: dh, LD: 3 * d, N1: windows, S1: t * 3 * d, N2: heads, S2: dh}
-	k, v = q, q
-	k.Off, v.Off = q.Off+d, q.Off+2*d
-	sv = Mat{Buf: s.Buf, Off: s.Off, Rows: t, Cols: t, LD: t, N1: windows, S1: heads * t * t, N2: heads, S2: t * t}
-	ov = Mat{Buf: o.Buf, Off: o.Off, Rows: t, Cols: dh, LD: d, N1: windows, S1: t * d, N2: heads, S2: dh}
+// members returns r = H/G, the heads of queries in a group, which share one
+// head of keys and values (derivation 8 of tasks/11-modern.md): 1 in GPT-2's
+// layout.
+func (g *Model) members() int {
+	kvHeads, _ := g.m.Config.KV()
+	return g.m.Config.Heads / kvHeads
+}
+
+// split returns attention's matrices by window and head (derivation 7 of
+// tasks/10b-gpu.md), read in place, for member j of every group: head
+// h = g·r + j of each of the G groups g of r = H/G heads (derivation 8 of
+// tasks/11-modern.md), n/t windows × G matrices each. Q, t×d_h, the columns
+// of head h in qkv (n×(d + 2·G·d_h)) from 0; K and V, those of group g from
+// d and d + G·d_h; S, t×t, head h's of s ((n·H)×t), the heads one after
+// another; and O, t×d_h, the columns of head h in o (n×d). In GPT-2's layout
+// r = 1 and j = 0, and the views are every head, each with K and V of its
+// own, as before G. The backward pass reads dQ, dK, dV, dA and dO by the
+// same views of its matrices.
+func (g *Model) split(qkv, s, o Mat, t, j int) (q, k, v, sv, ov Mat) {
+	c := g.m.Config
+	kvHeads, kv := c.KV()
+	n, d, w := o.Rows, o.Cols, qkv.Cols
+	windows, dh, r := n/t, d/c.Heads, c.Heads/kvHeads
+	q = Mat{Buf: qkv.Buf, Off: qkv.Off + j*dh, Rows: t, Cols: dh, LD: w, N1: windows, S1: t * w, N2: kvHeads, S2: r * dh}
+	k = Mat{Buf: qkv.Buf, Off: qkv.Off + d, Rows: t, Cols: dh, LD: w, N1: windows, S1: t * w, N2: kvHeads, S2: dh}
+	v = k
+	v.Off += kv
+	sv = Mat{Buf: s.Buf, Off: s.Off + j*t*t, Rows: t, Cols: t, LD: t, N1: windows, S1: c.Heads * t * t, N2: kvHeads, S2: r * t * t}
+	ov = Mat{Buf: o.Buf, Off: o.Off + j*dh, Rows: t, Cols: dh, LD: d, N1: windows, S1: t * d, N2: kvHeads, S2: r * dh}
 	return q, k, v, sv, ov
+}
+
+// sum returns the β of member j's product into a group's dK or dV: 0 for the
+// first, which writes it, and 1 for the others, which add to it.
+func sum(j int) float32 {
+	if j == 0 {
+		return 0
+	}
+	return 1
 }
 
 // matmul records a product of the model's passes: MatMul, or with

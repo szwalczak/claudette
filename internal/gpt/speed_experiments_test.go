@@ -554,3 +554,59 @@ func TestEvalCost(t *testing.T) {
 
 // ms returns d in milliseconds.
 func ms(d time.Duration) float64 { return d.Seconds() * 1000 }
+
+// gqaSteps is the number of cached steps that TestGQACacheCost times in a
+// round, after a prefill.
+const gqaSteps = 16
+
+// TestGQACacheCost: what G heads of keys and values buy a sample at GPT-2's
+// shape (step 11 of tasks/11-modern.md, derivation 8): the cache's memory,
+// and the time of a cached step, for G = 12 (GPT-2's), 4 and 1, with random
+// weights, on every core, as cmd/sample runs. The caches' memory is what the
+// model's first range allocates, which must be derivation 8's 2·L·T·G·d_h
+// float32s to 1%. A round fills the caches by a prefill of n − gqaSteps ids,
+// then takes gqaSteps steps, at windows of n − 15 … n, timed alone, as
+// TestGenerateCost does, for n = 64, 512 and T. The best of three rounds
+// counts. Under LLM_LONG, since each model holds 1 GB with its gradients:
+// about a minute.
+func TestGQACacheCost(t *testing.T) {
+	testutil.LongExperiment(t)
+	rows := []string{"G     cache (MB)  bytes of the weights (MB)  ms a step at n = 64     512    1024"}
+	for _, g := range []int{0, 4, 1} {
+		c := gpt2Shape
+		c.KVHeads = g
+		m := New(c, tensor.NewRNG(1))
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		m.restart() // the model's first range makes the caches
+		runtime.ReadMemStats(&after)
+		heads, cols := c.KV()
+		got, want := float64(after.TotalAlloc-before.TotalAlloc), float64(4*2*c.L*c.T*cols)
+		if !(math.Abs(got-want) <= 0.01*want) {
+			t.Errorf("G = %d: the caches took %.0f bytes, want 2·L·T·G·d_h float32s, %.0f", heads, got, want)
+		}
+		m.transposeHead()
+		sampler, rng := nn.Plain(), tensor.NewRNG(3)
+		row := fmt.Sprintf("%-4d  %10.1f  %25.1f", heads, got/1e6, float64(4*m.NumParams())/1e6)
+		for _, n := range []int{64, 512, c.T} {
+			lo := n - gqaSteps
+			prompt := testutil.RandomText(tensor.NewRNG(2), lo+1, c.V)
+			one, took := make([]uint16, 1), time.Duration(math.MaxInt64)
+			for range 3 {
+				m.restart()
+				m.extend(prompt[:lo])
+				one[0] = prompt[lo]
+				start := time.Now()
+				for range gqaSteps {
+					one[0] = uint16(sampler.Draw(m.next(m.extend(one)).Data, rng.Float64()))
+				}
+				took = min(took, time.Since(start))
+			}
+			row += fmt.Sprintf("  %6.2f", took.Seconds()*1000/gqaSteps)
+		}
+		rows = append(rows, row)
+		runtime.GC()
+	}
+	t.Logf("GPT-2's shape (d = %d, H = %d, L = %d, T = %d, V = %d), random weights, %d cores, the best of 3 rounds of %d steps:\n%s",
+		gpt2Shape.D, gpt2Shape.Heads, gpt2Shape.L, gpt2Shape.T, gpt2Shape.V, runtime.GOMAXPROCS(0), gqaSteps, strings.Join(rows, "\n"))
+}

@@ -166,8 +166,9 @@ func TestKeptPerRow(t *testing.T) {
 	for _, s := range []struct {
 		d, heads, t int
 		act         string
-	}{{256, 4, 128, ""}, {128, 8, 512, ""}, {256, 4, 128, "swiglu"}} {
-		c := Config{V: 7, T: s.t, D: s.d, Heads: s.heads, L: 1, Act: s.act}
+		kv          int
+	}{{256, 4, 128, "", 0}, {128, 8, 512, "", 0}, {256, 4, 128, "swiglu", 0}, {256, 4, 128, "", 1}, {128, 8, 512, "", 2}} {
+		c := Config{V: 7, T: s.t, D: s.d, Heads: s.heads, L: 1, Act: s.act, KVHeads: s.kv}
 		x := tensor.Randn(tensor.NewRNG(1), 2*s.t, s.d)
 		kept := func(windows int) int64 {
 			b := NewBlock(c, tensor.NewRNG(2))
@@ -181,11 +182,11 @@ func TestKeptPerRow(t *testing.T) {
 		runtime.KeepAlive(x) // no block keeps its input, so x would be freed within the last measurement
 		k := (float64(window)/float64(4*s.t) - float64(s.heads*s.t)) / float64(s.d)
 		want := float64(c.keptPerRow()) / float64(s.d)
-		t.Logf("d = %d, H = %d, t = %d, act %q: a block keeps %d bytes a window, %.3f numbers of d a row besides A; keptPerRow is %.3f of d",
-			s.d, s.heads, s.t, s.act, window, k, want)
+		t.Logf("d = %d, H = %d, G = %d, t = %d, act %q: a block keeps %d bytes a window, %.3f numbers of d a row besides A; keptPerRow is %.3f of d",
+			s.d, s.heads, s.kv, s.t, s.act, window, k, want)
 		if !(k >= want && k < want+0.5) {
-			t.Errorf("d = %d, H = %d, t = %d, act %q: a row keeps %.3f numbers of d besides A, want keptPerRow's %.3f to half a number",
-				s.d, s.heads, s.t, s.act, k, want)
+			t.Errorf("d = %d, H = %d, G = %d, t = %d, act %q: a row keeps %.3f numbers of d besides A, want keptPerRow's %.3f to half a number",
+				s.d, s.heads, s.kv, s.t, s.act, k, want)
 		}
 	}
 }

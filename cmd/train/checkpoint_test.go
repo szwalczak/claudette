@@ -60,16 +60,23 @@ func stoppedOn(t *testing.T, r recipe.Recipe, dir string, stop int, path string,
 // -save its last checkpoint, to the byte. Its report is the straight run's with the
 // lines up to the checkpoint's replaced by the step it resumes at, so val at S = 1
 // and the sample are the same. Resumed from the last point, the run takes no step
-// and writes no checkpoint. With RMSNorm, with SwiGLU and with RoPE too: the
-// checkpoint's recipe carries the option, and the model it builds takes the
-// weights back (D3 of tasks/11-modern.md), with RoPE without a table P.
+// and writes no checkpoint. With RMSNorm, with SwiGLU, with RoPE and with one
+// head of keys and values too: the checkpoint's recipe carries the option,
+// and the model it builds takes the weights back (D3 of tasks/11-modern.md),
+// with RoPE without a table P, and with -kv-heads 1 a narrower Proj
+// (derivation 8 there).
 func TestRunResume(t *testing.T) {
 	dir, tmp := testutil.CorpusDir(t, abText), t.TempDir()
-	for _, opt := range []struct{ norm, act, pos string }{{"", "", ""}, {"rms", "", ""}, {"", "swiglu", ""}, {"", "", "rope"}} {
+	for _, opt := range []struct {
+		norm, act, pos string
+		kv             int
+	}{{"", "", "", 0}, {"rms", "", "", 0}, {"", "swiglu", "", 0}, {"", "", "rope", 0}, {"", "", "", 1}} {
 		cfg := smallConfig(dir)
 		cfg.recipe.Dropout, cfg.recipe.Accum, cfg.recipe.Steps, cfg.recipe.Every = 0.1, 2, 12, 3
-		cfg.recipe.Norm, cfg.recipe.Act, cfg.recipe.Pos = opt.norm, opt.act, opt.pos
-		file := func(name string) string { return filepath.Join(tmp, opt.norm+opt.act+opt.pos+name) }
+		cfg.recipe.Norm, cfg.recipe.Act, cfg.recipe.Pos, cfg.recipe.KVHeads = opt.norm, opt.act, opt.pos, opt.kv
+		file := func(name string) string {
+			return filepath.Join(tmp, fmt.Sprint(opt.norm, opt.act, opt.pos, opt.kv, name))
+		}
 		cfg.csv, cfg.save = file("straight.csv"), file("straight.ckpt")
 		straight := output(t, cfg)
 		wantCSV, wantCkpt := readFile(t, cfg.csv), readFile(t, cfg.save)

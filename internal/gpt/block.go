@@ -23,7 +23,9 @@ import (
 // a block leaves its input as it was, and they write into the block's own buffers (D10
 // of tasks/08-tinystories.md). LN₁ and LN₂ are LayerNorms, or RMSNorms with
 // Config.Norm "rms" (D4 of tasks/11-modern.md). With Config.Pos "rope" Attn
-// turns its queries and keys by their positions (D6 there). φ is GPT-2's GELU on
+// turns its queries and keys by their positions (D6 there), and with
+// Config.KVHeads G its heads share G heads of keys and values (derivation 8
+// there). φ is GPT-2's GELU on
 // w = h = 4d units, or with Config.Act "swiglu" SwiGLU, which takes the
 // w = 2h columns of Fc₁, a gate and a value for each of its h = Config.Hidden()
 // units, to h (D5 there).
@@ -41,8 +43,10 @@ type Block struct {
 // the data, σ being the std of the matrices: Attn's Proj from N(0, σ²) and its
 // Out at the end of the branch, then Fc₁ from N(0, σ²) and Fc₂ at the end of the
 // branch, N(0, σ²/2L), at the widths of c.Act, which SwiGLU keeps (D5 of
-// tasks/11-modern.md). Its norms, of the kind c.Norm, start at γ = 1 and draw
-// nothing, and so does its activation. With c.Pos "rope" its attention turns
+// tasks/11-modern.md), and Proj at c.KVHeads's width, d → d + 2·G·d_h
+// (derivation 8 there), so that with G heads of keys and values Out and the
+// MLP draw other numbers than GPT-2's layout's. Its norms, of the kind
+// c.Norm, start at γ = 1 and draw nothing, and so does its activation. With c.Pos "rope" its attention turns
 // by an nn.Rotary of its own, which draws nothing either (D6 there); a model's
 // blocks share one. With c.BF16 its four Linears and its attention's heads
 // read the operands of their products in bf16 (D12 there).
@@ -59,9 +63,10 @@ func NewBlock(c Config, rng *tensor.RNG) *Block {
 // rot, nil for GPT-2's layout: New gives every block of a model the same.
 func newBlock(c Config, rng *tensor.RNG, rot *nn.Rotary) *Block {
 	std, branch := c.matrixStd(), c.branchStd()
+	kvHeads, _ := c.KV()
 	b := &Block{
 		LN1:  c.newNorm(),
-		Attn: nn.NewAttention(c.D, c.Heads, std, branch, rng),
+		Attn: nn.NewGroupedAttention(c.D, c.Heads, kvHeads, std, branch, rng),
 		LN2:  c.newNorm(),
 		Fc1:  nn.NewLinear(c.D, c.Fc1Out(), std, rng),
 		Fc2:  nn.NewLinear(c.Hidden(), c.D, branch, rng),

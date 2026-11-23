@@ -27,23 +27,30 @@ const evalBudget int64 = 11 << 28
 // keptPerRow returns how many numbers a block keeps for each row of a pass,
 // besides attention's matrices A (derivation 7 of tasks/10-gpt2.md): the
 // buffers of D10 of tasks/08-tinystories.md that a Forward fills, each its
-// layer's own until the next one, in numbers of d but for the MLP's, whose
-// widths are w = Fc1Out() and h = Hidden():
+// layer's own until the next one, in numbers of d but for Proj's and the
+// MLP's, whose widths are d + 2·G·d_h (derivation 8 of tasks/11-modern.md),
+// w = Fc1Out() and h = Hidden():
 //
 //	LN₁'s output and x̂                                      2
-//	Proj's output, and each head's copies of Q, K and V      3 + 3
+//	Proj's output                                            d + 2·G·d_h
+//	each head's copies of Q, K and V                         3
 //	each head's Kᵀ and O, and the O that Out reads           3
 //	Out's output, and the first skip's sum U                 2
 //	LN₂'s output and x̂                                      2
 //	Fc₁'s output, w, and the activation's, h                 w + h
 //	Fc₂'s output, and the second skip's sum Y                2
 //
-// that is 17d + w + h: 25d in GPT-2's layout, where w = h = 4d, and 17d + 3h
-// with SwiGLU (step 5 of tasks/11-modern.md), 24.9d at d = 128 and 25.1d at
-// d = 256. An RMSNorm keeps x̂ as a LayerNorm does. An evaluation draws no
+// that is 15d + 2·G·d_h + w + h: 25d in GPT-2's layout, where G·d_h = d and
+// w = h = 4d, and 17d + 3h with SwiGLU (step 5 of tasks/11-modern.md), 24.9d
+// at d = 128 and 25.1d at d = 256. Each head copies its group's K and V, so
+// fewer heads of keys and values shrink Proj's output alone: 23.5d at G = 1
+// and H = 4. An RMSNorm keeps x̂ as a LayerNorm does. An evaluation draws no
 // masks, so the dropouts pass their input on and keep nothing.
 // TestKeptPerRow measures the count.
-func (c Config) keptPerRow() int { return 17*c.D + c.Fc1Out() + c.Hidden() }
+func (c Config) keptPerRow() int {
+	_, kv := c.KV()
+	return 15*c.D + 2*kv + c.Fc1Out() + c.Hidden()
+}
 
 // windowBytes returns the bytes that the blocks keep for one window of t rows
 // of an evaluation (derivation 7 of tasks/10-gpt2.md): in each of the L blocks,
@@ -426,12 +433,14 @@ func (m *Model) generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler, shift 
 }
 
 // restart empties the caches for a new window. The model's first sample makes
-// them, one per block, of capacity T.
+// them, one per block, of capacity T, each of the G heads of keys and values
+// of the block's attention (derivation 8 of tasks/11-modern.md):
+// 2·L·T·G·d_h numbers in all.
 func (m *Model) restart() {
 	if m.kv == nil {
-		c := m.Config
+		heads, cols := m.Config.KV()
 		for range m.Blocks {
-			m.kv = append(m.kv, nn.NewKV(c.D, c.Heads, c.T))
+			m.kv = append(m.kv, nn.NewKV(cols, heads, m.Config.T))
 		}
 	}
 	for _, c := range m.kv {

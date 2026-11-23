@@ -147,26 +147,30 @@ func chunkings(t int, rng *tensor.RNG) [][]int {
 // same holds too. Forward runs on a layer of the same weights, and Extend on
 // one that no Forward has run for the first chunking, whose heads Extend
 // makes, and after a Forward of its own for every other chunking, whose heads
-// Extend reuses: each takes the layer's BF16.
+// Extend reuses: each takes the layer's BF16. With G < H heads of keys and
+// values (derivation 8 of tasks/11-modern.md), the cache holds G heads, each
+// group's K and V, and the same holds.
 func TestExtendIsForward(t *testing.T) {
 	for _, bf16 := range []bool{false, true} {
 		for _, rope := range []bool{false, true} {
-			for _, heads := range []int{1, 2, 4} {
+			for _, heads := range [][2]int{{1, 1}, {2, 2}, {4, 4}, {4, 1}, {4, 2}} {
 				for _, n := range []int{1, 7, 64} {
-					extendIsForward(t, heads, n, rope, bf16)
+					extendIsForward(t, heads[0], heads[1], n, rope, bf16)
 				}
 			}
 		}
 	}
 }
 
-// extendIsForward is TestExtendIsForward for one layer, of the given heads,
-// a Rotary if rope and its products in bf16 if bf16, on a window of n rows.
-func extendIsForward(t *testing.T, heads, n int, rope, bf16 bool) {
+// extendIsForward is TestExtendIsForward for one layer, of the given heads of
+// queries and kv of keys and values, a Rotary if rope and its products in
+// bf16 if bf16, on a window of n rows.
+func extendIsForward(t *testing.T, heads, kv, n int, rope, bf16 bool) {
 	t.Helper()
-	ref, x, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
-	a, _, _ := newTestAttention(uint64(10*heads+n), 1, n, extendD, heads, extendStd)
+	ref, x, _ := newTestGQA(uint64(10*heads+100*kv+n), 1, n, extendD, heads, kv, extendStd)
+	a, _, _ := newTestGQA(uint64(10*heads+100*kv+n), 1, n, extendD, heads, kv, extendStd)
 	dh := extendD / heads
+	w := extendD + 2*kv*dh // Z's columns
 	for _, l := range []*Attention{ref, a} {
 		l.BF16, l.Proj.BF16, l.Out.BF16 = bf16, bf16, bf16
 		if rope {
@@ -176,14 +180,14 @@ func extendIsForward(t *testing.T, heads, n int, rope, bf16 bool) {
 	want := clone(ref.Forward(x, n))
 	z := clone(ref.Proj.Forward(x))
 	if rope {
-		NewRotary(dh).Forward(z, 2*extendD, n, 0)
+		NewRotary(dh).Forward(z, extendD+kv*dh, n, 0)
 	}
 	for k, chunks := range chunkings(n, tensor.NewRNG(uint64(n))) {
-		name := fmt.Sprintf("%d heads, t = %d, RoPE %t, BF16 %t, chunks %v", heads, n, rope, bf16, chunks)
+		name := fmt.Sprintf("%d heads, %d of keys and values, t = %d, RoPE %t, BF16 %t, chunks %v", heads, kv, n, rope, bf16, chunks)
 		if k%2 == 1 {
 			a.Forward(x, n)
 		}
-		c := NewKV(extendD, heads, n+1)
+		c := NewKV(kv*dh, kv, n+1)
 		lo := 0
 		for _, r := range chunks {
 			y := a.Extend(rowsOf(x, lo, lo+r), c)
@@ -195,12 +199,15 @@ func extendIsForward(t *testing.T, heads, n int, rope, bf16 bool) {
 				t.Errorf("%s: Len = %d after %d rows", name, c.Len(), lo)
 			}
 		}
-		for h := range heads {
+		if len(c.kT) != kv {
+			t.Fatalf("%s: a cache of %d heads", name, len(c.kT))
+		}
+		for g := range kv {
 			for i := range n {
-				row := z.Data[i*3*extendD:]
-				if !testutil.SameBits(keyOf(c, h, i), row[extendD+h*dh:extendD+(h+1)*dh]) ||
-					!testutil.SameBits(c.v[h].Data[i*dh:(i+1)*dh], row[2*extendD+h*dh:2*extendD+(h+1)*dh]) {
-					t.Errorf("%s: head %d holds another K or V at position %d", name, h, i)
+				k0, v0 := extendD+g*dh, extendD+kv*dh+g*dh
+				row := z.Data[i*w : (i+1)*w]
+				if !testutil.SameBits(keyOf(c, g, i), row[k0:k0+dh]) || !testutil.SameBits(c.v[g].Data[i*dh:(i+1)*dh], row[v0:v0+dh]) {
+					t.Errorf("%s: head %d holds another K or V at position %d", name, g, i)
 				}
 			}
 		}
@@ -354,5 +361,19 @@ func TestKVBadInputPanics(t *testing.T) {
 	testutil.MustPanicWith(t, "a Rotary of another d_h", "nn: Attention.Extend", func() { a.Extend(x, c) })
 	if c.Len() != 0 {
 		t.Errorf("a Rotary of another d_h: the cache holds %d positions", c.Len())
+	}
+	// A layer of one head of keys and values takes a cache of one head of d_h
+	// (derivation 8 of tasks/11-modern.md), and refuses one of its H heads;
+	// the layer of H refuses the cache of one.
+	gqa, _, _ := newTestGQA(62, 1, 3, d, heads, 1, attentionStd)
+	one, all := NewKV(d/heads, 1, 4), NewKV(d, heads, 4)
+	testutil.MustPanicWith(t, "a cache of every head for a layer of one", "nn: Attention.Extend", func() { gqa.Extend(x, all) })
+	testutil.MustPanicWith(t, "a cache of one head for a layer of every head", "nn: Attention.Extend", func() { a.Extend(x, one) })
+	if all.Len() != 0 || one.Len() != 0 {
+		t.Error("a refused cache holds positions")
+	}
+	gqa.Extend(x, one)
+	if one.Len() != 3 {
+		t.Errorf("a cache of one head: Len %d after 3 rows", one.Len())
 	}
 }

@@ -124,6 +124,20 @@ func TestParallelOps(t *testing.T) {
 			last := a.Extend(rowsOf(x, 8, 9), c)
 			return testutil.Float64s(append([]*tensor.Tensor{prefill, step, last}, slices.Concat(c.kT, c.v)...)...)
 		}},
+		{"Attention of grouped queries", func(rng *tensor.RNG) []float64 {
+			a := NewGroupedAttention(12, 6, 2, 0.5, 0.5, rng)
+			x, dy := tensor.Randn(rng, 3*6, 12), tensor.Randn(rng, 3*6, 12) // 18 heads forward, 6 groups backward
+			y := a.Forward(x, 6)
+			dx := a.Backward(dy)
+			return append(testutil.Float64s(y, dx), grads(a.Params())...)
+		}},
+		{"Attention.Extend of grouped queries", func(rng *tensor.RNG) []float64 {
+			a := NewGroupedAttention(12, 6, 2, 0.5, 0.5, rng)
+			x, c := tensor.Randn(rng, 9, 12), NewKV(4, 2, 9)
+			prefill := clone(a.Extend(rowsOf(x, 0, 6), c))
+			last := a.Extend(rowsOf(x, 6, 9), c)
+			return testutil.Float64s(append([]*tensor.Tensor{prefill, last}, slices.Concat(c.kT, c.v)...)...)
+		}},
 		{"Rotary", func(rng *tensor.RNG) []float64 {
 			r := NewRotary(10)
 			z, dz := tensor.Randn(rng, parRows, parWide), tensor.Randn(rng, parRows, parWide)

@@ -50,7 +50,7 @@ type acts struct {
 type layer struct {
 	xhat1, y1, xhat2, y2 Mat // n×d: LN₁'s and LN₂'s x̂ and outputs; dy₁ and dy₂ in the outputs' places
 	r1, r2               Mat // 1×n: their r
-	qkv                  Mat // n×3d: Proj's output
+	qkv                  Mat // n×(d + 2·G·d_h), n×3d in GPT-2's layout: Proj's output
 	s                    Mat // (n·heads)×t: the scores of each window and head, then the weights P
 	o                    Mat // n×d: attention's output O, Out's input; dO in its place
 	h                    Mat // n×w: Fc₁'s output, the activation's input, w = Config.Fc1Out(); dh in its place
@@ -58,7 +58,7 @@ type layer struct {
 
 	// The backward pass's, in training only, which its column sums read at
 	// its end.
-	dqkv Mat // n×3d: Proj's output gradient, dQ, dK and dV
+	dqkv Mat // n×(d + 2·G·d_h): Proj's output gradient, dQ, dK and dV
 	du   Mat // n×d: dU, the stream's gradient between the branches, Out's output gradient
 	dy   Mat // n×d: the block's output gradient, Fc₂'s
 }
@@ -81,6 +81,8 @@ const lineFloats = 32
 func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 	c := g.m.Config
 	d, w, hidden := c.D, c.Fc1Out(), c.Hidden()
+	_, kv := c.KV()
+	qkv := d + 2*kv // Proj's output (derivation 8 of tasks/11-modern.md)
 	end := 0
 	mat := func(rows, cols int) Mat {
 		m := Dense(buf, end, rows, cols)
@@ -98,7 +100,7 @@ func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 			f = mat(n, hidden)
 		}
 		l := layer{xhat1: a.xhatf, y1: a.yf, xhat2: a.xhatf, y2: a.yf, r1: a.rf, r2: a.rf,
-			qkv: mat(n, 3*d), s: mat(n*c.Heads, t), o: mat(n, d), h: h, f: f}
+			qkv: mat(n, qkv), s: mat(n*c.Heads, t), o: mat(n, d), h: h, f: f}
 		a.branch = a.yf
 		for range c.L {
 			a.layers = append(a.layers, l)
@@ -109,8 +111,8 @@ func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 	for range c.L {
 		a.layers = append(a.layers, layer{
 			xhat1: mat(n, d), y1: mat(n, d), xhat2: mat(n, d), y2: mat(n, d), r1: mat(1, n), r2: mat(1, n),
-			qkv: mat(n, 3*d), s: mat(n*c.Heads, t), o: mat(n, d), h: mat(n, w), f: mat(n, hidden),
-			dqkv: mat(n, 3*d), du: mat(n, d), dy: mat(n, d),
+			qkv: mat(n, qkv), s: mat(n*c.Heads, t), o: mat(n, d), h: mat(n, w), f: mat(n, hidden),
+			dqkv: mat(n, qkv), du: mat(n, d), dy: mat(n, d),
 		})
 	}
 	a.coef, a.orderC = mat(1, n), mat(1, 2*n)
