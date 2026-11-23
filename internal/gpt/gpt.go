@@ -15,7 +15,8 @@
 // rotary positions, RoPE, in the place of the learned table (Pos)
 // (tasks/11-modern.md), every product with its operands in bf16 (BF16), and
 // heads of queries that share fewer heads of keys and values, GQA, with a
-// cache as many times smaller (KVHeads).
+// cache as many times smaller (KVHeads). With RoPE a sample's cache may roll
+// past T, a band of attention, instead of shifting (Roll, RollLosses).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -287,7 +288,7 @@ type Model struct {
 	dh, dy          *tensor.Tensor // dZᵀ·Y before it is added into Head.Grad, and dY = dZ·H
 	yr, dzr, hr     *tensor.Tensor // with BF16, the rounded Y (or picked rows), dZ and H that the head's products read
 	ce              nn.CrossEntropy
-	kv              []*nn.KV // Generate's cache: one per block, of capacity T (D6 of tasks/09-inference.md)
+	kv              []*nn.KV // Generate's and Roll's cache: one per block, of capacity T (D6 of tasks/09-inference.md)
 }
 
 // New returns a model of the shape c, initialized from rng by D6: C and then P

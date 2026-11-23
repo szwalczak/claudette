@@ -12,6 +12,12 @@ import (
 // measured on the CPU, from which the tolerance of the GPU's outputs is set
 // before the GPU computes any.
 
+// FloorFactor is derivation 6's 10: two computations of one output that round
+// otherwise, the GPU's and the CPU's, or a cache that rolls and the band it
+// computes (step 12 of tasks/11-modern.md), lie within 10·Δ of each other, Δ
+// the floor of that output (Floor).
+const FloorFactor = 10
+
 // Nudged returns a copy of each slice that ws point to, with every entry
 // moved by one ulp of float32, up or down at random (math.Nextafter32), the
 // directions drawn from tensor.NewRNG(seed), one rng.IntN(2) an entry, in the

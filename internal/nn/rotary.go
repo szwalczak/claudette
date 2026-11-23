@@ -48,6 +48,9 @@ const RotaryBase = 10000
 //
 // The table holds the positions 0 … P−1, the most that a call has used, and a
 // call past them grows it, which allocates; another call allocates no tensor.
+// A cache that rolls (KV.Drop) turns every new row at a new position, so its
+// table grows with the sequence, 8·d_h bytes a position, as append grows a
+// slice (derivation 9 of tasks/11-modern.md).
 // The blocks of a model share one Rotary (D6). A call may grow the table, so
 // two calls must not run at the same time.
 type Rotary struct {
@@ -76,8 +79,8 @@ func (r *Rotary) Dh() int { return r.dh }
 // Forward turns, in place, the first cols columns of every row of z, cut into
 // vectors of d_h: row k is at position n₀ + k mod t, so B windows of t rows
 // each start at n₀. Attention turns the Q and K columns of Proj's output, the
-// first 2d, of windows from position 0, or of the rows of an Extend from the
-// positions that its cache holds.
+// first d + G·d_h, of windows from position 0, or of the rows of an Extend
+// from the position after those that its cache holds.
 //
 // Panics unless z is a contiguous matrix of B·t rows, B ≥ 1 and t ≥ 1, cols
 // is a multiple of d_h from d_h to z's columns, and n₀ ≥ 0.

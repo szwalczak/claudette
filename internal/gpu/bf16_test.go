@@ -250,10 +250,10 @@ func TestModelBF16(t *testing.T) {
 			var ratio float64
 			for i, x := range z {
 				err := math.Abs(float64(x) - float64(cpuZ[i]))
-				if !(err <= floorFactor*zDelta) {
-					t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ_b = %.3g", i, x, cpuZ[i], err, floorFactor*zDelta)
+				if !(err <= testutil.FloorFactor*zDelta) {
+					t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ_b = %.3g", i, x, cpuZ[i], err, testutil.FloorFactor*zDelta)
 				}
-				ratio = max(ratio, err/(floorFactor*zDelta))
+				ratio = max(ratio, err/(testutil.FloorFactor*zDelta))
 			}
 			picked := []int{len(text) - 1, 0, c.T}
 			at := g.LogitsAt(text, c.T, picked)
@@ -273,8 +273,8 @@ func TestModelBF16(t *testing.T) {
 
 			g.ZeroGrad()
 			loss := g.LossGrad(ids, ends)
-			if err := math.Abs(loss - cpuLoss); !(err <= floorFactor*lossDelta) {
-				t.Errorf("loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ_b = %.3g", loss, cpuLoss, floorFactor*lossDelta)
+			if err := math.Abs(loss - cpuLoss); !(err <= testutil.FloorFactor*lossDelta) {
+				t.Errorf("loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ_b = %.3g", loss, cpuLoss, testutil.FloorFactor*lossDelta)
 			}
 			linear := map[*nn.Param]string{}
 			for l, b := range m.Blocks {
@@ -288,7 +288,7 @@ func TestModelBF16(t *testing.T) {
 			ratio = 0
 			kept := 1.0 // the least share of a Linear's or an untied head's dW that keeps the CPU's bits
 			for i, p := range m.Params() {
-				bound := floorFactor * deltas[i]
+				bound := testutil.FloorFactor * deltas[i]
 				for j, x := range p.Grad.Data {
 					err := math.Abs(float64(x) - float64(cpuGrads[i][j]))
 					if !(err <= bound) {
@@ -304,7 +304,7 @@ func TestModelBF16(t *testing.T) {
 				}
 			}
 			t.Logf("loss: Δ_b = %.3g, the GPU's %.3f of 10·Δ_b apart. Gradients: Δ_b %.3g to %.3g, the largest error %.3f of 10·Δ_b; at least %.4f of a Linear's or an untied head's dW keeps the CPU's bits",
-				lossDelta, math.Abs(loss-cpuLoss)/(floorFactor*lossDelta), slices.Min(deltas), slices.Max(deltas), ratio, kept)
+				lossDelta, math.Abs(loss-cpuLoss)/(testutil.FloorFactor*lossDelta), slices.Min(deltas), slices.Max(deltas), ratio, kept)
 
 			g.ZeroGrad()
 			g.LossGrad(ids, ends[:1])

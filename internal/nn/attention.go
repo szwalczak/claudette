@@ -200,8 +200,8 @@ func (a *Attention) checkRotary(pass string) {
 // turn turns the Q and K columns of z (Proj's output, r×(d + 2·G·d_h),
 // contiguous), the first d + G·d_h, in place by the layer's Rotary, if it has
 // one, row k at position n₀ + k mod t (D6 of tasks/11-modern.md): windows of
-// t rows from n₀ = 0 in Forward, and the r rows of an Extend from the n₀
-// positions its cache holds.
+// t rows from n₀ = 0 in Forward, and the r rows of an Extend from the
+// position after those its cache holds, n₀ = Start + Len (KV).
 func (a *Attention) turn(z *tensor.Tensor, t, n0 int) {
 	if a.Rotary != nil {
 		d := a.Proj.W.W.Shape[0]

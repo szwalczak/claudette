@@ -58,10 +58,6 @@ func shapeName(c gpt.Config, b, t int) string {
 	return fmt.Sprintf("%s_%dx%d", name, b, t)
 }
 
-// floorFactor is derivation 6's 10: a GPU's output lies within 10·Δ of the
-// CPU's, Δ the floor of that output.
-const floorFactor = 10
-
 // weights are pointers to the W.Data of every parameter of m, the slices
 // that testutil.Floor swaps for their nudged copies.
 func weights(m *gpt.Model) []*[]float32 {
@@ -147,10 +143,10 @@ func TestModelLogits(t *testing.T) {
 			var ratio float64
 			for i, x := range z {
 				err := math.Abs(float64(x) - float64(cpu[i]))
-				if !(err <= floorFactor*delta) {
-					t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g", i, x, cpu[i], err, floorFactor*delta)
+				if !(err <= testutil.FloorFactor*delta) {
+					t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g", i, x, cpu[i], err, testutil.FloorFactor*delta)
 				}
-				ratio = max(ratio, err/(floorFactor*delta))
+				ratio = max(ratio, err/(testutil.FloorFactor*delta))
 			}
 			t.Logf("Δ = %.3g; the largest error is %.3f of 10·Δ", delta, ratio)
 
@@ -202,7 +198,7 @@ func TestModelLoss(t *testing.T) {
 			}
 			defer g.Release()
 			for _, p := range parts {
-				bound := floorFactor * p.delta
+				bound := testutil.FloorFactor * p.delta
 				got := g.LossesAt(text, pos, p.stride)
 				if !slices.Equal(g.LossesAt(text, pos, p.stride), got) {
 					t.Errorf("S = %d: two runs of the GPU gave other losses", p.stride)

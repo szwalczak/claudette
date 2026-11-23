@@ -120,7 +120,7 @@ func TestModelGrad(t *testing.T) {
 			once := grads(m)
 			var ratio float64
 			for i, gr := range once {
-				bound := floorFactor * deltas[i]
+				bound := testutil.FloorFactor * deltas[i]
 				for j, x := range gr {
 					err := math.Abs(float64(x) - float64(cpuGrads[i][j]))
 					if !(err <= bound) {
@@ -132,11 +132,11 @@ func TestModelGrad(t *testing.T) {
 					}
 				}
 			}
-			if err := math.Abs(loss - cpuLoss); !(err <= floorFactor*lossDelta) {
-				t.Errorf("loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", loss, cpuLoss, floorFactor*lossDelta)
+			if err := math.Abs(loss - cpuLoss); !(err <= testutil.FloorFactor*lossDelta) {
+				t.Errorf("loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", loss, cpuLoss, testutil.FloorFactor*lossDelta)
 			}
 			t.Logf("the gradients' Δ: %.3g to %.3g; the largest error is %.3f of 10·Δ. The rows' losses: Δ = %.3g, the mean %.3f of 10·Δ",
-				slices.Min(deltas), slices.Max(deltas), ratio, lossDelta, math.Abs(loss-cpuLoss)/(floorFactor*lossDelta))
+				slices.Min(deltas), slices.Max(deltas), ratio, lossDelta, math.Abs(loss-cpuLoss)/(testutil.FloorFactor*lossDelta))
 			if mean := mean(cpuRows); mean != cpuLoss {
 				t.Errorf("the CPU's rows' losses have the mean %v, its LossGrad %v", mean, cpuLoss)
 			}
@@ -314,10 +314,10 @@ func TestModelTrain(t *testing.T) {
 
 	m := randomModel(c)
 	_, delta := floor(m, func() []float64 { return rowLosses(m, text, cpu.first) })
-	if err := math.Abs(losses[0] - cpuLosses[0]); !(err <= floorFactor*delta) {
-		t.Errorf("the first step's loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", losses[0], cpuLosses[0], floorFactor*delta)
+	if err := math.Abs(losses[0] - cpuLosses[0]); !(err <= testutil.FloorFactor*delta) {
+		t.Errorf("the first step's loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", losses[0], cpuLosses[0], testutil.FloorFactor*delta)
 	}
-	t.Logf("the first step: Δ = %.3g, the losses %.3f of 10·Δ apart", delta, math.Abs(losses[0]-cpuLosses[0])/(floorFactor*delta))
+	t.Logf("the first step: Δ = %.3g, the losses %.3f of 10·Δ apart", delta, math.Abs(losses[0]-cpuLosses[0])/(testutil.FloorFactor*delta))
 	for s := range losses {
 		t.Logf("step %2d: the CPU's loss %.7f, the GPU's %.7f, %.2g apart", s+1, cpuLosses[s], losses[s], losses[s]-cpuLosses[s])
 	}

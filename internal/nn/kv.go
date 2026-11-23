@@ -26,12 +26,18 @@ import (
 //     step took 14% of a cached step at GPT-2's shape (D5 there)
 //   - V⁽ᵍ⁾, capacity×d_h, a row per position. A·V reads its first Len() rows
 //
+// The positions it holds are consecutive, Start() … Start()+Len()−1, in
+// order: 0 … Len()−1 until a Drop, which forgets the oldest, so that a cache
+// rolls past its capacity (derivation 9 of tasks/11-modern.md). Column j of
+// Kᵀ and row j of V are position Start() + j.
+//
 // One KV holds one sequence of one layer: a model keeps one for each of its
 // blocks.
 type KV struct {
 	kT, v       []*tensor.Tensor // per head of keys and values: Kᵀ⁽ᵍ⁾, d_h×Len(), the first columns of a d_h×capacity buffer; V⁽ᵍ⁾, Len()×d_h, the first rows of a capacity×d_h one
 	dh          int              // d_h
 	n, capacity int              // the positions held, and the most there is room for
+	start       int              // the position of the first held, column 0 of Kᵀ and row 0 of V
 }
 
 // NewKV returns an empty cache of the given number of heads of keys and
@@ -55,8 +61,49 @@ func NewKV(d, heads, capacity int) *KV {
 // Len returns the number of positions that c holds.
 func (c *KV) Len() int { return c.n }
 
-// Reset empties c, Len 0, and keeps its memory for the next sequence.
-func (c *KV) Reset() { c.resize(0) }
+// Start returns the position of the oldest that c holds, and of the next row
+// that Extend appends if c holds none: 0 after NewKV and Reset, and k more
+// after a Drop of k. The next row is at Start() + Len().
+func (c *KV) Start() int { return c.start }
+
+// Reset empties c, Len 0 and Start 0, and keeps its memory for the next
+// sequence.
+func (c *KV) Reset() {
+	c.start = 0
+	c.resize(0)
+}
+
+// Drop forgets the k oldest positions that c holds (derivation 9 of
+// tasks/11-modern.md): Start grows by k and Len falls by k, and the keys and
+// values of the positions kept move to the front of their buffers, in order,
+// their bits as they were, so that Kᵀ and V stay views of their first Len()
+// columns and rows. So a cache with RoPE rolls: past its capacity, a Drop of
+// 1 before each Extend of one row keeps the last capacity positions, each key
+// turned at its own position, and the new row attends to them alone, a band
+// of attention. The next row is at Start() + Len(), whatever Drop forgot.
+//
+// It moves (Len() − k)·2·G·d_h numbers, the cache that is kept: at a full
+// cache of capacity T, 2·T·G·d_h a Drop of 1, about the cache's size, which
+// the step measures against a step of attention (tasks/11-modern.md). It
+// allocates nothing.
+//
+// Panics, with nothing changed, unless 0 ≤ k ≤ Len().
+func (c *KV) Drop(k int) {
+	if k < 0 || k > c.n {
+		panic(fmt.Sprintf("nn: KV.Drop: %d of the %d positions held, want 0 ≤ k ≤ %d", k, c.n, c.n))
+	}
+	kept := c.n - k
+	for g := range c.kT {
+		kT, v := c.kT[g].Data, c.v[g].Data
+		for p := range c.dh { // row p of Kᵀ, a column per position
+			row := kT[p*c.capacity : p*c.capacity+c.n]
+			copy(row, row[k:])
+		}
+		copy(v, v[k*c.dh:]) // V's rows, Len()×d_h
+	}
+	c.start += k
+	c.resize(kept)
+}
 
 // resize sets Len to n, 0 ≤ n ≤ capacity: each head's Kᵀ becomes the first n
 // columns of its buffer, its Shape[1] = n with its strides (capacity, 1) kept,
@@ -101,18 +148,22 @@ func (c *KV) append(z *tensor.Tensor) {
 }
 
 // Extend runs the layer on r new rows of one sequence, x (r×d), the positions
-// n₀ … n₀+r−1 after the n₀ = c.Len() whose keys and values c holds (D5 and
-// derivation 6 of tasks/09-inference.md). It appends the new rows' keys and
-// values to c, and returns Y (r×d), Out's tensor until the next Forward or
-// Extend:
+// s + n₀ … s + n₀+r−1 after the n₀ = c.Len() whose keys and values c holds,
+// from s = c.Start(), 0 unless c has dropped some (D5 and derivation 6 of
+// tasks/09-inference.md, derivation 9 of tasks/11-modern.md). It appends the
+// new rows' keys and values to c, and returns Y (r×d), Out's tensor until the
+// next Forward or Extend:
 //
 //	Z          = Proj(x)                                (r×(d + 2·G·d_h))
 //	Q, K       = turned by Rotary, if the layer has one, row i at
-//	             position n₀ + i
+//	             position s + n₀ + i
 //	K⁽ᵍ⁾, V⁽ᵍ⁾ = c's rows of head g of keys and values, then those of Z
 //	             after them                                  ((n₀+r)×d_h)
 //	O⁽ʰ⁾       = attend(Q⁽ʰ⁾, K⁽ᵍ⁽ʰ⁾⁾, V⁽ᵍ⁽ʰ⁾⁾), at the offset n₀  (r×d_h)
 //	Y          = Out(O)                                        (r×d)
+//
+// So a new row attends to the positions that c holds and to the new rows
+// before it, whatever c dropped: after a Drop, only the positions kept.
 //
 // with g(h) the group of head h (derivation 8 of tasks/11-modern.md), so the
 // r = H/G heads of a group read one head of c. attend reads K⁽ᵍ⁾ as c keeps
@@ -129,6 +180,10 @@ func (c *KV) append(z *tensor.Tensor) {
 //     earlier chunk adds fewer of A's zeros in A·V than Forward does, and
 //     −0 + 0 = +0 (derivation 6). c then holds Forward's K and V of the window,
 //     to the bit, K turned by the layer's Rotary if it has one
+//   - after a Drop, without a Rotary, the layer reads no position, so the last
+//     row of an Extend is the last row of Forward over the window of the rows
+//     kept and the new ones, to the bit. With one, the keys kept were turned
+//     at their own positions, and the new rows turn at theirs, s + n₀ + i
 //   - it runs Proj, Out and the attends of window 0 of the last Forward, so it
 //     overwrites what Backward and Weights read: they panic until the next
 //     Forward, which works as on a fresh layer
@@ -158,7 +213,7 @@ func (a *Attention) Extend(x *tensor.Tensor, c *KV) *tensor.Tensor {
 		panic(fmt.Sprintf("nn: Attention.Extend: %d rows after the %d of a cache of capacity %d", r, c.n, c.capacity))
 	}
 	z := a.Proj.Forward(x)
-	a.turn(z, r, c.n)
+	a.turn(z, r, c.start+c.n)
 	c.append(z)
 	heads := a.grow(a.Heads)
 	a.t, a.attends = 0, a.attends[:0] // no Forward to go back through

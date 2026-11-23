@@ -256,6 +256,128 @@ func TestKV(t *testing.T) {
 	}
 }
 
+// TestKVDrop is Drop's contract (derivation 9 of tasks/11-modern.md). A
+// layer of 4 heads and one of 4 heads of queries over 2 of keys and values
+// fill a cache of 6 positions, and Drop forgets k = 0, 1, 3 and all 6:
+//   - Start is k, Len 6 − k, and the kept keys and values are those of
+//     positions k … 5, to the bit, at the front of their buffers
+//   - without a Rotary the layer reads no position, so each later Extend of
+//     one row, up to the capacity, gives the last row of Forward over the
+//     window of the rows kept and the new ones, to the bit (the last row adds
+//     no zero of A, derivation 6 of tasks/09-inference.md)
+//   - with one, the new row turns at Start + Len, its own position, not at
+//     Len: its key is the last key of a cache that never dropped, to the bit
+//   - Drops add up: Start is the sum of their k
+//   - Reset empties the cache and sets Start to 0 again
+//   - a Drop allocates nothing
+func TestKVDrop(t *testing.T) {
+	const n, capacity, d = 6, 9, extendD
+	for _, heads := range [][2]int{{4, 4}, {4, 2}} {
+		for _, k := range []int{0, 1, 3, n} {
+			for _, rope := range []bool{false, true} {
+				name := fmt.Sprintf("%d heads, %d of keys and values, RoPE %t, Drop(%d)", heads[0], heads[1], rope, k)
+				a, x, _ := newTestGQA(71, 1, capacity+k, d, heads[0], heads[1], extendStd)
+				dh := d / heads[0]
+				if rope {
+					a.Rotary = NewRotary(dh)
+				}
+				c := NewKV(heads[1]*dh, heads[1], capacity)
+				a.Extend(rowsOf(x, 0, 2), c)
+				a.Extend(rowsOf(x, 2, n), c)
+				keys, values := make([][][]float32, heads[1]), make([][]float32, heads[1])
+				for g := range heads[1] {
+					for i := range n {
+						keys[g] = append(keys[g], keyOf(c, g, i))
+					}
+					values[g] = slices.Clone(c.v[g].Data)
+				}
+				c.Drop(k)
+				if c.Start() != k || c.Len() != n-k {
+					t.Fatalf("%s: Start %d and Len %d, want %d and %d", name, c.Start(), c.Len(), k, n-k)
+				}
+				for g := range heads[1] {
+					for i := range n - k {
+						if !testutil.SameBits(keyOf(c, g, i), keys[g][k+i]) {
+							t.Errorf("%s: head %d holds another key at column %d, want position %d's", name, g, i, k+i)
+						}
+					}
+					if !testutil.SameBits(c.v[g].Data, values[g][k*dh:]) {
+						t.Errorf("%s: head %d holds other values, want those of positions %d … %d", name, g, k, n-1)
+					}
+				}
+				if rope {
+					whole := NewKV(heads[1]*dh, heads[1], n+1)
+					a.Extend(rowsOf(x, 0, n+1), whole)
+					a.Extend(rowsOf(x, n, n+1), c)
+					for g := range heads[1] {
+						if !testutil.SameBits(keyOf(c, g, n-k), keyOf(whole, g, n)) {
+							t.Errorf("%s: head %d's new key is not position %d's", name, g, n)
+						}
+					}
+					continue
+				}
+				ref, _, _ := newTestGQA(71, 1, capacity+k, d, heads[0], heads[1], extendStd)
+				for end := n + 1; end <= capacity+k; end++ { // the window is rows k … end − 1
+					got := a.Extend(rowsOf(x, end-1, end), c).Data
+					want := ref.Forward(rowsOf(x, k, end), end-k).Data[(end-k-1)*d:]
+					if !testutil.SameBits(got, want) {
+						t.Errorf("%s: the row of position %d differs from Forward's last row over rows %d … %d", name, end-1, k, end-1)
+					}
+				}
+				if c.Len() != capacity {
+					t.Errorf("%s: Len %d after filling the cache", name, c.Len())
+				}
+			}
+		}
+	}
+
+	a, x, _ := newTestAttention(72, 1, 4, d, 2, extendStd)
+	c := NewKV(d, 2, 4)
+	a.Extend(x, c)
+	c.Drop(1)
+	c.Drop(2)
+	if c.Start() != 3 || c.Len() != 1 {
+		t.Errorf("Drop(1) and Drop(2) of 4: Start %d and Len %d, want 3 and 1", c.Start(), c.Len())
+	}
+	if allocs := testing.AllocsPerRun(10, func() {
+		c.Drop(1)
+		c.resize(4) // back to 4 positions, whatever they hold
+	}); allocs != 0 {
+		t.Errorf("a Drop allocates %v times", allocs)
+	}
+	c.Reset()
+	if c.Start() != 0 || c.Len() != 0 {
+		t.Errorf("after Reset Start %d and Len %d, want 0 and 0", c.Start(), c.Len())
+	}
+}
+
+// BenchmarkKVDrop times a Drop of 1 from a full cache of one layer (step 12
+// of tasks/11-modern.md): the move of its kept keys and values, 2·(T − 1)·d
+// numbers, at the layer shapes of the wider M (d = 256, 8 heads, T = 256) and
+// GPT-2's (d = 768, 12 heads, T = 1024). A roll takes L of them, one in each
+// block. It reports µs a Drop and the bytes moved a second, read and written
+// once each:
+//
+//	go test -run '^$' -bench KVDrop ./internal/nn
+func BenchmarkKVDrop(b *testing.B) {
+	for _, s := range []struct {
+		name               string
+		d, heads, capacity int
+	}{{"M", 256, 8, 256}, {"GPT-2", 768, 12, 1024}} {
+		b.Run(s.name, func(b *testing.B) {
+			c := NewKV(s.d, s.heads, s.capacity)
+			c.resize(s.capacity)
+			for b.Loop() {
+				c.Drop(1)
+				c.resize(s.capacity) // full again, whatever its last position holds
+			}
+			moved := float64(2 * (s.capacity - 1) * s.d * 4)
+			b.ReportMetric(b.Elapsed().Seconds()*1e6/float64(b.N), "µs/drop")
+			b.ReportMetric(2*moved*float64(b.N)/b.Elapsed().Seconds()/1e9, "GB/s")
+		})
+	}
+}
+
 // TestExtendThenForward: an Extend overwrites what Backward and Weights read, so
 // both panic until the next Forward. After it the layer gives what a fresh
 // layer gives, in both passes, and a Forward, here of another sequence, does
@@ -354,6 +476,14 @@ func TestKVBadInputPanics(t *testing.T) {
 		testutil.MustPanicWith(t, tt.name, "nn: Attention.Extend", func() { a.Extend(tt.x, tt.c) })
 		if tt.c.Len() != 0 {
 			t.Errorf("%s: the cache holds %d positions", tt.name, tt.c.Len())
+		}
+	}
+	full := NewKV(d, heads, 4)
+	a.Extend(x, full)
+	for _, k := range []int{-1, 4} {
+		testutil.MustPanicWith(t, fmt.Sprintf("Drop(%d) of 3", k), "nn: KV.Drop", func() { full.Drop(k) })
+		if full.Len() != 3 || full.Start() != 0 {
+			t.Errorf("a refused Drop(%d) left Len %d and Start %d", k, full.Len(), full.Start())
 		}
 	}
 	a.Rotary = NewRotary(2 * d / heads) // the columns of two heads
