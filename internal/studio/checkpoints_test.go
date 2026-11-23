@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -129,7 +130,7 @@ func TestSaveLoadResume(t *testing.T) {
 			if err := a.Build(r); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.Train(); err != nil {
+			if err := a.Train(CPU); err != nil {
 				t.Fatal(err)
 			}
 			release := hold(t, a)
@@ -184,7 +185,7 @@ func TestSaveLoadResume(t *testing.T) {
 
 			sessions := map[string]*Session{"the session that saved": a, "the session that loaded": b}
 			for name, s := range sessions {
-				if err := s.Resume(); err != nil {
+				if err := s.Resume(CPU); err != nil {
 					t.Fatal(err)
 				}
 				release := hold(t, s)
@@ -217,6 +218,94 @@ func TestSaveLoadResume(t *testing.T) {
 	}
 }
 
+// TestLoadOptions is step 13 of tasks/11-modern.md: a checkpoint of a GPT with
+// each choice of phase 11 that a recipe holds, RMSNorm, SwiGLU, RoPE, one head
+// of keys and values and the products in bf16, and with all of them and the
+// weights in bf16, loads into another session with its recipe, its size and
+// its command, and that session draws and scores what the session that saved it
+// does, to the bit: a sample of 40 ids, five times T, and a text of more than
+// 2·T characters. So Load builds the model with every option, and the
+// checkpoint holds its weights in the options' layout. Each option changes
+// the model, whose score is not that of the same run without options. The
+// page fills its form from that recipe, and has a field for each choice but
+// the precision (D16).
+func TestLoadOptions(t *testing.T) {
+	const text = "ąb\nąb\nąb\nąb\nąb\nąb\n"
+	plain, _ := built(t, smallGPT())
+	if err := plain.Train(CPU); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, plain, Done)
+	without, err := plain.Score(Ours, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, flags string
+		set         func(r *recipe.Recipe)
+	}{
+		{"rms", "-norm rms", func(r *recipe.Recipe) { r.Norm = "rms" }},
+		{"swiglu", "-act swiglu", func(r *recipe.Recipe) { r.Act = "swiglu" }},
+		{"rope", "-pos rope", func(r *recipe.Recipe) { r.Pos = "rope" }},
+		{"kv-heads", "-kv-heads 1", func(r *recipe.Recipe) { r.KVHeads = 1 }},
+		{"bf16", "-precision bf16", func(r *recipe.Recipe) { r.Precision = "bf16" }},
+		{"all", "-norm rms -act swiglu -pos rope -kv-heads 1 -precision bf16-weights-sr", func(r *recipe.Recipe) {
+			r.Norm, r.Act, r.Pos, r.KVHeads, r.Precision = "rms", "swiglu", "rope", 1, "bf16-weights-sr"
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := smallGPT()
+			tt.set(&r)
+			dir, ckpt := testutil.CorpusDir(t, abText), t.TempDir()
+			a := NewSession(dir, ckpt)
+			t.Cleanup(a.Close)
+			if err := a.Build(r); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Train(CPU); err != nil {
+				t.Fatal(err)
+			}
+			stA := wait(t, a, Done)
+			if !strings.Contains(stA.Command+" ", " "+tt.flags+" ") {
+				t.Errorf("the command %q, want it to hold %q", stA.Command, tt.flags)
+			}
+			sampleA, stepA, err := a.Sample(Ours, "ąb", 40, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scoreA, err := a.Score(Ours, text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scoreA.Mean == without.Mean {
+				t.Errorf("it scores %v, as the same run without options does", scoreA.Mean)
+			}
+			if err := a.Save("options"); err != nil {
+				t.Fatal(err)
+			}
+
+			b := NewSession(dir, ckpt)
+			t.Cleanup(b.Close)
+			if err := b.Load("options"); err != nil {
+				t.Fatal(err)
+			}
+			stB := b.Status()
+			if *stB.Recipe != r || stB.Params != stA.Params || stB.Command != stA.Command || stB.Step != r.Steps {
+				t.Errorf("loaded: the recipe %+v of %d parameters, %q, at step %d\nwant %+v of %d, %q, at step %d",
+					*stB.Recipe, stB.Params, stB.Command, stB.Step, r, stA.Params, stA.Command, r.Steps)
+			}
+			sampleB, stepB, err := b.Sample(Ours, "ąb", 40, 1, nil)
+			if err != nil || sampleB != sampleA || stepB != stepA {
+				t.Errorf("loaded, it draws %q at step %d (%v), want %q at step %d", sampleB, stepB, err, sampleA, stepA)
+			}
+			scoreB, err := b.Score(Ours, text)
+			if err != nil || !reflect.DeepEqual(scoreB, scoreA) {
+				t.Errorf("loaded, it scores %+v (%v)\nwant %+v", scoreB, err, scoreA)
+			}
+		})
+	}
+}
+
 // TestResumeStoppedAtOnce: a run resumed and stopped before its first step,
 // which trainer.Run returns with no point and no State, ends at the point it
 // was resumed from, with its log as it was, and keeps that point's state: it
@@ -233,7 +322,10 @@ func TestResumeStoppedAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded := csvOf(t, s)
-	run := s.begin() // the owner is idle while Done
+	run, err := s.begin(CPU) // the owner is idle while Done
+	if err != nil {
+		t.Fatal(err)
+	}
 	if st := s.Status(); st.State != Training || st.Step != 10 || st.PerSec != 0 || !math.IsNaN(st.Left) {
 		t.Errorf("resumed, before a step: %s at step %d, %v steps/s, %v s left; want training at step 10, 0 steps/s, NaN left",
 			st.State, st.Step, st.PerSec, st.Left)
@@ -253,7 +345,7 @@ func TestResumeStoppedAtOnce(t *testing.T) {
 	if err := s.Save("again"); err != nil {
 		t.Errorf("Save = %v", err)
 	}
-	if err := s.Resume(); err != nil {
+	if err := s.Resume(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -290,7 +382,7 @@ func TestLoadDiverged(t *testing.T) {
 		do   func() error
 	}{
 		{"save", func() error { return s.Save("again") }},
-		{"resume", s.Resume},
+		{"resume", func() error { return s.Resume(CPU) }},
 		{"sample from", func() error { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); return err }},
 	} {
 		if err := a.do(); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), a.name+" a model that diverged at step 10") {
@@ -318,7 +410,7 @@ func TestSaveErrors(t *testing.T) {
 	if err := s.Save("x"); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "save while ready") {
 		t.Errorf("Save while ready = %v, want ErrState", err)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -364,7 +456,7 @@ func TestSaveErrors(t *testing.T) {
 	if err := under.Build(small()); err != nil {
 		t.Fatal(err)
 	}
-	if err := under.Train(); err != nil {
+	if err := under.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, under, Done)
@@ -410,7 +502,7 @@ func TestLoadErrors(t *testing.T) {
 				c.name, st.State, st.Built, len(st.Runs), st.Err, before.State, before.Built, err)
 		}
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Load("good"); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "load while training") {

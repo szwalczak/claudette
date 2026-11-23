@@ -45,14 +45,15 @@
       <label>emb d <input name="emb" inputmode="numeric"></label>
       <label>layers L <input name="layers" inputmode="numeric"></label>
       <label>heads h <input name="heads" inputmode="numeric"></label>
+      <label>kv-heads G <input name="kv-heads" inputmode="numeric"></label>
       <label>untied <input name="untied" type="checkbox"></label>
       <label>dropout p <input name="dropout" inputmode="decimal"></label>
       <label>pos <select name="pos"><option value="">table</option><option>rope</option></select></label>
       <label>hidden H <input name="hidden" inputmode="numeric"></label>
-      <label>norm <select name="norm"><option>none</option><option>layer</option><option>batch</option></select></label>
+      <label>norm <select name="norm"></select></label>
       <label>residual <input name="residual" type="checkbox"></label>
       <label>gain <input name="gain" inputmode="decimal"></label>
-      <label>act <select name="act"><option>tanh</option><option>gelu</option></select></label>
+      <label>act <select name="act"></select></label>
     </fieldset>
     <fieldset>
       <legend>Optimizer</legend>
@@ -82,6 +83,7 @@
       <button data-action="build" disabled>Build</button>
       <button type="button" data-action="train" disabled>Train</button>
       <button type="button" data-action="resume" disabled>Resume</button>
+      <label>gpu <input name="gpu" type="checkbox"></label>
       <button type="button" data-action="stop" class="destructive" disabled>Stop</button>
     </p>
     <p class="error" id="recipe-error"></p>
@@ -239,8 +241,8 @@
         <a href="https://en.wikipedia.org/wiki/Stochastic_gradient_descent#Variants" target="_blank">AdamW</a> with
         a warmup and a cosine decay. It reached 1.49 nats, in 4 to 5 minutes. <b>phase 7's GPT</b> is the small
         <a href="https://en.wikipedia.org/wiki/Transformer_(deep_learning)" target="_blank">transformer</a> of
-        phase 7's sweeps, on characters: 4 blocks of 4 heads, a window of 64 characters, 3,000 steps. It reached
-        1.45 nats, in about 8 minutes.</dd>
+        phase 7's sweeps, on characters: 4 blocks of 4 heads, a window of 64 characters, 3,000 steps. It reaches
+        1.45 nats, in under 2 minutes, or half a minute on the GPU.</dd>
       <dt>Build</dt>
       <dd>Makes a new model from the recipe, its weights drawn from the
         <a href="https://en.wikipedia.org/wiki/Random_seed" target="_blank">seed</a>, and counts the
@@ -259,6 +261,17 @@
         the rate is still where the schedule had it, not at its end, so a run stopped halfway ends higher than
         a run planned half as long. Design note 3 of <code>tasks/05b-studio.md</code>. Resume goes on from
         there.</dd>
+      <dt>gpu</dt>
+      <dd data-explains="recipe.gpu">Train and Resume run the run's passes on the
+        <a href="https://en.wikipedia.org/wiki/Graphics_processing_unit" target="_blank">GPU</a>, as
+        <code>cmd/train -gpu</code> does: each step's forward and backward pass, and the scores of the log's
+        points. The optimizer, the samples, the scores and the checkpoints stay on the CPU, over the same
+        numbers, so a run stopped on one device resumes on either. It takes a GPT at a dropout of 0, and the
+        command gains <code>-gpu</code>. It is not part of the recipe: the GPU adds its numbers in another
+        order, so its losses are not the CPU's to the bit, but the run is the same run. Phase 7's GPT ends its
+        3,000 steps there 0.000003 nats from the CPU's val, 3.6 times faster: 104 steps a second against 30, in
+        29 s. Phase 8's larger models train 4.4 to 5.4 times faster. Step 8 of
+        <code>tasks/10b-gpu.md</code>.</dd>
     </dl>
   </div>
 </dialog>
@@ -287,7 +300,8 @@
         of the one chosen in place of the session's model, as Build does, and fills the form with its recipe. The
         model is done at the checkpoint's step, with its log, a note that names the file, and a row among the
         runs. Its corpus and its tokens must be in <code>data/</code>, and a corpus of stories takes a few seconds
-        to load.</dd>
+        to load. A checkpoint of <code>cmd/train -precision</code> samples, scores and resumes in its precision,
+        which the run panel's command names, but the form has no field for it: Build makes a model in float32.</dd>
     </dl>
   </div>
 </dialog>
@@ -390,6 +404,16 @@
         a position can look back at several others at once, each for a reason of its own: the last letter, the
         subject of the sentence. h divides d, and it adds no parameter. Phase 7 takes 4, and one head was only 0.015
         nats worse. Derivation 5 of <code>tasks/07-gpt.md</code>.</dd>
+      <dt>kv-heads G</dt>
+      <dd data-explains="recipe.kv-heads">How many heads of keys and values attention has. 0, as in GPT-2 and every
+        preset, gives each of the h heads its own. A divisor of h below it makes the heads share them in G groups,
+        <a href="https://en.wikipedia.org/wiki/Transformer_(deep_learning)#Grouped-query_attention" target="_blank">grouped-query
+        attention</a>, as in <a href="https://en.wikipedia.org/wiki/Llama_(language_model)" target="_blank">LLaMA</a>
+        3: each head still has queries of its own, and reads the keys and values of its group. Attention then
+        makes d + 2·G·d/h numbers a position instead of 3d, and the cache of a sample shrinks to G/h of its size.
+        G = 1 is one head of keys and values for all. At phase 8's S, G = 1 was 0.043 nats worse over five seeds
+        and G = 2 within the noise, and neither trained faster: what it saves is the cache of a large model's long
+        samples. Derivation 8 and step 11 of <code>tasks/11-modern.md</code>.</dd>
       <dt>untied</dt>
       <dd data-explains="recipe.untied">Unticked, as in every preset, the head that turns the stream into V
         numbers is the embedding table itself: one row says both where an id is used and what predicts it. This
@@ -412,23 +436,29 @@
         <a href="https://en.wikipedia.org/wiki/Positional_encoding#RoPE" target="_blank">rotary positions</a>, as
         in LLaMA: no table, and in every head each pair of a query's numbers, and of a key's, turns by an angle
         that grows with its place, at a speed of its own. A query and a key then score by how far apart they
-        are, not by where. It needs an even d/h, and drops 2.4% of phase 8's S. Derivation 3 of
+        are, not by where. It needs an even d/h, and drops 2.4% of phase 8's S. There it beat the table by 0.078
+        nats over five seeds, the only one of norm, act, pos and kv-heads that helped. Derivation 3 and step 8 of
         <code>tasks/11-modern.md</code>.</dd>
       <dt>hidden H</dt>
       <dd data-explains="recipe.hidden">The units of each hidden layer. Phase 4 takes 256, phase 5 128 in each
         of its 8 layers. A wider layer can learn more, and memorizes more of a small text. On one hidden layer,
         from 256 units to 512 gained GELU 0.05 nats and tanh under 0.005 (phase 5). Derivations 1 and 2 of <code>tasks/04-mlp.md</code>.</dd>
       <dt>norm</dt>
-      <dd data-explains="recipe.norm">What rescales the input of each layer's activation. <b>none</b>, as in
-        phase 4. <b>layer</b>,
+      <dd data-explains="recipe.norm">What rescales the numbers that a layer reads. In an MLP, the input of each
+        layer's activation: <b>none</b>, as in phase 4. <b>layer</b>,
         <a href="https://en.wikipedia.org/wiki/Normalization_(machine_learning)#Layer_normalization" target="_blank">LayerNorm</a>,
         as in phase 5: each position's H numbers go to a mean of 0 and a variance of 1, then a learned scale and
         shift. <b>batch</b>, <a href="https://en.wikipedia.org/wiki/Batch_normalization" target="_blank">BatchNorm</a>:
         each unit is rescaled over the
         positions of the batch, so a position's output depends on the others in its batch. A norm keeps the
         signal at one scale through a deep network, whatever its weights. BatchNorm was 0.337 nats behind
-        LayerNorm at a batch of 4 and 0.006 at 256. A GPT always takes LayerNorm, on the stream's d numbers
-        before each branch of a block. Derivations 5 and 6 of <code>tasks/05-deep.md</code>.</dd>
+        LayerNorm at a batch of 4 and 0.006 at 256. Derivations 5 and 6 of <code>tasks/05-deep.md</code>. In a
+        GPT, the stream's d numbers before each branch of a block and before the head: <b>layer</b>, LayerNorm, as
+        in GPT-2 and every preset. <b>rms</b>,
+        <a href="https://en.wikipedia.org/wiki/Normalization_(machine_learning)#Root_mean_square_layer_normalization" target="_blank">RMSNorm</a>,
+        as in LLaMA: the numbers are divided by their root mean square, then a learned scale, with no mean taken
+        away and no shift, so a norm has d parameters fewer. At phase 8's S it was within the noise of LayerNorm,
+        0.004 nats worse over five seeds. Derivation 1 and step 8 of <code>tasks/11-modern.md</code>.</dd>
       <dt>residual</dt>
       <dd data-explains="recipe.residual">Every layer above the first adds its output to its input instead of
         replacing it, so the network carries a stream that each layer corrects. The gradient then reaches every
@@ -452,8 +482,13 @@
         <b><a href="https://en.wikipedia.org/wiki/Rectified_linear_unit#Gaussian-error_linear_unit_(GELU)" target="_blank">gelu</a></b>,
         as in phase 5 and GPT-2, is near 0 for a negative input and near the input for a positive one, and never
         flattens there.
-        At 8 layers GELU led tanh by 0.044 nats. A GPT's activation is GELU. Derivation 4 of
-        <code>tasks/04-mlp.md</code>.</dd>
+        At 8 layers GELU led tanh by 0.044 nats. Derivation 4 of <code>tasks/04-mlp.md</code>. In a GPT, the
+        activation of each block's MLP: <b>gelu</b>, as in GPT-2 and every preset, on 4d units. <b>swiglu</b>,
+        <a href="https://en.wikipedia.org/wiki/Gating_mechanism#SwiGLU" target="_blank">SwiGLU</a>, as in LLaMA: the
+        MLP makes two sets of about 8d/3 units, and each unit of one, through SiLU, a·σ(a) with σ the sigmoid,
+        gates the same unit of the other; the MLP keeps GELU's number of weights. At phase 8's S it was within the
+        noise of GELU, and leaned to hurting: 0.023 nats worse over five seeds, on a recipe tuned for GELU.
+        Derivation 2 and step 8 of <code>tasks/11-modern.md</code>.</dd>
     </dl>
   </div>
 </dialog>

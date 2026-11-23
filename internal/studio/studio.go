@@ -14,7 +14,9 @@
 // at a temperature, with top-k and top-p, through a GPT's cache, and a sample
 // on stories ends with its story (step 12 of tasks/09-inference.md). Beside its
 // model, it samples and scores with GPT-2, which it reads from the data
-// directory and never trains (Source, step 10 of tasks/10-gpt2.md).
+// directory and never trains (Source, step 10 of tasks/10-gpt2.md). Its form
+// has phase 11's choices of a GPT, and a run's passes go on the GPU, as
+// cmd/train -gpu runs them (Device, step 13 of tasks/11-modern.md).
 package studio
 
 import (
@@ -31,6 +33,7 @@ import (
 	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/gpt2"
+	"llm/internal/gpu"
 	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/recipe"
@@ -143,6 +146,23 @@ func (src Source) check() error {
 	return nil
 }
 
+// Device is where Train and Resume run the passes of a run, its forward and
+// backward passes and its evaluations, as the API's key "device" names it:
+// CPU, the model's own, or GPU, a gpu.Model over the model's memory, as
+// cmd/train -gpu runs them (step 8 of tasks/10b-gpu.md), for a GPT at a
+// dropout of 0 (D7 there). The optimizer, the samples, the scores and the
+// checkpoints stay on the CPU, on the same numbers (D8 there). A device is
+// not the recipe's: like cmd/train's -gpu, it does not fix a run, whose
+// numbers on the GPU lie within derivation 6's noise floor there of the
+// CPU's, and not on its bits. The user asked for it at the review of step 13
+// of tasks/11-modern.md, where D16 had left the GPU out of the studio.
+type Device string
+
+const (
+	CPU Device = ""
+	GPU Device = "gpu"
+)
+
 // Status is a copy of what the page shows of a session (D12), taken at one
 // moment, so that its fields agree with each other. Its JSON (D10, json.go)
 // has the keys of its tags, and those of statusJSON for the fields tagged
@@ -158,7 +178,7 @@ type Status struct {
 	Built int `json:"built"`
 
 	Recipe  *recipe.Recipe `json:"recipe"`  // nil while Empty
-	Command string         `json:"command"` // the command that runs Recipe (commandLine, done-when 2)
+	Command string         `json:"command"` // the command that runs Recipe, on the device of its last run (commandLine, done-when 2)
 	Params  int            `json:"params"`  // the model's parameters
 	Step    int            `json:"step"`    // the steps done
 	Steps   int            `json:"steps"`   // the recipe's steps
@@ -538,27 +558,33 @@ func (s *Session) Build(r recipe.Recipe) error {
 // bigram, and what 1 nat is in bits per byte at its train and val columns.
 func newModel(x *recipe.Run, c *recipe.Corpus) *model {
 	baseline, _ := c.Baseline()
-	return &model{lm: ours(x, c), recipe: x.Recipe, command: commandLine(x.Recipe), corpus: c, run: x,
+	return &model{lm: ours(x, c), recipe: x.Recipe, command: commandLine(x.Recipe, CPU), corpus: c, run: x,
 		params: x.Model.NumParams(), baseline: baseline, trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)),
 		valBits: c.BitsPerNat(x.Val)}
 }
 
-// commandLine returns the command that runs r (done-when 2, done-when 6 of
-// tasks/07-gpt.md): "go run" of the program of r's model, and r.Args.
-func commandLine(r recipe.Recipe) string {
+// commandLine returns the command that runs r on the device on (done-when 2,
+// done-when 6 of tasks/07-gpt.md): "go run" of the program of r's model, and
+// r.Args, then -gpu on the GPU.
+func commandLine(r recipe.Recipe, on Device) string {
 	program := "go run ./cmd/mlp"
 	if r.Model == recipe.GPT {
 		program = "go run ./cmd/train"
 	}
-	return strings.Join(append([]string{program}, r.Args()...), " ")
+	args := append([]string{program}, r.Args()...)
+	if on == GPU {
+		args = append(args, "-gpu")
+	}
+	return strings.Join(args, " ")
 }
 
-// Train starts training the model just built, for its recipe's steps, and
-// returns once the run has started (D3, D7): the run goes on in the owner.
-// It is allowed while Ready only, and leaves the session Training; the run
-// leaves it Done. It returns an error wrapping ErrState otherwise.
-func (s *Session) Train() error {
-	return s.do(train, func() (func(), error) { return s.begin(), nil })
+// Train starts training the model just built, for its recipe's steps, its
+// passes on the device on, and returns once the run has started (D3, D7):
+// the run goes on in the owner. It is allowed while Ready only, and leaves
+// the session Training; the run leaves it Done. It returns an error wrapping
+// ErrState otherwise, or passes's, and then leaves the session as it was.
+func (s *Session) Train(on Device) error {
+	return s.do(train, func() (func(), error) { return s.begin(on) })
 }
 
 // Resume continues the run of the session's model from its last point, to its
@@ -569,37 +595,76 @@ func (s *Session) Train() error {
 // once the run has started, as Train does. It is allowed while Done, for a model
 // that has not diverged and has steps left, and leaves the session Training; the
 // run leaves it Done, and joins the session's runs again. It returns an error
-// wrapping ErrState otherwise.
-func (s *Session) Resume() error {
-	return s.do(resume, func() (func(), error) { return s.begin(), nil })
+// wrapping ErrState otherwise. Its passes run on the device on, which may be
+// another than that of the run before: the numbers are the same (Device). It
+// returns passes's error as Train does.
+func (s *Session) Resume(on Device) error {
+	return s.do(resume, func() (func(), error) { return s.begin(on) })
 }
 
 // begin starts the run of the session's model, in the owner, for Train and
-// Resume, which needs tells apart: it leaves the session Training, with the
-// run's time and speed counted from now, and returns the run, for do to run
-// once it has answered.
-func (s *Session) begin() func() {
-	var m *model
+// Resume, which needs tells apart, with its passes on the device on: it
+// leaves the session Training, with the run's time and speed counted from
+// now and the command of the device, and returns the run, for do to run once
+// it has answered, which gives up the device's passes once it ends. It
+// returns passes's error, and then changes nothing.
+func (s *Session) begin(on Device) (func(), error) {
+	m, _ := s.current()
+	p, release, err := passes(m.run, on)
+	if err != nil {
+		return nil, err
+	}
 	s.update(func() {
-		m = s.m
 		m.stop, m.start, m.end, m.first, m.evaluating = make(chan struct{}), time.Now(), time.Time{}, m.step(), 0
-		m.note = ""
+		m.note, m.command = "", commandLine(m.recipe, on)
 		s.state = Training
 	})
-	return func() { s.run(m) }
+	return func() {
+		defer release()
+		s.run(m, p)
+	}, nil
 }
 
-// run trains m in the owner with trainer.Run and its recipe's settings, from
-// the state of its last point (model.saved), or from step 0 for a model built,
-// which has none, with the hooks of D6. Each tick is published, and then the
-// owner serves at most one command, so that a client that keeps asking cannot
-// hold the run; each point is published with the time of its evaluation, from
-// the end of the last tick to the point (D17). Once trainer.Run returns, the
+// passes returns what runs the passes of x on the device on, and what gives
+// it up once the run has ended: x's model on the CPU, with nothing to give
+// up, and on the GPU a gpu.Model over its memory, which Release gives up. It
+// returns an error for a device that is neither, and on the GPU for an MLP,
+// which has no passes there, where there is no Metal (metal.ErrUnsupported),
+// and for a dropout above 0 (gpu.NewModel).
+func passes(x *recipe.Run, on Device) (trainer.Model, func(), error) {
+	switch on {
+	case CPU:
+		return x.Model, func() {}, nil
+	case GPU:
+		m, ok := x.Model.(*gpt.Model)
+		if !ok {
+			return nil, nil, fmt.Errorf("gpu: the GPU runs a GPT's passes, and the model is an %s", x.Recipe.Model)
+		}
+		c, err := gpu.New()
+		if err != nil {
+			return nil, nil, fmt.Errorf("gpu: %w", err)
+		}
+		g, err := gpu.NewModel(c, m)
+		if err != nil {
+			return nil, nil, err
+		}
+		return g, g.Release, nil
+	}
+	return nil, nil, fmt.Errorf("studio: the device %q, want %q for the CPU or %q for the GPU", string(on), string(CPU), string(GPU))
+}
+
+// run trains m in the owner with trainer.Run and its recipe's settings, its
+// passes run by p, the model's own or the GPU's (passes), from the state of
+// its last point (model.saved), or from step 0 for a model built, which has
+// none, with the hooks of D6. Each tick is published, and then the owner
+// serves at most one command, so that a client that keeps asking cannot hold
+// the run; each point is published with the time of its evaluation, from the
+// end of the last tick to the point (D17). Once trainer.Run returns, the
 // run is Done, with its note, and its model has diverged if its last point
 // has; in the same change, the run joins the session's runs (D15), and m keeps
 // the state of its last point: the last that trainer.Run gave Config.Save, or
 // the one it started from if it gave none.
-func (s *Session) run(m *model) {
+func (s *Session) run(m *model, p trainer.Model) {
 	x, c := m.run, m.corpus
 	tc := x.TC
 	from := m.saved
@@ -626,7 +691,7 @@ func (s *Session) run(m *model) {
 			m.evaluating += d
 		})
 	}
-	log := trainer.Run(x.Model, c.IDs, x.Train, x.Val, x.Opt, tc)
+	log := trainer.Run(p, c.IDs, x.Train, x.Val, x.Opt, tc)
 	last := log[len(log)-1]
 	why := note(last, m.recipe.Steps, tc.LR)
 	if from != nil {

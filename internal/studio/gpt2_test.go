@@ -162,7 +162,7 @@ func TestGPT2Beside(t *testing.T) {
 	}
 	for _, train := range []bool{false, true} {
 		if train {
-			if err := s.Train(); err != nil {
+			if err := s.Train(CPU); err != nil {
 				t.Fatal(err)
 			}
 			wait(t, s, Done)

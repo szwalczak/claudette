@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
   allows, bits, by, chartURL, compareURL, duration, enabled, failure, fields, float, formValues, grouped, maxCompare, models,
-  nats, perByte, reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, tabOf, whole,
+  nats, options, perByte, reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, switched, tabOf, whole,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -22,10 +22,21 @@ const page = JSON.parse(read("../testdata/page.json"));
 const {phase4, phase5, phase7} = page.presets;
 
 // The settings that only some optimizers or schedules read (D4), those that only
-// a GPT reads and those that only an MLP reads (D10 of tasks/07-gpt.md).
+// a GPT reads and those that only an MLP reads (D10 of tasks/07-gpt.md), and
+// the selects that both read, each with options of its own (D3 of
+// tasks/11-modern.md), with their options' values, the default first.
 const settings = ["momentum", "beta2", "l2", "wd", "drop", "warmup"];
-const gptOnly = ["vocab", "heads", "untied", "dropout", "pos"];
-const mlpOnly = {hidden: 0, norm: "", residual: false, gain: 0, act: ""};
+const gptOnly = ["vocab", "heads", "untied", "dropout", "pos", "kv-heads"];
+const mlpOnly = {hidden: 0, residual: false, gain: 0};
+const byModel = {
+  norm: {mlp: ["none", "layer", "batch"], gpt: ["", "rms"]},
+  act: {mlp: ["tanh", "gelu"], gpt: ["", "swiglu"]},
+};
+const gptDefaults = {norm: "", act: ""}, mlpDefaults = {norm: "none", act: "tanh"};
+
+// modern is phase 7's sweep model with every choice of phase 11 that the form
+// has (step 13 of tasks/11-modern.md).
+const modern = {...phase7, norm: "rms", act: "swiglu", pos: "rope", "kv-heads": 2};
 
 test("the form's fields are those of recipe.Recipe, in its order, each of its kind", () => {
   assert.deepEqual(Object.entries(fields), page.fields);
@@ -37,7 +48,8 @@ test("a recipe goes through the form and back unchanged", () => {
     residual: true, seed: Number.MAX_SAFE_INTEGER,
   };
   const tokens = {...phase7, vocab: 1024, dropout: 0.1, untied: true, pos: "rope"};
-  for (const r of [phase4, phase5, phase7, edges, tokens]) {
+  const batch = {...phase5, norm: "batch"};
+  for (const r of [phase4, phase5, phase7, edges, tokens, modern, batch]) {
     assert.deepEqual(Object.keys(r), Object.keys(fields));
     assert.deepEqual(recipe(formValues(r)), r);
   }
@@ -53,20 +65,20 @@ test("the form shows cmd/mlp's default in a field that its recipe does not read"
 });
 
 test("a GPT's fields are hidden from an MLP, and sent as 0", () => {
-  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true, dropout: "0.2", pos: "rope"};
+  const values = {...formValues(phase4), vocab: "1024", heads: "4", untied: true, dropout: "0.2", pos: "rope", "kv-heads": "2"};
   for (const key of gptOnly) {
     assert.equal(reads(key, values), false, key);
     assert.equal(reads(key, {...values, model: "gpt"}), true, key);
   }
   assert.deepEqual(recipe(values), phase4);
   assert.equal(formValues(phase4).untied, false);
-  assert.deepEqual(recipe({...values, model: "gpt"}),
-    {...phase4, ...mlpOnly, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2, pos: "rope"});
+  assert.deepEqual(recipe(switched({...values, model: "gpt"})),
+    {...phase4, ...mlpOnly, ...gptDefaults, model: "gpt", vocab: 1024, heads: 4, untied: true, dropout: 0.2, pos: "rope", "kv-heads": 2});
 });
 
 test("an MLP's fields are hidden from a GPT, and sent as what a recipe holds there, whatever the form has", () => {
   assert.deepEqual(Object.fromEntries(Object.keys(mlpOnly).map((key) => [key, phase7[key]])), mlpOnly);
-  const typed = {hidden: "x", norm: "layer", residual: true, gain: "x", act: "gelu"};
+  const typed = {hidden: "x", residual: true, gain: "x"};
   const values = {...formValues(phase7), ...typed};
   for (const key of Object.keys(mlpOnly)) {
     assert.equal(reads(key, values), false, key);
@@ -77,14 +89,46 @@ test("an MLP's fields are hidden from a GPT, and sent as what a recipe holds the
 
 test("choosing the other model starts from its defaults, which its inputs can hold", () => {
   const shown = (r, keys) => Object.fromEntries(keys.map((key) => [key, formValues(r)[key]]));
-  assert.deepEqual(shown(phase7, Object.keys(mlpOnly)), {hidden: "256", norm: "none", residual: false, gain: "0", act: "tanh"});
-  assert.deepEqual(shown(phase4, gptOnly), {vocab: "0", heads: "4", untied: false, dropout: "0", pos: ""});
-  assert.deepEqual(recipe({...formValues(phase7), model: "mlp"}),
-    {...phase7, model: "mlp", vocab: 0, heads: 0, hidden: 256, norm: "none", act: "tanh"});
-  assert.deepEqual(recipe({...formValues(phase4), model: "gpt"}), {...phase4, ...mlpOnly, model: "gpt", heads: 4});
+  assert.deepEqual(shown(phase7, Object.keys(mlpOnly)), {hidden: "256", residual: false, gain: "0"});
+  assert.deepEqual(shown(phase4, gptOnly), {vocab: "0", heads: "4", untied: false, dropout: "0", pos: "", "kv-heads": "0"});
+  for (const r of [phase7, modern]) {
+    assert.deepEqual(recipe(switched({...formValues(r), model: "mlp"})),
+      {...r, ...mlpDefaults, model: "mlp", vocab: 0, heads: 0, hidden: 256, pos: "", "kv-heads": 0});
+  }
+  for (const r of [phase4, phase5, {...phase5, norm: "batch"}]) {
+    assert.deepEqual(recipe(switched({...formValues(r), model: "gpt"})), {...r, ...mlpOnly, ...gptDefaults, model: "gpt", heads: 4});
+  }
   const html = read("./index.html");
-  for (const option of ["gpt", "none", "tanh"]) {
+  for (const option of ["gpt", "rope"]) {
     assert.ok(html.includes(`<option>${option}</option>`), option);
+  }
+  assert.ok(html.includes(`<option value="">table</option>`));
+});
+
+test("a select that the model decides has each model's options, the first its default, and keeps a value among them", () => {
+  for (const [key, values] of Object.entries(byModel)) {
+    for (const [model, want] of Object.entries(values)) {
+      assert.deepEqual(options(key, model).map(([value]) => value), want, `${key} with model = ${model}`);
+    }
+    // A GPT's LayerNorm and GELU, "", show as an MLP's, whose value is their text.
+    const [, text] = options(key, "gpt")[0];
+    assert.ok(options(key, "mlp").some((option) => option[0] === text && option[1] === text), key);
+    // index.html leaves the select empty, for app.js to fill with the model's options.
+    assert.ok(read("./index.html").includes(`<select name="${key}"></select>`), key);
+  }
+  for (const key of Object.keys(fields).filter((key) => !(key in byModel))) {
+    assert.equal(options(key, "mlp"), undefined, key);
+    assert.equal(options(key, "gpt"), undefined, key);
+  }
+  // A recipe that the server sends holds one of its model's options, which
+  // the form shows as it is; and switched changes nothing else.
+  for (const r of [phase4, phase5, phase7, modern, page.statuses.loaded.recipe]) {
+    for (const key of Object.keys(byModel)) {
+      assert.ok(options(key, r.model).some(([value]) => value === r[key]), `${key} = ${r[key]} with model = ${r.model}`);
+    }
+    assert.deepEqual(switched(formValues(r)), formValues(r));
+    const other = {...formValues(r), model: r.model === "gpt" ? "mlp" : "gpt"};
+    assert.deepEqual(switched(other), {...other, ...(r.model === "gpt" ? mlpDefaults : gptDefaults)});
   }
 });
 
@@ -113,9 +157,10 @@ test("each optimizer and schedule shows the fields it reads, and sends the other
 test("the help's line of the choices that read a field, and none for a field that every recipe reads", () => {
   const lines = {
     vocab: "Read only with model = gpt.", heads: "Read only with model = gpt.", untied: "Read only with model = gpt.",
-    dropout: "Read only with model = gpt.", pos: "Read only with model = gpt.", hidden: "Read only with model = mlp.",
-    norm: "Read only with model = mlp.",
-    residual: "Read only with model = mlp.", gain: "Read only with model = mlp.", act: "Read only with model = mlp.",
+    dropout: "Read only with model = gpt.", pos: "Read only with model = gpt.", "kv-heads": "Read only with model = gpt.",
+    hidden: "Read only with model = mlp.", residual: "Read only with model = mlp.", gain: "Read only with model = mlp.",
+    norm: "Takes none, layer or batch with model = mlp, and layer or rms with model = gpt.",
+    act: "Takes tanh or gelu with model = mlp, and gelu or swiglu with model = gpt.",
     momentum: "Read only with opt = sgd.", beta2: "Read only with opt = adam or adamw.", l2: "Read only with opt = sgd or adam.",
     wd: "Read only with opt = adamw.", drop: "Read only with sched = drop.", warmup: "Read only with sched = cosine.",
   };
@@ -129,6 +174,12 @@ test("the help's line of the choices that read a field, and none for a field tha
     for (const values of choices) {
       const want = by === undefined || named.split(" or ").includes(values[by]);
       assert.equal(reads(key, values), want, `${key} with ${JSON.stringify(values)}`);
+    }
+    // A select that the model decides names each model's options as the form shows them.
+    const [, mlp, gpt] = readWith(key).match(/^Takes (.+) with model = mlp, and (.+) with model = gpt\.$/) ?? [];
+    assert.equal(mlp !== undefined, key in byModel, key);
+    for (const [model, named] of mlp === undefined ? [] : [["mlp", mlp], ["gpt", gpt]]) {
+      assert.deepEqual(named.split(/, | or /), options(key, model).map(([, text]) => text), `${key} with model = ${model}`);
     }
   }
 });
@@ -289,7 +340,8 @@ test("the run panel of a status in each state", () => {
   ]) {
     assert.deepEqual(runText(statuses[name]), want, name);
   }
-  assert.equal(runText(statuses.gpt).command, "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000");
+  // A GPT training on the GPU (Device of studio.go).
+  assert.equal(runText(statuses.gpt).command, "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -gpu");
   assert.equal(runText({...statuses.training, state: "stopping"}).state, "stopping: evaluating the last point");
   assert.equal(runText({...statuses.empty, state: "paused"}).state, "paused"); // a state the page does not know
 });
@@ -364,7 +416,8 @@ test("the page has an element for each thing that logic.mjs gives app.js", () =>
   // The recipe form's inside: from its tag to its own end.
   const open = '<form name="recipe">', start = html.indexOf(open) + open.length;
   const form = html.slice(start, html.indexOf("</form>", start));
-  assert.deepEqual(all(/name="([^"]+)"/g, form).sort(), Object.keys(fields).sort(), "the recipe form's inputs");
+  // The recipe's fields, and the switch of the device that Train and Resume run on, which is not the recipe's.
+  assert.deepEqual(all(/name="([^"]+)"/g, form).sort(), [...Object.keys(fields), "gpu"].sort(), "the recipe form's inputs");
   // The session's bar repeats some of the run panel's fields (D3 of tasks/07b-studio-ux.md).
   assert.deepEqual(new Set(all(/data-run="([^"]+)"/g, html)), new Set(Object.keys(runText(page.statuses.training))),
     "the run panel's elements");

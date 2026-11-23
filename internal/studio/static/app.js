@@ -7,8 +7,8 @@
 // never parsed as HTML: a sample or a text scored may well contain "<".
 
 import {
-  bits, by, chartURL, compareURL, enabled, failure, fields, formValues, maxCompare, models, nats, reads, readWith, recipe,
-  runRow, runText, sampleBody, scorePieces, tabOf,
+  bits, by, chartURL, compareURL, enabled, failure, fields, formValues, maxCompare, models, nats, options, reads, readWith,
+  recipe, runRow, runText, sampleBody, scorePieces, switched, tabOf,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -56,8 +56,15 @@ function values() {
   return v;
 }
 
-// fill sets the recipe form's inputs to v, as formValues gives them.
+// fill sets the recipe form's inputs to v, as formValues gives them, once
+// each select whose options the model decides holds those of v's model.
 function fill(v) {
+  for (const key of Object.keys(fields)) {
+    const list = options(key, v.model);
+    if (list !== undefined) {
+      recipeForm.elements[key].replaceChildren(...list.map(([value, text]) => new Option(text, value)));
+    }
+  }
   for (const [key, value] of Object.entries(v)) {
     const input = recipeForm.elements[key];
     if (input.type === "checkbox") {
@@ -354,14 +361,21 @@ fill(formValues((await call("GET", "/api/status")).recipe ?? presets.phase4));
 $("phase4").addEventListener("click", () => fill(formValues(presets.phase4)));
 $("phase5").addEventListener("click", () => fill(formValues(presets.phase5)));
 $("phase7").addEventListener("click", () => fill(formValues(presets.phase7)));
+// Choosing the other model puts its options into the selects that it
+// decides, which start from its defaults (switched, step 13 of
+// tasks/11-modern.md).
+recipeForm.elements.model.addEventListener("change", () => fill(switched(values())));
 recipeForm.addEventListener("change", showFields);
 recipeForm.addEventListener("submit", (e) => {
   e.preventDefault();
   act($("recipe-error"), () => call("POST", "/api/build", recipe(values())));
 });
+// Train and Resume run on the device that the switch gpu chooses (Device of
+// studio.go, the review of step 13 of tasks/11-modern.md); Stop has no body.
 for (const action of ["train", "resume", "stop"]) {
   const button = recipeForm.querySelector(`[data-action="${action}"]`);
-  button.addEventListener("click", () => act($("recipe-error"), () => call("POST", `/api/${action}`)));
+  const body = () => action === "stop" ? undefined : {device: recipeForm.elements.gpu.checked ? "gpu" : ""};
+  button.addEventListener("click", () => act($("recipe-error"), () => call("POST", `/api/${action}`, body())));
 }
 // The checkpoints (step 12 of tasks/08-tinystories.md): the list is read once
 // here and again after each Save. A model loaded fills the form with its

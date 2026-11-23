@@ -170,7 +170,7 @@ func TestRun(t *testing.T) {
 			{"GET", "", "", "<title>claudette studio</title>"},
 			{"GET", "api/checkpoints", "", `{"checkpoints":["x"]}`},
 			{"POST", "api/build", string(build), `"state":"ready"`},
-			{"POST", "api/train", "", `"state":"training"`},
+			{"POST", "api/train", "{}", `"state":"training"`},
 		} {
 			req, _ := http.NewRequest(q.method, url+q.path, strings.NewReader(q.body))
 			req.Header.Set("Content-Type", "application/json")

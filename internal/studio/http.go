@@ -46,8 +46,9 @@ const eventGap = 250 * time.Millisecond
 //   - GET /api/presets is {"corpora", "phase4", "phase5", "phase7"}: the corpora
 //     that dataset.Load and dataset.Stories know, and the recipes the form
 //     starts from.
-//   - POST /api/build takes a recipe, POST /api/train, /api/resume and
-//     /api/stop no body, and POST /api/save and /api/load take {"name"}, a
+//   - POST /api/build takes a recipe, POST /api/train and /api/resume take
+//     {"device"}, a Device: "gpu" for the GPU, and the CPU if left out,
+//     POST /api/stop no body, and POST /api/save and /api/load take {"name"}, a
 //     checkpoint's; they answer with the status after the action.
 //   - GET /api/checkpoints is {"checkpoints"}: s.Checkpoints(), the names that
 //     /api/load takes.
@@ -105,12 +106,8 @@ func Handler(s *Session) http.Handler {
 		}
 		status(w, s, err)
 	})
-	mux.HandleFunc("POST /api/train", func(w http.ResponseWriter, r *http.Request) {
-		status(w, s, s.Train())
-	})
-	mux.HandleFunc("POST /api/resume", func(w http.ResponseWriter, r *http.Request) {
-		status(w, s, s.Resume())
-	})
+	mux.HandleFunc("POST /api/train", running(s, s.Train))
+	mux.HandleFunc("POST /api/resume", running(s, s.Resume))
 	mux.HandleFunc("POST /api/save", named(s, s.Save))
 	mux.HandleFunc("POST /api/load", named(s, s.Load))
 	mux.HandleFunc("POST /api/stop", func(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +188,21 @@ func named(s *Session, action func(name string) error) http.HandlerFunc {
 		err := decode(w, r, &q)
 		if err == nil {
 			err = action(q.Name)
+		}
+		status(w, s, err)
+	}
+}
+
+// running answers an action of s that starts a run on a device, Train or
+// Resume, whose body is {"device"}, with the status after it.
+func running(s *Session, action func(on Device) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Device Device `json:"device"`
+		}
+		err := decode(w, r, &q)
+		if err == nil {
+			err = action(q.Device)
 		}
 		status(w, s, err)
 	}

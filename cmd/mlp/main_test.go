@@ -824,8 +824,9 @@ func TestRunRealCorpora(t *testing.T) {
 
 // TestRecipeFlags: the flags of cmd/mlp that fix a run are the JSON keys of a
 // recipe that an MLP reads, all but the model, which is the program, and a
-// GPT's own: vocab, heads, untied, dropout (D10 of tasks/07-gpt.md) and pos
-// (D3 of tasks/11-modern.md); the others are -data, -test and those
+// GPT's own: vocab, heads, untied, dropout (D10 of tasks/07-gpt.md), pos (D3 of
+// tasks/11-modern.md) and kv-heads (derivation 8 there), and the precision,
+// which a recipe leaves out at ""; the others are -data, -test and those
 // of the sample and the files (D4 of tasks/05b-studio.md); with no flag, the
 // recipe is phase 4's, which check accepts.
 func TestRecipeFlags(t *testing.T) {
@@ -844,7 +845,7 @@ func TestRecipeFlags(t *testing.T) {
 			flags = append(flags, f.Name)
 		}
 	})
-	unread := map[string]bool{"model": true, "vocab": true, "heads": true, "untied": true, "dropout": true, "pos": true}
+	unread := map[string]bool{"model": true, "vocab": true, "heads": true, "untied": true, "dropout": true, "pos": true, "kv-heads": true}
 	for k := range keys {
 		if !unread[k] {
 			fields = append(fields, k)

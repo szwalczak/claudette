@@ -165,11 +165,11 @@ func TestRoutes(t *testing.T) {
 			`{"corpora":["pan-tadeusz","polishstories","shakespeare","tinystories"],`, ""},
 		{"no checkpoints", "GET", "/api/checkpoints", "", 200, "application/json", `{"checkpoints":[]}`, ""},
 		{"save while empty", "POST", "/api/save", `{"name":"a"}`, 409, "application/json", "save while empty", ""},
-		{"resume while empty", "POST", "/api/resume", "", 409, "application/json", "resume while empty", ""},
+		{"resume while empty", "POST", "/api/resume", "{}", 409, "application/json", "resume while empty", ""},
 		{"load a checkpoint that does not exist", "POST", "/api/load", `{"name":"a"}`, 400, "application/json", "a.ckpt: no such file", ""},
 		{"load a name that is not one", "POST", "/api/load", `{"name":"../a"}`, 400, "application/json", `a checkpoint named "../a"`, ""},
 		{"load's unknown key", "POST", "/api/load", `{"file":"a"}`, 400, "application/json", `unknown field "file"`, ""},
-		{"train while empty", "POST", "/api/train", "", 409, "application/json", "train while empty", ""},
+		{"train while empty", "POST", "/api/train", "{}", 409, "application/json", "train while empty", ""},
 		{"a sample while empty", "POST", "/api/sample", `{"n":1}`, 409, "application/json", "sample while empty", ""},
 		{"a score while empty", "POST", "/api/score", `{"text":"ąb"}`, 409, "application/json", "score while empty", ""},
 		{"a model that is not one", "POST", "/api/sample", `{"model":"gpt3","n":1}`, 400, "application/json", `the model "gpt3"`, ""},
@@ -221,9 +221,14 @@ func TestRoutes(t *testing.T) {
 		{"a chart that does not exist", "GET", "/chart/grad.svg", "", 404, "application/json", `"grad", want loss, norm or rate`, ""},
 		{"a chart not in SVG", "GET", "/chart/loss.png", "", 404, "application/json", `"loss.png", want a name.svg`, ""},
 		{"the log of a model just built", "GET", "/log.csv", "", 200, csvType, "step,batch,train,val,norm,max_norm,clipped\n", ""},
+		{"train with no body", "POST", "/api/train", "", 400, "application/json", "the request's body: EOF", ""},
+		{"train on a device that is not one", "POST", "/api/train", `{"device":"tpu"}`, 400, "application/json", `the device "tpu"`, ""},
+		{"train an MLP on the GPU", "POST", "/api/train", `{"device":"gpu"}`, 400, "application/json",
+			"gpu: the GPU runs a GPT's passes, and the model is an mlp", ""},
+		{"train's unknown key", "POST", "/api/train", `{"gpu":true}`, 400, "application/json", `unknown field "gpu"`, ""},
 
-		{"train", "POST", "/api/train", "", 200, "application/json", `"state":"training"`, ""},
-		{"train while training", "POST", "/api/train", "", 409, "application/json", "train while training", ""},
+		{"train", "POST", "/api/train", "{}", 200, "application/json", `"state":"training"`, ""},
+		{"train while training", "POST", "/api/train", "{}", 409, "application/json", "train while training", ""},
 		{"build while training", "POST", "/api/build", jsonOf(t, r), 409, "application/json", "build while training", ""},
 		{"a sample while training", "POST", "/api/sample", `{"prompt":"ąb","n":5}`, 200, "application/json", `"text":"`, ""},
 		{"a score while training", "POST", "/api/score", `{"text":"ąb"}`, 200, "application/json", `{"pieces":["ą","b"],`, ""},
@@ -240,7 +245,7 @@ func TestRoutes(t *testing.T) {
 			">Val loss</text>", ""},
 		{"a compare chart of a run that has not ended", "GET", "/chart/compare.svg?runs=1,2", "", 400, "application/json",
 			"compare run 2, want a run that has ended; the session has 1", ""},
-		{"train when done", "POST", "/api/train", "", 409, "application/json", "train while done", ""},
+		{"train when done", "POST", "/api/train", "{}", 409, "application/json", "train while done", ""},
 		{"a sample when done", "POST", "/api/sample", `{"n":5}`, 200, "application/json", `"text":"`, ""},
 		{"a score when done", "POST", "/api/score", `{"text":"b"}`, 200, "application/json", `{"pieces":["b"],`, ""},
 		{"the log when done", "GET", "/log.csv", "", 200, csvType, "\n0,NaN,", ""},
@@ -249,10 +254,11 @@ func TestRoutes(t *testing.T) {
 		{"save under a name taken", "POST", "/api/save", `{"name":"a"}`, 400, "application/json", "Save never replaces a checkpoint", ""},
 		{"save under a name that is not one", "POST", "/api/save", `{"name":"a/b"}`, 400, "application/json", `a checkpoint named "a/b"`, ""},
 		{"save's unknown key", "POST", "/api/save", `{"file":"b"}`, 400, "application/json", `unknown field "file"`, ""},
-		{"resume", "POST", "/api/resume", "", 200, "application/json", `"state":"training"`, ""},
+		{"resume an MLP on the GPU", "POST", "/api/resume", `{"device":"gpu"}`, 400, "application/json", "the model is an mlp", ""},
+		{"resume", "POST", "/api/resume", "{}", 200, "application/json", `"state":"training"`, ""},
 		{"save while training", "POST", "/api/save", `{"name":"b"}`, 409, "application/json", "save while training", ""},
 		{"load while training", "POST", "/api/load", `{"name":"a"}`, 409, "application/json", "load while training", ""},
-		{"resume while training", "POST", "/api/resume", "", 409, "application/json", "resume while training", ""},
+		{"resume while training", "POST", "/api/resume", "{}", 409, "application/json", "resume while training", ""},
 		{"stop again", "POST", "/api/stop", "", 200, "application/json", `"state":"`, Done},
 		{"the runs when stopped again", "GET", "/api/status", "", 200, "application/json", `"n":2,`, ""},
 		{"the note of a run resumed", "GET", "/api/status", "", 200, "application/json", `"note":"resumed at step `, ""},
@@ -328,19 +334,25 @@ func TestPresets(t *testing.T) {
 }
 
 // TestGPT: a GPT over the API, as the page drives it (done-when 6 of
-// tasks/07-gpt.md), on characters and on tokens: a recipe that the page's form
-// sends, in which a choice the model does not read is "", builds with the
-// command of cmd/train; it trains, and a sample and a score are served while it
-// does and once it is done; its charts are drawn and its log is written.
+// tasks/07-gpt.md), on characters, on tokens, and with the four choices of
+// phase 11 that the form has (step 13 of tasks/11-modern.md): a recipe that the
+// page's form sends, in which a choice the model does not read is "", builds
+// with the command of cmd/train, which names those choices; it trains, and a
+// sample and a score are served while it does and once it is done; its charts
+// are drawn and its log is written.
 func TestGPT(t *testing.T) {
+	options := smallGPT()
+	options.Norm, options.Act, options.Pos, options.KVHeads = "rms", "swiglu", "rope", 1
 	for _, tt := range []struct {
 		name     string
 		r        recipe.Recipe
+		command  string // what the command of the answer to build holds
 		score    string // the keys that a score of "ąb\n" starts with
 		answered string // how its status's unit shows in the score
 	}{
-		{"characters", smallGPT(), `{"pieces":["ą","b","\n"],"tokens":[1,1,1],`, `"unit":"character"`},
-		{"tokens", smallTokens(), `{"pieces":["ąb","\n"],"tokens":[1,1],`, `"unit":"token"`},
+		{"characters", smallGPT(), `"command":"go run ./cmd/train -`, `{"pieces":["ą","b","\n"],"tokens":[1,1,1],`, `"unit":"character"`},
+		{"tokens", smallTokens(), `"command":"go run ./cmd/train -`, `{"pieces":["ąb","\n"],"tokens":[1,1],`, `"unit":"token"`},
+		{"options", options, ` -norm rms -act swiglu -pos rope -kv-heads 1 `, `{"pieces":["ą","b","\n"],"tokens":[1,1,1],`, `"unit":"character"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := testutil.CorpusDir(t, abText)
@@ -356,8 +368,8 @@ func TestGPT(t *testing.T) {
 				code               int
 				has                string
 			}{
-				{"POST", "/api/build", jsonOf(t, r), 200, `"command":"go run ./cmd/train -`},
-				{"POST", "/api/train", "", 200, `"state":"training"`},
+				{"POST", "/api/build", jsonOf(t, r), 200, tt.command},
+				{"POST", "/api/train", "{}", 200, `"state":"training"`},
 				{"POST", "/api/sample", `{"prompt":"ąb","n":5,"seed":1}`, 200, `"text":"`},
 				{"POST", "/api/score", `{"text":"ąb\n"}`, 200, tt.score},
 			}
@@ -393,7 +405,7 @@ func TestLogCSV(t *testing.T) {
 	srv := serve(t, s)
 	for _, when := range []State{Ready, Done} {
 		if when == Done {
-			if err := s.Train(); err != nil {
+			if err := s.Train(CPU); err != nil {
 				t.Fatal(err)
 			}
 			wait(t, s, Done)
@@ -466,7 +478,7 @@ func TestSampleRoute(t *testing.T) {
 			t.Errorf("%s: %q %v, want %q, which plain sampling draws: %v", tt.body, body, err, want, tt.sp == nil)
 		}
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -493,7 +505,7 @@ func TestSampleRoute(t *testing.T) {
 func TestScoreRoute(t *testing.T) {
 	s, _ := built(t, small())
 	srv := serve(t, s)
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -541,7 +553,7 @@ func TestGPT2Route(t *testing.T) {
 	if err := s.Build(small()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -583,7 +595,7 @@ func TestEvents(t *testing.T) {
 	if st := next(); st.State != Ready || st.Step != 0 {
 		t.Fatalf("the first event: %s at step %d, want ready at 0", st.State, st.Step)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	for trained := 0; trained < 3; {
@@ -840,7 +852,7 @@ func TestHandlerRace(t *testing.T) {
 	r := small()
 	r.Steps, r.Every = 2000, 500
 	routes := []struct{ method, path, body string }{
-		{"POST", "/api/build", jsonOf(t, r)}, {"POST", "/api/train", ""}, {"POST", "/api/stop", ""},
+		{"POST", "/api/build", jsonOf(t, r)}, {"POST", "/api/train", "{}"}, {"POST", "/api/stop", ""},
 		{"POST", "/api/sample", `{"prompt":"ąb","n":20}`}, {"POST", "/api/score", `{"text":"ąb\n"}`}, {"GET", "/api/status", ""},
 		{"GET", "/chart/loss.svg", ""}, {"GET", "/chart/norm.svg", ""}, {"GET", "/chart/rate.svg", ""}, {"GET", "/log.csv", ""},
 	}
@@ -939,7 +951,7 @@ func watched(t *testing.T, srv *httptest.Server, r recipe.Recipe) (st Status, ev
 			}
 		}
 	})
-	if code, _, body, err := request(c, "POST", srv.URL+"/api/train", ""); err != nil || code != 200 {
+	if code, _, body, err := request(c, "POST", srv.URL+"/api/train", "{}"); err != nil || code != 200 {
 		t.Fatalf("train: %d %s %v", code, body, err)
 	}
 	for st.State != Done {
@@ -1001,7 +1013,7 @@ func TestWatching(t *testing.T) {
 	if code, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/build", jsonOf(t, r)); err != nil || code != 200 {
 		t.Fatalf("build: %d %s %v", code, body, err)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	for s.Status().Step < 1000 {

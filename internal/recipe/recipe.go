@@ -25,8 +25,9 @@
 // passes on another device, over the model's own parameters, which a run trains
 // and scores with (Passes, Scorer): the GPU's, which cmd/train -gpu sets, while
 // the package itself knows no GPU. tasks/11-modern.md added a GPT's norm,
-// activation and positions (Norm, Act, Pos), and its precision, the
-// products or the weights in bf16 (Precision).
+// activation and positions (Norm, Act, Pos), its heads of keys and values
+// (KVHeads), and its precision, the products or the weights in bf16
+// (Precision).
 package recipe
 
 import (
@@ -82,8 +83,9 @@ const (
 // checkpoint before it, and the studio's page, which has no field for it
 // (D16 there), reads and sends a recipe's JSON as before. KVHeads is a GPT's
 // too, G, the heads of keys and values of each block's attention (derivation
-// 8 there): 0, GPT-2's, or a divisor of Heads below it. Its JSON leaves it
-// out at 0, as Precision's does at "".
+// 8 there): 0, GPT-2's, or a divisor of Heads below it. The page has a field
+// for it (step 13 there), so its JSON always holds it, and a recipe of
+// phases 7 to 10 reads as 0 in a kv-heads it does not hold.
 type Recipe struct {
 	Corpus    string  `json:"corpus"`              // shakespeare or pan-tadeusz
 	Cut       int     `json:"cut"`                 // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
@@ -102,7 +104,7 @@ type Recipe struct {
 	Gain      float64 `json:"gain"`                // the g of W₂ … W_L; 0: the activation's own; needs L ≥ 2 if above 0
 	Act       string  `json:"act"`                 // an MLP's tanh or gelu; a GPT's "" (GELU) or swiglu
 	Pos       string  `json:"pos"`                 // a GPT's "" (a learned table) or rope (D6 of tasks/11-modern.md)
-	KVHeads   int     `json:"kv-heads,omitempty"`  // a GPT's G: 0, a head of keys and values for each head, or a divisor of heads below it (derivation 8 of tasks/11-modern.md)
+	KVHeads   int     `json:"kv-heads"`            // a GPT's G: 0, a head of keys and values for each head, or a divisor of heads below it (derivation 8 of tasks/11-modern.md)
 	Precision string  `json:"precision,omitempty"` // a GPT's "" (float32), bf16, bf16-weights or bf16-weights-sr (D12 of tasks/11-modern.md); needs adamw
 	Opt       string  `json:"opt"`                 // sgd, adam or adamw
 	LR        float64 `json:"lr"`                  // η, the peak of the schedule

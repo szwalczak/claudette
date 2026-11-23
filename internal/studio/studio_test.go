@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"llm/internal/dataset"
+	"llm/internal/gpu"
+	"llm/internal/metal"
 	"llm/internal/nn"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
@@ -105,7 +107,7 @@ func built(t *testing.T, r recipe.Recipe) (*Session, string) {
 func training(t *testing.T, r recipe.Recipe) (*Session, string) {
 	t.Helper()
 	s, dir := built(t, r)
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	return s, dir
@@ -261,7 +263,7 @@ func TestStates(t *testing.T) {
 		do    func(s *Session) error
 	}{
 		{"Build", true, func(s *Session) error { return s.Build(small()) }},
-		{"Train", true, (*Session).Train},
+		{"Train", true, func(s *Session) error { return s.Train(CPU) }},
 		{"Stop", false, func(s *Session) error { s.Stop(); return nil }},
 		{"Sample", true, func(s *Session) error { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); return err }},
 		{"Score", true, func(s *Session) error { _, err := s.Score(Ours, "ąb"); return err }},
@@ -269,14 +271,14 @@ func TestStates(t *testing.T) {
 		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
 		{"Save", true, func(s *Session) error { return s.Save("saved") }},
 		{"Load", true, func(s *Session) error { return s.Load("c") }},
-		{"Resume", true, (*Session).Resume},
+		{"Resume", true, func(s *Session) error { return s.Resume(CPU) }},
 		{"GPT-2", true, func(s *Session) error { _, err := s.Score(GPT2, "ąb"); return err }},
 	}
 	stopping := func(t *testing.T, s *Session) func() {
 		if err := s.Build(long()); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Train(); err != nil {
+		if err := s.Train(CPU); err != nil {
 			t.Fatal(err)
 		}
 		release := hold(t, s)
@@ -303,7 +305,7 @@ func TestStates(t *testing.T) {
 			if err := s.Build(long()); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Train(); err != nil {
+			if err := s.Train(CPU); err != nil {
 				t.Fatal(err)
 			}
 			return hold(t, s)
@@ -316,7 +318,7 @@ func TestStates(t *testing.T) {
 			if err := s.Build(small()); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Train(); err != nil {
+			if err := s.Train(CPU); err != nil {
 				t.Fatal(err)
 			}
 			wait(t, s, Done)
@@ -376,7 +378,7 @@ func TestCheckedAgain(t *testing.T) {
 	release := hold(t, s)
 	answers := make(chan error, 2)
 	for range 2 {
-		go func() { answers <- s.Train() }()
+		go func() { answers <- s.Train(CPU) }()
 	}
 	time.Sleep(10 * time.Millisecond) // for both to wait for the owner, which is held
 	release()
@@ -447,7 +449,7 @@ func TestSessionIsTrain(t *testing.T) {
 				}
 				sampled <- steps
 			}()
-			if err := s.Train(); err != nil {
+			if err := s.Train(CPU); err != nil {
 				t.Fatal(err)
 			}
 			var steps []int
@@ -509,7 +511,7 @@ func TestSessionEval(t *testing.T) {
 	if st := s.Status(); st.ValBits != c.BitsPerNat(x.Val) || st.ValBits == all {
 		t.Errorf("ValBits = %v, want the val column's %v, not all of val's %v", st.ValBits, c.BitsPerNat(x.Val), all)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -581,7 +583,7 @@ func TestDiverged(t *testing.T) {
 	for _, a := range []struct {
 		name string
 		do   func() error
-	}{{"save", func() error { return s.Save("x") }}, {"resume", s.Resume}} {
+	}{{"save", func() error { return s.Save("x") }}, {"resume", func() error { return s.Resume(CPU) }}} {
 		want := fmt.Sprintf("%s a model that diverged at step %d", a.name, st.Step)
 		if err := a.do(); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s = %v, want ErrState with %q", a.name, err, want)
@@ -890,7 +892,7 @@ func checkScore(t *testing.T, r recipe.Recipe) {
 	const pattern, against = "ąb\nąb\nąb\n", "bą\n\nąąbb"
 	before := check(pattern, 0)
 	check(against, 0)
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -1033,19 +1035,131 @@ func TestSampleTokens(t *testing.T) {
 }
 
 // TestCommandLine: the command of a recipe is that of the program of its model,
-// which the page shows (done-when 2, done-when 6 of tasks/07-gpt.md).
+// which the page shows (done-when 2, done-when 6 of tasks/07-gpt.md), with
+// -gpu last on the GPU (Device).
 func TestCommandLine(t *testing.T) {
 	for _, tt := range []struct {
 		r    recipe.Recipe
+		on   Device
 		want string
 	}{
-		{recipe.Phase4(), "go run ./cmd/mlp"},
-		{recipe.Phase7(), "go run ./cmd/train"},
-		{recipe.Phase7Sweep(), "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000"},
+		{recipe.Phase4(), CPU, "go run ./cmd/mlp"},
+		{recipe.Phase7(), CPU, "go run ./cmd/train"},
+		{recipe.Phase7Sweep(), CPU, "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000"},
+		{recipe.Phase7Sweep(), GPU, "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -gpu"},
 	} {
-		if got := commandLine(tt.r); got != tt.want {
-			t.Errorf("commandLine(%s) = %q, want %q", tt.r.Shape(), got, tt.want)
+		if got := commandLine(tt.r, tt.on); got != tt.want {
+			t.Errorf("commandLine(%s, %q) = %q, want %q", tt.r.Shape(), tt.on, got, tt.want)
 		}
+	}
+}
+
+// TestTrainOnGPU: a GPT at a dropout of 0 trains with its passes on the GPU
+// (Device), as cmd/train -gpu does. Its log is the CPU's within the noise of
+// the two devices, which step 8 of tasks/10b-gpu.md measured at about 10⁻⁷ a
+// loss over a short run, and not its bits, since the GPU sums in another
+// order: which tells that the passes ran there. Its command, and its run's
+// summary's, end in -gpu. A checkpoint written on the CPU at step 10 loads
+// and resumes on the GPU with the log of the run that never stopped, within
+// the same noise, and once the GPU has given up its buffers the model samples
+// and scores on the CPU, with the weights that the GPU's passes trained. The
+// GPU refuses a GPT with dropout (D7 there), and the session stays Ready.
+func TestTrainOnGPU(t *testing.T) {
+	if _, err := gpu.New(); errors.Is(err, metal.ErrUnsupported) {
+		t.Skip(err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	const text, tol = "ąb\nąb\nąb\n", 1e-4 // the logs lie 2.1·10⁻⁶ apart trained, and 1.1·10⁻⁷ resumed
+	r := smallGPT()
+	s, dir := built(t, r)
+	if err := s.Train(GPU); err == nil || !strings.Contains(err.Error(), "a dropout of 0.1") || s.Status().State != Ready {
+		t.Errorf("Train(GPU) of a GPT with dropout = %v, and the session %s; want D7's error, and ready", err, s.Status().State)
+	}
+	r.Dropout = 0
+	sessions, logs, csvs := map[Device]*Session{}, map[Device][]trainer.Point{}, map[Device]string{}
+	for _, on := range []Device{CPU, GPU} {
+		s := newSession(t, dir)
+		if err := s.Build(r); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Train(on); err != nil {
+			t.Fatal(err)
+		}
+		st := wait(t, s, Done)
+		if want := commandLine(r, on); st.Command != want || st.Runs[0].Command != want {
+			t.Errorf("trained on %q: the command %q, and its run's %q; want %q", on, st.Command, st.Runs[0].Command, want)
+		}
+		sessions[on], logs[on], csvs[on] = s, logOf(s), csvOf(t, s)
+	}
+	near(t, "trained on the GPU", logs[GPU], logs[CPU], tol)
+	if csvs[GPU] == csvs[CPU] { // the CSV's numbers are exact, and its NaNs equal, as DeepEqual's are not
+		t.Error("trained on the GPU, the log is the CPU's to the bit: the passes ran on the CPU")
+	}
+
+	b := newSession(t, dir)
+	checkpointAt(t, dir, b.ckptDir, "at10", r, 10)
+	if err := b.Load("at10"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Resume(GPU); err != nil {
+		t.Fatal(err)
+	}
+	if st := wait(t, b, Done); st.Command != commandLine(r, GPU) {
+		t.Errorf("resumed on the GPU: the command %q, want %q", st.Command, commandLine(r, GPU))
+	}
+	near(t, "resumed on the GPU at step 10", logOf(b), logs[CPU], tol)
+	if csvOf(t, b) == csvs[CPU] {
+		t.Error("resumed on the GPU, the log is the CPU's to the bit: the passes ran on the CPU")
+	}
+	got, err := b.Score(Ours, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := sessions[CPU].Score(Ours, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(math.Abs(got.Mean-want.Mean) <= tol) {
+		t.Errorf("resumed on the GPU, it scores %v, want the CPU's %v within %v", got.Mean, want.Mean, tol)
+	}
+	if _, _, err := b.Sample(Ours, "ąb", 20, 1, nil); err != nil {
+		t.Error(err)
+	}
+}
+
+// logOf returns the log of the session's model.
+func logOf(s *Session) []trainer.Point {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m.log
+}
+
+// near fails t unless the logs got and want have the same steps, and their
+// losses, val and train, and from step 1 the minibatch's loss and the norm, lie
+// within tol of each other; it logs the largest distance.
+func near(t *testing.T, what string, got, want []trainer.Point, tol float64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d points, want %d", what, len(got), len(want))
+	}
+	worst := 0.0
+	for i, p := range got {
+		q := want[i]
+		if p.Step != q.Step {
+			t.Fatalf("%s: point %d at step %d, want %d", what, i, p.Step, q.Step)
+		}
+		d := []float64{p.Train - q.Train, p.Val - q.Val}
+		if p.Step > 0 {
+			d = append(d, p.Batch-q.Batch, p.Norm-q.Norm)
+		}
+		for _, x := range d {
+			worst = max(worst, math.Abs(x)) // NaN if either is
+		}
+	}
+	t.Logf("%s: the log within %.3g of the CPU's", what, worst)
+	if !(worst <= tol) {
+		t.Errorf("%s: the log lies %v from the CPU's, want at most %v", what, worst, tol)
 	}
 }
 
@@ -1147,7 +1261,7 @@ func TestStatus(t *testing.T) {
 		st.Steps != r.Steps || st.Elapsed != 0 || st.PerSec != 0 || !math.IsNaN(st.Left) {
 		t.Errorf("ready: %+v", st)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	release := hold(t, s)
@@ -1218,7 +1332,7 @@ func TestRuns(t *testing.T) {
 		if st := s.Status(); st.State != Ready || *st.Recipe != tt.r || !sameRuns(st.Runs, want) {
 			t.Fatalf("built: %s, runs %+v; want ready, runs %+v", st.State, st.Runs, want)
 		}
-		if err := s.Train(); err != nil {
+		if err := s.Train(CPU); err != nil {
 			t.Fatal(err)
 		}
 		if tt.stop {
@@ -1233,7 +1347,7 @@ func TestRuns(t *testing.T) {
 		if !strings.HasPrefix(st.Note, tt.note) {
 			t.Errorf("note %q, want %q…", st.Note, tt.note)
 		}
-		want = append(want, RunSummary{N: len(want) + 1, Recipe: tt.r, Shape: tt.r.Shape(), Command: commandLine(tt.r),
+		want = append(want, RunSummary{N: len(want) + 1, Recipe: tt.r, Shape: tt.r.Shape(), Command: commandLine(tt.r, CPU),
 			Note: st.Note, Steps: st.Step, Val: st.Last.Val, ValBits: st.ValBits})
 		if !sameRuns(st.Runs, want) {
 			t.Errorf("done: runs %+v, want %+v", st.Runs, want)
@@ -1265,7 +1379,7 @@ func TestSubscribe(t *testing.T) {
 	never, _ := s.Subscribe()
 	gone, cancel := s.Subscribe()
 	cancel()
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
@@ -1329,7 +1443,7 @@ func TestRace(t *testing.T) {
 					r.Steps, r.Every = 20+rng.IntN(200), 1+rng.IntN(50)
 					err = s.Build(r)
 				case 1:
-					if err = s.Train(); err == nil {
+					if err = s.Train(CPU); err == nil {
 						trains.Add(1)
 					}
 				case 2:

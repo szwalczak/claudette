@@ -89,7 +89,10 @@ func TestPhase7(t *testing.T) {
 }
 
 // TestJSON: a recipe's JSON keys are the flags' names, and it reads back as the
-// same recipe.
+// same recipe. The precision is left out at "" and written otherwise (D16 of
+// tasks/11-modern.md); kv-heads is written at 0 too, since the studio's page
+// has a field for it (step 13 there). A GPT's JSON of phases 7 to 10, which has
+// neither pos nor kv-heads, reads as "" and 0 in them.
 func TestJSON(t *testing.T) {
 	b, err := json.Marshal(Phase5())
 	if err != nil {
@@ -97,7 +100,7 @@ func TestJSON(t *testing.T) {
 	}
 	const want = `{"corpus":"shakespeare","cut":0,"train-frac":1,"vocab":0,"model":"mlp","context":8,"emb":16,"layers":8,` +
 		`"heads":0,"untied":false,"dropout":0,"hidden":128,"norm":"layer",` +
-		`"residual":true,"gain":0,"act":"gelu","pos":"","opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
+		`"residual":true,"gain":0,"act":"gelu","pos":"","kv-heads":0,"opt":"adamw","lr":0.003,"momentum":0,"beta2":0.999,"l2":0,"wd":0.01,` +
 		`"sched":"cosine","drop":0,"warmup":500,"clip":2,"batch":64,"accum":1,"steps":50000,"every":2500,"eval":0,"seed":1}`
 	if string(b) != want {
 		t.Errorf("JSON of Phase5:\n%s\nwant\n%s", b, want)
@@ -105,6 +108,30 @@ func TestJSON(t *testing.T) {
 	var r Recipe
 	if err := json.Unmarshal(b, &r); err != nil || r != Phase5() {
 		t.Errorf("the JSON reads back as %+v (%v), want Phase5()", r, err)
+	}
+
+	modern := Phase7()
+	modern.Norm, modern.Act, modern.Pos, modern.KVHeads, modern.Precision = "rms", "swiglu", "rope", 2, "bf16-weights-sr"
+	b, err = json.Marshal(modern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := string(b); !strings.Contains(s, `"norm":"rms",`) || !strings.Contains(s, `"act":"swiglu","pos":"rope","kv-heads":2,"precision":"bf16-weights-sr","opt":`) {
+		t.Errorf("JSON of phase 7 with every option of phase 11:\n%s", b)
+	}
+	r = Recipe{}
+	if err := json.Unmarshal(b, &r); err != nil || r != modern {
+		t.Errorf("the JSON reads back as %+v (%v), want %+v", r, err, modern)
+	}
+
+	// cmd/train -save's recipe of phase 8, as phase 8's checkpoints hold it.
+	const old = `{"corpus":"tinystories","cut":0,"train-frac":1,"vocab":4096,"model":"gpt","context":256,"emb":128,"layers":4,` +
+		`"heads":4,"untied":false,"dropout":0,"hidden":0,"norm":"","residual":false,"gain":0,"act":"","opt":"adamw",` +
+		`"lr":0.003,"momentum":0,"beta2":0.95,"l2":0,"wd":0.1,"sched":"cosine","drop":0,"warmup":330,"clip":2,` +
+		`"batch":32,"accum":4,"steps":3300,"every":250,"eval":524288,"seed":1}`
+	r = Recipe{}
+	if err := json.Unmarshal([]byte(old), &r); err != nil || r.Pos != "" || r.KVHeads != 0 || r.Check() != nil {
+		t.Errorf("phase 8's JSON reads as %+v (%v), want pos \"\" and kv-heads 0, a recipe that Check takes (%v)", r, err, r.Check())
 	}
 }
 

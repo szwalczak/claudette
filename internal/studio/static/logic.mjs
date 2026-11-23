@@ -1,9 +1,10 @@
 // The pure logic of the studio's page (D2 of tasks/05b-studio.md): the recipe
 // form's values and the recipe they make, the fields that a choice shows, the
-// buttons that a status enables, a status as the text of the run panel, a run
-// that has ended as a row of the list of runs, the pieces of a text scored and
-// the model that drew or scored it, an answer's error, the charts' URLs, the tab
-// that a URL's fragment names, and the help's line of which choices read a field.
+// options of a select that the model decides, the buttons that a status
+// enables, a status as the text of the run panel, a run that has ended as a row
+// of the list of runs, the pieces of a text scored and the model that drew or
+// scored it, an answer's error, the charts' URLs, the tab that a URL's fragment
+// names, and the help's line of which choices read a field.
 // It has no DOM and no network, so that node --test runs it
 // (logic.test.mjs); app.js is the glue that calls it.
 
@@ -15,7 +16,7 @@
 export const fields = {
   corpus: "choice", cut: "int", "train-frac": "float", vocab: "int",
   model: "choice", context: "int", emb: "int", layers: "int", heads: "int", untied: "bool", dropout: "float", hidden: "int",
-  norm: "choice", residual: "bool", gain: "float", act: "choice", pos: "choice",
+  norm: "choice", residual: "bool", gain: "float", act: "choice", pos: "choice", "kv-heads": "int",
   opt: "choice", lr: "float", momentum: "float", beta2: "float", l2: "float", wd: "float",
   sched: "choice", drop: "float", warmup: "int",
   clip: "float", batch: "int", accum: "int", steps: "int", every: "int", eval: "int", seed: "int",
@@ -23,18 +24,18 @@ export const fields = {
 
 // readBy maps each setting that only some models, optimizers or schedules
 // read to the choice that decides it and the values of that choice that read
-// it. recipe.Check wants the others to leave it 0 (D4).
+// it. recipe.Check wants the others to leave it 0 (D4). Both models read norm
+// and act, each with options of its own (optionsBy).
 const readBy = {
   vocab: ["model", "gpt"],
   heads: ["model", "gpt"],
   untied: ["model", "gpt"],
   dropout: ["model", "gpt"],
   hidden: ["model", "mlp"],
-  norm: ["model", "mlp"],
   residual: ["model", "mlp"],
   gain: ["model", "mlp"],
-  act: ["model", "mlp"],
   pos: ["model", "gpt"],
+  "kv-heads": ["model", "gpt"],
   momentum: ["opt", "sgd"],
   beta2: ["opt", "adam", "adamw"],
   l2: ["opt", "sgd", "adam"],
@@ -42,6 +43,40 @@ const readBy = {
   drop: ["sched", "drop"],
   warmup: ["sched", "cosine"],
 };
+
+// optionsBy maps each select whose options the model decides to the options
+// of each model, as [value, text] pairs in order, the first its default (D3
+// and D16 of tasks/11-modern.md): an MLP's norm and activation, phase 4's
+// first, and a GPT's, GPT-2's first, whose value is "" (recipe.Recipe). A GPT's
+// LayerNorm and GELU show as an MLP's do, "layer" and "gelu". Every other
+// select has its options in index.html, or the corpora from the server.
+const optionsBy = {
+  norm: {mlp: [["none", "none"], ["layer", "layer"], ["batch", "batch"]], gpt: [["", "layer"], ["rms", "rms"]]},
+  act: {mlp: [["tanh", "tanh"], ["gelu", "gelu"]], gpt: [["", "gelu"], ["swiglu", "swiglu"]]},
+};
+
+// options returns the options of the select key for a recipe of model, as
+// [value, text] pairs, the first the model's default; undefined for a select
+// whose options the model does not decide.
+export function options(key, model) {
+  return optionsBy[key]?.[model];
+}
+
+// switched returns the form's values after its model has changed to
+// values.model: each select whose options the model decides keeps its value if
+// that is one of the model's options, and takes the model's default
+// otherwise. An MLP's and a GPT's options share no value, so choosing the other
+// model starts from its defaults, as its other fields do (unread).
+export function switched(values) {
+  const v = {...values};
+  for (const key of Object.keys(optionsBy)) {
+    const list = options(key, v.model);
+    if (!list.some(([value]) => value === v[key])) {
+      v[key] = list[0][0];
+    }
+  }
+  return v;
+}
 
 // reads reports whether a recipe with the choices of values (a recipe, or
 // the form's values) reads the field key: every field but the settings of
@@ -54,12 +89,27 @@ export function reads(key, values) {
 
 // readWith returns the line that ends the help's entry of the field key, the
 // choices that read it in words: "Read only with model = gpt." or "Read only
-// with opt = adam or adamw.", and "" for a field that every recipe reads. It
-// is made from readBy, as the form's fields are hidden, so that the help and
-// the form never disagree (D4 of tasks/07b-studio-ux.md).
+// with opt = adam or adamw."; for a select whose options the model decides,
+// those of each model: "Takes none, layer or batch with model = mlp, and layer
+// or rms with model = gpt."; and "" for any other field, which every recipe
+// reads with the same options. It is made from readBy and optionsBy, as the
+// form's fields are hidden and its options put in, so that the help and the
+// form never disagree (D4 of tasks/07b-studio-ux.md).
 export function readWith(key) {
-  const by = readBy[key];
-  return by === undefined ? "" : `Read only with ${by[0]} = ${by.slice(1).join(" or ")}.`;
+  const by = readBy[key], byModel = optionsBy[key];
+  if (by !== undefined) {
+    return `Read only with ${by[0]} = ${or(by.slice(1))}.`;
+  }
+  if (byModel !== undefined) {
+    const each = Object.entries(byModel).map(([model, list]) => `${or(list.map(([, text]) => text))} with model = ${model}`);
+    return `Takes ${each.join(", and ")}.`;
+  }
+  return "";
+}
+
+// or joins words as a sentence lists choices: "a", "a or b", "a, b or c".
+function or(words) {
+  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words.at(-1)}`;
 }
 
 // zero is what a recipe holds in a field of each kind that it does not read,
@@ -71,8 +121,9 @@ const zero = {choice: "", bool: false, int: 0, float: 0};
 // so that choosing the model, optimizer or schedule that reads it starts from
 // that choice's default, for the fields whose default is not zero's (D4):
 // 0.999 for β₂ (optim.AdamBeta2), 0.8 for drop, 4 heads (recipe.Phase7), and
-// phase 4's H, norm and activation.
-const unread = {beta2: 0.999, drop: 0.8, heads: 4, hidden: 256, norm: "none", act: "tanh"};
+// phase 4's H. The norm and the activation, which both models read, start
+// from their model's default by switched.
+const unread = {beta2: 0.999, drop: 0.8, heads: 4, hidden: 256};
 
 // formValues returns the form's values for the recipe r, as its inputs hold
 // them: true or false for a "bool", and text for the others, which recipe

@@ -393,7 +393,9 @@ func TestPageContrast(t *testing.T) {
 // for each, in order, its JSON key and the kind of its value, "int" for a
 // whole number, "float", "bool", or "choice" for a string. A field whose JSON
 // is left out at its zero value (omitempty) is not the page's: the precision,
-// which stays out of the studio (D16 of tasks/11-modern.md).
+// which stays out of the studio (D16 of tasks/11-modern.md). Every other field
+// is written at its zero value too, so that the page reads each from every
+// recipe that the server sends.
 func kinds() [][2]string {
 	kind := map[reflect.Kind]string{reflect.Int: "int", reflect.Uint64: "int", reflect.Float64: "float",
 		reflect.Bool: "bool", reflect.String: "choice"}
@@ -415,10 +417,10 @@ func kinds() [][2]string {
 // tokens and by GPT-2 (step 10 of tasks/10-gpt2.md). So the page's tests run on the server's keys, kinds and nulls, its
 // buttons follow the server's states, and it lets no more runs be ticked than
 // Compare draws. The statuses' numbers are made up, but each is a status that a
-// session can show (consistent), among them a run stopped that can be resumed
-// and phase 8's first model on the stories loaded from its checkpoint (step 12
-// of tasks/08-tinystories.md); so are the scores' losses, of which one is past
-// ln V.
+// session can show (consistent), among them a run stopped that can be resumed,
+// phase 8's first model on the stories loaded from its checkpoint (step 12 of
+// tasks/08-tinystories.md), and a GPT training on the GPU (Device); so are the
+// scores' losses, of which one is past ln V.
 func TestPageData(t *testing.T) {
 	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
 	_, _, presets, err := request(srv.Client(), "GET", srv.URL+"/api/presets", "")
@@ -431,7 +433,7 @@ func TestPageData(t *testing.T) {
 	stories.Corpus, stories.Vocab, stories.Context, stories.Dropout, stories.Beta2, stories.WD = "tinystories", 4096, 256, 0, 0.95, 0.1
 	stories.Warmup, stories.Steps, stories.Accum, stories.Every, stories.Eval = 330, 3300, 4, 250, 524288
 	run := func(n int, r recipe.Recipe, note string, steps int, val float64) RunSummary {
-		return RunSummary{N: n, Recipe: r, Shape: r.Shape(), Command: commandLine(r), Note: note, Steps: steps, Val: val, ValBits: 1.5}
+		return RunSummary{N: n, Recipe: r, Shape: r.Shape(), Command: commandLine(r, CPU), Note: note, Steps: steps, Val: val, ValBits: 1.5}
 	}
 	done := run(1, p4, "done: 50000 steps", 50000, 1.7689)
 	stopped := "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003"
@@ -439,23 +441,23 @@ func TestPageData(t *testing.T) {
 	loaded := "loaded from s27.ckpt: stopped at step 1000 of 3300; the rate is still 0.0025, not the schedule's end, 0.0003"
 	statuses := map[string]Status{
 		"empty": {State: Empty, Left: nan, Runs: []RunSummary{}},
-		"ready": {State: Ready, Built: 1, Recipe: &p4, Command: commandLine(p4), Params: 50769, Steps: 50000, Left: nan,
+		"ready": {State: Ready, Built: 1, Recipe: &p4, Command: commandLine(p4, CPU), Params: 50769, Steps: 50000, Left: nan,
 			Baseline: 2.4547, Runs: []RunSummary{}},
-		"training": {State: Training, Built: 2, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
+		"training": {State: Training, Built: 2, Recipe: &p5, Command: commandLine(p5, CPU), Params: 150913, Step: 1234, Steps: 50000,
 			Last:    &trainer.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
 			Elapsed: 10.5, PerSec: 1234 / 10.5, Left: 414.95, Evaluating: 0.089, Baseline: 2.4547, Runs: []RunSummary{done}},
-		"stopped": {State: Done, Built: 2, Recipe: &p5, Command: commandLine(p5), Params: 150913, Step: 1234, Steps: 50000,
+		"stopped": {State: Done, Built: 2, Recipe: &p5, Command: commandLine(p5, CPU), Params: 150913, Step: 1234, Steps: 50000,
 			Last:    &trainer.Point{Step: 1234, Batch: 1.7, Train: 1.55, Val: 1.6125, Norm: 0.5, MaxNorm: 1, Clipped: 3},
 			Elapsed: 14.6, PerSec: 1234 / 14.6, Left: nan, Evaluating: 0.2534, Baseline: 2.4547, Note: stopped, Resumable: true,
 			Runs: []RunSummary{done, run(2, p5, stopped, 1234, 1.6125)}},
-		"loaded": {State: Done, Built: 3, Recipe: &stories, Command: commandLine(stories), Params: 1350400, Step: 1000, Steps: 3300,
+		"loaded": {State: Done, Built: 3, Recipe: &stories, Command: commandLine(stories, CPU), Params: 1350400, Step: 1000, Steps: 3300,
 			Last: &trainer.Point{Step: 1000, Batch: 2.25, Train: 2.125, Val: 2.0625, Norm: 0.375, MaxNorm: 0.5}, Left: nan,
 			Baseline: 3.5151, Note: loaded, Resumable: true,
 			Runs: []RunSummary{done, run(2, p5, stopped, 1234, 1.6125), run(3, stories, loaded, 1000, 2.0625)}},
-		"gpt": {State: Training, Built: 1, Recipe: &p7, Command: commandLine(p7), Params: 208320, Step: 1234, Steps: 3000,
+		"gpt": {State: Training, Built: 1, Recipe: &p7, Command: commandLine(p7, GPU), Params: 208320, Step: 1234, Steps: 3000,
 			Last:    &trainer.Point{Step: 1000, Batch: 1.75, Train: 1.6, Val: 1.65, Norm: 0.5, MaxNorm: 1.25},
 			Elapsed: 150, PerSec: 1234.0 / 150, Left: 214.68, Evaluating: 0.2, Baseline: 2.4547, Runs: []RunSummary{}},
-		"diverged": {State: Done, Built: 1, Recipe: &fast, Command: commandLine(fast), Params: 50769, Step: 7, Steps: 50000,
+		"diverged": {State: Done, Built: 1, Recipe: &fast, Command: commandLine(fast, CPU), Params: 50769, Step: 7, Steps: 50000,
 			Last:    &trainer.Point{Step: 7, Batch: inf, Train: nan, Val: nan, Norm: nan, MaxNorm: inf},
 			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547, Note: diverged,
 			Runs: []RunSummary{run(1, fast, diverged, 7, nan)}},

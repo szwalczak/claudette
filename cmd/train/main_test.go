@@ -181,12 +181,11 @@ func TestRunFiles(t *testing.T) {
 // TestRecipeFlags: the flags of cmd/train that fix a run are the JSON keys of a recipe
 // that a GPT reads: all but the model, which is the program, and an MLP's three, and
 // the others, own, are -data and those of the sample, the files, the profiles and the
-// checkpoints. The recipe has a precision and heads of keys and values, which
-// its JSON leaves out at "" and 0. With no
-// flag the recipe is phase 7's, which Check accepts, with a
+// checkpoints. The recipe has a precision, which its JSON leaves out at "".
+// With no flag the recipe is phase 7's, which Check accepts, with a
 // sample of 500 ids after a line break, read from data/, and no checkpoint.
 func TestRecipeFlags(t *testing.T) {
-	b, err := json.Marshal(recipe.Recipe{Precision: "bf16", KVHeads: 1})
+	b, err := json.Marshal(recipe.Recipe{Precision: "bf16"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +561,7 @@ func TestStudioCommand(t *testing.T) {
 			if err := s.Build(r); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Train(); err != nil {
+			if err := s.Train(studio.CPU); err != nil {
 				t.Fatal(err)
 			}
 			for s.Status().State != studio.Done {
@@ -606,7 +605,7 @@ func TestStudioCheckpoint(t *testing.T) {
 	if err := s.Build(r); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(studio.CPU); err != nil {
 		t.Fatal(err)
 	}
 	for s.Status().Step == 0 {
@@ -622,7 +621,7 @@ func TestStudioCheckpoint(t *testing.T) {
 	if err := s.Save("run"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Resume(); err != nil {
+	if err := s.Resume(studio.CPU); err != nil {
 		t.Fatal(err)
 	}
 	for s.Status().State != studio.Done {

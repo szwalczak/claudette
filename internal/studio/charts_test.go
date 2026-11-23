@@ -117,7 +117,7 @@ func TestCharts(t *testing.T) {
 		for _, when := range []string{"ready", "done", "resumed"} {
 			switch when {
 			case "done":
-				if err := s.Train(); err != nil {
+				if err := s.Train(CPU); err != nil {
 					t.Fatal(err)
 				}
 				wait(t, s, Done)
@@ -125,7 +125,7 @@ func TestCharts(t *testing.T) {
 				if err := s.Load("at400"); err != nil {
 					t.Fatal(err)
 				}
-				if err := s.Resume(); err != nil {
+				if err := s.Resume(CPU); err != nil {
 					t.Fatal(err)
 				}
 				wait(t, s, Done)
@@ -211,7 +211,7 @@ func TestCompare(t *testing.T) {
 		if err := s.Build(r); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Train(); err != nil {
+		if err := s.Train(CPU); err != nil {
 			t.Fatal(err)
 		}
 		wait(t, s, Done)
@@ -224,7 +224,7 @@ func TestCompare(t *testing.T) {
 	if err := s.Build(long()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		t.Fatal(err)
 	}
 	defer hold(t, s)() // the chart is drawn while the model trains
@@ -285,7 +285,7 @@ func TestCompareTokens(t *testing.T) {
 		if err := s.Build(r); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Train(); err != nil {
+		if err := s.Train(CPU); err != nil {
 			t.Fatal(err)
 		}
 		st := wait(t, s, Done)
@@ -339,7 +339,7 @@ func BenchmarkChart(b *testing.B) {
 	if err := s.Build(r); err != nil {
 		b.Fatal(err)
 	}
-	if err := s.Train(); err != nil {
+	if err := s.Train(CPU); err != nil {
 		b.Fatal(err)
 	}
 	for s.Status().State != Done {

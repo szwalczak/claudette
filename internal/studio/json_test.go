@@ -68,7 +68,7 @@ func TestStatusJSON(t *testing.T) {
 		{"training", Status{State: Training, Recipe: &r, Command: "go run ./cmd/mlp -context 2", Params: 41, Step: 12, Steps: 30,
 			Last:    &trainer.Point{Step: 10, Batch: 1.0986, Train: 1.05, Val: 1.1, Norm: 0.25, MaxNorm: 0.5, Clipped: 0},
 			Elapsed: 0.125, PerSec: 96, Left: 0.1875, Evaluating: 0.0625, Baseline: 0.1234567890123456789,
-			Runs: []RunSummary{{N: 1, Recipe: r, Shape: r.Shape(), Command: commandLine(r), Note: "done: 30 steps", Steps: 30,
+			Runs: []RunSummary{{N: 1, Recipe: r, Shape: r.Shape(), Command: commandLine(r, CPU), Note: "done: 30 steps", Steps: 30,
 				Val: 0.9876543210987654321}, {N: 2, Recipe: r, Val: inf}}}, ""},
 		{"at step 0", Status{State: Training, Recipe: &r, Last: &trainer.Point{Batch: nan, Train: 1.1, Val: 1.2, Norm: nan, MaxNorm: nan},
 			Left: nan, Baseline: 1e-300}, ""},

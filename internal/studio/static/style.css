@@ -429,6 +429,13 @@ button.close {
   margin-top: 1.5rem;
 }
 
+/* The switch of the device, among the actions: its name beside its box, both
+   on the middle of the buttons' height. */
+.actions label {
+  flex-direction: row;
+  align-items: center;
+}
+
 /* The sample's length, sampler and seed, and its buttons, on one row under
    the prompt. */
 .row {
