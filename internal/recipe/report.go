@@ -178,9 +178,9 @@ func (x *Run) named() string {
 // caller's x.TC.Report, if any, such as an experiment's hook (step 10 of
 // tasks/11-modern.md), and with x.Clock its Tick, in place of any the caller
 // set there; x.TC.From resumes the run, and x.TC.Save is called, as
-// trainer.Run says (D12 there). The passes of training and of the
-// log, and that last val, are x.Passes' if it is set, and the model's own
-// otherwise (step 8 of tasks/10b-gpu.md).
+// trainer.Run says (D12 there). The passes of training and of the log, and
+// that last val, are x.Passes' if it is set, and the model's own otherwise
+// (step 8 of tasks/10b-gpu.md).
 //
 // With x.Clock each line of the log also says the time since training began and
 // the ids per second of the steps so far, which leaves out the time of the

@@ -162,16 +162,15 @@ func (c *KV) append(z *tensor.Tensor) {
 //	O⁽ʰ⁾       = attend(Q⁽ʰ⁾, K⁽ᵍ⁽ʰ⁾⁾, V⁽ᵍ⁽ʰ⁾⁾), at the offset n₀  (r×d_h)
 //	Y          = Out(O)                                        (r×d)
 //
-// So a new row attends to the positions that c holds and to the new rows
-// before it, whatever c dropped: after a Drop, only the positions kept.
-//
 // with g(h) the group of head h (derivation 8 of tasks/11-modern.md), so the
 // r = H/G heads of a group read one head of c. attend reads K⁽ᵍ⁾ as c keeps
-// it, Kᵀ⁽ᵍ⁾, in place (attend.forwardT). With a
-// Rotary, c keeps the keys turned at their positions, as Forward turns them
-// (D6 of tasks/11-modern.md). With BF16, c keeps K and V as Proj gives them,
-// and the heads' products round them as they read them, as in Forward (D12
-// there), so the contract below holds with it too.
+// it, Kᵀ⁽ᵍ⁾, in place (attend.forwardT). So a new row attends to the
+// positions that c holds and to the new rows before it, whatever c dropped:
+// after a Drop, only the positions kept. With a Rotary, c keeps the keys
+// turned at their positions, as Forward turns them (D6 of
+// tasks/11-modern.md). With BF16, c keeps K and V as Proj gives them, and the
+// heads' products round them as they read them, as in Forward (D12 there),
+// so the contract below holds with it too.
 //
 // Contract:
 //   - Extend is Forward a few rows at a time: from an empty c, Extend of the t

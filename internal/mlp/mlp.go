@@ -12,7 +12,9 @@
 // position (Losses) is phase 5b's, tasks/05b-studio.md, and generation one id
 // at a time through a sampler (Generate) phase 9's, tasks/09-inference.md.
 // Since step 6c of tasks/10-gpt2.md, a batch's losses come from one call of
-// nn.CrossEntropy, to the bit of each row's alone.
+// nn.CrossEntropy, to the bit of each row's alone, and since phase 11 a hidden
+// layer's norm and activation are nn.Norm and nn.Activation, which the GPT
+// shares (D4 and D5 of tasks/11-modern.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of
@@ -268,13 +270,12 @@ func (m *Model) ZeroGrad() {
 
 // Forward returns the logits Z (B×V) of the B positions pos of the text ids,
 // the model's own tensor until its next pass: row k comes from the context
-// ids[t−n : t] of t = pos[k]. The
-// position after the text, t = len(ids), is allowed: its logits predict the
-// next id, as sampling needs (D9). The layers keep what Backward needs, so a
-// Backward goes with the last Forward, also one that Loss ran. It runs the
-// norms in training mode, as LossGrad does: a BatchNorm normalizes with the
-// statistics of the batch, and moves its running averages. Loss and Sample
-// evaluate (D6 of tasks/05-deep.md).
+// ids[t−n : t] of t = pos[k]. The position after the text, t = len(ids), is
+// allowed: its logits predict the next id, as sampling needs (D9). The layers
+// keep what Backward needs, so a Backward goes with the last Forward, also one
+// that Loss ran. It runs the norms in training mode, as LossGrad does: a
+// BatchNorm normalizes with the statistics of the batch, and moves its running
+// averages. Loss and Sample evaluate (D6 of tasks/05-deep.md).
 //
 // Panics unless n ≤ t ≤ len(ids) for every t of pos, if a context holds an id
 // outside [0, V), or with BatchNorm if pos holds a single position, whose

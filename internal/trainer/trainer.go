@@ -9,7 +9,9 @@
 // loop, which added Config.TrainSample (D9 of tasks/07-gpt.md). Phase 8 added
 // gradient accumulation, Config.Accum, and the State of a run at a point of its
 // log, which Config.Save writes and Config.From resumes (D11 and D12 of
-// tasks/08-tinystories.md).
+// tasks/08-tinystories.md). Phase 11 exported a step's micro-batches,
+// Accumulate, which gpu's benchmark of a run's step calls, so that it times
+// the trainer's own step (step 1 of tasks/11-modern.md).
 package trainer
 
 import (

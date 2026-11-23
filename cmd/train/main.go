@@ -35,7 +35,11 @@
 // The optimizer -opt and the schedule -sched are cmd/mlp's: a flag that the choice
 // does not read must be 0, so -opt sgd takes -wd 0 -beta2 0, and -sched drop takes
 // -warmup 0 with its -drop. With no flag this is the last row of D12. The flags that
-// fix a run are a recipe of internal/recipe, as cmd/mlp's are.
+// fix a run are a recipe of internal/recipe, as cmd/mlp's are. -precision trains in
+// bf16, with -opt adamw (D12 of tasks/11-modern.md): bf16 rounds the operands of
+// every product of the passes, which then sum in float32, and bf16-weights and
+// bf16-weights-sr store every parameter in bf16, rounded after each step to nearest
+// or stochastically. Its default, "", is float32.
 //
 // The corpora of stories, -corpus tinystories and polishstories, are read as tokens
 // only, from the files of cmd/tokenize -corpus tinystories, and split by stories (D4
@@ -101,10 +105,11 @@
 // stay on the CPU, on the same numbers, so a checkpoint resumes on either
 // device whichever wrote it, and -gpu, like -data, does not fix a run. The
 // GPU runs without dropout (D7 there), so it takes -dropout 0, which phase
-// 7's defaults are not; it runs -norm rms, -act swiglu and -pos rope too
-// (step 7 of tasks/11-modern.md), and -kv-heads (step 11 there). Its losses lie within the noise floor of
-// the CPU's (derivation 6 there), not on their bits, and two runs on the GPU
-// give the same bits. The report says where the passes ran. For example:
+// 7's defaults are not. Its losses lie within the noise floor of the CPU's
+// (derivation 6 there), not on their bits, and two runs on the GPU give the
+// same bits. It runs -norm rms, -act swiglu and -pos rope too (step 7 of
+// tasks/11-modern.md), -precision (step 10 there) and -kv-heads (step 11
+// there). The report says where the passes ran. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg

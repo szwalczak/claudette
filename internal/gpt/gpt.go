@@ -94,16 +94,28 @@ type Config struct {
 	BF16              bool   // the products read their operands in bf16 (D12 of tasks/11-modern.md)
 }
 
+// The spellings of the options of Config that are not GPT-2's (D3 of
+// tasks/11-modern.md), as the recipe's flags and the studio's form take them.
+// gpt, gpu and recipe each ask of a Config which option it has, so they
+// compare against these names: a misspelt name does not compile, where a
+// misspelt string would quietly read as GPT-2's layout. "" spells GPT-2's
+// choice of each.
+const (
+	NormRMS   = "rms"    // Config.Norm: an RMSNorm in the place of every LayerNorm
+	ActSwiGLU = "swiglu" // Config.Act: SwiGLU in the place of every GELU MLP
+	PosRoPE   = "rope"   // Config.Pos: rotary positions in the place of the table P
+)
+
 // Check returns an error unless New can build a model of the shape c: V from 1
 // to dataset.MaxVocab, whose ids a text holds, T, D and L ≥ 1, Heads ≥ 1
 // dividing D, KVHeads 0 or a divisor of Heads below it, Dropout in [0, 1),
 // Std finite and ≥ 0, Norm "" or "rms", Act "" or "swiglu", and Pos "" or
 // "rope", the last with an even d_h = D/Heads, since RoPE turns pairs of a
 // head's numbers. KVHeads = Heads is refused, since 0 spells it. It names the
-// first field that
-// fails by the recipe's flag, as mlp.Config.Check does, so that a program can
-// pass its message on. A norm or an activation of the MLP's, such as "layer"
-// or "gelu", is refused with a message that names the GPT's spellings.
+// first field that fails by the recipe's flag, as mlp.Config.Check does, so
+// that a program can pass its message on. A norm or an activation of the
+// MLP's, such as "layer" or "gelu", is refused with a message that names the
+// GPT's spellings.
 func (c Config) Check() error {
 	switch {
 	case c.V < 1:
@@ -126,13 +138,13 @@ func (c Config) Check() error {
 		return fmt.Errorf("dropout = %v, want 0 ≤ p < 1", c.Dropout)
 	case !(c.Std >= 0 && c.Std <= math.MaxFloat32): // NaN is neither
 		return fmt.Errorf("std = %v, want a finite number ≥ 0", c.Std)
-	case c.Norm != "" && c.Norm != "rms":
+	case c.Norm != "" && c.Norm != NormRMS:
 		return fmt.Errorf(`norm = %q, want "" (GPT-2's LayerNorm) or rms (RMSNorm)`, c.Norm)
-	case c.Act != "" && c.Act != "swiglu":
+	case c.Act != "" && c.Act != ActSwiGLU:
 		return fmt.Errorf(`act = %q, want "" (GPT-2's GELU) or swiglu (SwiGLU)`, c.Act)
-	case c.Pos != "" && c.Pos != "rope":
+	case c.Pos != "" && c.Pos != PosRoPE:
 		return fmt.Errorf(`pos = %q, want "" (GPT-2's learned table) or rope (rotary positions)`, c.Pos)
-	case c.Pos == "rope" && (c.D/c.Heads)%2 != 0:
+	case c.Pos == PosRoPE && (c.D/c.Heads)%2 != 0:
 		return fmt.Errorf("pos = rope with d_h = emb/heads = %d/%d = %d, want an even d_h: RoPE turns pairs of a head's numbers", c.D, c.Heads, c.D/c.Heads)
 	}
 	return nil
@@ -143,7 +155,7 @@ func (c Config) Check() error {
 // β = 0, and an RMSNorm for "rms", with γ = 1. Neither draws from an RNG, so a
 // seed gives either model the same weights in every other layer.
 func (c Config) newNorm() nn.Norm {
-	if c.Norm == "rms" {
+	if c.Norm == NormRMS {
 		return nn.NewRMSNorm(c.D)
 	}
 	return nn.NewLayerNorm(c.D)
@@ -153,7 +165,7 @@ func (c Config) newNorm() nn.Norm {
 // tasks/11-modern.md): 2d for a LayerNorm, its γ and β, and d for an RMSNorm,
 // its γ alone.
 func (c Config) normParams() int {
-	if c.Norm == "rms" {
+	if c.Norm == NormRMS {
 		return c.D
 	}
 	return 2 * c.D
@@ -166,7 +178,7 @@ func (c Config) normParams() int {
 // d = 64, and keeps NEON's blocks of 16 columns whole. round takes a half up;
 // the max is for d ≤ 2, where round(d/6) is 0.
 func (c Config) Hidden() int {
-	if c.Act == "swiglu" {
+	if c.Act == ActSwiGLU {
 		return 16 * max(1, (c.D+3)/6)
 	}
 	return 4 * c.D
@@ -176,7 +188,7 @@ func (c Config) Hidden() int {
 // accepted (D5 of tasks/11-modern.md): GELU for "", and SwiGLU for "swiglu".
 // Neither draws from an RNG.
 func (c Config) newActivation() nn.Activation {
-	if c.Act == "swiglu" {
+	if c.Act == ActSwiGLU {
 		return &nn.SwiGLU{}
 	}
 	return &nn.GELU{}
@@ -186,7 +198,7 @@ func (c Config) newActivation() nn.Activation {
 // GELU, and 2h for SwiGLU, the gate and the value of each of its h units (D5
 // of tasks/11-modern.md).
 func (c Config) Fc1Out() int {
-	if c.Act == "swiglu" {
+	if c.Act == ActSwiGLU {
 		return 2 * c.Hidden()
 	}
 	return c.Hidden()
@@ -196,7 +208,7 @@ func (c Config) Fc1Out() int {
 // attention of every block of one model shares (D6 of tasks/11-modern.md), of
 // d_h = D/Heads, and nil for GPT-2's table. It draws nothing.
 func (c Config) rotary() *nn.Rotary {
-	if c.Pos == "rope" {
+	if c.Pos == PosRoPE {
 		return nn.NewRotary(c.D / c.Heads)
 	}
 	return nil

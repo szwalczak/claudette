@@ -219,9 +219,9 @@ type rotaryParams struct {
 // nn.Rotary computes each pair in float64 from its float64 table and rounds
 // once, so each entry lies within derivation 10's bound of it, and position
 // 0, where cos is 1 and sin 0, gives back every normal number to the bit. A
-// model's attention turns the Q and K columns of Proj's output, the first 2d
-// of its 3d. The GPU has no cache to extend, so its windows start at
-// position 0.
+// model's attention turns the Q and K columns of Proj's output, the first
+// d + G·d_h of its d + 2·G·d_h, 2d of 3d in GPT-2's layout. The GPU has no
+// cache to extend, so its windows start at position 0.
 //
 // It panics, beside the checks of dense and apart, unless cols is a multiple
 // of d_h from d_h to w, 1 ≤ t ≤ T, and n is a whole number of windows of t.

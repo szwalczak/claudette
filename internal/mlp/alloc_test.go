@@ -14,6 +14,13 @@ import (
 // model trains under SGD, and phase 5's deep network with its skips, GELU and
 // AdamW, with each norm. The evaluation runs lossBatch = 4,096 positions at a
 // time and the step 128, so a buffer keeps the larger capacity and serves both.
+//
+// Each count is the least of three measurements (LeastAllocated). Phase 5's
+// activation is 64 KiB, and the runtime's own allocations for the goroutines
+// of the parallel loops took one measurement of a step and an evaluation to
+// 66,216 bytes, where others give 41,000 to 48,000: once, with go test -short
+// ./... running every package of a clone with no data (the review of phase
+// 11).
 func TestStepAllocatesNoTensor(t *testing.T) {
 	const b = 128
 	deep := func(norm string) Config {
@@ -54,7 +61,7 @@ func TestStepAllocatesNoTensor(t *testing.T) {
 			{"a step", step},
 			{"a step and an evaluation", func() { step(); m.Loss(ids, val) }},
 		} {
-			allocs, bytes := testutil.Allocated(2, run.f)
+			allocs, bytes := testutil.LeastAllocated(3, 2, run.f)
 			activation := float64(b * tt.c.Hidden * 4)
 			t.Logf("%s: %s, %.0f allocations, %.0f bytes; an activation is %.0f bytes", tt.name, run.what, allocs, bytes, activation)
 			if limit := min(1<<20, activation); !(bytes < limit) {

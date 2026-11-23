@@ -61,6 +61,14 @@ const (
 	GPT = "gpt"
 )
 
+// The precisions of a GPT's training other than float32, "", the values of
+// Recipe.Precision (D12 of tasks/11-modern.md).
+const (
+	BF16          = "bf16"            // every product's operands rounded to bf16 (gpt.Config.BF16)
+	BF16Weights   = "bf16-weights"    // every parameter stored in bf16, rounded to nearest after each step (optim.BF16)
+	BF16WeightsSR = "bf16-weights-sr" // the same, rounded stochastically
+)
+
 // Recipe is what fixes a training run: one field per flag of cmd/mlp or
 // cmd/train that does, whose JSON key is the flag's name; Model is which of the
 // two programs. A field that the choice of model, optimizer or schedule does
@@ -176,7 +184,7 @@ func (r Recipe) config(v int) mlp.Config {
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
 	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout),
-		Norm: r.Norm, Act: r.Act, Pos: r.Pos, KVHeads: r.KVHeads, BF16: r.Precision == "bf16"}
+		Norm: r.Norm, Act: r.Act, Pos: r.Pos, KVHeads: r.KVHeads, BF16: r.Precision == BF16}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -193,9 +201,9 @@ func (r Recipe) Pad() int {
 // unknown model; a shape that mlp.Config.Check or gpt.Config.Check refuses
 // (D5), a GPT's norm, activation and positions among it; a field that the
 // model does not read and is not 0, or "" for an MLP's pos and precision; a
-// GPT's precision that is not one of D12's; a Vocab that is
-// not 0 or the 256 bytes and more, which is what
-// cmd/tokenize writes; and a Cut on tokens, since a Cut counts characters.
+// GPT's precision that is not one of D12's; a Vocab that is not 0 or the 256
+// bytes and more, which is what cmd/tokenize writes; and a Cut on tokens,
+// since a Cut counts characters.
 func (r Recipe) checkModel() error {
 	// The vocabulary is the corpus's, which has at least one id once Load has
 	// split it, so any V ≥ 1 checks the rest of the shape.
@@ -230,7 +238,7 @@ func (r Recipe) checkModel() error {
 			return fmt.Errorf("vocab = %d, want 0 for characters, or at least the 256 bytes", r.Vocab)
 		case r.Vocab != 0 && r.Cut != 0:
 			return fmt.Errorf("cut = %d with vocab = %d: a cut counts characters", r.Cut, r.Vocab)
-		case r.Precision != "" && r.Precision != "bf16" && r.Precision != "bf16-weights" && r.Precision != "bf16-weights-sr":
+		case r.Precision != "" && r.Precision != BF16 && r.Precision != BF16Weights && r.Precision != BF16WeightsSR:
 			return fmt.Errorf(`precision = %q, want "" (float32), bf16 (the products), bf16-weights or bf16-weights-sr (the weights, to nearest or stochastically)`, r.Precision)
 		}
 		return r.gptConfig(1).Check()
@@ -427,19 +435,19 @@ func (r Recipe) Shape() string {
 		if r.Dropout > 0 {
 			s += fmt.Sprintf(", dropout %v", r.Dropout)
 		}
-		if r.Norm == "rms" {
+		if r.Norm == gpt.NormRMS {
 			s += ", RMSNorm"
 		}
-		if r.Act == "swiglu" {
+		if r.Act == gpt.ActSwiGLU {
 			s += ", SwiGLU"
 		}
-		if r.Pos == "rope" {
+		if r.Pos == gpt.PosRoPE {
 			s += ", RoPE"
 		}
 		if r.KVHeads > 0 {
 			s += fmt.Sprintf(", %d of keys and values", r.KVHeads)
 		}
-		if r.Precision == "bf16" {
+		if r.Precision == BF16 {
 			s += ", bf16 products"
 		}
 		return s
@@ -480,9 +488,9 @@ func (r Recipe) optimizer(params []*nn.Param) (opt optim.Optimizer, name, decay 
 		o := optim.NewAdamW(params, optim.AdamBeta1, r.Beta2, r.WD)
 		name, decay = fmt.Sprintf("AdamW, β₂ %v", r.Beta2), fmt.Sprintf("weight decay %v", r.WD)
 		switch r.Precision {
-		case "bf16-weights":
+		case BF16Weights:
 			return optim.NewBF16(o, false, r.Seed+5), name + ", bf16 weights", decay
-		case "bf16-weights-sr":
+		case BF16WeightsSR:
 			return optim.NewBF16(o, true, r.Seed+5), name + ", bf16 weights rounded stochastically", decay
 		}
 		return o, name, decay

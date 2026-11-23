@@ -68,11 +68,18 @@ func NewLayerNorm(h int) *LayerNorm {
 	if h < 1 {
 		panic(fmt.Sprintf("nn: NewLayerNorm: h = %d, want ≥ 1", h))
 	}
+	return &LayerNorm{Gain: unitGain(h), Bias: NewParam(tensor.New(h))}
+}
+
+// unitGain returns a norm's gain γ of h numbers, each 1, so that the norm
+// starts as the plain normalization (D3 of tasks/05-deep.md): LayerNorm's,
+// RMSNorm's and BatchNorm's.
+func unitGain(h int) *Param {
 	gain := tensor.New(h)
 	for j := range gain.Data {
 		gain.Data[j] = 1
 	}
-	return &LayerNorm{Gain: NewParam(gain), Bias: NewParam(tensor.New(h))}
+	return NewParam(gain)
 }
 
 // Params returns γ and β, in that order.
@@ -209,11 +216,7 @@ func NewRMSNorm(h int) *RMSNorm {
 	if h < 1 {
 		panic(fmt.Sprintf("nn: NewRMSNorm: h = %d, want ≥ 1", h))
 	}
-	gain := tensor.New(h)
-	for j := range gain.Data {
-		gain.Data[j] = 1
-	}
-	return &RMSNorm{Gain: NewParam(gain)}
+	return &RMSNorm{Gain: unitGain(h)}
 }
 
 // Params returns γ, its one parameter.
@@ -352,11 +355,11 @@ func NewBatchNorm(h int) *BatchNorm {
 	if h < 1 {
 		panic(fmt.Sprintf("nn: NewBatchNorm: h = %d, want ≥ 1", h))
 	}
-	gain, variance := tensor.New(h), make([]float64, h)
-	for j := range h {
-		gain.Data[j], variance[j] = 1, 1
+	variance := make([]float64, h)
+	for j := range variance {
+		variance[j] = 1
 	}
-	return &BatchNorm{Gain: NewParam(gain), Bias: NewParam(tensor.New(h)), Mean: make([]float64, h), Var: variance, Momentum: 0.1}
+	return &BatchNorm{Gain: unitGain(h), Bias: NewParam(tensor.New(h)), Mean: make([]float64, h), Var: variance, Momentum: 0.1}
 }
 
 // Params returns γ and β, in that order. The running averages are not

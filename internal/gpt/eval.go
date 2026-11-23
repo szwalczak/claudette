@@ -589,7 +589,7 @@ func (m *Model) RollLosses(ids []uint16) []float64 {
 // mustRoll panics, naming the method, unless the model has RoPE, whose
 // positions a cache can roll past T: a learned table has T rows.
 func (m *Model) mustRoll(method string) {
-	if m.Config.Pos != "rope" {
+	if m.Config.Pos != PosRoPE {
 		panic(fmt.Sprintf("gpt: %s: a model of a learned table of %d positions, want RoPE (pos rope): the table has no row past T", method, m.Config.T))
 	}
 }

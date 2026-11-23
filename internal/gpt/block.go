@@ -25,10 +25,9 @@ import (
 // Config.Norm "rms" (D4 of tasks/11-modern.md). With Config.Pos "rope" Attn
 // turns its queries and keys by their positions (D6 there), and with
 // Config.KVHeads G its heads share G heads of keys and values (derivation 8
-// there). φ is GPT-2's GELU on
-// w = h = 4d units, or with Config.Act "swiglu" SwiGLU, which takes the
-// w = 2h columns of Fc₁, a gate and a value for each of its h = Config.Hidden()
-// units, to h (D5 there).
+// there). φ is GPT-2's GELU on w = h = 4d units, or with Config.Act "swiglu"
+// SwiGLU, which takes the w = 2h columns of Fc₁, a gate and a value for each
+// of its h = Config.Hidden() units, to h (D5 there).
 type Block struct {
 	LN1, LN2 nn.Norm // *nn.LayerNorm or *nn.RMSNorm, by Config.Norm
 	Attn     *nn.Attention
@@ -46,10 +45,11 @@ type Block struct {
 // tasks/11-modern.md), and Proj at c.KVHeads's width, d → d + 2·G·d_h
 // (derivation 8 there), so that with G heads of keys and values Out and the
 // MLP draw other numbers than GPT-2's layout's. Its norms, of the kind
-// c.Norm, start at γ = 1 and draw nothing, and so does its activation. With c.Pos "rope" its attention turns
-// by an nn.Rotary of its own, which draws nothing either (D6 there); a model's
-// blocks share one. With c.BF16 its four Linears and its attention's heads
-// read the operands of their products in bf16 (D12 there).
+// c.Norm, start at γ = 1 and draw nothing, and so does its activation. With
+// c.Pos "rope" its attention turns by an nn.Rotary of its own, which draws
+// nothing either (D6 there); a model's blocks share one. With c.BF16 its
+// four Linears and its attention's heads read the operands of their products
+// in bf16 (D12 there).
 //
 // Panics with the error of c.Check, if any, before anything is drawn.
 func NewBlock(c Config, rng *tensor.RNG) *Block {

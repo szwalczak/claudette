@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"llm/internal/gpt"
 	"llm/internal/metal"
 	"llm/internal/tensor"
 )
@@ -96,7 +97,7 @@ func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 	if !train {
 		h := mat(n, w)
 		f := h
-		if c.Act == "swiglu" {
+		if c.Act == gpt.ActSwiGLU {
 			f = mat(n, hidden)
 		}
 		l := layer{xhat1: a.xhatf, y1: a.yf, xhat2: a.xhatf, y2: a.yf, r1: a.rf, r2: a.rf,

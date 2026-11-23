@@ -23,7 +23,10 @@
 // tests of gpt, for RNGAfter, for ReadLabeledProfile, for SameBits, from the
 // tests of diag, gpt and nn, and for LeastAllocated, and in tasks/10-gpt2.md
 // for OpenFiles, from the tests of cmd/train, and for Fetched, from the tests
-// of parquet, safetensors, tokenizer and gpt2.
+// of parquet, safetensors, tokenizer and gpt2, in tasks/10b-gpu.md for Nudged
+// and Floor, and in tasks/11-modern.md for GradStepSwiGLU, the gradient
+// check's step for a GPT with SwiGLU, and FloorFactor, which a cache that
+// rolls shares with the GPU's tests.
 package testutil
 
 import (

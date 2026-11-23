@@ -505,14 +505,17 @@ func TestSamplerDrawPanics(t *testing.T) {
 
 // TestSamplerAllocates: after the first call at a V, a draw allocates
 // nothing, on every path; the scratch grown at the larger V serves a smaller
-// one.
+// one. Each count is the least of three measurements (LeastAllocated): with
+// another go test running beside it, one measurement of ten calls once
+// counted an allocation of the runtime's own, 0.1 a call (the review of phase
+// 11).
 func TestSamplerAllocates(t *testing.T) {
 	z := randomRows(6, 1, 4096, 3)[0]
 	for _, s := range []*Sampler{
 		{Temp: 1, TopP: 1}, {Temp: 0.8, TopP: 1}, {TopP: 1},
 		{Temp: 1, TopK: 40, TopP: 1}, {Temp: 1, TopP: 0.9}, {Temp: 0.7, TopK: 40, TopP: 0.9},
 	} {
-		if allocs, bytes := testutil.Allocated(10, func() { s.Draw(z, 0.5); s.Draw(z[:100], 0.5) }); allocs != 0 {
+		if allocs, bytes := testutil.LeastAllocated(3, 10, func() { s.Draw(z, 0.5); s.Draw(z[:100], 0.5) }); allocs != 0 {
 			t.Errorf("%+v: %v allocations of %v bytes a call", s, allocs, bytes)
 		}
 	}

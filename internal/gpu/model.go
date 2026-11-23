@@ -550,7 +550,7 @@ func (g *Model) normSums(n norm, dy, xhat Mat) []Sum {
 // place, or SwiGLU with Config.Act "swiglu", which takes the 2h columns of h
 // to the h of f.
 func (g *Model) activate(b *metal.Batch, f, h Mat) {
-	if g.m.Config.Act == "swiglu" {
+	if g.m.Config.Act == gpt.ActSwiGLU {
 		g.ctx.SwiGLU(b, f, h)
 		return
 	}
@@ -560,7 +560,7 @@ func (g *Model) activate(b *metal.Batch, f, h Mat) {
 // activateBackward records the gradient of activate's h for df, into dh,
 // which may be h itself.
 func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
-	if g.m.Config.Act == "swiglu" {
+	if g.m.Config.Act == gpt.ActSwiGLU {
 		g.ctx.SwiGLUBackward(b, dh, df, h)
 		return
 	}
@@ -578,15 +578,16 @@ func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
 //
 // A Linear's dW += Xᵀ·dY is a product into its gradient at β = 1, recorded
 // before its dX = dY·Wᵀ, which may then take X's place: the gradients of
-// LN₁'s and LN₂'s outputs, of GELU's and of Fc₁'s, and dO go into the
+// LN₁'s and LN₂'s outputs, of φ's and of Fc₁'s, and dO go into the
 // matrices of the activations they come from, which nothing after them reads.
 // Attention's four products and its softmax run by window and head (split,
 // derivation 7). With G < H heads of keys and values (derivation 8 of
 // tasks/11-modern.md), each product runs once for each member j of a group,
 // and dK and dV of a group add its members' in the order of j by β = 1,
-// fl(dK + fl(α·dSⱼᵀ·Qⱼ)): the sums of nn.Attention, in its order. With RoPE, the dQ and dK columns of dqkv are turned back
-// before Proj's gradients read them, and there is no dP. The tied head's dH
-// goes into C's gradient before the scatter, as on the CPU.
+// fl(dK + fl(α·dSⱼᵀ·Qⱼ)): the sums of nn.Attention, in its order. With RoPE,
+// the dQ and dK columns of dqkv are turned back before Proj's gradients read
+// them, and there is no dP. The tied head's dH goes into C's gradient before
+// the scatter, as on the CPU.
 //
 // Every column sum, of the biases' gradients and of dγ and dβ, waits to the
 // end, in one dispatch (SumColumns): the matrices they read are their

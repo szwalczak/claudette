@@ -40,8 +40,8 @@ const (
 // gate times its value among it, the softmax and RoPE's turns, about 6d a
 // token in a block (derivation 3 of tasks/11-modern.md), and the tables'
 // lookups, which multiply nothing. An untied head costs what a tied one does,
-// and so does dropout. A training token costs 3·fwd: the
-// backward pass makes two products for each one of the forward pass.
+// and so does dropout. A training token costs 3·fwd: the backward pass makes
+// two products for each one of the forward pass.
 func Forward(c gpt.Config) int64 {
 	d := float64(c.D)
 	_, k := c.KV()

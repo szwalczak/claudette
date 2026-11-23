@@ -761,9 +761,10 @@ func isoChart(runs []isoRun, count Count) func(io.Writer) error {
 //   - Each chart draws.
 //
 // It logs the whole analysis, to be read before TestIsoFLOP's own. It draws
-// no chart into LLM_CHARTS, which would replace the experiment's.
+// no chart into LLM_CHARTS, which would replace the experiment's. It runs
+// under -short too, as TestArchReport does: its checks are the report's only
+// test, and it takes about a second (the review of phase 11).
 func TestIsoReport(t *testing.T) {
-	testutil.Experiment(t)
 	t.Setenv("LLM_CHARTS", "")
 	rng := tensor.NewRNG(5)
 	lr := s27().LR
