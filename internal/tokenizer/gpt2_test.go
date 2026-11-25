@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"reflect"
@@ -455,5 +456,94 @@ func TestGPT2RoundTrip(t *testing.T) {
 			t.Logf("%s: %d bytes, %d tokens, %.2f bytes a token, encoded in %v",
 				name, len(text), len(ids), float64(len(text))/float64(len(ids)), elapsed.Round(time.Millisecond))
 		})
+	}
+}
+
+// chatNames are the names of the chat tokenizer's special tokens, in the order
+// of their ids (D4 of tasks/12-finetune.md).
+var chatNames = []string{EndOfText, User, Assistant, End}
+
+// chatTexts are texts that spell the special tokens' names, whole, run
+// together, cut short and inside words: none may encode to a special id.
+var chatTexts = append([]string{
+	strings.Join(chatNames, ""),
+	strings.Join(chatNames, " "),
+	"the <|user|>the<|assistant|> the <|end|>",
+	"<|end|", "|end|>", "<|<|end|>|>", "<|END|>", "< |end| >",
+}, hardStrings...)
+
+// checkChat checks GPT2Chat of gpt2 (D4 of tasks/12-finetune.md): the same
+// split and merges, the four special tokens after them in chatNames' order,
+// and every one of texts encoded as under gpt2, so to no special id.
+func checkChat(t *testing.T, gpt2 *BPE, texts []string) *BPE {
+	t.Helper()
+	c := GPT2Chat(gpt2)
+	if c.Size() != gpt2.Size()+3 || c.Split() != gpt2.Split() || !slices.Equal(c.merges, gpt2.merges) {
+		t.Errorf("GPT2Chat: Size() %d, split %q, %d merges; want %d, %q, %d",
+			c.Size(), c.Split(), len(c.merges), gpt2.Size()+3, gpt2.Split(), len(gpt2.merges))
+	}
+	first := 256 + len(gpt2.merges)
+	for i, name := range chatNames {
+		if id, ok := c.Special(name); id != first+i || !ok {
+			t.Errorf("Special(%s) = %d, %v; want %d, true", name, id, ok, first+i)
+		}
+	}
+	for _, s := range texts {
+		ids := encode(t, c, s)
+		if want := encode(t, gpt2, s); !slices.Equal(ids, want) {
+			t.Errorf("%q encodes to %v, and under GPT-2 to %v", s, ids, want)
+		}
+		roundTrip(t, c, s)
+	}
+	return c
+}
+
+// TestGPT2Chat checks GPT2Chat on the small GPT-2 of three merges, and on its
+// merges under another split, which the chat tokenizer keeps (checkChat); that
+// its file reads back, under another Hash than GPT-2's; and that it panics on a
+// tokenizer whose special tokens are not EndOfText alone.
+func TestGPT2Chat(t *testing.T) {
+	gpt2 := smallGPT2()
+	checkChat(t, newBPE(SplitNone, gpt2.merges, EndOfText), chatTexts)
+	c := checkChat(t, gpt2, chatTexts)
+	var file bytes.Buffer
+	if _, err := c.WriteTo(&file); err != nil {
+		t.Fatal(err)
+	}
+	back, err := ReadBPE(&file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(back, c) || Hash(back) != Hash(c) || Hash(c) == Hash(gpt2) {
+		t.Errorf("the chat tokenizer's file reads back as another, or has GPT-2's Hash")
+	}
+	for _, b := range []*BPE{
+		c,                                      // the chat tokens twice
+		newBPE(SplitGPT2, nil),                 // no special token
+		newBPE(SplitGPT2, nil, User),           // another one
+		newBPE(SplitGPT2, nil, EndOfText, End), // one more
+	} {
+		testutil.MustPanicWith(t, fmt.Sprintf("GPT2Chat of the specials %q", b.specials()), "tokenizer: GPT2Chat:", func() { GPT2Chat(b) })
+	}
+}
+
+// TestGPT2ChatFiles checks GPT2Chat on GPT-2's tokenizer read from its files
+// (skips without them): <|user|>, <|assistant|> and <|end|> at 50,257 to
+// 50,259 and V = 50,260 (done-when item 1), and the texts of chatTexts, the
+// four names among them, encoded as GPT-2 encodes them. It logs GPT-2's ids of
+// each name as text.
+func TestGPT2ChatFiles(t *testing.T) {
+	gpt2, _ := realGPT2(t)
+	c := checkChat(t, gpt2, chatTexts)
+	if c.Size() != 50_260 {
+		t.Errorf("Size() = %d, want 50,260", c.Size())
+	}
+	for _, name := range chatNames {
+		ids := encode(t, c, name)
+		pieces := make([]string, len(ids))
+		for i, id := range ids {
+			pieces[i], _ = c.Decode([]int{id})
+		}
+		t.Logf("%-13s as text: GPT-2's ids %v, %q", name, gpt2IDs(ids), pieces)
 	}
 }

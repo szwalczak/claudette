@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -101,6 +102,27 @@ func ReadGPT2(vocab, merges io.Reader) (*BPE, error) {
 		return nil, fmt.Errorf("tokenizer: ReadGPT2: vocab.json: %w", err)
 	}
 	return newBPE(SplitGPT2, ms, EndOfText), nil
+}
+
+// GPT2Chat returns GPT-2's tokenizer with the chat template's three tokens (D4
+// of tasks/12-finetune.md): the split and merges of gpt2, and the special
+// tokens EndOfText, User, Assistant and End, in that order. With GPT-2's 50,000
+// merges they are the ids 50,256 to 50,259, and V = 50,260. It takes GPT-2's
+// tokenizer rather than its files, so that a test builds the chat tokenizer of
+// a small GPT-2 (gpt2test) as the real one is built.
+//
+// Contract:
+//   - Size() = gpt2.Size() + 3, and every id of gpt2 keeps its token
+//   - every text encodes to the ids it has under gpt2, so to none of the four
+//     special ids, their names included (D9 of tasks/06-bpe.md): the
+//     template's code puts them in by Special
+//
+// Panics unless gpt2's one special token is EndOfText, as ReadGPT2 makes it.
+func GPT2Chat(gpt2 *BPE) *BPE {
+	if s := gpt2.specials(); !slices.Equal(s, []string{EndOfText}) {
+		panic(fmt.Sprintf("tokenizer: GPT2Chat: the special tokens are %q, want %s alone", s, EndOfText))
+	}
+	return newBPE(gpt2.split, gpt2.merges, EndOfText, User, Assistant, End)
 }
 
 // readVocab reads vocab.json: GPT-2's id of each token, by its spelling.

@@ -12,6 +12,15 @@ import (
 // of tasks/06-bpe.md). Phase 8 puts its id between the stories of TinyStories.
 const EndOfText = "<|endoftext|>"
 
+// The names of the chat template's special tokens (D4 of tasks/12-finetune.md):
+// a user's turn opens with User, the model's with Assistant, and both close
+// with End. Phase 16's tokenizer reserves the same three names.
+const (
+	User      = "<|user|>"
+	Assistant = "<|assistant|>"
+	End       = "<|end|>"
+)
+
 // Words is a training text as the multiset of its pieces (D2 of
 // tasks/06-bpe.md): Count[w] is the summed weight of the occurrences of the
 // piece w in the texts added. Training counts no pair across two pieces, so
