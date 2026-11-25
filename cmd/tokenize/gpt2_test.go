@@ -287,10 +287,10 @@ func TestRunGPT2Errors(t *testing.T) {
 	}
 }
 
-// TestFileNameGPT2: GPT-2's files are named gpt2 in the place of the size,
+// TestFileNameGPT2: GPT-2's files are named gpt2 in the place of the size, and gpt2-chat on oasst,
 // after the corpora joined as for any tokenizer.
 func TestFileNameGPT2(t *testing.T) {
-	for corpus, want := range map[string]string{"tinystories": "tinystories-gpt2", "shakespeare,pan-tadeusz": "shakespeare+pan-tadeusz-gpt2"} {
+	for corpus, want := range map[string]string{"tinystories": "tinystories-gpt2", "shakespeare,pan-tadeusz": "shakespeare+pan-tadeusz-gpt2", "oasst": "oasst-gpt2-chat"} {
 		if got := fileName(config{corpus: corpus, gpt2: true, vocab: 1024, split: tokenizer.SplitNone, balance: true}); got != want {
 			t.Errorf("fileName(%q, -gpt2) = %q, want %q", corpus, got, want)
 		}

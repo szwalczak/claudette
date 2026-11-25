@@ -2,7 +2,6 @@ package testutil
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"maps"
@@ -35,20 +34,6 @@ func packed(vs ...uint64) []byte {
 		b = binary.AppendUvarint(b, v)
 	}
 	return b
-}
-
-// gzipped returns data compressed as runtime/pprof compresses a profile.
-func gzipped(t *testing.T, data []byte) []byte {
-	t.Helper()
-	var b bytes.Buffer
-	z := gzip.NewWriter(&b)
-	if _, err := z.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := z.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return b.Bytes()
 }
 
 // profileStrings is the string table of the profiles of the tests.
@@ -106,7 +91,7 @@ var labelStrings = []string{"part", "a", "b"}
 // TestReadProfile: the total and the flat time of every function of
 // testProfile, which add up.
 func TestReadProfile(t *testing.T) {
-	p, err := ReadProfile(bytes.NewReader(gzipped(t, testProfile())))
+	p, err := ReadProfile(bytes.NewReader(Gzipped(t, testProfile())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +117,7 @@ func TestReadLabeledProfile(t *testing.T) {
 		{"b", "a", 5 * ms, map[string]time.Duration{"?": 5 * ms}},
 		{"a", "part", 0, map[string]time.Duration{}},
 	} {
-		p, err := ReadLabeledProfile(bytes.NewReader(gzipped(t, testProfile())), tt.key, tt.value)
+		p, err := ReadLabeledProfile(bytes.NewReader(Gzipped(t, testProfile())), tt.key, tt.value)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +139,7 @@ func TestReadProfileErrors(t *testing.T) {
 		raw        bool
 	}{
 		{"not gzip", "gzip: invalid header", []byte("not a profile at all"), true},
-		{"gzip cut short", "unexpected EOF", gzipped(t, testProfile())[:40], true},
+		{"gzip cut short", "unexpected EOF", Gzipped(t, testProfile())[:40], true},
 		{"a key cut short", "key is cut short", []byte{0x80}, false},
 		{"a varint cut short", "varint of field 12", append(pb{}.key(12, 0), 0x80), false},
 		{"bytes past the end", "bytes of field 6 run past", append(pb{}.key(6, 2), 5, 'a'), false},
@@ -178,7 +163,7 @@ func TestReadProfileErrors(t *testing.T) {
 	} {
 		data := tt.data
 		if !tt.raw {
-			data = gzipped(t, data)
+			data = Gzipped(t, data)
 		}
 		_, err := ReadProfile(bytes.NewReader(data))
 		if err == nil || !strings.Contains(err.Error(), tt.want) {
@@ -193,7 +178,7 @@ func TestReadProfileErrors(t *testing.T) {
 		{"a key outside the strings", "string index 30 in a table of 9", pb{}.varint(2, 1).bytes(3, pb{}.varint(1, 30).varint(2, 1))},
 		{"a value outside the strings", "string index 40 in a table of 9", pb{}.varint(2, 1).bytes(3, pb{}.varint(1, 1).varint(2, 40))},
 	} {
-		data := gzipped(t, slices.Concat(cpu, pb{}.bytes(2, tt.sample), table))
+		data := Gzipped(t, slices.Concat(cpu, pb{}.bytes(2, tt.sample), table))
 		if _, err := ReadProfile(bytes.NewReader(data)); err != nil {
 			t.Errorf("%s: ReadProfile error %v, want none: it skips labels", tt.name, err)
 		}

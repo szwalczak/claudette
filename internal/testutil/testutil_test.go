@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"llm/internal/dataset"
+	"llm/internal/fetch"
 	"llm/internal/tensor"
 )
 
@@ -490,5 +492,25 @@ func TestLongExperiment(t *testing.T) {
 				t.Errorf("the experiment ran: %v, want %v", ran, tt.runs)
 			}
 		})
+	}
+}
+
+// TestOASSTDir: the file of the fetch source oasst1 in a new directory is the
+// text given, gzipped, which gzip reads back whole.
+func TestOASSTDir(t *testing.T) {
+	const file = `{"message_tree_id": "t"}` + "\n"
+	dir := OASSTDir(t, file)
+	src, _ := fetch.Lookup("oasst1")
+	f, err := os.Open(filepath.Join(dir, src.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(z); err != nil || string(b) != file {
+		t.Errorf("the file reads %q, %v; want %q", b, err, file)
 	}
 }

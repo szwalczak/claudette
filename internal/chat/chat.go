@@ -1,7 +1,9 @@
 // Package chat writes conversations in the chat template of phase 12
 // (tasks/12-finetune.md): after the <|endoftext|> that opens a text, each turn
 // is its role's token, <|user|> or <|assistant|>, its text, and <|end|> (D4).
-// It also says which targets a fine-tune trains on: the replies (D6).
+// It also says which targets a fine-tune trains on: the replies (D6). And it
+// reads the conversations of OASST1, the English best path of each of its
+// trees, and splits them by tree (D3).
 package chat
 
 import (

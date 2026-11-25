@@ -1,7 +1,8 @@
 // Package testutil holds the helpers that the tests of several packages share:
 // the gates for experiments and long experiments, the loader of the real
 // corpora and a data directory with a small one, a file that cmd/fetch
-// downloads, a writer that fails, the count of the files the process has open,
+// downloads, data gzipped and a data directory with OASST1's ready trees, a
+// writer that fails, the count of the files the process has open,
 // a row of an experiment's table and the writer of its chart, one-hot matrices,
 // comparisons of numbers, a mean over the standard normal by quadrature, the
 // gradient check of float32 parameters (gradcheck.go), a reader of CPU
@@ -24,13 +25,15 @@
 // tests of diag, gpt and nn, and for LeastAllocated, and in tasks/10-gpt2.md
 // for OpenFiles, from the tests of cmd/train, and for Fetched, from the tests
 // of parquet, safetensors, tokenizer and gpt2, in tasks/10b-gpu.md for Nudged
-// and Floor, and in tasks/11-modern.md for GradStepSwiGLU, the gradient
-// check's step for a GPT with SwiGLU, and FloorFactor, which a cache that
-// rolls shares with the GPU's tests.
+// and Floor, in tasks/11-modern.md for GradStepSwiGLU, the gradient check's
+// step for a GPT with SwiGLU, and FloorFactor, which a cache that rolls
+// shares with the GPU's tests, and in tasks/12-finetune.md for Gzipped, from
+// the tests of testutil's profiles, chat and cmd/tokenize, and OASSTDir.
 package testutil
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -150,6 +153,34 @@ func CorpusDir(t testing.TB, text string) string {
 	src, _ := fetch.Lookup("shakespeare")
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, src.File), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// Gzipped returns data compressed by gzip, as a .gz file that cmd/fetch
+// downloads holds it, and as runtime/pprof writes a profile.
+func Gzipped(t testing.TB, data []byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	z := gzip.NewWriter(&b)
+	if _, err := z.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// OASSTDir returns a new data directory for t in which the file of the fetch
+// source oasst1 is file, gzipped: OASST1's ready trees, one JSON tree a line,
+// for the tests of chat and of the programs that read them.
+func OASSTDir(t testing.TB, file string) string {
+	t.Helper()
+	src, _ := fetch.Lookup("oasst1")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, src.File), Gzipped(t, []byte(file)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dir

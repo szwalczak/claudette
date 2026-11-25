@@ -13,7 +13,10 @@
 //     chunks of 1,000 characters (D12), and the chunks split as phase 4 split them;
 //   - stories, tinystories and polishstories: each is its stories, cleaned
 //     (dataset.Stories), and the stories split as D4 of tasks/08-tinystories.md
-//     splits them (dataset.StoryParts).
+//     splits them (dataset.StoryParts);
+//   - conversations, oasst: the English best path of each of OASST1's trees
+//     (chat.LoadOASST), split by tree (chat.Parts), as D3 of
+//     tasks/12-finetune.md reads and splits them. They take -gpt2 alone.
 //
 // A tokenizer of -vocab tokens is trained on the pieces of the train chunks or
 // stories (D4), which -split cuts: gpt2 is GPT-2's pre-tokenization, and none
@@ -45,6 +48,11 @@
 // tasks/10-gpt2.md). Its 50,000 merges were counted on WebText, so -show prints
 // them without counts. -gpt2 excludes -vocab, -split and -balance, which only
 // training reads, and its files are named gpt2 in the place of the size.
+// On oasst the tokenizer is GPT-2's with the chat tokens <|user|>,
+// <|assistant|> and <|end|> after <|endoftext|> (tokenizer.GPT2Chat), each
+// conversation is encoded in the chat template (chat.Template.Encode), and
+// the files are named gpt2-chat. Its bytes per token count the turns' texts
+// alone, without the template's tokens (D4 and D10 of tasks/12-finetune.md).
 //
 // Without -out it writes nothing. With -out it writes, into that directory,
 // which it creates if it has to, the tokenizer's file <name>.bpe (D11) and one
@@ -61,6 +69,7 @@
 //	go run ./cmd/tokenize -corpus pan-tadeusz -vocab 1024 -text 'Zażółć gęślą jaźń'
 //	go run ./cmd/tokenize -corpus tinystories -vocab 4096 -out data/tokens
 //	go run ./cmd/tokenize -corpus tinystories -gpt2 -out data/tokens
+//	go run ./cmd/tokenize -corpus oasst -gpt2 -out data/tokens
 package main
 
 import (
@@ -76,6 +85,7 @@ import (
 	"strings"
 	"time"
 
+	"llm/internal/chat"
 	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/gpt2"
@@ -120,7 +130,7 @@ func parse(args []string) (config, error) {
 	var cfg config
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
 	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora and GPT-2's files (go run ./cmd/fetch fills it)")
-	fs.StringVar(&cfg.corpus, "corpus", "shakespeare", "comma-separated corpora: shakespeare, pan-tadeusz; or tinystories, polishstories")
+	fs.StringVar(&cfg.corpus, "corpus", "shakespeare", "comma-separated corpora: shakespeare, pan-tadeusz; or tinystories, polishstories; or oasst, with -gpt2")
 	fs.BoolVar(&cfg.balance, "balance", false, "with two corpora, weigh each by the train bytes of the other")
 	fs.BoolVar(&cfg.gpt2, "gpt2", false, "encode with GPT-2's tokenizer, read from -data, in place of training one")
 	fs.IntVar(&cfg.vocab, "vocab", 1024, "size V of the tokenizer: the 256 bytes and V − 256 merges; on stories V − 257 and <|endoftext|>")
@@ -150,10 +160,18 @@ func names(cfg config) []string { return strings.Split(cfg.corpus, ",") }
 // corpora of cfg of one kind, so the first says which.
 func onStories(cfg config) bool { return dataset.IsStoryCorpus(names(cfg)[0]) }
 
+// onChat reports whether cfg names the corpus of conversations, chat.OASST,
+// which validate makes the only corpus of a run.
+func onChat(cfg config) bool { return slices.Contains(names(cfg), chat.OASST) }
+
 // special returns the special tokens of cfg's tokenizer: <|endoftext|> on
-// stories (D4 of tasks/08-tinystories.md) and in GPT-2's, none on texts.
+// stories (D4 of tasks/08-tinystories.md) and in GPT-2's, the chat tokens
+// after it on conversations (D4 of tasks/12-finetune.md), none on texts.
 func special(cfg config) []string {
-	if onStories(cfg) || cfg.gpt2 {
+	switch {
+	case onChat(cfg):
+		return []string{tokenizer.EndOfText, tokenizer.User, tokenizer.Assistant, tokenizer.End}
+	case onStories(cfg) || cfg.gpt2:
 		return []string{tokenizer.EndOfText}
 	}
 	return nil
@@ -178,6 +196,10 @@ func and(specials []string) string {
 func validate(cfg config) error {
 	list, stories, specials := names(cfg), onStories(cfg), special(cfg)
 	switch {
+	case onChat(cfg) && slices.ContainsFunc(list, func(name string) bool { return name != chat.OASST }):
+		return fmt.Errorf("corpus %q mixes conversations and other corpora: %s is encoded with the chat tokens, which no other corpus has", cfg.corpus, chat.OASST)
+	case onChat(cfg) && !cfg.gpt2:
+		return fmt.Errorf("corpus %s without -gpt2: its conversations are encoded by GPT-2's tokenizer with the chat tokens, not by one trained here (D4 of tasks/12-finetune.md)", chat.OASST)
 	case slices.ContainsFunc(list, func(name string) bool { return dataset.IsStoryCorpus(name) != stories }):
 		return fmt.Errorf("corpus %q mixes texts and stories: a tokenizer of stories has %s, and one of texts has not", cfg.corpus, tokenizer.EndOfText)
 	case cfg.show < 0:
@@ -201,10 +223,15 @@ func validate(cfg config) error {
 }
 
 // fileName returns the name of cfg's files (D14): what fixes the tokenizer.
-// GPT-2's is named gpt2, as recipe.LoadTokens reads it.
+// GPT-2's is named gpt2, as recipe.LoadTokens reads it, and GPT-2's with the
+// chat tokens gpt2-chat (D4 and D10 of tasks/12-finetune.md).
 func fileName(cfg config) string {
 	if cfg.gpt2 {
-		return strings.Join(names(cfg), "+") + "-gpt2"
+		name := strings.Join(names(cfg), "+") + "-gpt2"
+		if onChat(cfg) {
+			name += "-chat"
+		}
+		return name
 	}
 	name := fmt.Sprintf("%s-%d", strings.Join(names(cfg), "+"), cfg.vocab)
 	if cfg.balance {
@@ -216,25 +243,50 @@ func fileName(cfg config) string {
 	return name
 }
 
-// corpus is a corpus cut into segments, phase 4's chunks of a text or the
-// stories of a corpus of stories, with its parts and, once encoded, its tokens.
+// corpus is a corpus cut into segments, phase 4's chunks of a text, the
+// stories of a corpus of stories or the conversations of oasst, with its parts
+// and, once encoded, its tokens.
 type corpus struct {
 	name       string
-	stories    bool     // the segments are stories, each encoded with <|endoftext|> after it
-	segs       []string // the chunks or the stories
-	train, val []int    // the indices of the train and val segments
-	bytes      int      // the bytes of the whole text, or of all the stories
-	ids        []uint16 // the tokens of all the segments
-	starts     []int    // the first token of each segment
+	stories    bool                // the segments are stories, each encoded with <|endoftext|> after it
+	segs       []string            // the chunks or the stories; nil for conversations
+	convs      []chat.Conversation // the conversations, each encoded in the chat template; nil otherwise
+	train, val []int               // the indices of the train and val segments
+	bytes      int                 // the bytes of the whole text, of all the stories, or of all the turns' texts
+	ids        []uint16            // the tokens of all the segments
+	starts     []int               // the first token of each segment
 }
 
-// load reads the corpus name from dir, as a text cut into chunks or as its
-// stories.
+// load reads the corpus name from dir, as a text cut into chunks, as its
+// stories, or as its conversations.
 func load(dir, name string) (*corpus, error) {
-	if dataset.IsStoryCorpus(name) {
+	switch {
+	case name == chat.OASST:
+		return loadChat(dir)
+	case dataset.IsStoryCorpus(name):
 		return loadStories(dir, name)
 	}
 	return loadText(dir, name)
+}
+
+// loadChat reads the conversations of OASST1 from dir (chat.LoadOASST) and
+// splits them by tree (chat.Parts). Too few trees for a train and a val
+// conversation are an error, as too few stories are.
+func loadChat(dir string) (*corpus, error) {
+	trees, err := chat.LoadOASST(dir)
+	if err != nil {
+		return nil, err
+	}
+	train, val, _ := chat.Parts(len(trees))
+	if len(train) == 0 || len(val) == 0 {
+		return nil, fmt.Errorf("%s has %d conversations, too few for a train and a val split (D3 of tasks/12-finetune.md)", chat.OASST, len(trees))
+	}
+	c := &corpus{name: chat.OASST, convs: make([]chat.Conversation, len(trees)), train: train, val: val}
+	for k, tree := range trees {
+		c.convs[k] = tree.Conversation
+		c.bytes += c.segBytes(k)
+	}
+	return c, nil
 }
 
 // loadText reads, cleans and cuts the text name in dir. A text too short for a
@@ -277,7 +329,11 @@ func loadStories(dir, name string) (*corpus, error) {
 
 // describe returns the line of the report that says what c is.
 func (c *corpus) describe() string {
-	if c.stories {
+	switch {
+	case c.convs != nil:
+		return fmt.Sprintf("%s: %d bytes in %d conversations: train %d bytes in %d conversations, val %d bytes in %d conversations",
+			c.name, c.bytes, len(c.convs), c.bytesOf(c.train), len(c.train), c.bytesOf(c.val), len(c.val))
+	case c.stories:
 		return fmt.Sprintf("%s: %d bytes in %d stories: train %d bytes in %d stories, val %d bytes in %d stories",
 			c.name, c.bytes, len(c.segs), c.bytesOf(c.train), len(c.train), c.bytesOf(c.val), len(c.val))
 	}
@@ -285,21 +341,48 @@ func (c *corpus) describe() string {
 		c.name, c.bytes, len(c.segs), dataset.Chunk, c.bytesOf(c.train), c.bytesOf(c.val))
 }
 
+// segBytes returns the bytes of segment k: of its chunk or story, or of its
+// conversation's texts, without the template's tokens.
+func (c *corpus) segBytes(k int) int {
+	if c.convs == nil {
+		return len(c.segs[k])
+	}
+	n := 0
+	for _, turn := range c.convs[k] {
+		n += len(turn.Text)
+	}
+	return n
+}
+
 // bytesOf returns the bytes of the segments of part.
 func (c *corpus) bytesOf(part []int) int {
 	n := 0
 	for _, k := range part {
-		n += len(c.segs[k])
+		n += c.segBytes(k)
 	}
 	return n
 }
 
 // encode encodes c's segments with t: each chunk on its own (D12 of
-// tasks/06-bpe.md), or each story with <|endoftext|> after it, on every core
-// (tokenizer.EncodeStories). validate, or readGPT2 for GPT-2's, has made V fit
-// a uint16.
+// tasks/06-bpe.md), each story with <|endoftext|> after it, on every core
+// (tokenizer.EncodeStories), or each conversation in the chat template of t
+// (chat.Template.Encode), each turn's text on its own. validate, or readGPT2
+// for GPT-2's, has made V fit a uint16, and readGPT2 has given t the chat
+// tokens on conversations.
 func (c *corpus) encode(t *tokenizer.BPE) (err error) {
-	if c.stories {
+	switch {
+	case c.convs != nil:
+		tmpl, err := chat.NewTemplate(t)
+		if err != nil {
+			return err
+		}
+		c.ids, c.starts = nil, make([]int, len(c.convs))
+		for k, conv := range c.convs {
+			c.starts[k] = len(c.ids)
+			c.ids = append(c.ids, tmpl.Encode(conv)...)
+		}
+		return nil
+	case c.stories:
 		c.ids, c.starts, err = tokenizer.EncodeStories(t, c.segs)
 		return err
 	}
@@ -311,14 +394,19 @@ func (c *corpus) encode(t *tokenizer.BPE) (err error) {
 	return nil
 }
 
-// tokensOf returns the tokens of the segments of part, from its encoding, with
-// the <|endoftext|> of each story left out.
+// tokensOf returns the tokens of the segments of part, from its encoding,
+// with the special tokens left out: the <|endoftext|> of each story, and the
+// <|endoftext|>, role tokens and <|end|>s of each conversation, 1 + 2 a turn.
+// So they are the tokens of the bytes that bytesOf counts.
 func (c *corpus) tokensOf(part []int) int {
 	n := 0
 	for _, k := range part {
 		r := dataset.SegmentSpan(c.starts, len(c.ids), k)
 		n += r.Hi - r.Lo
-		if c.stories {
+		switch {
+		case c.convs != nil:
+			n -= 1 + 2*len(c.convs[k])
+		case c.stories:
 			n--
 		}
 	}
@@ -403,14 +491,18 @@ func trained(cfg config, cs []*corpus) (*tokenizer.BPE, []int64, string, error) 
 }
 
 // readGPT2 returns GPT-2's tokenizer, read from cfg.data (gpt2.LoadTokenizer),
-// and the line of the report that says what it is. Its merges have no counts:
-// they were counted on WebText. It returns LoadTokenizer's errors, and an
-// error for a tokenizer of more ids than a token file holds.
+// with the chat tokens on conversations (tokenizer.GPT2Chat), and the line of
+// the report that says what it is. Its merges have no counts: they were
+// counted on WebText. It returns LoadTokenizer's errors, and an error for a
+// tokenizer of more ids than a token file holds.
 func readGPT2(cfg config) (*tokenizer.BPE, string, error) {
 	start := time.Now()
 	t, err := gpt2.LoadTokenizer(cfg.data)
 	if err != nil {
 		return nil, "", err
+	}
+	if onChat(cfg) {
+		t = tokenizer.GPT2Chat(t)
 	}
 	took := time.Since(start)
 	if t.Size() > dataset.MaxVocab {
