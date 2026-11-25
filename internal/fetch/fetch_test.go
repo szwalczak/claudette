@@ -171,3 +171,19 @@ func TestGPT2Sources(t *testing.T) {
 		}
 	}
 }
+
+// TestOASSTSource: D3 of tasks/12-finetune.md, written out in full: OASST1's
+// ready trees at the revision the plan names, a commit and not a branch,
+// stored under the name the review gave the file, with the checksum it
+// checked.
+func TestOASSTSource(t *testing.T) {
+	want := Source{
+		Name:   "oasst1",
+		URL:    "https://huggingface.co/datasets/OpenAssistant/oasst1/resolve/fdf72ae0827c1cda404aff25b6603abec9e3399b/2023-04-12_oasst_ready.trees.jsonl.gz",
+		File:   "oasst1-ready-trees.jsonl.gz",
+		SHA256: "2a9a8fd343e9b28e04a895a669d3253f82d93e9c174d440199ae19d5fafbdff7",
+	}
+	if s, ok := Lookup("oasst1"); !ok || s != want {
+		t.Errorf("Lookup(%q) = %+v, %v; want %+v", "oasst1", s, ok, want)
+	}
+}

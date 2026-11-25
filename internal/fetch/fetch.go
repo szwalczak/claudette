@@ -2,7 +2,8 @@
 // verifies every file against a pinned SHA-256 checksum, so all experiments run
 // on byte-identical data. The plan is in tasks/00-foundation.md; the corpora of
 // stories joined in tasks/08-tinystories.md (D3), and with them the progress of
-// a large download; GPT-2's files and LAMBADA in tasks/10-gpt2.md (D2).
+// a large download; GPT-2's files and LAMBADA in tasks/10-gpt2.md (D2);
+// OASST1's conversations in tasks/12-finetune.md (D3).
 package fetch
 
 import (
@@ -105,6 +106,16 @@ var Sources = []Source{
 		URL:    "https://openaipublic.blob.core.windows.net/gpt-2/data/lambada_test.jsonl",
 		File:   "lambada-test.jsonl",
 		SHA256: "4aa8d02cd17c719165fc8a7887fddd641f43fcafa4b1c806ca8abc31fabdb226",
+	},
+	// OpenAssistant's conversation trees whose review finished, OASST1's
+	// "ready" trees under Apache 2.0, at a pinned revision: the conversations
+	// of phase 12's fine-tune (D3 of tasks/12-finetune.md). Its SHA-256 is
+	// Hugging Face's LFS hash of the file.
+	{
+		Name:   "oasst1",
+		URL:    huggingFace + "OpenAssistant/oasst1/resolve/fdf72ae0827c1cda404aff25b6603abec9e3399b/2023-04-12_oasst_ready.trees.jsonl.gz",
+		File:   "oasst1-ready-trees.jsonl.gz",
+		SHA256: "2a9a8fd343e9b28e04a895a669d3253f82d93e9c174d440199ae19d5fafbdff7",
 	},
 }
 

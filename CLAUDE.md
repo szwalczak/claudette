@@ -190,6 +190,10 @@ LLM_LONG=1 go test -v -run TestGQACacheCost ./internal/gpt  # GPT-2's shape with
 go test -v -run 'TestRoll|TestKVDrop' ./internal/gpt ./internal/nn  # a cache that rolls past T with RoPE: a band of attention within its floor, the window at L = 1 (phase 11 step 12)
 go test -run '^$' -bench 'PastT|KVDrop' ./internal/gpt ./internal/nn  # an id past T, Generate's shift against Roll, at S and M; a Drop of one layer's cache (step 12, about 20 s)
 LLM_LONG=1 LLM_CHARTS=tasks/11-modern go test -v -timeout 0 -run 'TestRolling$' ./internal/scaling  # M with RoPE on val past T: the window, the shift and the roll (step 12, about 5 min); TestRollSinks, where its attention goes (1 s)
+go run ./cmd/fetch oasst1                      # OASST1's ready trees, 34 MB, the conversations of phase 12's fine-tune
+LLM_LONG=1 go test -v -run 'TestGPT2Step$' ./internal/gpu  # a training step of GPT-2's shape on the GPU at t = 256 to 1,024 and B·t = 1,024 to 4,096, each in a process of its own: ids/s and the peak (phase 12 step 1, about 2.5 min, 10.7 GB at its largest)
+LLM_LONG=1 go test -v -run 'TestGPT2Head$' ./internal/gpt2  # GPT-2's LSE(z) and ‖h‖ on Shakespeare's val, and derivation 2's predictions of three new rows (phase 12 step 1, about 2 min, 2.6 GB)
+go test -v -run 'TestGPT2Weights$' ./internal/gpt2  # the size of GPT-2's weights, and η/σ_W at phase 12's four rates (step 1, about 3 s)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```
@@ -202,7 +206,7 @@ that are not libraries: programs in `cmd/`, all other code in `internal/`.
 ```
 cmd/              # programs: fetch (phase 0), micrograd (phase 2), bigram (phase 3), plot and mlp (phase 4), studio (phase 5b), tokenize (phase 6; GPT-2's tokens in phase 10), train (phase 7; -gpu in phase 10b; -norm, -act, -pos, -precision and -kv-heads in phase 11), sample (phase 9; GPT-2 in phase 10)
 internal/         # library code, importable only from inside this module
-  fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8); GPT-2's files at a pinned revision, and LAMBADA (phase 10)
+  fetch/          # dataset download and checksum verification (phase 0); TinyStories and PolishStories, and the progress of a large download (phase 8); GPT-2's files at a pinned revision, and LAMBADA (phase 10); OASST1's ready trees (phase 12)
   tensor/         # tensor, matmul, RNG (phase 1); the parallel loop of every op, the buffers a layer keeps, and the NEON kernel of arm64 (phase 8); NEON's path for a product of one row, and a B read in place by its row stride (phase 9); a B past the L2 in tiles of its columns (phase 10); bf16, a format to store numbers in, rounded to nearest or stochastically (phase 11)
   micrograd/      # scalar autograd (phase 2)
   bigram/         # the bigram model, counted and learned (phase 3); the baseline of phase 4, counted over runs of a uint16 text (phase 8); the loss of each position (phase 9)
