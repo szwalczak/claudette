@@ -3,7 +3,9 @@
 package gpt2
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"slices"
 	"strings"
@@ -75,6 +77,14 @@ const newRows = 3
 // std of a table.
 const randomRowStd = 0.02
 
+// predictedRise is derivation 2's rise of the loss of every old target of a
+// row whose old logits have the normalizer e^{lse}, when newRows new ids
+// each add e^{z} to it: ln(1 + newRows·e^{z − lse}). z is z̄ for rows at the
+// mean, 0 for rows at 0, and σ²‖h‖²/2 for rows drawn from N(0, σ²I), whose
+// e^{z_new} has the mean e^{σ²‖h‖²/2}, where ln(1 + x) being concave makes it
+// a bound on the expected rise.
+func predictedRise(z, lse float64) float64 { return softplus(math.Log(newRows) + z - lse) }
+
 // TestGPT2Head is step 1's measurement of D1 of tasks/12-finetune.md for its
 // derivation 2: GPT-2 scores Tiny Shakespeare's val as TestGPT2EvalCost does,
 // in LossesAt's batches at S = 512, through LogitsAt, with LN_f in the place
@@ -125,9 +135,9 @@ func TestGPT2Head(t *testing.T) {
 			l, zbar := lseMean(row)
 			hh := sumSquares(keep.y.Data[r*d : (r+1)*d])
 			loss += l - float64(row[b.Targets[k]])
-			atMean += softplus(math.Log(newRows) + zbar - l)
-			atZero += softplus(math.Log(newRows) - l)
-			atRandom += softplus(math.Log(newRows) + randomRowStd*randomRowStd*hh/2 - l)
+			atMean += predictedRise(zbar, l)
+			atZero += predictedRise(0, l)
+			atRandom += predictedRise(randomRowStd*randomRowStd*hh/2, l)
 			lse, mean, gap, norm = append(lse, l), append(mean, zbar), append(gap, l-zbar), append(norm, math.Sqrt(hh))
 		}
 	}
@@ -154,6 +164,138 @@ func TestGPT2Head(t *testing.T) {
 	if !(math.Abs(loss-4.1135) <= 5e-5) {
 		t.Errorf("the rows' mean loss %.6f, want phase 10's 4.1135 within half its last place", loss)
 	}
+}
+
+// growInit is a way to set the new rows of TestGPT2Grow: their numbers, and
+// the z of predictedRise for a row of mean logit z̄ and ‖h‖² = hh.
+type growInit struct {
+	name string
+	rows []float32
+	z    func(zbar, hh float64) float64
+}
+
+// TestGPT2Grow is step 4's check of derivation 2 of tasks/12-finetune.md on
+// GPT-2 itself, in a model of its own, since Grow changes it: grown by the
+// template's three rows (gpt.Model.Grow), it scores Tiny Shakespeare's val as
+// TestGPT2Head does, three times, its new rows at the mean, as Grow sets
+// them, at 0, and drawn from N(0, 0.02²) with seed 1. For every row of
+// logits z' (V + 3 of them) and LN_f's output h it reads in float64
+//   - GPT-2's loss, LSE(z) − z_y over the first V logits, whose mean must be
+//     phase 10's 4.1135 nats, so that they are GPT-2's logits;
+//   - the grown model's loss, LSE(z') − z'_y, and the rise between the two,
+//     the same for every old target of the row, and the share of the row's
+//     mass that the new ids take, 1 − e^{−rise};
+//   - derivation 2's prediction of the rise from the row's own z̄, LSE(z)
+//     and ‖h‖, as TestGPT2Head makes it (predictedRise).
+//
+// The first rows of the first batch, taken before the model grows, keep their
+// bits in the old ids' logits after it, at GPT-2's shape, where the head's
+// product is cut into tiles of columns (phase 10). At the mean every row's
+// rise is at most ln(1 + 3/V), and the mean rise is the prediction's within
+// 10⁻³ of itself: the new logit is h·μ in float32, z̄ in float64, and it logs
+// the largest gap between the two. At 0 the new logits are 0, to the bit,
+// and the rise is the prediction's within 10⁻⁹ of itself. At random it logs
+// the rise against the rise at 0 and against the concave bound, which holds
+// for the draws' expectation, not for one draw. Skips without GPT-2's files
+// or the corpus. About 6 minutes and 2.7 GB:
+//
+//	LLM_LONG=1 go test -v -run 'TestGPT2Grow$' ./internal/gpt2
+func TestGPT2Grow(t *testing.T) {
+	testutil.LongExperiment(t)
+	m, tok, err := Load(testutil.DataDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, val := shakespeareVal(t, tok)
+	keep := &lastNorm{Norm: m.Norm}
+	m.Norm = keep
+	v, d := m.Config.V, m.Config.D
+	const firstRows = 16
+	var buf gpt.Batch
+	var before []float32
+	for b := range m.Config.Batches(&buf, ids, val, evalStride) {
+		before = slices.Clone(m.LogitsAt(b.IDs, b.T, b.Rows).Data[:firstRows*v])
+		break
+	}
+
+	m.Grow(newRows)
+	w := v + newRows
+	news := m.Tok.Table.W.Data[v*d:]
+	bound := math.Log1p(newRows / float64(v))
+	const sigma2 = randomRowStd * randomRowStd
+	var log strings.Builder
+	fmt.Fprintf(&log, "GPT-2 grown by %d rows, %d rows of val at S = %d; the bound ln(1 + %d/V) = %.4g nats\n", newRows, len(val), evalStride, newRows, bound)
+	var zeroRise float64
+	for _, in := range []growInit{
+		{"the mean", slices.Clone(news), func(zbar, _ float64) float64 { return zbar }},
+		{"0", make([]float32, newRows*d), func(_, _ float64) float64 { return 0 }},
+		{fmt.Sprintf("N(0, %g²)", randomRowStd), tensor.Randn(tensor.NewRNG(1), newRows, d).Scale(randomRowStd).Data,
+			func(_, hh float64) float64 { return sigma2 * hh / 2 }},
+	} {
+		copy(news, in.rows)
+		start := time.Now()
+		var base, loss, rise, predicted, mass, worst, gap float64
+		var nonzero int
+		first := true
+		for b := range m.Config.Batches(&buf, ids, val, evalStride) {
+			z := m.LogitsAt(b.IDs, b.T, b.Rows)
+			if first {
+				for r := range firstRows {
+					if !testutil.SameBits(z.Data[r*w:r*w+v], before[r*v:(r+1)*v]) {
+						t.Fatalf("at %s, row %d of the first batch: the old ids' logits changed", in.name, r)
+					}
+				}
+				first = false
+			}
+			for k, r := range b.Rows {
+				row := z.Data[k*w : (k+1)*w]
+				l, zbar := lseMean(row[:v])
+				all, _ := lseMean(row)
+				y := float64(row[b.Targets[k]])
+				up := all - l
+				base, loss, rise, mass = base+l-y, loss+all-y, rise+up, mass-math.Expm1(-up)
+				worst = max(worst, up)
+				predicted += predictedRise(in.z(zbar, sumSquares(keep.y.Data[r*d:(r+1)*d])), l)
+				gap = max(gap, math.Abs(float64(row[v])-zbar))
+				if slices.ContainsFunc(row[v:], func(x float32) bool { return x != 0 }) {
+					nonzero++
+				}
+			}
+		}
+		n := float64(len(val))
+		base, loss, rise, predicted, mass = base/n, loss/n, rise/n, predicted/n, mass/n
+		fmt.Fprintf(&log, "new rows at %s (%v):\n", in.name, time.Since(start).Round(time.Second))
+		fmt.Fprintf(&log, "  loss %.6f nats, GPT-2's %.6f\n", loss, base)
+		fmt.Fprintf(&log, "  rise %.6g nats, the largest %.6g; derivation 2 predicts %.6g (%+.2e of it)\n", rise, worst, predicted, rise/predicted-1)
+		fmt.Fprintf(&log, "  the new ids' share of the mass %.6g\n", mass)
+		if !(math.Abs(base-4.1135) <= 5e-5) {
+			t.Errorf("at %s, GPT-2's mean loss %.6f, want phase 10's 4.1135 within half its last place", in.name, base)
+		}
+		switch in.name {
+		case "the mean":
+			fmt.Fprintf(&log, "  the largest rise is %.3g of the bound; |h·μ − z̄| at most %.3g\n", worst/bound, gap)
+			if !(worst <= bound) {
+				t.Errorf("at the mean, a row's rise %g, past the bound %g", worst, bound)
+			}
+			if !(math.Abs(rise-predicted) <= 1e-3*predicted) {
+				t.Errorf("at the mean, the rise %g, want the prediction %g within 10⁻³ of it", rise, predicted)
+			}
+		case "0":
+			zeroRise = rise
+			if nonzero > 0 {
+				t.Errorf("at 0, %d rows have a new logit other than 0", nonzero)
+			}
+			if !(math.Abs(rise-predicted) <= 1e-9*predicted) {
+				t.Errorf("at 0, the rise %.12g, want the prediction %.12g within 10⁻⁹ of it", rise, predicted)
+			}
+		default:
+			fmt.Fprintf(&log, "  %+.4g nats from the rise at 0; the concave bound is %.4g nats above the rise", rise-zeroRise, predicted-rise)
+		}
+	}
+	t.Log("\n" + log.String())
 }
 
 // sumSquares is Σ x² over xs, in float64: ‖h‖² of a row of LN_f's output.

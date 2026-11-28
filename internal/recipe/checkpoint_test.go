@@ -10,11 +10,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"llm/internal/cli"
+	"llm/internal/gpt"
+	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/trainer"
 )
@@ -116,6 +119,65 @@ func TestResume(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestResumeGrown (step 4 of tasks/12-finetune.md): a run whose model is a
+// GPT of V − 3 ids grown by 3 rows at the mean (gpt.Model.Grow), as a
+// fine-tune's is, writes checkpoints that Resume reads into New's model of V
+// ids, with no trace of the model it grew from. At step 0 the model read back
+// is the grown one, to the bit (gpt's TestGrow checks its new rows at the
+// mean); a run stopped after its point at step 0 or 20 and resumed writes the
+// log of the run straight through, and its last checkpoint, to the byte.
+// ckptRecipes' GPT, with dropout in 2 micro-batches, on a text of 8
+// characters, V = 8 grown from 5.
+func TestResumeGrown(t *testing.T) {
+	dir, tmp := testutil.CorpusDir(t, strings.Repeat("abcdefg\n", 1500)), t.TempDir()
+	r := ckptRecipes()[0]
+	c, err := Load(dir, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grown := func() *Run {
+		x := New(r, c)
+		m := gpt.New(r.gptConfig(c.Tok.Size()-3), tensor.NewRNG(r.Seed))
+		m.Grow(3)
+		x.Model = m
+		x.Opt, x.Name, x.Decay = r.optimizer(m.Params())
+		return x
+	}
+	x := grown()
+	var start [][]float32
+	for _, p := range x.Model.Params() {
+		start = append(start, slices.Clone(p.W.Data))
+	}
+	straight := filepath.Join(tmp, "straight.ckpt")
+	want := trained(t, x, c, straight, -1)
+	wantFile, err := os.ReadFile(straight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []int{0, 20} {
+		path := filepath.Join(tmp, fmt.Sprintf("stopped-%d.ckpt", stop))
+		trained(t, grown(), c, path, stop)
+		y, again, err := Resume(path, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stop == 0 {
+			for i, p := range y.Model.Params() {
+				if !testutil.SameBits(p.W.Data, start[i]) {
+					t.Errorf("read back at step 0, parameter %d is not the grown model's", i)
+				}
+			}
+		}
+		resumed := filepath.Join(tmp, fmt.Sprintf("resumed-%d.ckpt", stop))
+		if got := trained(t, y, again, resumed, -1); !bytes.Equal(got, want) {
+			t.Errorf("resumed at step %d, the log\n%s\nwant the run's straight through\n%s", stop, got, want)
+		}
+		if end, err := os.ReadFile(resumed); err != nil || !bytes.Equal(end, wantFile) {
+			t.Errorf("resumed at step %d, the last checkpoint differs from the run's straight through (%v)", stop, err)
+		}
 	}
 }
 

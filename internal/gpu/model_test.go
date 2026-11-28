@@ -14,27 +14,61 @@ import (
 	"llm/internal/testutil"
 )
 
+// modelShape is a small random model of modelShapes, and its batch.
+type modelShape struct {
+	c    gpt.Config
+	b, t int // windows, and their length
+	grow int // the rows of c.V that gpt.Model.Grow added to a model of c.V − grow; 0: none
+}
+
 // modelShapes are the small random models of step 6's tests: tied and
 // untied heads, 1 and 4 heads of attention, 1 to 3 windows of t ≤ T ids,
 // and widths and vocabularies that are no multiple of a tile or of a SIMD
-// group. The last six have phase 11's options (step 7 of
+// group. The six after the first four have phase 11's options (step 7 of
 // tasks/11-modern.md): each alone, then all three, RoPE at d_h = 8 and 6;
 // then one head of keys and values for 4 heads of queries, and two with all
-// three (step 11 there).
-var modelShapes = []struct {
-	c    gpt.Config
-	b, t int // windows, and their length
-}{
-	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2}, 3, 16},
-	{gpt.Config{V: 37, T: 16, D: 32, Heads: 1, L: 2, Untied: true}, 1, 9},
-	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}, 2, 13},
-	{gpt.Config{V: 70, T: 24, D: 24, Heads: 1, L: 1, Untied: true}, 3, 24},
-	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Norm: "rms"}, 3, 16},
-	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, Act: "swiglu"}, 2, 13},
-	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Untied: true, Pos: "rope"}, 3, 16},
-	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}), 2, 13},
-	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, KVHeads: 1}, 3, 16},
-	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, KVHeads: 2}), 2, 13},
+// three (step 11 there). The last two are grown by gpt.Model.Grow, three
+// rows at the mean of their tables, tied and untied (step 4 of
+// tasks/12-finetune.md).
+var modelShapes = []modelShape{
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2}, 3, 16, 0},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 1, L: 2, Untied: true}, 1, 9, 0},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}, 2, 13, 0},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 1, L: 1, Untied: true}, 3, 24, 0},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Norm: "rms"}, 3, 16, 0},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, Act: "swiglu"}, 2, 13, 0},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, Untied: true, Pos: "rope"}, 3, 16, 0},
+	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3}), 2, 13, 0},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2, KVHeads: 1}, 3, 16, 0},
+	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, KVHeads: 2}), 2, 13, 0},
+	{gpt.Config{V: 40, T: 16, D: 32, Heads: 4, L: 2}, 3, 16, 3},
+	{gpt.Config{V: 73, T: 24, D: 24, Heads: 1, L: 1, Untied: true}, 3, 24, 3},
+}
+
+// base is the Config of s's model before it grows: c, of c.V − grow ids.
+func (s modelShape) base() gpt.Config {
+	c := s.c
+	c.V -= s.grow
+	return c
+}
+
+// model returns randomModel of s's shape: of s.base(), grown by grow rows at
+// the mean of its tables, which keeps randomModel's biases, β and γ.
+func (s modelShape) model() *gpt.Model {
+	m := randomModel(s.base())
+	if s.grow > 0 {
+		m.Grow(s.grow)
+	}
+	return m
+}
+
+// name names s for a subtest, at windows of t ids.
+func (s modelShape) name(t int) string {
+	name := shapeName(s.c, s.b, t)
+	if s.grow > 0 {
+		name += fmt.Sprintf("_grown%d", s.grow)
+	}
+	return name
 }
 
 // allThree returns c with phase 11's three options, LLaMA's block: RMSNorm,
@@ -107,12 +141,18 @@ func randomModel(c gpt.Config) *gpt.Model {
 func newModel(t *testing.T, ctx *Context, c gpt.Config) (*gpt.Model, *Model) {
 	t.Helper()
 	m := randomModel(c)
+	return m, gpuModel(t, ctx, m)
+}
+
+// gpuModel returns the GPU's model over m, released when t ends.
+func gpuModel(t *testing.T, ctx *Context, m *gpt.Model) *Model {
+	t.Helper()
 	g, err := NewModel(ctx, m)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(g.Release)
-	return m, g
+	return g
 }
 
 // TestModelLogits: on each small model (randomModel), the GPU's logits by
@@ -124,8 +164,8 @@ func newModel(t *testing.T, ctx *Context, c gpt.Config) (*gpt.Model, *Model) {
 func TestModelLogits(t *testing.T) {
 	ctx := testContext(t)
 	for _, s := range modelShapes {
-		t.Run(shapeName(s.c, s.b, s.t), func(t *testing.T) {
-			m := randomModel(s.c)
+		t.Run(s.name(s.t), func(t *testing.T) {
+			m := s.model()
 			ids := testutil.RandomText(tensor.NewRNG(2), s.b*s.t, s.c.V)
 			cpu, delta := floor(m, func() []float32 { return m.Forward(ids, s.t).Data })
 			g, err := NewModel(ctx, m)
@@ -178,8 +218,8 @@ func TestModelLogits(t *testing.T) {
 func TestModelLoss(t *testing.T) {
 	ctx := testContext(t)
 	for _, s := range modelShapes {
-		t.Run(shapeName(s.c, s.b, s.t), func(t *testing.T) {
-			m := randomModel(s.c)
+		t.Run(s.name(s.t), func(t *testing.T) {
+			m := s.model()
 			text := testutil.RandomText(tensor.NewRNG(2), 5*s.c.T+3, s.c.V)
 			pos := testutil.Span(1, len(text))
 			type part struct {
@@ -243,8 +283,8 @@ func TestModelLoss(t *testing.T) {
 func TestModelCausality(t *testing.T) {
 	ctx := testContext(t)
 	for _, s := range modelShapes {
-		t.Run(shapeName(s.c, s.b, s.t), func(t *testing.T) {
-			_, g := newModel(t, ctx, s.c)
+		t.Run(s.name(s.t), func(t *testing.T) {
+			g := gpuModel(t, ctx, s.model())
 			rng := tensor.NewRNG(2)
 			ids := testutil.RandomText(rng, s.b*s.t, s.c.V)
 			v, last := s.c.V, (s.b-1)*s.t // the last window's first row
@@ -432,4 +472,26 @@ func TestModelChecks(t *testing.T) {
 		testutil.MustPanicWith(t, p.name+" after Release", "gpu: a pass ", p.f)
 	}
 	testutil.MustPanicWith(t, "a second Release", "gpu: Release ", g.Release)
+}
+
+// TestModelGrowAfter: a gpt.Model grown after NewModel holds tables that no
+// longer lie in the GPU's buffers, so the GPU model's passes panic before the
+// GPU sees them (D8), as gpt.Model.Grow's contract says; the GPU's model of
+// the grown model runs, and gives the CPU's logits within the floor.
+func TestModelGrowAfter(t *testing.T) {
+	ctx := testContext(t)
+	s := modelShapes[slices.IndexFunc(modelShapes, func(s modelShape) bool { return s.grow > 0 })]
+	m := randomModel(s.base())
+	g := gpuModel(t, ctx, m)
+	m.Grow(s.grow)
+	ids := testutil.RandomText(tensor.NewRNG(2), s.b*s.t, s.c.V)
+	testutil.MustPanicWith(t, "a pass after Grow", "gpu: parameter 0 ", func() { g.Forward(ids, s.t) })
+
+	cpu, delta := floor(m, func() []float32 { return m.Forward(ids, s.t).Data })
+	z := gpuModel(t, ctx, m).Forward(ids, s.t).Data
+	for i, x := range z {
+		if err := math.Abs(float64(x) - float64(cpu[i])); !(err <= testutil.FloorFactor*delta) {
+			t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g", i, x, cpu[i], err, testutil.FloorFactor*delta)
+		}
+	}
 }

@@ -729,32 +729,54 @@ func TestGradCheck(t *testing.T) {
 		if tt.long && testing.Short() {
 			continue
 		}
-		m := New(tt.c, tensor.NewRNG(1))
-		ids, ends := batch(2, tt.c, 3)
+		checkGrads(t, New(tt.c, tensor.NewRNG(1)))
+	}
+}
+
+// TestGradCheckGrown: a model grown by Grow (step 4 of tasks/12-finetune.md),
+// tied and untied, passes derivation 11's check as any model does, on a text
+// of all its ids: its new rows, equal at the mean, each get a gradient of
+// their own, as inputs and through the head.
+func TestGradCheckGrown(t *testing.T) {
+	for _, c := range []Config{small(2), untied(small(2))} {
+		m := New(c, tensor.NewRNG(1))
+		m.Grow(3)
+		checkGrads(t, m)
+	}
+}
+
+// checkGrads is derivation 11's check of every parameter of m, on 3 windows
+// of a random text of its ids, with the masks of one seed in every pass
+// (hold), at testutil.GradStepGPT, or GradStepSwiGLU for SwiGLU at its own
+// init. It fails t if the largest error passes testutil.GradTolDeep, or if a
+// parameter's gradient is 0.
+func checkGrads(t *testing.T, m *Model) {
+	t.Helper()
+	c := m.Config
+	ids, ends := batch(2, c, 3)
+	hold(m)
+	m.LossGrad(ids, ends)
+	f := func() float64 {
 		hold(m)
-		m.LossGrad(ids, ends)
-		f := func() float64 {
-			hold(m)
-			return lossOf(m, ids, ends)
+		return lossOf(m, ids, ends)
+	}
+	h := testutil.GradStepGPT
+	if c.Act == "swiglu" && c.Std == 0 {
+		h = testutil.GradStepSwiGLU
+	}
+	var worst float64
+	for i, p := range m.Params() {
+		err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, h)
+		if testutil.Larger(err, worst) {
+			worst = err
 		}
-		h := testutil.GradStepGPT
-		if tt.c.Act == "swiglu" && tt.c.Std == 0 {
-			h = testutil.GradStepSwiGLU
+		if testutil.IsZero(p.Grad.Data) {
+			t.Errorf("%+v: the gradient of parameter %d is 0", c, i)
 		}
-		var worst float64
-		for i, p := range m.Params() {
-			err := testutil.GradCheck(f, p.W.Data, p.Grad.Data, h)
-			if testutil.Larger(err, worst) {
-				worst = err
-			}
-			if testutil.IsZero(p.Grad.Data) {
-				t.Errorf("%+v: the gradient of parameter %d is 0", tt.c, i)
-			}
-		}
-		t.Logf("%+v: largest error %.1e", tt.c, worst)
-		if !(worst <= testutil.GradTolDeep) {
-			t.Errorf("%+v: largest error %v, want ≤ %v", tt.c, worst, testutil.GradTolDeep)
-		}
+	}
+	t.Logf("%+v: largest error %.1e", c, worst)
+	if !(worst <= testutil.GradTolDeep) {
+		t.Errorf("%+v: largest error %v, want ≤ %v", c, worst, testutil.GradTolDeep)
 	}
 }
 

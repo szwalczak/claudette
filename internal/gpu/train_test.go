@@ -97,8 +97,8 @@ func gradFloorOver(m *gpt.Model, ids []uint16, ends []int, seeds []uint64) (cpu 
 func TestModelGrad(t *testing.T) {
 	ctx := testContext(t)
 	for _, s := range modelShapes {
-		t.Run(shapeName(s.c, s.b, s.c.T), func(t *testing.T) {
-			m := randomModel(s.c)
+		t.Run(s.name(s.c.T), func(t *testing.T) {
+			m := s.model()
 			ids, ends := ends(2, s.c, s.b)
 			cpuGrads, deltas := gradFloor(m, ids, ends)
 			cpuRows, lossDelta := floor(m, func() []float64 { return rowLosses(m, ids, ends) })

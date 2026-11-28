@@ -16,7 +16,9 @@
 // (tasks/11-modern.md), every product with its operands in bf16 (BF16), and
 // heads of queries that share fewer heads of keys and values, GQA, with a
 // cache as many times smaller (KVHeads). With RoPE a sample's cache may roll
-// past T, a band of attention, instead of shifting (Roll, RollLosses).
+// past T, a band of attention, instead of shifting (Roll, RollLosses). Phase
+// 12 grows a trained model's vocabulary by rows at the mean of its table, the
+// chat template's tokens (Grow, grow.go, tasks/12-finetune.md).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
