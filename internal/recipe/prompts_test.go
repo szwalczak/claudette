@@ -431,7 +431,7 @@ func TestContinueScripted(t *testing.T) {
 			t.Errorf("%s: %d ids made in %d calls of Generate, want %d in 1", tt.name, m.drawn, m.calls, drawn)
 		}
 	}
-	testutil.MustPanicWith(t, "n = -1", "recipe: Continue: n = -1", func() { stories.Continue(&scripted{}, nil, nil, -1, nil) })
+	testutil.MustPanicWith(t, "n = -1", "nn: TakeUntil: n = -1", func() { stories.Continue(&scripted{}, nil, nil, -1, nil) })
 	// The function, with an end of its own: GPT-2's in the studio (step 10 of
 	// tasks/10-gpt2.md).
 	m := &scripted{script: []uint16{3, 9, 4, 7, 5}}

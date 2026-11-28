@@ -6,7 +6,10 @@
 // trees, and splits them by tree (D3). Step 7 added the batches of a
 // fine-tune (batch.go): a conversation cut to the model's window, the
 // conversations cut into batches of a budget of padded ids, and a batch as a
-// padded pass's windows (D7).
+// padded pass's windows (D7). Step 8 added the replies as an evaluation reads
+// them (reply.go): a Format, the chat template or the plain one of GPT-2's
+// baseline; the losses of a conversation's replies and of their ends; and a
+// reply drawn until the format's end (D12).
 package chat
 
 import (

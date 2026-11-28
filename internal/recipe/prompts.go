@@ -248,23 +248,12 @@ func (c *Corpus) Continue(m Model, rng *tensor.RNG, start []uint16, n int, s *nn
 //
 // Panics if n < 0, and as m.Generate does.
 func Continue(m Model, ends func(id uint16) bool, rng *tensor.RNG, start []uint16, n int, s *nn.Sampler) (ids []uint16, ended bool) {
-	if n < 0 {
-		panic(fmt.Sprintf("recipe: Continue: n = %d, want ≥ 0", n))
+	last := func(ids []uint16) bool { return ends(ids[len(ids)-1]) }
+	ids = nn.TakeUntil(m.Generate(rng, start, s), n, last) // Generate checks start and s now, even for n = 0
+	if ended = len(ids) > 0 && last(ids); ended {
+		ids = ids[:len(ids)-1]
 	}
-	gen := m.Generate(rng, start, s) // it checks start and s now, even for n = 0
-	ids = make([]uint16, 0, n)
-	if n == 0 {
-		return ids, false
-	}
-	for id := range gen {
-		if ends(id) {
-			return ids, true
-		}
-		if ids = append(ids, id); len(ids) == n {
-			break
-		}
-	}
-	return ids, false
+	return ids, ended
 }
 
 // Ends reports whether id ends a sample on c (D4 of tasks/09-inference.md):

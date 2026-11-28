@@ -113,5 +113,45 @@ func TestTake(t *testing.T) {
 			t.Errorf("%s: the sequence made %d ids, want %d", tt.name, drawn, len(tt.want))
 		}
 	}
-	testutil.MustPanicWith(t, "Take(n = -1)", "nn: Take: n = -1", func() { Take(counting(new(int), -1), -1) })
+	testutil.MustPanicWith(t, "Take(n = -1)", "nn: TakeUntil: n = -1", func() { Take(counting(new(int), -1), -1) })
+}
+
+// TestTakeUntil: the ids up to the first after which done stops, that one
+// included, made that many times and no more; done sees every prefix, in
+// order; n caps the ids whether done stops or not; n = 0 starts nothing.
+func TestTakeUntil(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		limit, n int
+		stop     uint16 // done stops after this id
+		want     []uint16
+	}{
+		{"a stop within n", -1, 10, 3, []uint16{0, 1, 2, 3}},
+		{"a stop at the first id", -1, 10, 0, []uint16{0}},
+		{"a stop as the nth id", -1, 4, 3, []uint16{0, 1, 2, 3}},
+		{"a stop after n", -1, 3, 3, []uint16{0, 1, 2}},
+		{"a sequence that ends first", 2, 10, 3, []uint16{0, 1}},
+		{"n = 0", -1, 0, 0, []uint16{}},
+	} {
+		drawn := 0
+		var seen [][]uint16
+		got := TakeUntil(counting(&drawn, tt.limit), tt.n, func(ids []uint16) bool {
+			seen = append(seen, slices.Clone(ids))
+			return ids[len(ids)-1] == tt.stop
+		})
+		if !slices.Equal(got, tt.want) || got == nil || drawn != len(tt.want) {
+			t.Errorf("%s: TakeUntil = %#v after %d ids made, want %v after %d", tt.name, got, drawn, tt.want, len(tt.want))
+		}
+		if len(seen) != len(tt.want) {
+			t.Errorf("%s: done called %d times, want once an id, %d", tt.name, len(seen), len(tt.want))
+		}
+		for i, ids := range seen {
+			if !slices.Equal(ids, tt.want[:i+1]) {
+				t.Errorf("%s: call %d of done saw %v, want %v", tt.name, i, ids, tt.want[:i+1])
+			}
+		}
+	}
+	testutil.MustPanicWith(t, "TakeUntil(n = -1)", "nn: TakeUntil: n = -1", func() {
+		TakeUntil(counting(new(int), -1), -1, func([]uint16) bool { return true })
+	})
 }

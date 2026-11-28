@@ -12,7 +12,9 @@
 // tasks/10-gpt2.md). RMSNorm, SwiGLU and rotary positions (Rotary), the Norm
 // and Activation interfaces that the models share, and the products of a
 // Linear and of attention's heads with their operands in bf16 (BF16), are
-// phase 11's (tasks/11-modern.md).
+// phase 11's (tasks/11-modern.md). The first ids of a generator up to a stop of
+// the caller's (TakeUntil), the end of a story or of a reply, came with the
+// chat model's draws (phase 12, tasks/12-finetune.md).
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in

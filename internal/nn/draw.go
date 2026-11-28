@@ -43,10 +43,29 @@ func Draw(p []float32, u float64) int {
 //   - n = 0 gives an empty slice and does not start seq
 //   - a seq that ends before n ids gives the ids it yielded
 //
+// Panics if n < 0, as TakeUntil does.
+func Take(seq iter.Seq[uint16], n int) []uint16 { return TakeUntil(seq, n, nil) }
+
+// TakeUntil is Take with a stop of the caller's: it returns the ids that seq
+// yields up to the first after which done of the ids so far reports true,
+// that one included, or the first n if done never does, and stops seq there.
+// The end of a story (recipe.Continue, D4 of tasks/09-inference.md) and the
+// end of a reply (chat.Draw, D12 of tasks/12-finetune.md) are such stops. A
+// nil done never stops, and TakeUntil is Take.
+//
+// Contract:
+//   - done is called after each id, on all the ids so far, the new one last
+//   - a seq that draws one uniform number per id it yields, as a model's
+//     generator does, has drawn len(ids) of them when TakeUntil returns, and
+//     no more: the range ends right after the last id, before seq draws
+//     another
+//   - n = 0 gives an empty slice, starts no seq and calls no done
+//   - a seq that ends first gives the ids it yielded
+//
 // Panics if n < 0.
-func Take(seq iter.Seq[uint16], n int) []uint16 {
+func TakeUntil(seq iter.Seq[uint16], n int, done func(ids []uint16) bool) []uint16 {
 	if n < 0 {
-		panic(fmt.Sprintf("nn: Take: n = %d, want ≥ 0", n))
+		panic(fmt.Sprintf("nn: TakeUntil: n = %d, want ≥ 0", n))
 	}
 	ids := make([]uint16, 0, n)
 	if n == 0 {
@@ -54,7 +73,7 @@ func Take(seq iter.Seq[uint16], n int) []uint16 {
 	}
 	for id := range seq {
 		ids = append(ids, id)
-		if len(ids) == n {
+		if done != nil && done(ids) || len(ids) == n {
 			break
 		}
 	}
