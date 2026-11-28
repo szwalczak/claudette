@@ -376,7 +376,7 @@ func TestLoadTokensErrors(t *testing.T) {
 			toks.Starts, toks.IDs = nil, nil
 			tokentest.WriteTokens(t, dir, "shakespeare-258", toks)
 		}, nil, "shakespeare has 0 tokens, too few for a val split", false},
-		{"an unknown corpus", nil, func(r *Recipe) { r.Corpus = "../shakespeare" }, `unknown corpus "../shakespeare": want one of [pan-tadeusz shakespeare polishstories tinystories]`, false},
+		{"an unknown corpus", nil, func(r *Recipe) { r.Corpus = "../shakespeare" }, `unknown corpus "../shakespeare": want one of [pan-tadeusz shakespeare polishstories tinystories oasst]`, false},
 		{"no train chunk", nil, func(r *Recipe) { r.TrainFrac = 0.09 }, "train-frac = 0.09 keeps none of the train chunks", false},
 		{"no window", nil, func(r *Recipe) { r.Context = 100000 }, "context = 100000: no window", false},
 	} {

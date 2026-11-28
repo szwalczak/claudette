@@ -11,7 +11,9 @@
 // log, which Config.Save writes and Config.From resumes (D11 and D12 of
 // tasks/08-tinystories.md). Phase 11 exported a step's micro-batches,
 // Accumulate, which gpu's benchmark of a run's step calls, so that it times
-// the trainer's own step (step 1 of tasks/11-modern.md).
+// the trainer's own step (step 1 of tasks/11-modern.md). Phase 12 added
+// batches drawn by epochs, a permutation of train each, which a fine-tune of
+// a few epochs needs (Config.Epochs, D8 of tasks/12-finetune.md).
 package trainer
 
 import (
@@ -85,9 +87,22 @@ type Model interface {
 // same model, data, optimizer and Config but its hooks, whose model and optimizer
 // m and opt now hold as they were at that point: Run then continues that run. A
 // nil From is a run from step 0, and a nil Save is never called.
+//
+// Epochs draws the batches by epochs (D8 and derivation 5 of
+// tasks/12-finetune.md): every epoch sees every train position once, where
+// draws with replacement leave e^(−E) of them unseen after E epochs. Position j
+// of step s is the q-th of the run, q = s·Batch + j, and it is element q mod n
+// of epoch ⌊q/n⌋'s permutation of train's n positions; a step may span two
+// epochs. Epoch e's permutation is drawn from a generator of its own, seeded
+// by Seed and e (epochSeed), so it is a function of the step, and a State
+// resumes it with nothing new. It keeps a permutation of n ints, so it is for
+// a train of batches, as a fine-tune's are (D9 there), or of some million
+// positions, not for TinyStories' 550 million. false is the draws of phases 4
+// to 11.
 type Config struct {
 	Batch, Steps, Every int
 	Accum               int
+	Epochs              bool
 	LR                  optim.Schedule
 	Clip                float64
 	Seed                uint64
@@ -177,7 +192,8 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // of those positions (D6 of tasks/08-tinystories.md), which Run never lists but
 // for the random train sample below. Step s = 0, 1, …, Steps−1 is
 //
-//	draw Batch positions of train, uniformly and with replacement (draw)
+//	draw Batch positions of train, uniformly and with replacement (draw),
+//	    or with Epochs the next Batch of the epochs' permutations (epochs)
 //	ZeroGrad;  ℓₛ = LossGrad(ids, batch)            at Accum = k ≤ 1, or
 //	ZeroGrad;  ℓⱼ = LossGrad(ids, batch[j·B/k : (j+1)·B/k]) for j = 0 … k−1,
 //	    ℓₛ = (1/k) Σⱼ ℓⱼ and g ← g/k (Accumulate)    at k > 1
@@ -231,7 +247,11 @@ func (p Point) Diverged() bool { return p.Stopped() || !finite(p.Val) }
 // Contract:
 //   - the draws come from tensor.NewRNG(Seed), the train sample first, unless
 //     it is c.TrainSample, and then the batches, and every sum runs in a fixed
-//     order: one seed gives the same log to the bit
+//     order: one seed gives the same log to the bit. With Epochs the batches
+//     come from the epochs' own generators, and the train sample is drawn as
+//     without them
+//   - with Epochs, positions e·n … (e+1)·n − 1 of the run are a permutation
+//     of train for every epoch e: each position once
 //   - the gradient of a batch is an unbiased estimate of the gradient of the
 //     mean loss over train, with covariance Σ/Batch (derivation 6 of
 //     tasks/04-mlp.md); not with BatchNorm, whose loss of an example depends on
@@ -303,8 +323,16 @@ func Run(m Model, ids []uint16, train dataset.Ranges, val []int, opt optim.Optim
 	}
 	params := m.Params()
 	batch := make([]int, c.Batch)
+	var by *epochs // with Epochs, the permutation of the epoch at hand
+	if c.Epochs {
+		by = &epochs{train: train, seed: c.Seed, epoch: -1}
+	}
 	for step < c.Steps && !closed(c.Done) {
-		draw(rng, train, batch)
+		if by != nil {
+			by.fill(step, batch)
+		} else {
+			draw(rng, train, batch)
+		}
 		m.ZeroGrad()
 		loss := Accumulate(m, ids, batch, c.Accum, params)
 		var norm float64
@@ -417,6 +445,71 @@ func draw(rng *tensor.RNG, train dataset.Ranges, batch []int) {
 	for k := range batch {
 		batch[k] = train.At(rng.IntN(train.Len()))
 	}
+}
+
+// epochs draws a run's batches by epochs (Config.Epochs, D8 of
+// tasks/12-finetune.md): the permutation of the epoch at hand, epoch, of
+// train's n positions, as indices of train, drawn with the batches' seed.
+type epochs struct {
+	train dataset.Ranges
+	seed  uint64
+	epoch int   // the epoch of order; −1 before the first
+	order []int // its permutation of 0 … n−1
+}
+
+// fill sets batch to the positions of step: q = step·len(batch) + j at j, which
+// is train.At(order[q mod n]) of epoch ⌊q/n⌋. It draws an epoch's permutation
+// when its first position comes, so a resumed run draws that of the epoch it
+// resumes in, as the run straight through did.
+func (e *epochs) fill(step int, batch []int) {
+	n := e.train.Len()
+	for j := range batch {
+		q := step*len(batch) + j
+		if k := q / n; k != e.epoch {
+			e.epoch, e.order = k, permutation(tensor.NewRNG(epochSeed(e.seed, k)), n, e.order)
+		}
+		batch[j] = e.train.At(e.order[q%n])
+	}
+}
+
+// permutation returns a uniform permutation of 0 … n−1 drawn with rng, in the
+// memory of dst: Fisher–Yates from the front, j = i + rng.IntN(n−i) for
+// i = 0 … n−2, as trainSample shuffles.
+func permutation(rng *tensor.RNG, n int, dst []int) []int {
+	dst = dst[:0]
+	for i := range n {
+		dst = append(dst, i)
+	}
+	for i := range n - 1 {
+		j := i + rng.IntN(n-i)
+		dst[i], dst[j] = dst[j], dst[i]
+	}
+	return dst
+}
+
+// epochSeed returns the seed of epoch e's permutation in a run whose batches'
+// seed is seed (derivation 5 of tasks/12-finetune.md): splitmix(splitmix(seed)
+// + e), splitmix being SplitMix64's step, a bijection of uint64. Seed + e would
+// give seed s's epoch 1 to seed s + 1 as its epoch 0, so the seeds of an
+// experiment would share their orders an epoch apart (D11 there); two pairs
+// here share a seed only if splitmix(s) − splitmix(s′) = e′ − e, a chance of
+// about 2⁻⁶⁴ a pair. Nor is it the seed of the run's own generator, whose
+// first draws are the train sample, which would otherwise be the first
+// epoch's first batch.
+func epochSeed(seed uint64, e int) uint64 {
+	return splitmix(splitmix(seed) + uint64(e))
+}
+
+// splitmix is SplitMix64's step (Steele, Lea and Flood 2014): z + γ, γ =
+// ⌊2⁶⁴/φ⌋ made odd, then its finalizer, two rounds of xor-shift and multiply
+// by an odd constant. Each part is a bijection of uint64, and the finalizer
+// spreads every bit of z over all 64; γ keeps the finalizer's fixed point 0
+// from making epoch 0 of seed 0 the seed 0 itself.
+func splitmix(z uint64) uint64 {
+	z += 0x9e3779b97f4a7c15
+	z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+	z = (z ^ z>>27) * 0x94d049bb133111eb
+	return z ^ z>>31
 }
 
 // trainSample returns n positions of train drawn without replacement with

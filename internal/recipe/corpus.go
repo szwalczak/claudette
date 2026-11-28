@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"llm/internal/bigram"
+	"llm/internal/chat"
 	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/tokenizer"
@@ -32,6 +33,7 @@ type Corpus struct {
 	Train   dataset.Ranges    // the positions of Split.Train in the chunks that TrainFrac keeps (step 10 of tasks/04-mlp.md)
 	Starts  []int             // the first id of each segment that the split deals: a chunk's characters or tokens, or a story's tokens
 	Stories bool              // a corpus of stories: each segment is a story and its <|endoftext|> (D4 of tasks/08-tinystories.md)
+	Chat    *Chat             // a chat corpus's conversations as the model reads them, and their batches (D7 of tasks/12-finetune.md); nil on the others
 	end     int               // on a corpus of stories, the id of <|endoftext|>
 }
 
@@ -44,7 +46,10 @@ type Corpus struct {
 // cmd/fetch or cmd/tokenize; a corpus of stories at r.Vocab = 0, a text too short
 // for a val split, a train fraction that keeps no train chunk, a GPT with no
 // window inside the train chunks and a vocabulary of more ids than a uint16 holds
-// are errors, and so is what the readers refuse.
+// are errors, and so is what the readers refuse. A chat corpus, oasst, is read
+// as tokens too, and its conversations are cut to r.Context + 1 ids and into
+// batches of r.Budget padded ids (Chat, D7 of tasks/12-finetune.md): a part
+// without a conversation that fits is its error.
 func Load(dir string, r Recipe) (*Corpus, error) {
 	read := readText
 	if r.Vocab > 0 {
@@ -55,6 +60,9 @@ func Load(dir string, r Recipe) (*Corpus, error) {
 	c, err := read(dir, r)
 	if err != nil {
 		return nil, err
+	}
+	if c.Chat != nil { // whose parts newChat has checked
+		return c, nil
 	}
 	if c.Split.Val.Len() == 0 {
 		if dataset.IsStoryCorpus(r.Corpus) {
@@ -109,17 +117,26 @@ func readText(dir string, r Recipe) (*Corpus, error) {
 // of the tokenizer of r.Vocab ids, named by that number, with the train
 // positions that r.TrainFrac keeps, whole segments drawn as on characters. Segment
 // c of a text is the tokens of chunk c, so each part holds the bytes of the same
-// chunks as on characters, and so does Train. Its errors are LoadTokens's, and
-// files of another V than r.Vocab, an error that names the command which writes
-// them.
+// chunks as on characters, and so does Train. A chat corpus's tokenizer is
+// GPT2ChatTokens, and its Chat is built (newChat). Its errors are LoadTokens's
+// and newChat's, and files of another V than r.Vocab, an error that names the
+// command which writes them.
 func readTokens(dir string, r Recipe) (*Corpus, error) {
 	name := strconv.Itoa(r.Vocab)
+	if isChat(r.Corpus) {
+		name = GPT2ChatTokens
+	}
 	c, err := LoadTokens(dir, r.Corpus, name)
 	if err != nil {
 		return nil, err
 	}
 	if v := c.Tok.Size(); v != r.Vocab {
 		return nil, fmt.Errorf("the files of %s-%s have V = %d, want vocab = %d (run %s)", r.Corpus, name, v, r.Vocab, TokenizeCommand(r.Corpus, name))
+	}
+	if isChat(r.Corpus) {
+		c.Train = c.Split.Train // train-frac is 1 (Check)
+		c.Chat, err = newChat(c, r)
+		return c, err
 	}
 	c.Train = dataset.KeepSegments(c.Split.Train, c.Starts, r.TrainFrac, dataset.SplitSeed)
 	return c, nil
@@ -137,12 +154,17 @@ const GPT2Tokens = "gpt2"
 // chunk c, and segment c of a corpus of stories is story c and its
 // <|endoftext|>, split by dataset.StorySplit (D4 of tasks/08-tinystories.md). So
 // every tokenizer's val and test hold the bytes of the same chunks or stories.
+// The chat corpus, oasst, is in the tokenizer GPT2ChatTokens alone, and its
+// segment c is conversation c, opened by <|endoftext|>, split by conversation
+// as chat.Parts deals them (D3 of tasks/12-finetune.md), whole, from position
+// 0.
 // Train is all of the train segments. The ids are the token file's, mapped once
 // for the process (mapTokens), and Bytes is counted from them, token by token,
 // without decoding them (tokenBytes).
 //
 // Errors: an unknown corpus, as dataset.Load's is, and a name that is neither
-// GPT2Tokens nor a V, since both go into a path and the command of a hint; a
+// GPT2Tokens nor a V, since both go into a path and the command of a hint, or
+// that is not GPT2ChatTokens on the chat corpus, or is on another; a
 // missing file, a token file of another tokenizer, a token file whose V is not
 // its tokenizer's, a token file of stories with fewer segments than the valid
 // file has stories and a tokenizer of stories without <|endoftext|>, which name
@@ -150,10 +172,13 @@ const GPT2Tokens = "gpt2"
 // itself.
 func LoadTokens(dir, corpus, name string) (*Corpus, error) {
 	corpora := append(dataset.Corpora(), dataset.StoryCorpora()...)
-	if !slices.Contains(corpora, corpus) {
+	if corpora = append(corpora, chat.OASST); !slices.Contains(corpora, corpus) {
 		return nil, fmt.Errorf("unknown corpus %q: want one of %v", corpus, corpora)
 	}
-	if v, err := strconv.Atoi(name); name != GPT2Tokens && (err != nil || v < 1 || strconv.Itoa(v) != name) {
+	switch v, err := strconv.Atoi(name); {
+	case isChat(corpus) != (name == GPT2ChatTokens):
+		return nil, fmt.Errorf("the tokenizer %q of %s: the chat corpus %s is in %s, and only it", name, corpus, chat.OASST, GPT2ChatTokens)
+	case name != GPT2Tokens && name != GPT2ChatTokens && (err != nil || v < 1 || strconv.Itoa(v) != name):
 		return nil, fmt.Errorf("unknown tokenizer %q: want %s or a vocabulary size", name, GPT2Tokens)
 	}
 	base := corpus + "-" + name
@@ -184,20 +209,23 @@ func LoadTokens(dir, corpus, name string) (*Corpus, error) {
 		if split, err = dataset.StorySplit(corpus, toks.Starts, len(toks.IDs)); err != nil {
 			return nil, fmt.Errorf("the tokens of %s: %w (run %s)", base, err, command)
 		}
+		split = split.From(FirstTarget)
+	} else if isChat(corpus) { // whole conversations, each its own window
+		split = dataset.SegmentSplit(toks.Starts, len(toks.IDs), chat.ValFrac, chat.TestFrac, dataset.SplitSeed)
 	} else {
-		split = dataset.SegmentSplit(toks.Starts, len(toks.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed)
+		split = dataset.SegmentSplit(toks.Starts, len(toks.IDs), dataset.ValFrac, dataset.TestFrac, dataset.SplitSeed).From(FirstTarget)
 	}
-	split = split.From(FirstTarget)
 	return &Corpus{Name: corpus, Unit: "token", Tok: tok, IDs: toks.IDs, Bytes: tokenBytes(tok, toks.IDs), Split: split, Train: split.Train,
 		Starts: toks.Starts, Stories: stories, end: end}, nil
 }
 
 // TokenizeCommand returns the command of cmd/tokenize that writes the files of
 // the tokenizer name of corpus, as LoadTokens names them, into data/tokens: the
-// hint of every error of those files.
+// hint of every error of those files. GPT2Tokens and GPT2ChatTokens are both
+// -gpt2's, which adds the chat tokens on the chat corpus.
 func TokenizeCommand(corpus, name string) string {
 	flag := "-vocab " + name
-	if name == GPT2Tokens {
+	if name == GPT2Tokens || name == GPT2ChatTokens {
 		flag = "-gpt2"
 	}
 	return fmt.Sprintf("go run ./cmd/tokenize -corpus %s %s -out data/tokens", corpus, flag)
@@ -299,10 +327,16 @@ func unchanged(was, now fs.FileInfo) bool {
 // text as ids of c's vocabulary, padded in front with the id of "\n" to n
 // ids if it is shorter, as the uint16 of a text. On a corpus of stories the ids
 // start with <|endoftext|>, which every story follows in training, so that a
-// prompt is the start of a story (D15 of tasks/08-tinystories.md). It returns an
-// error for a character of text outside the vocabulary, or for a text that needs
-// padding in a vocabulary without "\n".
+// prompt is the start of a story (D15 of tasks/08-tinystories.md). On a chat
+// corpus the text is a user's turn in the template, and the ids end with
+// <|assistant|>, so that a sample is the model's reply (chat.Template.Prompt,
+// D13 of tasks/12-finetune.md). It returns an error for a character of text
+// outside the vocabulary, or for a text that needs padding in a vocabulary
+// without "\n".
 func (c *Corpus) Prompt(text string, n int) ([]uint16, error) {
+	if c.Chat != nil { // at least <|endoftext|>, <|user|>, <|end|> and <|assistant|>, and n is a GPT's 1
+		return c.Chat.Template.Prompt(chat.Conversation{{Role: chat.User, Text: text}}), nil
+	}
 	ids, err := c.Tok.Encode(text)
 	if err != nil {
 		return nil, fmt.Errorf("prompt %q: %w", text, err)
@@ -336,8 +370,14 @@ func (c *Corpus) Baseline() (val, alpha float64) {
 // bytes of those positions, so each set of positions has its own: the poem's
 // val has 1.07789 bytes per character, and the whole poem 1.07975 (D16).
 //
+// On a chat corpus the template's tokens count their losses and no bytes
+// (chatBits).
+//
 // Panics if pos is outside c's ids.
 func (c *Corpus) BitsPerNat(pos []int) float64 {
+	if c.Chat != nil {
+		return c.chatBits(pos)
+	}
 	bits, err := tokenizer.BitsPerByte(c.Tok, c.IDs, pos, 1)
 	if err != nil {
 		panic("recipe: BitsPerNat: " + err.Error()) // it cannot be: c's ids are of c's vocabulary

@@ -22,6 +22,25 @@ import (
 // tasks/12-finetune.md).
 const gpt2T = 1024
 
+// mean returns the mean of xs.
+func mean(xs []float64) float64 {
+	var sum float64
+	for _, x := range xs {
+		sum += x
+	}
+	return sum / float64(len(xs))
+}
+
+// relSpread returns the coefficient of variation of xs, its standard deviation
+// over n (the prototype's) divided by its mean.
+func relSpread(xs []float64) float64 {
+	m, v := mean(xs), 0.0
+	for _, x := range xs {
+		v += (x - m) * (x - m)
+	}
+	return math.Sqrt(v/float64(len(xs))) / m
+}
+
 // percentile returns the value at the share p of xs sorted: xs[min(n−1,
 // ⌊p·n⌋)], the planning prototype's rule, so that its numbers compare.
 func percentile(xs []int, p float64) int {
@@ -109,6 +128,7 @@ func TestOASST(t *testing.T) {
 	exchanges := map[int]int{}
 	var ids, targets, reply, replyBytes, ends, empty, identity int
 	var longer, firstTooLong, cutConvs, cutIDs, cutReply int
+	var cutLens, cutTargets []int // each conversation's window rows and reply targets after the cut
 	for k, tr := range trees {
 		c := tr.Conversation
 		x := tmpl.Encode(c)
@@ -140,28 +160,23 @@ func TestOASST(t *testing.T) {
 		if named {
 			identity++
 		}
-		// D7's cut, which step 7 makes: whole exchanges from the start while
-		// they fit gpt2T + 1 ids; a conversation whose first does not is dropped.
+		// D7's cut (Fit): whole exchanges from the start while they fit
+		// gpt2T + 1 ids; a conversation whose first does not is dropped.
 		if len(x) > gpt2T+1 {
 			longer++
 		}
-		// Every second <|end|> closes an exchange.
-		fit, closed := 0, 0
-		for i, id := range x {
-			if id == tmpl.end {
-				if closed++; closed%2 == 0 && i+1 <= gpt2T+1 {
-					fit = i + 1
-				}
-			}
-		}
+		fit := tmpl.Fit(x, gpt2T+1)
 		if fit == 0 {
 			firstTooLong++
 			continue
 		}
 		cutConvs++
 		cutIDs += fit
+		cutLens = append(cutLens, fit-1)
+		cutTargets = append(cutTargets, 0)
 		for _, v := range w[:fit-1] {
 			cutReply += int(v)
+			cutTargets[len(cutTargets)-1] += int(v)
 		}
 	}
 	if want := 3668; n != want {
@@ -202,6 +217,31 @@ func TestOASST(t *testing.T) {
 		gpt2T+1, longer, 100*float64(longer)/float64(n), firstTooLong, cutConvs, cutIDs,
 		100*float64(cutReply)/float64(cutIDs-cutConvs), 100*float64(cutReply)/float64(cutIDs))
 	t.Logf("conversations whose replies name Open Assistant: %d", identity)
+
+	// D7's batches of all the conversations as cut, at two budgets: the
+	// prototype's counts (Second review) and its waste, from Batches.
+	for _, b := range []struct {
+		budget, batches int
+		pads, cv        float64
+	}{{4096, 342, 0.005, 0.08}, {2048, 730, 0.002, 0.12}} {
+		batches := Batches(cutLens, b.budget)
+		var padded, rows int
+		var targets []float64
+		for _, batch := range batches {
+			n := 0
+			for _, k := range batch {
+				rows += cutLens[k]
+				n += cutTargets[k]
+			}
+			padded += len(batch) * cutLens[batch[len(batch)-1]]
+			targets = append(targets, float64(n))
+		}
+		pads, cv := float64(padded-rows)/float64(padded), relSpread(targets)
+		t.Logf("budget %d: %d batches, %.2f%% of their ids pads, reply targets a batch %.0f (CV %.3f)", b.budget, len(batches), 100*pads, mean(targets), cv)
+		if len(batches) != b.batches || !(math.Abs(pads-b.pads) <= 0.0005) || !(math.Abs(cv-b.cv) <= 0.005) {
+			t.Errorf("budget %d: %d batches, pads %.4f, CV %.3f; the prototype counted %d, %.3f and %.2f", b.budget, len(batches), pads, cv, b.batches, b.pads, b.cv)
+		}
+	}
 
 	// The split by tree.
 	train, val, test := Parts(n)

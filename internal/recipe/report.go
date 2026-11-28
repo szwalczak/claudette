@@ -182,28 +182,43 @@ func (x *Run) named() string {
 // that last val, are x.Passes' if it is set, and the model's own otherwise
 // (step 8 of tasks/10b-gpu.md).
 //
+// On a chat corpus (D10 of tasks/12-finetune.md) the lines of the corpus are
+// describeChat's, with no baseline; a step is a batch, of which the report
+// counts train's, and an epoch is train's batches; and the last lines are the
+// loss on the replies of the train sample's batches and of all of val's, in
+// bits per byte of their text (chatBits).
+//
 // With x.Clock each line of the log also says the time since training began and
 // the ids per second of the steps so far, which leaves out the time of the
 // points, from the end of a step to its point: the speed of training itself
-// (D16 of tasks/08-tinystories.md). A run's lines then differ from run to run,
+// (D16 of tasks/08-tinystories.md). On a chat corpus the ids of a step are
+// the padded ids of train's mean batch. A run's lines then differ from run to run,
 // so a program that must write the same report twice leaves Clock nil. A
 // resumed run's time and steps count from where it resumed.
 func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	r, s, v := x.Recipe, c.Split, c.Tok.Size()
-	out.Printf("%s: %d %ss in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
-		c.Name, len(c.IDs), c.Unit, c.Bytes, v, math.Log(float64(v)))
-	split := c.segments() // what the split deals
-	if !c.Stories {
-		split = fmt.Sprintf("chunks of %d", dataset.Chunk)
+	if c.Chat != nil {
+		c.describeChat(out, r)
+	} else {
+		out.Printf("%s: %d %ss in %d bytes, V = %d distinct (ln V = %.4f nats)\n",
+			c.Name, len(c.IDs), c.Unit, c.Bytes, v, math.Log(float64(v)))
+		split := c.segments() // what the split deals
+		if !c.Stories {
+			split = fmt.Sprintf("chunks of %d", dataset.Chunk)
+		}
+		out.Printf("split by %s from position %d: train %d, val %d, test %d positions\n",
+			split, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
+		if r.TrainFrac < 1 {
+			out.Printf("train-frac %v: %d of the %d train positions, in whole %s\n", r.TrainFrac, c.Train.Len(), s.Train.Len(), c.segments())
+		}
+		baseline, alpha := c.Baseline()
+		out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
 	}
-	out.Printf("split by %s from position %d: train %d, val %d, test %d positions\n",
-		split, FirstTarget, s.Train.Len(), s.Val.Len(), s.Test.Len())
-	if r.TrainFrac < 1 {
-		out.Printf("train-frac %v: %d of the %d train positions, in whole %s\n", r.TrainFrac, c.Train.Len(), s.Train.Len(), c.segments())
+	from := ""
+	if r.Base != "" {
+		from = ", from " + r.Base
 	}
-	baseline, alpha := c.Baseline()
-	out.Printf("baseline: the counted bigram, alpha = %v: val %.4f\n", alpha, baseline)
-	out.Printf("model: %s: %d parameters\n", r.Shape(), x.Model.NumParams())
+	out.Printf("model: %s%s: %d parameters\n", r.Shape(), from, x.Model.NumParams())
 	if x.Passes != nil {
 		out.Printf("passes on %s, the optimizer and the samples on the CPU\n", x.Passes.Device())
 	}
@@ -217,12 +232,18 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		batch, ids = fmt.Sprintf("%d windows of %d%s, from %d", r.Batch, r.Context, micro, x.Train.Len()), r.Batch*r.Context
 		stride = fmt.Sprintf("S = %d", r.gptConfig(v).LogStride())
 	}
+	epochs := float64(r.Steps) * float64(ids) / float64(c.Train.Len())
+	if c.Chat != nil { // a step is a batch of conversations, and the speed counts their padded ids
+		padded, _ := c.Chat.padded(x.Train.List())
+		batch, ids, epochs = fmt.Sprintf("one batch, from %d", x.Train.Len()), padded/x.Train.Len(), float64(r.Steps)/float64(x.Train.Len())
+		stride = ""
+	}
 	clip := ""
 	if r.Clip > 0 {
 		clip = fmt.Sprintf(", clip at norm %v", r.Clip)
 	}
 	out.Printf("training: %d steps of %s (%.2f epochs), lr %v%s%s, %s%s, seed %d\n", r.Steps, batch,
-		float64(r.Steps)*float64(ids)/float64(c.Train.Len()), r.LR, x.When, x.named(), x.Decay, clip, r.Seed)
+		epochs, r.LR, x.When, x.named(), x.Decay, clip, r.Seed)
 	sample := x.TC.Sample(x.Train, x.Val)
 	if r.Eval > 0 {
 		out.Printf("log: samples of whole %s, at least %d positions each: val %d of %d, seed %d; train %d, seed %d\n",
@@ -251,6 +272,12 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 	last := log[len(log)-1]
 	if last.Stopped() {
 		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
+	}
+	if c.Chat != nil { // the losses of the replies of the train sample's batches and of val's
+		train, val := c.replies(sample), c.replies(x.Val)
+		c.PrintPart(out, Part{Name: "train", Nats: last.Train, Pos: train, Note: fmt.Sprintf(" (the replies of %d batches, %d targets)", len(sample), len(train))})
+		c.PrintPart(out, Part{Name: "val", Nats: last.Val, Pos: val, Note: fmt.Sprintf(" (the replies of all %d batches, %d targets)", len(x.Val), len(val))})
+		return log
 	}
 	note := fmt.Sprintf(" (a sample of %d positions)", len(sample))
 	if len(sample) == c.Train.Len() { // the sample is all of train (D7 of tasks/04-mlp.md)

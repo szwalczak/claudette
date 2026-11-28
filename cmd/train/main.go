@@ -109,7 +109,25 @@
 // (derivation 6 there), not on their bits, and two runs on the GPU give the
 // same bits. It runs -norm rms, -act swiglu and -pos rope too (step 7 of
 // tasks/11-modern.md), -precision (step 10 there) and -kv-heads (step 11
-// there). The report says where the passes ran. For example:
+// there). The report says where the passes ran.
+//
+// A fine-tune (tasks/12-finetune.md) trains on the chat corpus, -corpus oasst,
+// OASST1's conversations in GPT-2's tokens with the chat tokens, which
+// cmd/tokenize -corpus oasst -gpt2 writes. -base gpt2 starts it from GPT-2,
+// read from -data and grown by the three chat tokens at the mean of its table
+// (D5), and fills -context, -emb, -layers, -heads and -vocab from GPT-2's
+// config; a flag of them that is set must say GPT-2's own. Each conversation
+// is a window of its own, cut to its whole exchanges in -context + 1 ids, and
+// the conversations, sorted by length, are cut into batches of at most
+// -budget padded ids (D7); a step is one batch, so the corpus takes -batch 1,
+// -accum 1 and -eval 0, and every epoch takes each train batch once, in an
+// order drawn from -seed + 1 (D8). The loss is the mean over the replies' ids
+// and their <|end|>, or with -prompt-loss over every id but the pads; the
+// log's columns score the replies either way (D6), in bits per byte of their
+// text. -epochs E sets -steps to E epochs of train's batches. A fine-tune's
+// checkpoint holds the grown model, so -resume needs no file of GPT-2's.
+// -test is refused: a chat corpus's test is read once, by the final model's
+// evaluation (D12). For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
@@ -126,6 +144,8 @@
 //	go run ./cmd/train -resume s.ckpt -prompts -n 0   # the continuations of a run that saved its last point in s.ckpt
 //	go run ./cmd/train -resume s.ckpt -test -n 0      # its test split
 //	go run ./cmd/train -dropout 0 -gpu                # phase 7's run without dropout, on the GPU
+//	go run ./cmd/train -base gpt2 -corpus oasst -dropout 0 -batch 1 -budget 4096 -lr 1e-4 -beta2 0.95 -wd 0 \
+//	  -warmup 28 -epochs 3 -every 31 -clip 1 -gpu -save ft.ckpt -n 0   # GPT-2 fine-tuned on OASST1's conversations
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -136,14 +156,17 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strings"
 	"time"
 
 	"llm/internal/cli"
 	"llm/internal/gpt"
+	"llm/internal/gpt2"
 	"llm/internal/gpu"
 	"llm/internal/recipe"
+	"llm/internal/tokenizer"
 	"llm/internal/trainer"
 )
 
@@ -159,11 +182,14 @@ type config struct {
 	cpuprofile, memprofile string           // files for the profiles of the run; "" for none
 	save, resume           string           // the checkpoint to write at every point, and the one to resume; "" for none
 	gpu                    bool             // run the passes of training and evaluation on the GPU
+	epochs                 int              // on a chat corpus, the epochs that set the recipe's steps; 0: its steps as given
+	set                    map[string]bool  // the flags that the command line set (parse); nil: none
 	clock                  func() time.Time // times the progress lines; nil: no time, so that a test's output repeats
 }
 
 // own are the flags that do not fix a run, cmd/train's own: every other flag is a
-// field of the recipe, which -resume takes from its checkpoint.
+// field of the recipe, which -resume takes from its checkpoint, or -epochs,
+// which sets one.
 var own = map[string]bool{"data": true, "n": true, "prompt": true, "prompts": true, "test": true, "csv": true, "svg": true,
 	"cpuprofile": true, "memprofile": true, "save": true, "resume": true, "gpu": true}
 
@@ -182,28 +208,36 @@ func main() {
 	}
 }
 
-// parse returns the config of the command-line flags args. An error is the flag
-// package's, which it has printed to stderr with the usage, or with -resume a
-// flag that fixes a run, which it has printed alone; -h gives flag.ErrHelp.
-// Arguments after the flags are ignored.
+// parse returns the config of the command-line flags args, with the flags set
+// in cfg.set. An error is the flag package's, which it has printed to stderr
+// with the usage; or one it has printed alone: with -resume a flag that fixes a
+// run, and -steps with -epochs, which sets it. -h gives flag.ErrHelp. Arguments
+// after the flags are ignored.
 func parse(args []string) (config, error) {
 	var cfg config
 	fs := newFlags(&cfg)
-	if err := fs.Parse(args); err != nil || cfg.resume == "" {
+	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
 	var fixed []string // the flags set that fix a run, in the order of their names
+	cfg.set = map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
+		cfg.set[f.Name] = true
 		if !own[f.Name] {
 			fixed = append(fixed, f.Name)
 		}
 	})
-	if len(fixed) == 0 {
-		return cfg, nil
+	var err error
+	switch {
+	case cfg.resume != "" && len(fixed) > 0:
+		err = fmt.Errorf("-%s with -resume: the checkpoint's recipe fixes the run, and another -%s would make it another run (D12 of tasks/08-tinystories.md)",
+			fixed[0], fixed[0])
+	case cfg.set["epochs"] && cfg.set["steps"]:
+		err = errors.New("-steps with -epochs: -epochs sets the steps to that many epochs of the train batches")
 	}
-	err := fmt.Errorf("-%s with -resume: the checkpoint's recipe fixes the run, and another -%s would make it another run (D12 of tasks/08-tinystories.md)",
-		fixed[0], fixed[0])
-	fmt.Fprintln(fs.Output(), err)
+	if err != nil {
+		fmt.Fprintln(fs.Output(), err)
+	}
 	return cfg, err
 }
 
@@ -215,7 +249,8 @@ func newFlags(cfg *config) *flag.FlagSet {
 	r := &cfg.recipe
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError) // as flag.CommandLine, for the usage
 	fs.StringVar(&cfg.data, "data", "data", "directory with the corpora, and the tokens of cmd/tokenize in its tokens/")
-	fs.StringVar(&r.Corpus, "corpus", r.Corpus, "corpus: shakespeare or pan-tadeusz, or the stories of tinystories or polishstories")
+	fs.StringVar(&r.Corpus, "corpus", r.Corpus, "corpus: shakespeare or pan-tadeusz, the stories of tinystories or polishstories, or the conversations of oasst")
+	fs.StringVar(&r.Base, "base", r.Base, `the model a fine-tune starts from: "" for a GPT of its own init, or gpt2, GPT-2 from -data grown by the chat tokens, whose shape fills -context, -emb, -layers, -heads and -vocab`)
 	fs.IntVar(&r.Cut, "cut", r.Cut, "keep only the first cut characters of the corpus, with -vocab 0; 0: all")
 	fs.Float64Var(&r.TrainFrac, "train-frac", r.TrainFrac, "train on this share of the train chunks, in (0, 1], drawn at random and whole")
 	fs.IntVar(&r.Vocab, "vocab", r.Vocab, "V of the BPE tokenizer that cmd/tokenize wrote; 0: characters")
@@ -242,10 +277,13 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.Float64Var(&r.Clip, "clip", r.Clip, "clip the gradient of every step at this global norm; 0: never")
 	fs.IntVar(&r.Batch, "batch", r.Batch, "windows per minibatch B")
 	fs.IntVar(&r.Accum, "accum", r.Accum, "micro-batches of B/accum windows per step, whose gradients add up to the batch's; a divisor of B")
+	fs.IntVar(&r.Budget, "budget", r.Budget, "on a chat corpus, the padded ids of a step, B·t of each batch of conversations, at least -context")
+	fs.BoolVar(&r.PromptLoss, "prompt-loss", r.PromptLoss, "on a chat corpus, train on every id but the pads, not only on the replies; the log scores the replies either way")
 	fs.IntVar(&r.Steps, "steps", r.Steps, "number of training steps")
+	fs.IntVar(&cfg.epochs, "epochs", 0, "on a chat corpus, set -steps to this many epochs of its train batches; 0: -steps as given")
 	fs.IntVar(&r.Every, "every", r.Every, "steps between two lines of the log")
 	fs.IntVar(&r.Eval, "eval", r.Eval, "score each line's train and val on samples of whole stories or chunks of at least this many positions; 0: all of val")
-	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, seed + 2 the sample, seed + 3 and seed + 4 the samples of -eval")
+	fs.Uint64Var(&r.Seed, "seed", r.Seed, "random seed of the initialization and the masks; seed + 1 draws the batches, or on a chat corpus the order of its epochs, seed + 2 the sample, seed + 3 and seed + 4 the samples of -eval")
 	fs.IntVar(&cfg.n, "n", 500, "number of ids to sample")
 	fs.StringVar(&cfg.prompt, "prompt", "\n", `the text that the sample continues; \n stands for a newline`)
 	fs.BoolVar(&cfg.prompts, "prompts", false, "after the sample, continue the corpus's evaluation prompts: the 44 of the TinyStories paper on tinystories, the openings of 20 val stories on polishstories")
@@ -273,13 +311,27 @@ func newFlags(cfg *config) *flag.FlagSet {
 // (recipe.Load), -prompts on a corpus whose evaluation prompts recipe.Prompts
 // cannot give, a prompt that the vocabulary cannot encode, a CPU profile that
 // cannot start, -gpu where there is no GPU or at a dropout above 0 (onGPU), a
+// base that cannot be loaded (startBase) or that FromBase refuses, -epochs
+// below 0 or on a corpus that is not a chat corpus, -test on a chat corpus, a
 // checkpoint that cannot be written, which ends the run there, or the first
 // failed write. All but the last two come before anything is printed.
+//
+// A fresh fine-tune with -base loads the base first and fills the recipe's
+// shape from it (startBase); FromBase grows it into the run's model, before
+// the passes move to the GPU. The base and the CPU's first copy of the
+// weights, which the GPU's buffers replace, are then returned to the system
+// (debug.FreeOSMemory): about 1 GB each at GPT-2's size (step 1 of
+// tasks/12-finetune.md).
 func run(w io.Writer, cfg config) (err error) {
 	if cfg.n < 0 {
 		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
 	}
+	if cfg.epochs < 0 {
+		return fmt.Errorf("epochs = %d, want ≥ 0 (0: -steps as given)", cfg.epochs)
+	}
 	r, x, c := cfg.recipe, (*recipe.Run)(nil), (*recipe.Corpus)(nil)
+	var base *gpt.Model // a fresh fine-tune's base, as loaded
+	var baseTok *tokenizer.BPE
 	if cfg.resume != "" {
 		if x, c, err = recipe.Resume(cfg.resume, cfg.data); err != nil {
 			return err
@@ -291,9 +343,26 @@ func run(w io.Writer, cfg config) (err error) {
 		if err := r.Check(); err != nil {
 			return err
 		}
+		if r.Base != "" {
+			if r, base, baseTok, err = startBase(cfg.data, r, cfg.set); err != nil {
+				return err
+			}
+		}
 		if c, err = recipe.Load(cfg.data, r); err != nil {
 			return err
 		}
+		if cfg.epochs > 0 {
+			if c.Chat == nil {
+				return fmt.Errorf("-epochs on %s: epochs count the batches of a chat corpus", r.Corpus)
+			}
+			r.Steps = cfg.epochs * c.Chat.TrainBatches
+			if err := r.Check(); err != nil {
+				return fmt.Errorf("-epochs %d, %d steps: %w", cfg.epochs, r.Steps, err)
+			}
+		}
+	}
+	if cfg.test && c.Chat != nil {
+		return fmt.Errorf("-test on %s: a chat corpus's test is read once, by the final model's evaluation (D12 of tasks/12-finetune.md)", r.Corpus)
 	}
 	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
 	start, err := c.Prompt(prompt, r.Pad())
@@ -313,6 +382,11 @@ func run(w io.Writer, cfg config) (err error) {
 	defer func() { err = errors.Join(err, stop()) }()
 	if x == nil {
 		x = recipe.New(r, c)
+		if base != nil {
+			if err := x.FromBase(c, base, baseTok); err != nil {
+				return fmt.Errorf("-base %s: %w", r.Base, err)
+			}
+		}
 	}
 	if cfg.gpu {
 		g, err := onGPU(x)
@@ -320,6 +394,10 @@ func run(w io.Writer, cfg config) (err error) {
 			return fmt.Errorf("-gpu: %w", err)
 		}
 		defer g.Release()
+	}
+	if base != nil || cfg.gpu {
+		base = nil
+		debug.FreeOSMemory()
 	}
 	x.Clock = cfg.clock
 	var saved error // of the last checkpoint written, which stops the run if it is not nil
@@ -335,7 +413,7 @@ func run(w io.Writer, cfg config) (err error) {
 		return errors.Join(fmt.Errorf("checkpoint: %w", saved), out.Err())
 	}
 	last, g := log[len(log)-1], x.Scorer()
-	if !last.Diverged() && r.Eval == 0 {
+	if !last.Diverged() && r.Eval == 0 && c.Chat == nil { // a chat corpus's log scores all of val already
 		val := c.Split.Val.List()
 		c.PrintPart(out, recipe.Part{Name: "val", Nats: g.LossAt(c.IDs, val, 1), Pos: val, Note: " (S = 1)"})
 	}
@@ -361,6 +439,41 @@ func run(w io.Writer, cfg config) (err error) {
 		return err
 	}
 	return writeMemProfile(cfg.memprofile)
+}
+
+// startBase loads the base of r, a fresh fine-tune's (D10 of
+// tasks/12-finetune.md), from dir, and returns r with the shape of the base
+// grown by the chat tokens, with the base and its tokenizer: GPT-2's T, d, L and
+// h, and the V of its tokenizer with the chat tokens (tokenizer.GPT2Chat). A
+// flag of the shape that set holds, as Args writes them, must say the base's
+// own. Its errors are gpt2.Load's, which name the command that fetches a
+// missing file; a flag of the shape set to another value; and Check's of the
+// recipe so filled, such as a budget below its T.
+func startBase(dir string, r recipe.Recipe, set map[string]bool) (recipe.Recipe, *gpt.Model, *tokenizer.BPE, error) {
+	m, tok, err := gpt2.Load(dir) // Check has let only BaseGPT2 through
+	if err != nil {
+		return r, nil, nil, fmt.Errorf("-base %s: %w", r.Base, err)
+	}
+	c := m.Config
+	for _, f := range []struct {
+		name      string
+		field     *int
+		base      int
+		baseField string
+	}{
+		{"context", &r.Context, c.T, "T"}, {"emb", &r.Emb, c.D, "d"}, {"layers", &r.Layers, c.L, "L"}, {"heads", &r.Heads, c.Heads, "h"},
+		{"vocab", &r.Vocab, tokenizer.GPT2Chat(tok).Size(), "V with the chat tokens"},
+	} {
+		if set[f.name] && *f.field != f.base {
+			return r, nil, nil, fmt.Errorf("-%s %d with -base %s, whose %s is %d: the base fixes the shape (D10 of tasks/12-finetune.md)",
+				f.name, *f.field, r.Base, f.baseField, f.base)
+		}
+		*f.field = f.base
+	}
+	if err := r.Check(); err != nil {
+		return r, nil, nil, fmt.Errorf("-base %s, at context = %d: %w", r.Base, r.Context, err)
+	}
+	return r, m, tok, nil
 }
 
 // onGPU moves the GPT of x onto the GPU (D8 of tasks/10b-gpu.md):

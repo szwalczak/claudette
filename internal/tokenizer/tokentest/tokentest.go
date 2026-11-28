@@ -3,7 +3,9 @@
 // those of a text, and those of a corpus of stories (step 7 of
 // tasks/08-tinystories.md). Since step 9 of tasks/10-gpt2.md they may be in
 // the tokens of a tokenizer that the test gives, as cmd/tokenize -gpt2 writes
-// GPT-2's (Encoded).
+// GPT-2's (Encoded); since step 7 of tasks/12-finetune.md, in segments that
+// the test has encoded, as cmd/tokenize -corpus oasst -gpt2 writes
+// conversations in the chat template (Segments).
 // It is not part of testutil because the tests of tokenizer import testutil, so
 // testutil cannot import tokenizer.
 package tokentest
@@ -84,6 +86,34 @@ func Encoded(t testing.TB, dir, corpus, label string, tok *tokenizer.BPE, segs [
 		}
 		ids, starts = dataset.Uint16s(all), at
 	}
+	return write(t, dir, corpus, label, tok, ids, starts)
+}
+
+// Segments writes what cmd/tokenize -corpus corpus -out dir/tokens writes with
+// the tokenizer tok, named label, of segments that the test has encoded: the
+// tokenizer as <corpus>-<label>.bpe, and the segments' ids in a row, each
+// segment starting a new one, as <corpus>-<label>.<corpus>.tok. That is what
+// cmd/tokenize -corpus oasst -gpt2 writes of conversations, each in the chat
+// template, under the label "gpt2-chat" (step 3 of tasks/12-finetune.md);
+// tokentest cannot encode them itself, since the template's package imports
+// what imports tokentest in tests. It returns the tokens as they were
+// written, of V = tok.Size(). Each file replaces the old one by a rename.
+func Segments(t testing.TB, dir, corpus, label string, tok *tokenizer.BPE, segs [][]uint16) dataset.Tokens {
+	t.Helper()
+	var ids []uint16
+	var starts []int
+	for _, seg := range segs {
+		starts = append(starts, len(ids))
+		ids = append(ids, seg...)
+	}
+	return write(t, dir, corpus, label, tok, ids, starts)
+}
+
+// write writes tok as <corpus>-<label>.bpe in dir/tokens, and ids, cut into
+// segments at starts, as its token file <corpus>-<label>.<corpus>.tok, each
+// replacing the old one by a rename; it returns the tokens written.
+func write(t testing.TB, dir, corpus, label string, tok *tokenizer.BPE, ids []uint16, starts []int) dataset.Tokens {
+	t.Helper()
 	toks := dataset.Tokens{V: tok.Size(), Tokenizer: tokenizer.Hash(tok), Starts: starts, IDs: ids}
 	base := corpus + "-" + label
 	writeTokens(t, dir, base, corpus, toks)

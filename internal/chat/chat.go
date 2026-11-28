@@ -3,7 +3,10 @@
 // is its role's token, <|user|> or <|assistant|>, its text, and <|end|> (D4).
 // It also says which targets a fine-tune trains on: the replies (D6). And it
 // reads the conversations of OASST1, the English best path of each of its
-// trees, and splits them by tree (D3).
+// trees, and splits them by tree (D3). Step 7 added the batches of a
+// fine-tune (batch.go): a conversation cut to the model's window, the
+// conversations cut into batches of a budget of padded ids, and a batch as a
+// padded pass's windows (D7).
 package chat
 
 import (
@@ -145,7 +148,7 @@ func (t *Template) Decode(ids []uint16) (Conversation, error) {
 				t.name(ids[i]), i, tokenizer.User, tokenizer.Assistant)
 		}
 		j := i + 1
-		for j < len(ids) && !t.special(ids[j]) {
+		for j < len(ids) && !t.Special(ids[j]) {
 			j++
 		}
 		switch {
@@ -201,8 +204,10 @@ func (t *Template) AppendWeights(dst []float32, ids []uint16, all bool) []float3
 	return dst
 }
 
-// special reports whether id is one of the template's four tokens.
-func (t *Template) special(id uint16) bool {
+// Special reports whether id is one of the template's four tokens. They are
+// no text: Decode writes none of them into a turn, and a reply's bytes count
+// none of them (D12 of tasks/12-finetune.md).
+func (t *Template) Special(id uint16) bool {
 	return id == t.eot || id == t.user || id == t.assistant || id == t.end
 }
 

@@ -31,7 +31,10 @@ type snapshot struct {
 // weights. The run is phase 5's deep MLP under AdamW, clipped, in 2
 // micro-batches, with a random train sample, which a resumed run draws as the
 // first did, before its batches; for 40 steps with a point every 10, and for 35,
-// whose last point is not on a multiple of Every. Save is called at every point,
+// whose last point is not on a multiple of Every; and for 40 by epochs (D8 of
+// tasks/12-finetune.md), whose 320 positions over a train of 247 resume
+// inside the first epoch at steps 10 and 20, and at step 30 before the
+// step that starts the second. Save is called at every point,
 // step 0 included, with the log through it and the batches' generator there; a
 // resumed run calls it at the points after its own, with the whole log, and
 // reports only those.
@@ -39,9 +42,13 @@ func TestRunResumes(t *testing.T) {
 	cfg := mlp.Config{V: 7, Context: 3, Emb: 4, Hidden: 8, Layers: 2, Act: "gelu", Norm: "layer", Residual: true}
 	ids := testutil.RandomText(tensor.NewRNG(7), 300, cfg.V)
 	train, val := testutil.SpanRanges(3, 250), testutil.Span(250, 300)
-	for _, steps := range []int{40, 35} {
-		t.Run(fmt.Sprint(steps, " steps"), func(t *testing.T) {
-			tc := Config{Batch: 8, Accum: 2, Steps: steps, Every: 10, LR: optim.WarmupCosine(3e-3, 3e-4, 5, steps), Clip: 0.5, Seed: 9}
+	for _, tt := range []struct {
+		steps  int
+		epochs bool
+	}{{40, false}, {35, false}, {40, true}} {
+		steps := tt.steps
+		t.Run(fmt.Sprint(steps, " steps, epochs ", tt.epochs), func(t *testing.T) {
+			tc := Config{Batch: 8, Accum: 2, Steps: steps, Every: 10, LR: optim.WarmupCosine(3e-3, 3e-4, 5, steps), Clip: 0.5, Seed: 9, Epochs: tt.epochs}
 			build := func(seed uint64) (*mlp.Model, *optim.Adam) {
 				m := mlp.New(cfg, tensor.NewRNG(seed))
 				return m, optim.NewAdamW(m.Params(), optim.AdamBeta1, 0.95, 0.1)

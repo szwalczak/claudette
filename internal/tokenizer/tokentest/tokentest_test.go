@@ -91,3 +91,40 @@ func TestStories(t *testing.T) {
 		}
 	}
 }
+
+// TestSegments: what Segments writes reads back as the files of the corpus and
+// label given: the test's tokenizer, and one segment for each of the test's,
+// with its ids, an empty one among them.
+func TestSegments(t *testing.T) {
+	words := tokenizer.NewWords(tokenizer.SplitGPT2)
+	words.Add("ab ab ab", 1)
+	tok, _, err := tokenizer.TrainBPE(words, 2, tokenizer.EndOfText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs := [][]uint16{{258, 97, 256}, {}, {258, 257, 98}}
+	dir := t.TempDir()
+	want := tokentest.Segments(t, dir, "oasst", "gpt2-chat", tok, segs)
+	f, err := os.Open(filepath.Join(dir, "tokens", "oasst-gpt2-chat.bpe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	read, err := tokenizer.ReadBPE(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := os.Open(filepath.Join(dir, "tokens", "oasst-gpt2-chat.oasst.tok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	got, err := dataset.ReadTokens(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.V != tok.Size() || got.Tokenizer != tokenizer.Hash(tok) || tokenizer.Hash(read) != got.Tokenizer ||
+		!slices.Equal(got.IDs, slices.Concat(segs...)) || !slices.Equal(got.Starts, []int{0, 3, 3}) || !slices.Equal(want.IDs, got.IDs) {
+		t.Errorf("read back V = %d, ids %v at %v; want V = %d, %v at [0 3 3], and the tokenizer written", got.V, got.IDs, got.Starts, tok.Size(), slices.Concat(segs...))
+	}
+}
