@@ -11,3 +11,12 @@ checkpoints/
 *.test
 
 .DS_Store
+
+# private repositories of their own, kept at these paths
+tasks/
+book/
+
+# personal tool settings
+.mcp.json
+rag.config.json
+.claude/settings.local.json
