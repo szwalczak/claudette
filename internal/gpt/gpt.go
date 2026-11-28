@@ -18,7 +18,10 @@
 // cache as many times smaller (KVHeads). With RoPE a sample's cache may roll
 // past T, a band of attention, instead of shifting (Roll, RollLosses). Phase
 // 12 grows a trained model's vocabulary by rows at the mean of its table, the
-// chat template's tokens (Grow, grow.go, tasks/12-finetune.md).
+// chat template's tokens (Grow, grow.go, tasks/12-finetune.md), and trains and
+// scores batches of windows given whole, conversations padded on the right,
+// with a weight on every row, the masked loss of a fine-tune (Padded,
+// LossGradPadded and LossPadded, padded.go).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -32,7 +35,7 @@
 //     targets ids[e−T+1 : e+1], read from the whole text (D7). Training takes
 //     ends, the positions of Windows.
 //   - Losses are negative log-likelihoods in nats, the mean over the rows of a
-//     batch.
+//     batch, or the mean weighted by the rows' weights for a Padded.
 //   - Gradients accumulate, as in internal/nn: LossGrad adds into the Grad of
 //     every parameter, and ZeroGrad clears them.
 //   - A bad configuration, a window that does not fit its text and an id outside
@@ -292,6 +295,8 @@ type Model struct {
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from pass to pass.
 	inputs, targets []int          // the ids and targets of a batch's windows, as ints (cut, ints)
+	rows            []int          // the rows of weight > 0 of a Padded that LossPadded scores
+	weights         []float32      // and their weights
 	pos             []int          // the place of each row in its window
 	batch           Batch          // the batch of an evaluation (Batches)
 	e               *tensor.Tensor // E = C[x] + P[…]
@@ -610,9 +615,18 @@ func (m *Model) LossGrad(ids []uint16, ends []int) float64 { return m.lossGrad(i
 // per block, it fills them in.
 func (m *Model) lossGrad(ids []uint16, ends []int, drop *tensor.RNG, trace []Trace) float64 {
 	x, y := m.cut(ids, ends)
-	z := m.forward(x, m.Config.T, drop, trace)
+	return m.pass(x, y, m.Config.T, nil, drop, trace)
+}
+
+// pass is a training pass on the windows of t ids x, whose rows have the
+// targets y and the weights w, nil for 1 each: forward with the masks of drop,
+// nn.SoftmaxCrossEntropy's weighted mean and its dZ, and backward, which adds
+// the gradient into every Grad. It returns the loss, and fills in trace as
+// forward and backward do. The last lines of LossGrad and LossGradPadded.
+func (m *Model) pass(x, y []int, t int, w []float32, drop *tensor.RNG, trace []Trace) float64 {
+	z := m.forward(x, t, drop, trace)
 	m.dz = tensor.Reuse(m.dz, z.Shape...) // every entry written by the loss
-	loss := m.ce.Loss(z, y, nil, m.dz)
+	loss := m.ce.Loss(z, y, w, m.dz)
 	m.backward(m.dz, trace)
 	return loss
 }

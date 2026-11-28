@@ -77,6 +77,23 @@ func TestTrainAndEvaluateAllocateNoTensor(t *testing.T) {
 	noTensor(t, "a step and an evaluation", allocs, bytes, c, b, b*c.T)
 }
 
+// TestPaddedAllocatesNoTensor (D10): a training pass of a Padded and its
+// evaluation (step 5 of tasks/12-finetune.md) allocate no tensor after their
+// first: 8 windows of 2 to 48 rows padded to t = 48 < T = 64, with rows of
+// weight 0, whose evaluation picks fewer rows for the head than the pass.
+func TestPaddedAllocatesNoTensor(t *testing.T) {
+	const b, w = 8, 48
+	c := allocConfig(64, 2)
+	m := New(c, tensor.NewRNG(1))
+	p, _ := conversations(2, c, w, 0, []int{48, 40, 33, 30, 25, 17, 9, 2})
+	allocs, bytes := testutil.Allocated(2, func() {
+		m.ZeroGrad()
+		m.LossGradPadded(p)
+		m.LossPadded(p)
+	})
+	noTensor(t, "a padded pass and its evaluation", allocs, bytes, c, b, b*w)
+}
+
 // TestGenerateAllocatesNoTensor is done-when 2 of tasks/09-inference.md, as its
 // step 5 settles it. Once a sample has filled its window and shifted once, a
 // step allocates as often as a pass of one row, whose allocations are the

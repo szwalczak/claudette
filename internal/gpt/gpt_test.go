@@ -752,13 +752,20 @@ func TestGradCheckGrown(t *testing.T) {
 // parameter's gradient is 0.
 func checkGrads(t *testing.T, m *Model) {
 	t.Helper()
+	ids, ends := batch(2, m.Config, 3)
+	checkGradsOf(t, m, func() { m.LossGrad(ids, ends) }, func() float64 { return lossOf(m, ids, ends) })
+}
+
+// checkGradsOf is checkGrads on the pass lossGrad, whose loss without its
+// gradient is loss, each with the masks of hold.
+func checkGradsOf(t *testing.T, m *Model, lossGrad func(), loss func() float64) {
+	t.Helper()
 	c := m.Config
-	ids, ends := batch(2, c, 3)
 	hold(m)
-	m.LossGrad(ids, ends)
+	lossGrad()
 	f := func() float64 {
 		hold(m)
-		return lossOf(m, ids, ends)
+		return loss()
 	}
 	h := testutil.GradStepGPT
 	if c.Act == "swiglu" && c.Std == 0 {
