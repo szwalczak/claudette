@@ -136,6 +136,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 10b | The GPU, through Metal *(side phase)*  | Training and evaluation on the M3's GPU, no cgo   | ✅      |
 | 11 | Modern improvements *(optional)*       | RoPE, RMSNorm, SwiGLU, mini scaling laws           | ✅      |
 | 12 | Fine-tuning                            | SFT, chat format                                   | 🟨      |
+| 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | ⬜      |
 | 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | ⬜      |
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
 | 15 | Releasing a model with its app         | An `.app` with a model and its model card          | ⬜      |
@@ -1070,6 +1071,63 @@ fine-tuned model, then on the desktop, then released as an app. Phase 10's skipp
 studio's GPT-2, was done right after phase 10b's review: its seam (a model in the studio without
 training, `Source` and `lm`) is what all three build on.
 
+## Phase 12b: CUDA on Windows *(side phase)*
+
+Added on 2026-11-28 for the book, which covers phases 0 to 12: phase 10b runs only on a Mac,
+and most readers who have a GPU have an NVIDIA card under Windows. It is also the first step
+towards Big Claudette's CUDA (see Decisions). It comes after phase 12 and before phase 13.
+
+**Concepts:** a DLL called from Go without cgo (`syscall.LoadDLL`, `SyscallN`, the Windows x64
+calling convention, pinning Go's memory while C holds it), CUDA's driver API (a context,
+modules, streams, a kernel's launch), CUDA C compiled at run time by NVRTC without fast math
+(`--fmad=false`), memory that the CPU and the GPU do not share and the cost of a copy over PCIe,
+warps and shared memory beside Metal's SIMD groups and threadgroup memory.
+
+- **Windows first, on the CPU.** The whole module builds and its tests pass on windows/amd64.
+  Today `GOOS=windows go vet ./...` fails only on `testutil.MaxRSS`, which has no Windows
+  version. The CPU's product runs the generic Go kernel there; it is measured, and a kernel for
+  amd64 comes only if the numbers ask for one.
+- `internal/cuda`: the driver API (`nvcuda.dll`, which NVIDIA's driver installs) and NVRTC
+  (`nvrtc64_*.dll`, from the CUDA Toolkit or NVIDIA's redistributable archive), through
+  `syscall`, on windows/amd64 only, with a stub elsewhere. No cuBLAS, and no CUDA runtime API.
+- `internal/gpu` split into the model and a device: Metal's, with its bits unchanged, and
+  CUDA's. CUDA's kernels translate the four MSL files into CUDA C, and each is checked as in
+  phase 10b: the CPU's bits where the operations are the same, a bound derived before its
+  numbers elsewhere, the noise floor for a model, the gradient check for every backward kernel.
+- `cmd/train -gpu` takes the device its platform has.
+
+**Done when:**
+
+- `go test -short ./...` passes on Windows without a GPU, and with an NVIDIA card;
+- every kernel of `internal/gpu` and the GPT's gradient check pass on CUDA;
+- phase 7's run with `-gpu` on Windows lies within the floor of the CPU's log, and GPT-2 gives
+  the post's greedy text;
+- every test on the Mac gives the same bits as before.
+
+**Where it is tested.** The user's machine has no NVIDIA card.
+
+- On the Mac: the code is written there, cross-compiled with `GOOS=windows`, and the stub is
+  tested there.
+- A rented Windows VM with a T4 (AWS's g4dn.xlarge or Azure's NC4as_T4_v3, about 0.5–0.6 USD an
+  hour as of November 2026, plus Windows's licence), started for a session and stopped after it.
+  New cloud accounts usually start with a GPU quota of 0, so the quota is raised first.
+- Later, if it pays: GitHub's Windows runner with a T4 (0.102 USD a minute, for organizations
+  on the Team plan), to run the GPU's tests on each change; or a PC with an RTX card, which can
+  also boot Linux.
+
+**Decisions:**
+
+- **Kernels in CUDA C, compiled at run time by NVRTC** (the user's decision, 2026-11-28). They
+  read beside the MSL ones, as Metal's compiler compiles those; the reader installs the CUDA
+  Toolkit or NVRTC's archive. Hand-written PTX, which needs only the driver, was the other way.
+- The T4 (Turing, sm_75) has no bf16 units, so bf16 products convert to float32 as they load, as
+  on the M3. Tensor cores wait for Big Claudette.
+- Linux is out of scope. Without cgo, a Linux process must first be set up the way cgo would set
+  it up before it can call `libcuda.so` (the approach of purego's fakecgo). That is left to Big
+  Claudette's decision.
+
+Plan: `tasks/12b-cuda.md`, written when the phase starts.
+
 ## Phase 13: Conversation
 
 **Concepts:** a conversation as one text in phase 12's chat template; turns, and the end of a
@@ -1601,7 +1659,8 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
   rented H100 (~300 TFLOPS). The Ultra's month buys about 400M parameters. The H100 is Linux and
   NVIDIA, so it needs a side phase like 10b: CUDA reached from Go without cgo, our own kernels
   (no cuBLAS), bf16 on its tensor cores, and with several cards our own all-reduce of the
-  gradients. Running it on small machines takes training past Chinchilla's 20 tokens a parameter
+  gradients. Phase 12b brings CUDA's driver API and our kernels on Windows first; what is left
+  here is Linux's loader without cgo, the tensor cores and the all-reduce. Running it on small machines takes training past Chinchilla's 20 tokens a parameter
   (Llama 3 8B saw about 1,900), and weights quantized to 8 or 4 bits at release: 1B parameters
   in 4 bits are 0.5 GB, against about 16 bytes a parameter in training. Polish text may run short
   at this size. Decided after phase 20, by what Little Claudette's recipe shows.
