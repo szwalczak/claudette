@@ -285,20 +285,10 @@ func TestModelBF16(t *testing.T) {
 			if c.Untied {
 				linear[m.Head] = "the head"
 			}
-			ratio = 0
+			ratio = gradsWithin(t, grads(m), cpuGrads, deltas) // each deltas[i] a Δ_b
+
 			kept := 1.0 // the least share of a Linear's or an untied head's dW that keeps the CPU's bits
 			for i, p := range m.Params() {
-				bound := testutil.FloorFactor * deltas[i]
-				for j, x := range p.Grad.Data {
-					err := math.Abs(float64(x) - float64(cpuGrads[i][j]))
-					if !(err <= bound) {
-						t.Fatalf("parameter %d, entry %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ_b = %.3g",
-							i, j, x, cpuGrads[i][j], err, bound)
-					}
-					if bound > 0 {
-						ratio = max(ratio, err/bound)
-					}
-				}
 				if _, ok := linear[p]; ok {
 					kept = min(kept, sameShare(p.Grad.Data, cpuGrads[i], 1))
 				}

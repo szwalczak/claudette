@@ -315,7 +315,8 @@ func TestModelCausality(t *testing.T) {
 // after a W.Data, a Grad.Data or a parameter is replaced, a W.Data is cut
 // short, alone or with its Grad.Data, a block is added, or a parameter at the
 // end (D8), each restored afterwards; and at the arguments that gpt.Model
-// refuses, which add nothing to a gradient. A model works after each panic,
+// refuses, which add nothing to a gradient, the padded passes' by
+// gpt.Padded.Check, with its messages. A model works after each panic,
 // and after a panic while a pass records. A second NewModel of the same
 // gpt.Model gives the same logits, and the first model's passes panic.
 // After Release the CPU's model still gives its logits, and a pass and a
@@ -353,12 +354,20 @@ func TestModelChecks(t *testing.T) {
 	want := slices.Clone(g.Forward(ids, c.T).Data)
 	text := testutil.RandomText(tensor.NewRNG(3), 3*c.T, c.V)
 	ends := []int{c.T, 2*c.T + 1}
+	padded, _ := conversations(4, c.V, c.T/2, []int{c.T / 2, 3})
+	with := func(f func(p *gpt.Padded)) gpt.Padded {
+		p := gpt.Padded{X: slices.Clone(padded.X), Y: slices.Clone(padded.Y), T: padded.T, W: slices.Clone(padded.W)}
+		f(&p)
+		return p
+	}
 	passes := []struct {
 		name string
 		f    func()
 	}{
 		{"Forward", func() { g.Forward(ids, c.T) }},
 		{"LossGrad", func() { g.LossGrad(text, ends) }},
+		{"LossGradPadded", func() { g.LossGradPadded(padded) }},
+		{"LossPadded", func() { g.LossPadded(padded) }},
 		{"ZeroGrad", g.ZeroGrad},
 	}
 	fc := m.Blocks[0].Fc1
@@ -437,6 +446,12 @@ func TestModelChecks(t *testing.T) {
 		{"LossGrad, an end at the text's end", "gpu: LossGrad: ", func() { g.LossGrad(text, []int{len(text)}) }},
 		{"LossGrad, an input of V", "gpu: LossGrad: ", func() { g.LossGrad(badInput, []int{c.T, 2 * c.T}) }},
 		{"LossGrad, a target of V", "gpu: LossGrad: ", func() { g.LossGrad(bad, []int{len(bad) - 1}) }},
+		{"LossGradPadded, windows past T", "gpt: Padded: ", func() { g.LossGradPadded(with(func(p *gpt.Padded) { p.T = c.T + 1 })) }},
+		{"LossGradPadded, a target of V", "gpt: Padded: ", func() { g.LossGradPadded(with(func(p *gpt.Padded) { p.Y[5] = uint16(c.V) })) }},
+		{"LossGradPadded, a weight of NaN", "gpt: Padded: ", func() { g.LossGradPadded(with(func(p *gpt.Padded) { p.W[2] = float32(math.NaN()) })) }},
+		{"LossPadded, a weight too few", "gpt: Padded: ", func() { g.LossPadded(with(func(p *gpt.Padded) { p.W = p.W[1:] })) }},
+		{"LossPadded, an input of V", "gpt: Padded: ", func() { g.LossPadded(with(func(p *gpt.Padded) { p.X[c.T-1] = uint16(c.V) })) }},
+		{"LossPadded, no weight", "gpt: Padded: ", func() { g.LossPadded(with(func(p *gpt.Padded) { clear(p.W) })) }},
 	} {
 		testutil.MustPanicWith(t, tt.name, tt.prefix, tt.f)
 	}

@@ -50,7 +50,7 @@ type Padded struct {
 // finite and ≥ 0, and W > 0; all of it before any pass. A model that diverged
 // gives a loss that is not finite, without a panic, as LossGrad does.
 func (m *Model) LossGradPadded(p Padded) float64 {
-	p.check(m.Config)
+	p.Check(m.Config)
 	m.targets = dataset.AppendInts(m.targets[:0], p.Y)
 	return m.pass(m.ints(p.X), m.targets, p.T, p.W, m.drop, nil)
 }
@@ -68,7 +68,7 @@ func (m *Model) LossGradPadded(p Padded) float64 {
 //
 // Panics as LossGradPadded does.
 func (m *Model) LossPadded(p Padded) (mean, weight float64) {
-	weight = p.check(m.Config)
+	weight = p.Check(m.Config)
 	m.rows, m.targets, m.weights = m.rows[:0], m.targets[:0], m.weights[:0]
 	for r, w := range p.W {
 		if w > 0 {
@@ -80,10 +80,13 @@ func (m *Model) LossPadded(p Padded) (mean, weight float64) {
 	return m.ce.Loss(m.LogitsAt(p.X, p.T, m.rows), m.targets, m.weights, nil), weight
 }
 
-// check panics unless p fits a model of the shape c, as LossGradPadded
+// Check panics unless p fits a model of the shape c, as LossGradPadded
 // requires, and returns W = Σ_r w_r, summed in float64 in the order of the
-// rows.
-func (p Padded) check(c Config) float64 {
+// rows, as nn.SoftmaxCrossEntropy sums it: so w_r/W is the cross-entropy's
+// coefficient of row r, to the bit. The GPU's model checks its batches by it
+// too (step 6 of tasks/12-finetune.md), so both refuse the same batches with
+// the same messages.
+func (p Padded) Check(c Config) float64 {
 	n := len(p.X)
 	if p.T < 1 || p.T > c.T || n == 0 || n%p.T != 0 {
 		panic(fmt.Sprintf("gpt: Padded: %d inputs in windows of T = %d, want B ≥ 1 windows and 1 ≤ T ≤ %d", n, p.T, c.T))

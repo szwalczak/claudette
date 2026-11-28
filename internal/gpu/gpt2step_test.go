@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,8 @@ func gpt2StepBytes(c gpt.Config, b int) (cpu, gpu, arena int64) {
 }
 
 // gpt2StepChild names the environment variable that makes TestGPT2Step the
-// child process of one shape, "t,b", which takes its steps and prints them.
+// child process of one shape, "t,b", which takes its steps and prints them;
+// "t,b,padded" takes a fine-tune's steps (paddedStepper).
 const gpt2StepChild = "LLM_GPT2_STEP"
 
 // gpt2StepRun is what a child reports of its shape: the mean of each part of
@@ -173,16 +175,21 @@ func TestGPT2Step(t *testing.T) {
 				t.Logf("t = %d, B = %d: not run, its memory by derivation 4 is %.2f GB, past %.0f GB", tt, b, float64(cpu+gpu)/1e9, gpt2StepLimit/1e9)
 				continue
 			}
-			runs = append(runs, gpt2StepSpawn(t, tt, b))
+			runs = append(runs, gpt2StepSpawn(t, tt, b, false))
 		}
 	}
 	gpt2StepReport(t, runs, ctx.Device().MaxWorkingSet())
 }
 
-// gpt2StepSpawn runs the child of the shape t, b and returns what it printed.
-func gpt2StepSpawn(t *testing.T, tt, b int) gpt2StepRun {
+// gpt2StepSpawn runs the child of the shape t, b, a fine-tune's step if
+// padded, and returns what it printed.
+func gpt2StepSpawn(t *testing.T, tt, b int, padded bool) gpt2StepRun {
+	shape := fmt.Sprintf("%d,%d", tt, b)
+	if padded {
+		shape += ",padded"
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestGPT2Step$")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d,%d", gpt2StepChild, tt, b))
+	cmd.Env = append(os.Environ(), gpt2StepChild+"="+shape)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("t = %d, B = %d: %v\n%s", tt, b, err, out)
@@ -195,14 +202,21 @@ func gpt2StepSpawn(t *testing.T, tt, b int) gpt2StepRun {
 }
 
 // gpt2StepOf is the child of TestGPT2Step: the steps of the shape "t,b" on
-// the GPU, for at least 10 s after the first, and the line of gpt2StepLine.
+// the GPU, or with ",padded" a fine-tune's (paddedStepper), for at least
+// 10 s after the first, and the line of gpt2StepLine.
 func gpt2StepOf(t *testing.T, shape string) {
 	var tt, b int
-	if n, err := fmt.Sscanf(shape, "%d,%d", &tt, &b); n != 2 || err != nil {
-		t.Fatalf("%s=%q, want t,b", gpt2StepChild, shape)
+	dims, padded := strings.CutSuffix(shape, ",padded")
+	if n, err := fmt.Sscanf(dims, "%d,%d", &tt, &b); n != 2 || err != nil {
+		t.Fatalf("%s=%q, want t,b or t,b,padded", gpt2StepChild, shape)
 	}
 	ctx := testContext(t)
-	st := newStepper(t, ctx, gpt2At(tt), b, true)
+	var st stepper
+	if padded {
+		st = paddedStepper(t, ctx, tt, b)
+	} else {
+		st = newStepper(t, ctx, gpt2At(tt), b, true)
+	}
 	p := measure(st, 10*time.Second)
 	fmt.Print(gpt2StepRun{t: tt, b: b, p: p, peak: testutil.MaxRSS(t), alloc: int64(ctx.Device().Allocated())}.line())
 }
@@ -255,5 +269,61 @@ func gpt2StepReport(t *testing.T, runs []gpt2StepRun, ws int) {
 		fmt.Fprintf(&log, "AdamW on the CPU: %.2f ns a parameter, the mean of the runs (phase 10b: 1.75), %.0f ms a step at GPT-2's N = %d",
 			mean, mean*float64(n.NumParams())/1e6, n.NumParams())
 	}
+	t.Log("\n" + log.String())
+}
+
+// paddedPass is the GPU's model as a trainer.Model whose LossGrad is
+// LossGradPadded of one batch, whatever it is given: a fine-tune's pass, which
+// a stepper and measure then take as they take LossGrad's.
+type paddedPass struct {
+	*Model
+	p gpt.Padded
+}
+
+func (s paddedPass) LossGrad([]uint16, []int) float64 { return s.LossGradPadded(s.p) }
+
+// paddedStepper is a fine-tune's step at GPT-2's shape (step 6 of
+// tasks/12-finetune.md): the stepper of gpt2At(1,024), the fine-tune's
+// T, whose pass is LossGradPadded of b windows of t ids, every third row of
+// weight 0 (conversations).
+func paddedStepper(tb testing.TB, ctx *Context, t, b int) stepper {
+	s := newStepper(tb, ctx, gpt2At(1024), b, true)
+	p, _ := conversations(2, s.g.m.Config.V, t, slices.Repeat([]int{t}, b))
+	s.m = paddedPass{s.g, p}
+	return s
+}
+
+// TestGPT2PaddedStep is step 6's measurement of tasks/12-finetune.md: a
+// fine-tune's step at GPT-2's shape against step 1's, at its budget of 4,096
+// padded ids and windows of t = 256, 512 and 1,024. Each shape takes
+// TestGPT2Step's step, LossGrad at T = t, and a fine-tune's, LossGradPadded
+// of B windows of t at T = 1,024 (paddedStepper), each in a process of its
+// own, one after the other. The masked pass adds to LossGrad's only the
+// coefficients' n divisions and the weighted sum, on the CPU, and P's
+// 1,024 − t rows more for AdamW and the clipped norm, so the prediction is
+// the same time within the runs' noise. It logs each step's time and ids a
+// second, LossGrad's and the GPU's within it, their ratio, and each run's
+// memory, the peak and the device's buffers. Run alone on the machine;
+// about 1 min 45 s, and 10.7 GB at its largest shape:
+//
+//	LLM_LONG=1 go test -v -run 'TestGPT2PaddedStep$' ./internal/gpu
+func TestGPT2PaddedStep(t *testing.T) {
+	testutil.LongExperiment(t)
+	testContext(t) // skips without Metal, before any child runs
+	var log strings.Builder
+	fmt.Fprintf(&log, "%5s %3s | %8s %6s %8s %7s %6s | %8s %6s %8s %7s %6s | %6s\n",
+		"t", "B", "step", "ids/s", "LossGrad", "GPU", "memory", "step", "ids/s", "padded", "GPU", "memory", "ratio")
+	for _, tt := range gpt2StepTs {
+		b := 4096 / tt
+		plain, padded := gpt2StepSpawn(t, tt, b, false), gpt2StepSpawn(t, tt, b, true)
+		rate := func(r gpt2StepRun) float64 { return float64(r.b*r.t) / r.p.step.Seconds() }
+		gb := func(r gpt2StepRun) string { return fmt.Sprintf("%.2f", float64(r.memory())/1e9) }
+		fmt.Fprintf(&log, "%5d %3d | %8s %6.0f %8s %7s %6s | %8s %6.0f %8s %7s %6s | %6.3f\n", tt, b,
+			ms(plain.p.step), rate(plain), ms(plain.p.lossGrad), ms(plain.p.gpu), gb(plain),
+			ms(padded.p.step), rate(padded), ms(padded.p.lossGrad), ms(padded.p.gpu), gb(padded),
+			padded.p.step.Seconds()/plain.p.step.Seconds())
+	}
+	fmt.Fprintf(&log, "(a step's mean in ms: TestGPT2Step's at T = t, then the fine-tune's at T = 1,024, LossGrad's or LossGradPadded's\n"+
+		" part and the GPU's within it; memory in GB, the process's peak and the device's buffers; ratio, the fine-tune's step over step 1's)")
 	t.Log("\n" + log.String())
 }

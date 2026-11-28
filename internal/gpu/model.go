@@ -23,7 +23,10 @@ import (
 // of LossAt, LossesAt and Loss, which score the rows of the batches of
 // gpt.Config.Batches, as the CPU's model does. Step 7 gives the pass of
 // training, LossGrad, which adds the gradient into the gradients' buffer,
-// with ZeroGrad and Params: so the model is a trainer.Model. Each pass:
+// with ZeroGrad and Params: so the model is a trainer.Model. Phase 12 gives
+// the passes of a fine-tune on padded batches, LossGradPadded and
+// LossPadded, gpt.Model's on the GPU (step 6 of tasks/12-finetune.md). Each
+// pass:
 //   - checks first, by pointer, that every parameter still lies in the
 //     buffers, and panics otherwise (D8): code that replaced a W.Data would
 //     leave the GPU on numbers that the CPU no longer reads;
@@ -66,9 +69,10 @@ type Model struct {
 	blocks         []block
 	lnf            norm // LN_f
 
-	arena grown     // the matrices of a pass (layout)
-	batch gpt.Batch // the batch of an evaluation (gpt.Config.Batches)
-	keys  []uint32  // the position of each row of a training pass, the keys of dP's scatter
+	arena      grown     // the matrices of a pass (layout)
+	batch      gpt.Batch // the batch of an evaluation (gpt.Config.Batches), or LossPadded's rows of weight > 0
+	rowWeights []float32 // the weights of LossPadded's rows
+	keys       []uint32  // the position of each row of a training pass, the keys of dP's scatter
 
 	// A profile's (step 8): what each pass records, by metal.Batch.Only, nil
 	// for all; and what the last pass took.
@@ -329,40 +333,123 @@ func (g *Model) lossGrad(ids []uint16, ends []int, grad bool) float64 {
 			inputs[k*c.T+i], targets[k*c.T+i] = uint32(ids[e-c.T+i]), uint32(ids[e-c.T+i+1])
 		}
 	}
+	return g.train(a, c.T, nil, float64(n), grad)
+}
+
+// LossGradPadded returns the mean cross-entropy of the rows of p, weighed by
+// their weights, as gpt.Model.LossGradPadded does (derivation 1 of
+// tasks/12-finetune.md),
+//
+//	L = Σ_r w_r ℓ_r / W,   W = Σ_r w_r,
+//
+// and adds its gradient into the gradients' buffer: LossGrad's training pass
+// on the windows of p, of p.T ≤ T ids each, whose cross-entropy kernel
+// weighs row r by its coefficient c_r = w_r/W, divided in float64 and
+// rounded once to float32 (order). A row of weight 0 gets a dz of exactly 0.
+// Each row's loss is the kernel's, in float32, and L is summed from them in
+// float64 in the order of the rows. So the loss lies within derivation 6's
+// floor of the CPU's, taken over the rows' losses, and each gradient within
+// its own: with weights of 0 and 1 the coefficients' rounding scales the
+// whole gradient by one factor within half an ulp of 1 (derivation 8 there).
+// Gradients accumulate, and two calls on the same numbers give the same
+// bits.
+//
+// Panics as gpt.Model.LossGradPadded does, by gpt.Padded.Check, with its
+// messages, before the GPU sees the batch. A model whose numbers are not
+// finite gives a loss that is not finite, without a panic, as LossGrad does.
+func (g *Model) LossGradPadded(p gpt.Padded) float64 {
+	total := p.Check(g.m.Config)
+	n := len(p.X)
+	a := g.pass(n, p.T, n, true)
+	inputs, targets := a.ids.uint32s(), a.targets.uint32s()
+	for r := range n {
+		inputs[r], targets[r] = uint32(p.X[r]), uint32(p.Y[r])
+	}
+	return g.train(a, p.T, p.W, total, true)
+}
+
+// LossPadded returns LossGradPadded's mean L and its weight W, from an
+// evaluation's pass without a gradient, as gpt.Model.LossPadded does: only
+// the rows of weight > 0 go through the head (LogitsAt's rows), and W is
+// gpt.Padded.Check's, the CPU's to the bit. A row's logits do not depend on
+// the other rows that go through the head, nor on the pass's layout, so L
+// is LossGradPadded's loss, to the bit, and lies within the floor of the
+// CPU's LossPadded. Panics as LossGradPadded does.
+func (g *Model) LossPadded(p gpt.Padded) (mean, weight float64) {
+	weight = p.Check(g.m.Config)
+	b := &g.batch
+	b.IDs, b.T = p.X, p.T
+	b.Rows, b.Targets, g.rowWeights = b.Rows[:0], b.Targets[:0], g.rowWeights[:0]
+	for r, w := range p.W {
+		if w > 0 {
+			b.Rows = append(b.Rows, r)
+			b.Targets = append(b.Targets, int(p.Y[r]))
+			g.rowWeights = append(g.rowWeights, w)
+		}
+	}
+	return weighted(g.losses(b), g.rowWeights, weight), weight
+}
+
+// train runs the training pass a of the windows of t ids in a.ids, with
+// their targets in a.targets, and returns its mean loss, Σ_r w_r ℓ_r / total
+// (weighted), w nil weighing every row 1. With grad, it adds the gradient,
+// each row's dz weighed by w_r/total (order); without, it is the loss alone,
+// which a gradient check reads, in an evaluation's layout.
+func (g *Model) train(a acts, t int, w []float32, total float64, grad bool) float64 {
 	if grad {
-		g.order(a, n, c.T)
+		g.order(a, t, w, total)
 	}
 	g.run(func(b *metal.Batch) {
-		g.matmul(b, a.z, g.stream(b, a, c.T), false, g.head, true, 1, 0)
+		g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0)
 		if !grad {
 			g.ctx.CrossEntropy(b, a.loss, a.z, a.targets)
 			return
 		}
 		g.ctx.CrossEntropyGrad(b, a.loss, a.z, a.z, a.targets, a.coef)
-		g.backward(b, a, c.T)
+		g.backward(b, a, t)
 	})
-	return mean(a.loss.floats())
+	return weighted(a.loss.floats(), w, total)
 }
 
-// order writes what the backward pass of the training pass a, of n rows in
-// windows of t, reads beside its ids: each row's coefficient in the mean
-// loss, 1/n rounded to float32 (CrossEntropyGrad), and the orders of the
-// scatters of dC and dP (SortRows), by the rows' ids and by their positions;
-// with RoPE there is no P, and no order of positions.
-func (g *Model) order(a acts, n, t int) {
+// order writes what the backward pass of the training pass a, in windows of
+// t, reads beside its ids: each row's coefficient in the mean loss,
+// w_r/total divided in float64 and rounded once to float32, with w nil 1/n
+// (CrossEntropyGrad, derivation 8 of tasks/12-finetune.md); and the orders
+// of the scatters of dC and dP (SortRows), by the rows' ids and by their
+// positions; with RoPE there is no P, and no order of positions.
+func (g *Model) order(a acts, t int, w []float32, total float64) {
 	coef := a.coef.floats()
-	for k := range coef {
-		coef[k] = float32(1 / float64(n))
+	for r := range coef {
+		coef[r] = float32(weightOf(w, r) / total)
 	}
 	SortRows(a.orderC.uint32s(), a.ids.uint32s(), g.m.Config.V)
 	if g.rope != nil {
 		return
 	}
 	g.keys = g.keys[:0]
-	for r := range n {
+	for r := range coef {
 		g.keys = append(g.keys, uint32(r%t))
 	}
 	SortRows(a.orderP.uint32s(), g.keys, t)
+}
+
+// weightOf is the weight of row r, w[r], or 1 for w nil.
+func weightOf(w []float32, r int) float64 {
+	if w == nil {
+		return 1
+	}
+	return float64(w[r])
+}
+
+// weighted returns Σ_r w_r·ℓ_r / total of the rows' losses, summed in
+// float64 in the order of the rows, as nn.SoftmaxCrossEntropy sums them; w
+// nil weighs every row 1, which gives the bits of mean at total = n.
+func weighted(losses, w []float32, total float64) float64 {
+	var sum float64
+	for r, l := range losses {
+		sum += weightOf(w, r) * float64(l)
+	}
+	return sum / total
 }
 
 // losses runs the windows of the batch b forward and returns the loss of

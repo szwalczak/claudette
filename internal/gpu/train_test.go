@@ -66,16 +66,42 @@ func gradFloor(m *gpt.Model, ids []uint16, ends []int) (cpu [][]float32, deltas 
 // gradFloorOver is gradFloor with the weights nudged from each of seeds in
 // turn, each Δ the largest of theirs (derivation 11 of tasks/11-modern.md).
 func gradFloorOver(m *gpt.Model, ids []uint16, ends []int, seeds []uint64) (cpu [][]float32, deltas []float64) {
+	return passFloor(m, seeds, func() { m.LossGrad(ids, ends) })
+}
+
+// passFloor is gradFloorOver of any training pass of m, which adds its
+// gradient: LossGrad's, or LossGradPadded's (step 6 of tasks/12-finetune.md).
+func passFloor(m *gpt.Model, seeds []uint64, pass func()) (cpu [][]float32, deltas []float64) {
 	for _, p := range m.Params() {
 		g, delta := floorOver(m, seeds, func() []float32 {
 			m.ZeroGrad()
-			m.LossGrad(ids, ends)
+			pass()
 			return p.Grad.Data
 		})
 		cpu, deltas = append(cpu, g), append(deltas, delta)
 	}
 	m.ZeroGrad()
 	return cpu, deltas
+}
+
+// gradsWithin fails t at the first entry of a gradient of got, the GPU's,
+// that lies past 10·Δ of want's entry, Δ that parameter's floor in deltas
+// (derivation 6), and returns the largest ratio of an error to 10·Δ.
+func gradsWithin[F float32 | float64](t *testing.T, got [][]float32, want [][]F, deltas []float64) (ratio float64) {
+	t.Helper()
+	for i, gr := range got {
+		bound := testutil.FloorFactor * deltas[i]
+		for j, x := range gr {
+			err := math.Abs(float64(x) - float64(want[i][j]))
+			if !(err <= bound) {
+				t.Fatalf("parameter %d, entry %d: the GPU's %g, want %g, %.3g apart, past 10·Δ = %.3g", i, j, x, want[i][j], err, bound)
+			}
+			if bound > 0 {
+				ratio = max(ratio, err/bound)
+			}
+		}
+	}
+	return ratio
 }
 
 // TestModelGrad: on each small model (randomModel), at B windows of T, the
@@ -118,20 +144,7 @@ func TestModelGrad(t *testing.T) {
 			g.ZeroGrad()
 			loss := g.LossGrad(ids, ends)
 			once := grads(m)
-			var ratio float64
-			for i, gr := range once {
-				bound := testutil.FloorFactor * deltas[i]
-				for j, x := range gr {
-					err := math.Abs(float64(x) - float64(cpuGrads[i][j]))
-					if !(err <= bound) {
-						t.Fatalf("parameter %d, entry %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g",
-							i, j, x, cpuGrads[i][j], err, bound)
-					}
-					if bound > 0 {
-						ratio = max(ratio, err/bound)
-					}
-				}
-			}
+			ratio := gradsWithin(t, once, cpuGrads, deltas)
 			if err := math.Abs(loss - cpuLoss); !(err <= testutil.FloorFactor*lossDelta) {
 				t.Errorf("loss: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", loss, cpuLoss, testutil.FloorFactor*lossDelta)
 			}
