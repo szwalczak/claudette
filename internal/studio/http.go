@@ -54,7 +54,10 @@ const eventGap = 250 * time.Millisecond
 //     /api/load takes.
 //   - POST /api/sample takes {"model", "prompt", "n", "seed", "temp", "topk",
 //     "topp"}, the last three a sampler's settings, 1, 0 and 1 if left out, and
-//     answers {"text", "step"}; POST /api/score takes {"model", "text"} and
+//     answers s.Sample's Drawn, {"prompt", "text", "step"}, the prompt and the
+//     text each a list of pieces {"text"}, or {"text", "special": true} for a
+//     special token by its name (step 11 of tasks/12-finetune.md); POST
+//     /api/score takes {"model", "text"} and
 //     answers s.Score of it. The model is a Source: "gpt2" for GPT-2, and the
 //     session's model if left out (step 10 of tasks/10-gpt2.md).
 //   - GET /chart/{name}.svg is s.Chart(name), and GET
@@ -129,15 +132,12 @@ func Handler(s *Session) http.Handler {
 			fail(w, err)
 			return
 		}
-		text, step, err := s.Sample(q.Model, q.Prompt, q.N, q.Seed, &nn.Sampler{Temp: q.Temp, TopK: q.TopK, TopP: q.TopP})
+		d, err := s.Sample(q.Model, q.Prompt, q.N, q.Seed, &nn.Sampler{Temp: q.Temp, TopK: q.TopK, TopP: q.TopP})
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		reply(w, http.StatusOK, struct {
-			Text string `json:"text"`
-			Step int    `json:"step"`
-		}{text, step})
+		reply(w, http.StatusOK, d)
 	})
 	mux.HandleFunc("POST /api/score", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {

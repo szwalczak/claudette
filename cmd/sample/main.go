@@ -46,6 +46,22 @@
 // continues the corpus's evaluation prompts, as below. -corpus needs -gpt2, and
 // -prompts with -gpt2 needs -corpus.
 //
+// -chat q asks a chat model, the checkpoint of a fine-tune on the chat corpus
+// oasst (cmd/train -base gpt2, tasks/12-finetune.md), the question q, in which
+// \n stands for a newline, in place of -prompt (D13 there). The prompt is q as
+// a user's turn in the chat template, after which the model's turn opens,
+//
+//	<|endoftext|><|user|>q<|end|><|assistant|>
+//
+// and it is printed so, the template's tokens by their names, before "▸". The
+// sample is the model's reply, which with -stop the first <|end|> that it
+// writes ends, unwritten. A reply runs at most to the end of the window, T ids,
+// since past it the model would no longer read the question (D12 there), or
+// -n ids if those are fewer; without -n, to the end of the window. With
+// -stop=false the sample goes on past <|end|>, into the user's next turn that
+// the model makes up, every special token by its name. A chat model takes
+// -chat, not -prompt or -prompts, and -chat needs a chat model.
+//
 // -prompts continues the corpus's evaluation prompts instead: the 44 of the
 // TinyStories paper on tinystories, and the openings of 20 val stories on
 // polishstories (recipe.Prompts). Each is continued -seeds k times, with the
@@ -60,14 +76,17 @@
 // Every flag is checked before anything loads; a bad one, a checkpoint that
 // Resume refuses, GPT-2's files that gpt2.Load refuses, a corpus of GPT-2's
 // tokens that recipe.LoadTokens refuses or that another tokenizer cut, a model
-// that diverged, a prompt that the vocabulary cannot encode and a corpus without
-// evaluation prompts are errors before anything is printed. For example:
+// that diverged, a prompt that the vocabulary cannot encode, a corpus without
+// evaluation prompts, a chat model without -chat or -chat without one, and a
+// question that fills the window are errors before anything is printed. For
+// example:
 //
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once upon a time' -temp 0.8 -topp 0.95
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompts -temp 0.7 -seeds 10   # the 44, as the sweep draws them
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once' -n 1000 -cache=false   # through Sample, to compare
 //	go run ./cmd/sample -gpt2 -prompt 'I enjoy walking with my cute dog' -temp 0 -n 40   # the post's greedy text
 //	go run ./cmd/sample -gpt2 -corpus tinystories -prompts -topk 10   # GPT-2 on the 44, at M's setting
+//	go run ./cmd/sample -ckpt checkpoints/phase12/final.ckpt -chat 'What is a prime?' -topp 0.95   # phase 12's chat model, at its sampler
 package main
 
 import (
@@ -81,6 +100,7 @@ import (
 	"time"
 
 	"llm/internal/cli"
+	"llm/internal/dataset"
 	"llm/internal/fetch"
 	"llm/internal/gpt2"
 	"llm/internal/nn"
@@ -95,7 +115,9 @@ type config struct {
 	gpt2       bool             // sample GPT-2, read from data, in place of a checkpoint
 	corpus     string           // with gpt2, the corpus in GPT-2's tokens whose conventions it takes; "": none
 	prompt     string           // the text the sample continues, with \n for a newline
+	chat       string           // with a chat model, the user's turn that it replies to, in place of prompt, with \n for a newline
 	n          int              // the most ids that a sample draws
+	nSet       bool             // whether -n was given: without it, a chat model's reply runs to the end of its window
 	seed       uint64           // the seed of the one sample
 	sampler    nn.Sampler       // -temp, -topk and -topp
 	stop       bool             // on a corpus of stories and for GPT-2, end a sample at its first <|endoftext|>
@@ -133,16 +155,19 @@ func parse(args []string) (config, error) {
 	fs.BoolVar(&cfg.gpt2, "gpt2", false, "sample GPT-2 (124M), read from -data as cmd/fetch downloads it, in place of -ckpt")
 	fs.StringVar(&cfg.corpus, "corpus", "", "with -gpt2, the corpus in GPT-2's tokens, as cmd/tokenize -gpt2 writes it, whose conventions and evaluation prompts the sample takes")
 	fs.StringVar(&cfg.prompt, "prompt", "", `the text that the sample continues; \n stands for a newline`)
-	fs.IntVar(&cfg.n, "n", recipe.ContinueIDs, "the most ids that a sample draws")
+	fs.IntVar(&cfg.n, "n", recipe.ContinueIDs, "the most ids that a sample draws; with -chat, by default the room that the window leaves")
 	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed of the sample")
 	fs.Float64Var(&s.Temp, "temp", 1, "temperature τ ≥ 0, which divides the logits; 0 draws the most probable id")
 	fs.IntVar(&s.TopK, "topk", 0, "keep the k most probable ids; 0 keeps them all")
 	fs.Float64Var(&s.TopP, "topp", 1, "keep the fewest most probable ids whose mass reaches p of theirs, in (0, 1]; 1 keeps them all")
-	fs.BoolVar(&cfg.stop, "stop", true, "on a corpus of stories and for GPT-2, end the sample at the first <|endoftext|> that the model writes")
+	fs.StringVar(&cfg.chat, "chat", "", `with the checkpoint of a chat model, the user's turn that it replies to, in place of -prompt; \n stands for a newline`)
+	fs.BoolVar(&cfg.stop, "stop", true, "on a corpus of stories and for GPT-2, end the sample at the first <|endoftext|> that the model writes; with -chat, the reply at its first <|end|>")
 	fs.BoolVar(&cfg.cache, "cache", true, "draw through the cache; false: by Sample, which computes the window again for every id")
 	fs.BoolVar(&cfg.prompts, "prompts", false, "continue the corpus's evaluation prompts instead: the 44 of the TinyStories paper on tinystories, the openings of 20 val stories on polishstories")
 	fs.IntVar(&cfg.seeds, "seeds", 1, "with -prompts, continue each prompt with the seeds 1 to this")
-	return cfg, fs.Parse(args)
+	err := fs.Parse(args)
+	fs.Visit(func(f *flag.Flag) { cfg.nSet = cfg.nSet || f.Name == "n" })
+	return cfg, err
 }
 
 // check returns an error unless cfg is a sample that run can draw: a
@@ -150,7 +175,8 @@ func parse(args []string) (config, error) {
 // Check, which names the field by its flag, n ≥ 0 and seeds ≥ 1; with -prompts
 // a corpus, a checkpoint's or GPT-2's -corpus, which has the prompts, no
 // -prompt, no other -seed than 1 and no -stop=false, which it would not read;
-// and without it no other -seeds than 1.
+// without it no other -seeds than 1; and -chat with a checkpoint, which may be
+// a chat model's, not GPT-2, and with neither -prompt nor -prompts.
 func (cfg config) check() error {
 	switch {
 	case cfg.ckpt == "" && !cfg.gpt2:
@@ -161,6 +187,12 @@ func (cfg config) check() error {
 		return errors.New("-corpus without -gpt2: a checkpoint's corpus is its recipe's")
 	case cfg.gpt2 && cfg.prompts && cfg.corpus == "":
 		return errors.New("-prompts with -gpt2 and no -corpus: want the corpus in GPT-2's tokens whose evaluation prompts it continues")
+	case cfg.chat != "" && cfg.gpt2:
+		return errors.New("-chat with -gpt2: GPT-2 has no chat template; want the checkpoint of a chat model, a fine-tune on oasst")
+	case cfg.chat != "" && cfg.prompt != "":
+		return errors.New("-prompt with -chat, which is a chat model's prompt")
+	case cfg.chat != "" && cfg.prompts:
+		return errors.New("-prompts with -chat, which asks one question")
 	case cfg.n < 0:
 		return fmt.Errorf("n = %d, want ≥ 0", cfg.n)
 	case cfg.seeds < 1:
@@ -188,12 +220,16 @@ func run(w io.Writer, cfg config) error {
 	if err := cfg.check(); err != nil {
 		return err
 	}
-	prompt := strings.ReplaceAll(cfg.prompt, `\n`, "\n")
+	text := cfg.prompt
+	if cfg.chat != "" { // check refuses both
+		text = cfg.chat
+	}
+	prompt := strings.ReplaceAll(text, `\n`, "\n")
 	load := fromCheckpoint
 	if cfg.gpt2 {
 		load = fromGPT2
 	}
-	src, err := load(cfg, prompt)
+	src, err := load(cfg, prompt, source{end: tokenizer.EndOfText, shown: prompt, n: cfg.n})
 	if err != nil {
 		return err
 	}
@@ -203,38 +239,46 @@ func run(w io.Writer, cfg config) error {
 	if cfg.prompts {
 		err = d.continuations(out)
 	} else {
-		d.sample(out, prompt)
+		d.sample(out)
 	}
 	return errors.Join(err, out.Err())
 }
 
 // source is what run draws from, as a checkpoint or GPT-2 gives it (D10 of
 // tasks/10-gpt2.md): the line that names the model, the model, its tokenizer,
-// what its ids are, the id that ends a sample, and the ids that the one sample
-// continues; or with -prompts the corpus whose evaluation prompts are
+// what its ids are, the id that ends a sample and its name, the ids that the
+// one sample continues, the prompt as it is printed and the most ids drawn
+// after it; or with -prompts the corpus whose evaluation prompts are
 // continued, the prompts, and the length to which each is padded. A source on
-// a corpus takes its conventions from it (onCorpus).
+// a corpus takes its conventions from it (onCorpus), and a chat model its own
+// (onChat). The source that run gives a loader prints the prompt as it is, and
+// draws at most -n ids, which <|endoftext|> ends.
 type source struct {
 	about   string               // the first line of the output, without its newline
 	m       recipe.Model         // the model
 	tok     tokenizer.Tokenizer  // its tokenizer
 	unit    string               // what an id is: "character" or "token"
 	ends    func(id uint16) bool // whether id ends a sample with -stop; nil if no id does
+	end     string               // the name of the id that ends a sample: <|endoftext|>, or a chat model's <|end|>
 	start   []uint16             // the ids of the prompt, which the one sample continues
+	shown   string               // the prompt as the one sample prints it: as given, or a chat model's in its template
+	n       int                  // the most ids that the one sample draws: -n, or a chat model's at most the room of its window
 	c       *recipe.Corpus       // with -prompts, the corpus whose evaluation prompts are continued
 	prompts []string             // with -prompts, those prompts
 	pad     int                  // with -prompts, the length to which a prompt is padded (recipe.Recipe.Pad)
 }
 
-// fromCheckpoint returns the source of the checkpoint cfg.ckpt: its model,
-// resumed with its corpus from cfg.data by recipe.Resume, and the corpus's
-// conventions (D13 of tasks/09-inference.md). The prompt is padded as cmd/train
-// pads it, and on a corpus of stories it follows <|endoftext|>, which with
-// -stop ends a sample; with -prompts, the corpus's evaluation prompts in its
-// place. It returns an error for a checkpoint that Resume refuses, a model
-// that diverged, a prompt that the vocabulary cannot encode, and with -prompts
-// a corpus whose evaluation prompts recipe.Prompts cannot give.
-func fromCheckpoint(cfg config, prompt string) (source, error) {
+// fromCheckpoint returns src as the source of the checkpoint cfg.ckpt: its
+// model, resumed with its corpus from cfg.data by recipe.Resume, and the
+// corpus's conventions (D13 of tasks/09-inference.md). The prompt is padded as
+// cmd/train pads it, and on a corpus of stories it follows <|endoftext|>, which
+// with -stop ends a sample; with -prompts, the corpus's evaluation prompts in
+// its place. A chat model's prompt is -chat's question in its template, as
+// onChat has it. It returns an error for a checkpoint that Resume refuses, a
+// model that diverged, a prompt that the vocabulary cannot encode, with
+// -prompts a corpus whose evaluation prompts recipe.Prompts cannot give, -chat
+// on a model that is not a chat model, and onChat's.
+func fromCheckpoint(cfg config, prompt string, src source) (source, error) {
 	x, c, err := recipe.Resume(cfg.ckpt, cfg.data)
 	if err != nil {
 		return source{}, err
@@ -245,15 +289,49 @@ func fromCheckpoint(cfg config, prompt string) (source, error) {
 		return source{}, fmt.Errorf("%s: the model diverged at step %d, and its logits have no distribution to draw from", cfg.ckpt, last.Step)
 	}
 	r := x.Recipe
-	src := source{
-		about: fmt.Sprintf("%s: %s on %s at step %d, %s: %d parameters",
-			cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams()),
-		m: x.Model, tok: c.Tok, unit: c.Unit,
+	src.about = fmt.Sprintf("%s: %s on %s at step %d, %s: %d parameters",
+		cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams())
+	src.m, src.tok, src.unit = x.Model, c.Tok, c.Unit
+	switch {
+	case c.Chat != nil:
+		err = src.onChat(cfg, prompt, c, r.Context)
+	case cfg.chat != "":
+		err = fmt.Errorf("-chat on %s, which is no chat model: want the checkpoint of a fine-tune on the chat corpus oasst (cmd/train -base gpt2)", c.Name)
+	default:
+		err = src.onCorpus(cfg, prompt, c, r.Pad())
 	}
-	if err := src.onCorpus(cfg, prompt, c, r.Pad()); err != nil {
+	if err != nil {
 		return source{}, err
 	}
 	return src, nil
+}
+
+// onChat gives src the conventions of a chat model, on the chat corpus c, of a
+// window of t ids (D13 of tasks/12-finetune.md): the prompt is the text of
+// -chat as a user's turn in the chat template, after which the model's turn
+// opens (recipe.Corpus.Prompt), printed as the model reads it, the template's
+// tokens by their names; the first <|end|> ends a sample with -stop; and the
+// reply has at most the room that the window leaves after the prompt, or -n ids
+// if those are fewer and -n was given. It returns an error without -chat, and
+// for a question that leaves the window no room.
+func (src *source) onChat(cfg config, text string, c *recipe.Corpus, t int) error {
+	if cfg.chat == "" {
+		return fmt.Errorf("%s is a chat model: want -chat, the user's turn that it replies to (D13 of tasks/12-finetune.md)", cfg.ckpt)
+	}
+	src.start, _ = c.Prompt(text, 1) // a chat corpus's Prompt takes any text
+	room := t - len(src.start)
+	if room <= 0 {
+		return fmt.Errorf("-chat: the prompt of %d %ss fills the window of %d, and leaves its reply no room", len(src.start), c.Unit, t)
+	}
+	src.n = room
+	if cfg.nSet {
+		src.n = min(cfg.n, room)
+	}
+	shown, _ := c.Tok.Decode(dataset.Ints(src.start))       // the ids of a prompt, which decode
+	end, _ := c.Tok.(*tokenizer.BPE).Special(tokenizer.End) // a chat corpus's tokenizer, a BPE, has the template's tokens
+	src.shown, src.end = shown, tokenizer.End
+	src.ends = func(id uint16) bool { return int(id) == end }
+	return nil
 }
 
 // onCorpus gives src the conventions of the corpus c (D13 of
@@ -279,7 +357,7 @@ func (src *source) onCorpus(cfg config, prompt string, c *recipe.Corpus, pad int
 	return nil
 }
 
-// fromGPT2 returns the source of GPT-2, which gpt2.Load reads from cfg.data
+// fromGPT2 returns src as the source of GPT-2, which gpt2.Load reads from cfg.data
 // (D10 of tasks/10-gpt2.md). The prompt is the text as GPT-2's tokenizer
 // encodes it, with no padding and nothing in front; an empty prompt is
 // <|endoftext|> alone, the start of a document. With -stop the first
@@ -294,14 +372,14 @@ func (src *source) onCorpus(cfg config, prompt string, c *recipe.Corpus, pad int
 // that fetches the four; LoadTokens's, which names the command that writes the
 // corpus's files; a corpus of another tokenizer, with that command; and
 // onCorpus's.
-func fromGPT2(cfg config, prompt string) (source, error) {
+func fromGPT2(cfg config, prompt string, src source) (source, error) {
 	m, tok, err := gpt2.Load(cfg.data)
 	if err != nil {
 		return source{}, err
 	}
 	weights, _ := fetch.Lookup("gpt2") // the file of the weights, which Load has read
 	path, mc := filepath.Join(cfg.data, weights.File), m.Config
-	src := source{m: m, tok: tok, unit: "token"}
+	src.m, src.tok, src.unit = m, tok, "token"
 	shape := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d, V = %d: %d parameters", mc.T, mc.D, mc.Heads, mc.L, mc.V, m.NumParams())
 	if cfg.corpus == "" {
 		eot, _ := tok.Special(tokenizer.EndOfText) // ReadGPT2 gives it the last id
@@ -369,17 +447,16 @@ func (d *drawer) drawn(t tally) string {
 	return fmt.Sprintf("%d %ss drawn by %s", t.drawn, d.unit, d.by())
 }
 
-// sample streams to out the sample after the ids of the source's start, which
-// are the text prompt as the source encodes it: the setting, the prompt, "▸"
-// and the text, each character once its bytes are complete (stream), and then
-// the last line.
-func (d *drawer) sample(out *cli.Printer, prompt string) {
+// sample streams to out the sample after the ids of the source's start: the
+// setting, the prompt as the source shows it, "▸" and the text, each character
+// once its bytes are complete (stream), and then the last line.
+func (d *drawer) sample(out *cli.Printer) {
 	cfg := &d.cfg
 	stops, until := cfg.stop && d.ends != nil, ""
 	if stops {
-		until = ", to the first " + tokenizer.EndOfText
+		until = ", to the first " + d.end
 	}
-	out.Printf("%v, seed %d, at most %d %ss by %s%s:\n%s▸", &cfg.sampler, cfg.seed, cfg.n, d.unit, d.by(), until, prompt)
+	out.Printf("%v, seed %d, at most %d %ss by %s%s:\n%s▸", &cfg.sampler, cfg.seed, d.n, d.unit, d.by(), until, d.shown)
 	text := &stream{out: out}
 	draw := d.generate
 	if !cfg.cache {
@@ -389,7 +466,7 @@ func (d *drawer) sample(out *cli.Printer, prompt string) {
 	text.end()
 	line := d.drawn(t)
 	if t.ended {
-		line += ", ended by " + tokenizer.EndOfText
+		line += ", ended by " + d.end
 	}
 	switch {
 	case cfg.clock == nil || t.drawn == 0:
@@ -403,13 +480,14 @@ func (d *drawer) sample(out *cli.Printer, prompt string) {
 	out.Printf("\n%s\n", line)
 }
 
-// generate writes into text the ids that Generate draws, at most n, up to the
-// first <|endoftext|> if stops, which ends the sample unwritten, and returns
-// their tally. An id's time runs from the end of the last one's writing to its
-// arrival, so that writing is not counted; the first id's is the prefill.
+// generate writes into text the ids that Generate draws, at most the source's
+// n, up to the first that ends a sample if stops, which ends it unwritten, and
+// returns their tally. An id's time runs from the end of the last one's
+// writing to its arrival, so that writing is not counted; the first id's is
+// the prefill.
 func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 	var t tally
-	if d.cfg.n == 0 {
+	if d.n == 0 {
 		return t
 	}
 	last := d.now()
@@ -425,7 +503,7 @@ func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 			break
 		}
 		text.write(d.piece(id))
-		if t.drawn == d.cfg.n {
+		if t.drawn == d.n {
 			break
 		}
 		last = d.now()
@@ -433,12 +511,12 @@ func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 	return t
 }
 
-// sampled writes into text the n ids that Sample draws, up to the first
-// <|endoftext|> if stops, which ends the sample unwritten, as Generate's would
-// by causality, and returns their tally, which counts all n.
+// sampled writes into text the source's n ids that Sample draws, up to the
+// first that ends a sample if stops, which ends it unwritten, as Generate's
+// would by causality, and returns their tally, which counts all n.
 func (d *drawer) sampled(text *stream, start []uint16, stops bool) tally {
 	began := d.now()
-	ids := d.m.Sample(tensor.NewRNG(d.cfg.seed), start, d.cfg.n, &d.cfg.sampler)
+	ids := d.m.Sample(tensor.NewRNG(d.cfg.seed), start, d.n, &d.cfg.sampler)
 	t := tally{drawn: len(ids), spent: d.now().Sub(began)}
 	for _, id := range ids {
 		if stops && d.ends(id) {

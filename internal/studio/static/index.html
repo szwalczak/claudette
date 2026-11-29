@@ -301,7 +301,11 @@
         model is done at the checkpoint's step, with its log, a note that names the file, and a row among the
         runs. Its corpus and its tokens must be in <code>data/</code>, and a corpus of stories takes a few seconds
         to load. A checkpoint of <code>cmd/train -precision</code> samples, scores and resumes in its precision,
-        which the run panel's command names, but the form has no field for it: Build makes a model in float32.</dd>
+        which the run panel's command names, but the form has no field for it: Build makes a model in float32. A
+        fine-tune's checkpoint, phase 12's chat model of 1.5 GB, samples and scores here, but it neither resumes
+        nor is built here: <code>cmd/train</code> trains its masked passes from GPT-2, and the form has no field
+        for its base, its budget or the corpus <code>oasst</code>. Phase 12's final model is in
+        <code>checkpoints/phase12/</code>: <code>go run ./cmd/studio -checkpoints checkpoints/phase12</code>.</dd>
     </dl>
   </div>
 </dialog>
@@ -670,8 +674,8 @@
       <dt>bigram</dt>
       <dd data-explains="run.baseline">The val loss of the
         <a href="https://en.wikipedia.org/wiki/Bigram" target="_blank">bigram</a> counted on the same train text: the line to
-        beat. A model above it has learned less than which id follows which. Phase 3,
-        <code>tasks/03-bigram.md</code>.</dd>
+        beat. A model above it has learned less than which id follows which. A fine-tune has none, a dash: its
+        counts at GPT-2's 50,260 ids would take 20 GB. Phase 3, <code>tasks/03-bigram.md</code>.</dd>
       <dt>note</dt>
       <dd data-explains="run.note">Why the run ended: done; stopped, with the rate it still had; or diverged, at
         a loss that was no longer a finite number. Before it, the step a run was resumed at, or the checkpoint a
@@ -736,26 +740,34 @@
   <div class="text">
     <p>The model writes on from the prompt: it draws the next id from the probabilities it gives, appends it,
       and draws again. It continues the prompt; it does not answer it. A question is only more text to it, and
-      what follows is more of the play or the poem. A model that answers is trained further on dialogues, in
-      phase 12 (<a href="https://en.wikipedia.org/wiki/Fine-tuning_(deep_learning)" target="_blank">fine-tuning</a>).
-      A sample can be drawn during a run, between two steps, and changes no number of the run. Temperature,
-      top-k and top-p change how each id is drawn: the first reshapes the probabilities, and the other two cut
-      off their tail. Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of <code>tasks/04-mlp.md</code>, D14 of
-      <code>tasks/07-gpt.md</code>, D14 of <code>tasks/09-inference.md</code>.</p>
+      what follows is more of the play or the poem. A model that answers is trained further on conversations:
+      phase 12's <a href="https://en.wikipedia.org/wiki/Fine-tuning_(deep_learning)" target="_blank">fine-tune</a>
+      of GPT-2, whose checkpoint loads here. Its prompt is a user's turn in its chat template, so what it writes
+      first is its reply. The grey shows the prompt as it reads it, and every special token, there and in the
+      text, is framed and shown by its name: a text that holds the name is only text, never the token. The
+      sample goes on past the <code>&lt;|end|&gt;</code> that closes the reply, into what the model never
+      learned to write, since only the replies and their end were its targets; <code>go run ./cmd/sample
+      -chat</code> stops at it. A sample can be drawn during a run, between two steps, and changes no number of
+      the run. Temperature, top-k and top-p change how each id is drawn: the first reshapes the probabilities,
+      and the other two cut off their tail. Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of
+      <code>tasks/04-mlp.md</code>, D14 of <code>tasks/07-gpt.md</code>, D14 of <code>tasks/09-inference.md</code>,
+      D13 of <code>tasks/12-finetune.md</code>.</p>
     <dl>
       <dt>prompt</dt>
       <dd data-explains="sample.prompt">The text to continue, up to 10,000 characters; empty starts a line. An
         MLP reads its last n characters, after line breaks if it has fewer, and a GPT its last T ids. On
         characters, every character of the prompt must be one of the corpus's: Shakespeare has no ę. A tokenizer
         takes any text, through its <a href="https://en.wikipedia.org/wiki/UTF-8" target="_blank">UTF-8</a>
-        bytes.</dd>
+        bytes. A fine-tune reads the prompt as a user's turn, <code>&lt;|endoftext|&gt;&lt;|user|&gt;</code>, the
+        prompt, <code>&lt;|end|&gt;&lt;|assistant|&gt;</code>, as the grey shows it.</dd>
       <dt>length</dt>
       <dd data-explains="sample.n">The most ids to draw, from 0 to 10,000: characters, or tokens. On a corpus of
         stories the sample ends sooner if the model ends its story, with <code>&lt;|endoftext|&gt;</code>, which is
         not shown and after which nothing is drawn. A token can be half a character, which shows as �, the
         <a href="https://en.wikipedia.org/wiki/Specials_(Unicode_block)#Replacement_character" target="_blank">replacement
         character</a>. A GPT keeps the keys and values of the ids it has read in a cache, so each new id is one row
-        through the network: 10,000 take phase 7's GPT 0.6 seconds, which a run waits for.</dd>
+        through the network: 10,000 take phase 7's GPT 0.6 seconds, which a run waits for. A fine-tune of GPT-2
+        draws as GPT-2 does, about 50 tokens a second, so its sample is at most 1,000 tokens.</dd>
       <dt>temp τ</dt>
       <dd data-explains="sample.temp">The <a href="https://en.wikipedia.org/wiki/Softmax_function" target="_blank">temperature</a>,
         which divides the logits z before the softmax, so that p grows as e<sup>z/τ</sup>. 1 is the model's own
@@ -777,7 +789,9 @@
         <a href="https://en.wikipedia.org/wiki/Top-p_sampling" target="_blank">nucleus sampling</a>. Where the
         model is sure, that is one id or two; where it hesitates, many. 1 keeps every id. On phase 8's Polish
         model, top-p 0.8 drew a third of the made-up words of plain sampling (step 10 of
-        <code>tasks/09-inference.md</code>, derivation 3 there).</dd>
+        <code>tasks/09-inference.md</code>, derivation 3 there). Phase 12's fine-tune replies at τ 1 and top-p
+        0.95: plain sampling makes up nearly twice the words of a true reply, and a lower τ loops (step 10 of
+        <code>tasks/12-finetune.md</code>).</dd>
       <dt>seed</dt>
       <dd data-explains="sample.seed">Draws the sample. The same model, prompt and seed give the same text;
         another seed gives another text, from the same probabilities.</dd>
@@ -817,7 +831,8 @@
       <dt>text</dt>
       <dd data-explains="score.text">The text to score, from 1 to 10,000 characters: on characters, the
         corpus's own; on tokens, any. The first characters are read after line breaks, as the start of a line. A
-        line of the corpus scores pale; a typo, a name, or a word of another language shows red.</dd>
+        line of the corpus scores pale; a typo, a name, or a word of another language shows red. A fine-tune reads
+        the text as its reply to an empty user's turn.</dd>
       <dt>Score with GPT-2</dt>
       <dd>Scores the text with GPT-2, OpenAI's model of 124 million parameters (the Sample tab's help says more),
         in place of the session's model. It reads the text after <code>&lt;|endoftext|&gt;</code>, as the start

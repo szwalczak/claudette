@@ -363,7 +363,7 @@ func TestPageContrast(t *testing.T) {
 		{"primary-foreground", "primary", 4.5},     // a primary button
 		{"primary-foreground", "destructive", 4.5}, // Stop
 		{"destructive", "background", 4.5},         // an error line
-		{"brand", "background", 4.5},               // a link, and the focus ring on white
+		{"brand", "background", 4.5},               // a link, a sample's special token, and the focus ring on white
 		{"foreground", "plot-red", 4.5},            // a piece scored at full heat
 		{"brand", "muted", 3},                      // the focus ring on the tabs' track
 	}

@@ -444,8 +444,9 @@ func TestCheckpointsRoute(t *testing.T) {
 }
 
 // TestSampleRoute: /api/sample answers what Sample draws for the prompt, n,
-// seed and sampler of its body, with the step it was drawn at. A setting left
-// out is plain sampling's (D14 of tasks/09-inference.md). On the untrained
+// seed and sampler of its body, with the step it was drawn at: the prompt and
+// the text, each a list of pieces, on characters one text each, and an empty
+// prompt or text none, never null. A setting left out is plain sampling's (D14 of tasks/09-inference.md). On the untrained
 // model, each setting that the body names draws the most probable id, where
 // plain sampling would not, so that each is seen to reach Sample. Then, at the
 // steps of a run done, two seeds draw two texts, so that the seed is seen to
@@ -453,7 +454,7 @@ func TestCheckpointsRoute(t *testing.T) {
 func TestSampleRoute(t *testing.T) {
 	s, _ := built(t, small())
 	srv := serve(t, s)
-	plain, _, err := s.Sample(Ours, "ąb", 40, 1, nil)
+	plain, _, err := drawText(s, Ours, "ąb", 40, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,11 +469,11 @@ func TestSampleRoute(t *testing.T) {
 		{`,"topp":0.01`, &nn.Sampler{Temp: 1, TopP: 0.01}},
 		{`,"temp":0.5,"topk":2,"topp":0.01`, &nn.Sampler{Temp: 0.5, TopK: 2, TopP: 0.01}},
 	} {
-		text, _, err := s.Sample(Ours, "ąb", 40, 1, tt.sp)
+		text, _, err := drawText(s, Ours, "ąb", 40, 1, tt.sp)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := fmt.Sprintf(`{"text":%s,"step":0}`+"\n", jsonOf(t, text))
+		want := fmt.Sprintf(`{"prompt":[{"text":"ąb"}],"text":[{"text":%s}],"step":0}`+"\n", jsonOf(t, text))
 		_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/sample", `{"prompt":"ąb","n":40,"seed":1`+tt.body+`}`)
 		if err != nil || body != want || (text == plain) != (tt.sp == nil) {
 			t.Errorf("%s: %q %v, want %q, which plain sampling draws: %v", tt.body, body, err, want, tt.sp == nil)
@@ -484,11 +485,11 @@ func TestSampleRoute(t *testing.T) {
 	wait(t, s, Done)
 	var texts []string
 	for seed := range uint64(2) {
-		text, step, err := s.Sample(Ours, "ąb", 40, seed, nil)
+		text, step, err := drawText(s, Ours, "ąb", 40, seed, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := fmt.Sprintf(`{"text":%s,"step":%d}`+"\n", jsonOf(t, text), step)
+		want := fmt.Sprintf(`{"prompt":[{"text":"ąb"}],"text":[{"text":%s}],"step":%d}`+"\n", jsonOf(t, text), step)
 		_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/sample", fmt.Sprintf(`{"prompt":"ąb","n":40,"seed":%d}`, seed))
 		if err != nil || body != want || step != small().Steps {
 			t.Errorf("seed %d: %q %v, want %q at step %d", seed, body, err, want, small().Steps)
@@ -497,6 +498,14 @@ func TestSampleRoute(t *testing.T) {
 	}
 	if texts[0] == texts[1] {
 		t.Errorf("seeds 0 and 1 both draw %q", texts[0])
+	}
+	_, _, body, err := request(srv.Client(), "POST", srv.URL+"/api/sample", `{"prompt":"","n":3}`)
+	if err != nil || !strings.HasPrefix(body, `{"prompt":[],"text":[{"text":`) {
+		t.Errorf("an empty prompt: %q %v, want no piece of it", body, err)
+	}
+	_, _, body, err = request(srv.Client(), "POST", srv.URL+"/api/sample", `{"prompt":"ąb","n":0}`)
+	if want := fmt.Sprintf(`{"prompt":[{"text":"ąb"}],"text":[],"step":%d}`+"\n", small().Steps); err != nil || body != want {
+		t.Errorf("n = 0: %q %v, want %q, no piece and no null", body, err, want)
 	}
 }
 
@@ -531,7 +540,7 @@ func TestGPT2Route(t *testing.T) {
 	srv := serve(t, s)
 	check := func(when string) {
 		t.Helper()
-		text, _, err := s.Sample(GPT2, "ąb", 20, 3, &nn.Sampler{Temp: 0.8, TopK: 50, TopP: 0.9})
+		d, err := s.Sample(GPT2, "ąb", 20, 3, &nn.Sampler{Temp: 0.8, TopK: 50, TopP: 0.9})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -541,7 +550,7 @@ func TestGPT2Route(t *testing.T) {
 		}
 		for _, tt := range []struct{ path, body, want string }{
 			{"/api/sample", `{"model":"gpt2","prompt":"ąb","n":20,"seed":3,"temp":0.8,"topk":50,"topp":0.9}`,
-				fmt.Sprintf(`{"text":%s,"step":0}`+"\n", jsonOf(t, text))},
+				jsonOf(t, d) + "\n"},
 			{"/api/score", `{"model":"gpt2","text":"ąb\nb"}`, jsonOf(t, sc) + "\n"},
 		} {
 			if _, _, body, err := request(srv.Client(), "POST", srv.URL+tt.path, tt.body); err != nil || body != tt.want {

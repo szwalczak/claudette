@@ -308,6 +308,12 @@ func (t *BPE) Special(name string) (id int, ok bool) {
 	return 256 + len(t.merges) + i, true
 }
 
+// IsSpecial reports whether id is a special token's, 256 + K ≤ id < V, so
+// that a program that shows ids can show the token apart from text: Decode
+// writes it as its name, and a text that holds the name encodes to other ids
+// (D9 of tasks/06-bpe.md, D13 of tasks/12-finetune.md).
+func (t *BPE) IsSpecial(id int) bool { return id >= 256+len(t.merges) && id < len(t.tokens) }
+
 // Encode cuts s into pieces by the tokenizer's split and encodes the bytes of
 // each piece lowest rank first (D8 of tasks/06-bpe.md): of the adjacent pairs
 // that are merges, it takes the one of lowest rank k, turns every occurrence of

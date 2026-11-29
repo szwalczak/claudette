@@ -294,25 +294,32 @@ func (x *Run) FromBase(c *Corpus, base *gpt.Model, tok *tokenizer.BPE) error {
 	return nil
 }
 
-// replies returns the positions of the reply targets in the batches bs of c, a
-// chat corpus, in order: each the index in c.IDs of an id of weight 1 by
-// chat.Template.AppendWeights without all, a reply's id or its <|end|>. They
-// are what the log's columns score (batched.Loss), whose bytes PrintPart
-// counts.
-func (c *Corpus) replies(bs []int) []int {
-	var pos []int
+// Targets returns the positions of c's ids that the log's loss scores at
+// trainer.Run's positions pos, whose bytes BitsPerNat counts for the log's
+// columns, in a report and in the studio: pos itself, or on a chat corpus,
+// whose positions are batches (D9 of tasks/12-finetune.md), the reply targets
+// of the batches pos, in order: each the index in c.IDs of an id of weight 1
+// by chat.Template.AppendWeights without all, a reply's id or its <|end|>,
+// which batched.Loss scores.
+//
+// Panics on a chat corpus for a position that is not one of its batches.
+func (c *Corpus) Targets(pos []int) []int {
+	if c.Chat == nil {
+		return pos
+	}
+	var targets []int
 	var w []float32
-	for _, b := range bs {
+	for _, b := range pos {
 		for _, s := range c.Chat.Batches[b] {
 			w = c.Chat.Template.AppendWeights(w[:0], c.IDs[s.Lo:s.Hi], false)
 			for r, v := range w {
 				if v > 0 {
-					pos = append(pos, s.Lo+r+1)
+					targets = append(targets, s.Lo+r+1)
 				}
 			}
 		}
 	}
-	return pos
+	return targets
 }
 
 // chatBits is BitsPerNat on a chat corpus: the template's tokens are no text,

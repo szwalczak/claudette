@@ -16,7 +16,11 @@
 // model, it samples and scores with GPT-2, which it reads from the data
 // directory and never trains (Source, step 10 of tasks/10-gpt2.md). Its form
 // has phase 11's choices of a GPT, and a run's passes go on the GPU, as
-// cmd/train -gpu runs them (Device, step 13 of tasks/11-modern.md).
+// cmd/train -gpu runs them (Device, step 13 of tasks/11-modern.md). It loads a
+// fine-tune's checkpoint, a chat model, and samples a continuation of its chat
+// template, the special tokens shown by their names apart from the text
+// (Drawn); the fine-tune itself trains in cmd/train (step 11 of
+// tasks/12-finetune.md).
 package studio
 
 import (
@@ -62,7 +66,8 @@ const (
 // each is allowed (D3, D7). Stop is allowed in every state, and does nothing
 // unless the session is training. A model that diverged cannot be sampled,
 // saved or resumed, but it can score a text: its losses are NaN or +Inf. A run
-// that has done all its steps cannot be resumed.
+// that has done all its steps cannot be resumed, nor can a fine-tune, which
+// resumes in cmd/train (step 11 of tasks/12-finetune.md).
 // The compare chart reads only the runs that have ended (D15), so it is
 // allowed in every state, and so are a sample and a score of GPT-2, which
 // needs no model of the session's (Source); like every action, they are
@@ -120,7 +125,9 @@ var (
 // GPT-2 draws an id in about 20 ms on the CPU, 300 times the page's GPT's
 // 0.064 ms, so its sample is bounded at 1,000 ids, about 20 s (step 10 of
 // tasks/10-gpt2.md). Its score of 10,000 characters of Shakespeare, 2,805 of its
-// tokens, takes 5 s.
+// tokens, takes 5 s. A fine-tune of GPT-2 has its shape and draws at its
+// speed, 19 ms an id, so its sample is bounded as GPT-2's (step 11 of
+// tasks/12-finetune.md).
 const maxPrompt, maxSample, maxGPT2Sample = 10000, 10000, 1000
 
 // Source is the model that Sample and Score use (step 10 of tasks/10-gpt2.md),
@@ -314,21 +321,30 @@ type ended struct {
 // (step 10 of tasks/10-gpt2.md): the session's, on its corpus (ours), or GPT-2,
 // on its own (pretrained). Its fields are the owner's to use, and never change.
 type lm struct {
-	net    recipe.Model
-	tok    tokenizer.Tokenizer
-	unit   string                                  // what an id is: "character" or "token"
-	start  func(text string) ([]uint16, error)     // the ids that a sample continues; of "", the context of a text scored
-	ends   func(id uint16) bool                    // whether id ends a sample
-	losses func(ids []uint16, pos []int) []float64 // the loss of each position of pos, as Score reads them
+	net      recipe.Model
+	tok      tokenizer.Tokenizer
+	unit     string                                  // what an id is: "character" or "token"
+	start    func(text string) ([]uint16, error)     // the ids that a sample continues; of "", the context of a text scored
+	template bool                                    // a chat model, whose prompt is a user's turn in its template: a sample shows the prompt so
+	ends     func(id uint16) bool                    // whether id ends a sample
+	most     int                                     // the most ids that a sample draws
+	losses   func(ids []uint16, pos []int) []float64 // the loss of each position of pos, as Score reads them
 }
 
 // ours returns the lm of the run x on the corpus c: its model, which scores a
 // text at the stride 1, and the corpus's conventions. A prompt is padded to
 // recipe.Recipe.Pad as recipe.Corpus.Prompt pads it, after <|endoftext|> on
-// stories, which ends a sample there (D14 of tasks/09-inference.md).
+// stories, which ends a sample there (D14 of tasks/09-inference.md). On a chat
+// corpus it is a user's turn in the template, and so is a text scored, the
+// model's reply to an empty one; nothing ends a sample, which continues the
+// template past the reply's <|end|> (D13 of tasks/12-finetune.md). A fine-tune
+// of GPT-2 draws at GPT-2's speed, and is bounded as GPT-2 is.
 func ours(x *recipe.Run, c *recipe.Corpus) lm {
-	pad := x.Recipe.Pad()
-	return lm{net: x.Model, tok: c.Tok, unit: c.Unit, ends: c.Ends, losses: x.Model.Losses,
+	pad, most := x.Recipe.Pad(), maxSample
+	if x.Recipe.Base != "" {
+		most = maxGPT2Sample
+	}
+	return lm{net: x.Model, tok: c.Tok, unit: c.Unit, template: c.Chat != nil, ends: c.Ends, most: most, losses: x.Model.Losses,
 		start: func(text string) ([]uint16, error) { return c.Prompt(text, pad) }}
 }
 
@@ -345,7 +361,7 @@ func ours(x *recipe.Run, c *recipe.Corpus) lm {
 // at T/2.
 func pretrained(m *gpt.Model, tok *tokenizer.BPE) lm {
 	eot, _ := tok.Special(tokenizer.EndOfText) // gpt2.Load's tokenizer has it, the last id
-	return lm{net: m, tok: tok, unit: "token",
+	return lm{net: m, tok: tok, unit: "token", most: maxGPT2Sample,
 		start:  func(text string) ([]uint16, error) { return gpt2.Prompt(tok, text), nil },
 		ends:   func(id uint16) bool { return int(id) == eot },
 		losses: func(ids []uint16, pos []int) []float64 { return m.LossesAt(ids, pos, m.Config.LogStride()) }}
@@ -492,6 +508,8 @@ func (s *Session) allows(a action) error {
 		return fmt.Errorf("%w: %s a model that diverged at step %d", ErrState, a, s.m.step())
 	case a == resume && s.m.step() == s.m.recipe.Steps:
 		return fmt.Errorf("%w: resume while done: the run has done all its %d steps", ErrState, s.m.recipe.Steps)
+	case a == resume && s.m.corpus.Chat != nil:
+		return fmt.Errorf("%w: resume a fine-tune, whose masked passes train in cmd/train -resume (D9 of tasks/12-finetune.md)", ErrState)
 	}
 	return nil
 }
@@ -536,8 +554,11 @@ func (s *Session) notify() {
 // it has one: r passes Check, its corpus is loaded from the session's data
 // directory, and recipe.New builds its model, optimizer and schedule. It is
 // allowed while Empty, Ready or Done, and leaves the session Ready, with the
-// next number in Built. It returns Check's error or Load's, and leaves the
-// session as it was, or an error wrapping ErrState.
+// next number in Built. It returns Check's error or Load's, an error for a
+// fine-tune, whose corpus is a chat corpus, and leaves the session as it was,
+// or an error wrapping ErrState. A fine-tune starts from GPT-2 and trains its
+// masked passes in cmd/train (D10 of tasks/12-finetune.md); its checkpoint
+// loads here (Load).
 func (s *Session) Build(r recipe.Recipe) error {
 	return s.do(build, func() (func(), error) {
 		if err := r.Check(); err != nil {
@@ -547,6 +568,9 @@ func (s *Session) Build(r recipe.Recipe) error {
 		if err != nil {
 			return nil, err
 		}
+		if c.Chat != nil {
+			return nil, fmt.Errorf("studio: build a fine-tune on %s: it starts from GPT-2 in cmd/train -base gpt2, and its checkpoint loads here (D10 of tasks/12-finetune.md)", r.Corpus)
+		}
 		m := newModel(recipe.New(r, c), c)
 		s.update(func() { s.state, s.m, s.built = Ready, m, s.built+1 })
 		return nil, nil
@@ -555,12 +579,18 @@ func (s *Session) Build(r recipe.Recipe) error {
 
 // newModel returns the model of the run x on the corpus c, as Build and Load
 // make it, with what the status shows of it before it trains: its counted
-// bigram, and what 1 nat is in bits per byte at its train and val columns.
+// bigram, and what 1 nat is in bits per byte at its train and val columns, at
+// the positions they score (recipe.Corpus.Targets). A chat corpus has no
+// counted bigram, whose V² counts at GPT-2's V would take 20 GB, so its
+// baseline is NaN, as a report has none (step 11 of tasks/12-finetune.md).
 func newModel(x *recipe.Run, c *recipe.Corpus) *model {
-	baseline, _ := c.Baseline()
+	baseline := math.NaN()
+	if c.Chat == nil {
+		baseline, _ = c.Baseline()
+	}
 	return &model{lm: ours(x, c), recipe: x.Recipe, command: commandLine(x.Recipe, CPU), corpus: c, run: x,
-		params: x.Model.NumParams(), baseline: baseline, trainBits: c.BitsPerNat(x.TC.Sample(x.Train, x.Val)),
-		valBits: c.BitsPerNat(x.Val)}
+		params: x.Model.NumParams(), baseline: baseline, trainBits: c.BitsPerNat(c.Targets(x.TC.Sample(x.Train, x.Val))),
+		valBits: c.BitsPerNat(c.Targets(x.Val))}
 }
 
 // commandLine returns the command that runs r on the device on (done-when 2,
@@ -745,33 +775,93 @@ func (s *Session) stopRun() {
 	}
 }
 
+// Piece is a part of a text that a sample shows (D13 of tasks/12-finetune.md):
+// a run of text, or one special token, by its name, which the page shows apart
+// from the text, since a special token is no text: Decode writes its name, and
+// a text that holds the name encodes to other ids (D9 of tasks/06-bpe.md).
+type Piece struct {
+	Text    string `json:"text"`
+	Special bool   `json:"special,omitempty"`
+}
+
+// Drawn is a sample as Sample draws it: the prompt as the page shows it, the
+// text that the model drew after it, and the steps done when it was drawn. The
+// prompt is the text given, or a chat model's turn in its template, as the
+// model reads it (D13 of tasks/12-finetune.md).
+type Drawn struct {
+	Prompt []Piece `json:"prompt"`
+	Text   []Piece `json:"text"`
+	Step   int     `json:"step"`
+}
+
+// pieces returns ids, of tok's vocabulary, as Pieces: each run of ids that are
+// not special tokens' as one text, decoded, with U+FFFD for each run of bytes
+// that is not UTF-8 (D14 of tasks/07-gpt.md), and each special token's id
+// alone, as its name (tokenizer.BPE.IsSpecial). A run of text is never empty,
+// and a tokenizer of characters has no special tokens.
+//
+// Contract:
+//   - the pieces' texts in a row are strings.ToValidUTF8 of tok.Decode(ids)
+//     with "\uFFFD": a special token's name is ASCII, so it ends a run of
+//     invalid bytes before it and starts none after it
+//   - no two text pieces are neighbours
+//
+// Panics for an id outside tok's vocabulary.
+func pieces(tok tokenizer.Tokenizer, ids []uint16) []Piece {
+	special := func(id uint16) bool { return false }
+	if b, ok := tok.(interface{ IsSpecial(id int) bool }); ok { // a BPE
+		special = func(id uint16) bool { return b.IsSpecial(int(id)) }
+	}
+	decode := func(ids []uint16) string {
+		text, err := tok.Decode(dataset.Ints(ids))
+		if err != nil {
+			panic("studio: pieces: " + err.Error())
+		}
+		return strings.ToValidUTF8(text, "\uFFFD")
+	}
+	ps := []Piece{}
+	for len(ids) > 0 {
+		if special(ids[0]) {
+			ps, ids = append(ps, Piece{Text: decode(ids[:1]), Special: true}), ids[1:]
+			continue
+		}
+		n := 1
+		for n < len(ids) && !special(ids[n]) {
+			n++
+		}
+		ps, ids = append(ps, Piece{Text: decode(ids[:n])}), ids[n:]
+	}
+	return ps
+}
+
 // Sample draws at most n ids after prompt from the model of src (D9 of
 // tasks/04-mlp.md) by the sampler sp, nil for plain sampling, with the RNG of
-// seed, and returns them as text, with the steps done when they were drawn. It
-// draws through the model's Generate, which a GPT runs through its cache, and
-// stops at the first id that ends a sample (lm.ends), which it drops
-// (recipe.Continue, D14 of tasks/09-inference.md): <|endoftext|> on a corpus of
-// stories and for GPT-2. A token can be half a character, so what is not UTF-8
-// shows as U+FFFD (D14 of tasks/07-gpt.md). The prompt is the lm's start: padded
-// to recipe.Recipe.Pad as recipe.Corpus.Prompt does, or GPT-2's (Source). While
-// Training it is served between two steps, and changes no number of the run
-// (design note 2). It returns an error for a src that is neither Ours nor GPT2,
-// for n outside 0 … 10,000, or 0 … 1,000 for GPT-2, a prompt of more than 10,000
-// characters or one that the vocabulary cannot encode, a sampler that fails
-// nn.Sampler.Check, and GPT-2's files that gpt2.Load refuses; an error wrapping
-// ErrState for the session's model before the first Build, or one that
-// diverged.
-func (s *Session) Sample(src Source, prompt string, n int, seed uint64, sp *nn.Sampler) (text string, step int, err error) {
+// seed, and returns them, with the prompt and the steps done when they were
+// drawn (Drawn). It draws through the model's Generate, which a GPT runs
+// through its cache, and stops at the first id that ends a sample (lm.ends),
+// which it drops (recipe.Continue, D14 of tasks/09-inference.md): <|endoftext|>
+// on a corpus of stories and for GPT-2. A token can be half a character, so
+// what is not UTF-8 shows as U+FFFD (D14 of tasks/07-gpt.md). The prompt is the
+// lm's start: padded to recipe.Recipe.Pad as recipe.Corpus.Prompt does, a chat
+// model's turn in its template, or GPT-2's (Source); the Drawn shows the prompt
+// as given, or a chat model's as it reads it. Each special token shows by its
+// name (pieces). While Training it is served between two steps, and changes no
+// number of the run (design note 2). It returns an error for a src that is
+// neither Ours nor GPT2, for n outside 0 … 10,000, or 0 … 1,000 for GPT-2 and a
+// fine-tune of it, a prompt of more than 10,000 characters or one that the
+// vocabulary cannot encode, a sampler that fails nn.Sampler.Check, and GPT-2's
+// files that gpt2.Load refuses; an error wrapping ErrState for the session's
+// model before the first Build, or one that diverged.
+func (s *Session) Sample(src Source, prompt string, n int, seed uint64, sp *nn.Sampler) (Drawn, error) {
 	most := maxSample
 	if src == GPT2 {
 		most = maxGPT2Sample
 	}
-	err = src.check()
+	err := src.check()
 	switch {
 	case err != nil:
 	case n < 0 || n > most || utf8.RuneCountInString(prompt) > maxPrompt:
-		err = fmt.Errorf("studio: a sample of %d ids after a prompt of %d characters, want 0 to %d ids after at most %d characters",
-			n, utf8.RuneCountInString(prompt), most, maxPrompt)
+		err = sampleBounds(n, prompt, most)
 	default:
 		if bad := sp.Check(); bad != nil {
 			err = fmt.Errorf("studio: sample: %w", bad)
@@ -779,9 +869,13 @@ func (s *Session) Sample(src Source, prompt string, n int, seed uint64, sp *nn.S
 	}
 	if err != nil {
 		s.record(err)
-		return "", 0, err
+		return Drawn{}, err
 	}
+	var d Drawn
 	err = s.with(sample, src, func(l *lm, at int) error {
+		if n > l.most { // a fine-tune of GPT-2
+			return sampleBounds(n, prompt, l.most)
+		}
 		ids, err := l.start(prompt)
 		if err != nil {
 			return err
@@ -790,11 +884,24 @@ func (s *Session) Sample(src Source, prompt string, n int, seed uint64, sp *nn.S
 		if err != nil {
 			return err
 		}
-		text, err = l.tok.Decode(dataset.Ints(out)) // no error: Sample's ids are of the vocabulary
-		text, step = strings.ToValidUTF8(text, "\uFFFD"), at
-		return err
+		shown := []Piece{}
+		switch {
+		case l.template:
+			shown = pieces(l.tok, ids)
+		case prompt != "":
+			shown = []Piece{{Text: prompt}}
+		}
+		d = Drawn{Prompt: shown, Text: pieces(l.tok, out), Step: at}
+		return nil
 	})
-	return text, step, err
+	return d, err
+}
+
+// sampleBounds is Sample's error for n ids after prompt, when a sample draws
+// at most most ids.
+func sampleBounds(n int, prompt string, most int) error {
+	return fmt.Errorf("studio: a sample of %d ids after a prompt of %d characters, want 0 to %d ids after at most %d characters",
+		n, utf8.RuneCountInString(prompt), most, maxPrompt)
 }
 
 // with has the owner run f on the model of src, and records its error, as do

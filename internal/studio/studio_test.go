@@ -265,7 +265,7 @@ func TestStates(t *testing.T) {
 		{"Build", true, func(s *Session) error { return s.Build(small()) }},
 		{"Train", true, func(s *Session) error { return s.Train(CPU) }},
 		{"Stop", false, func(s *Session) error { s.Stop(); return nil }},
-		{"Sample", true, func(s *Session) error { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); return err }},
+		{"Sample", true, func(s *Session) error { _, _, err := drawText(s, Ours, "ąb", 5, 1, nil); return err }},
 		{"Score", true, func(s *Session) error { _, err := s.Score(Ours, "ąb"); return err }},
 		{"Chart", false, func(s *Session) error { return s.Chart(io.Discard, "loss") }},
 		{"WriteCSV", false, func(s *Session) error { return s.WriteCSV(io.Discard) }},
@@ -432,14 +432,14 @@ func TestSessionIsTrain(t *testing.T) {
 					if st.State != Training {
 						continue
 					}
-					text, step, err := s.Sample(Ours, "ąb", 20, 3, nil)
+					text, step, err := drawText(s, Ours, "ąb", 20, 3, nil)
 					if err != nil || r.Vocab == 0 && len([]rune(text)) != 20 {
 						t.Errorf("Sample = %q, %v; want 20 characters", text, err)
 					}
 					if sc, err := s.Score(Ours, "ąb\nąb"); err != nil || len(sc.Losses) != tt.pieces {
 						t.Errorf("Score = %+v, %v; want %d losses", sc, err, tt.pieces)
 					}
-					if _, at, err := s.Sample(GPT2, "ąb", 5, 3, nil); err != nil || at != 0 {
+					if _, at, err := drawText(s, GPT2, "ąb", 5, 3, nil); err != nil || at != 0 {
 						t.Errorf("Sample(GPT2) at step %d, %v; want step 0", at, err)
 					}
 					if sc, err := s.Score(GPT2, "ąb\nąb"); err != nil || len(sc.Losses) != 5 || sc.Step != 0 {
@@ -575,7 +575,7 @@ func TestDiverged(t *testing.T) {
 	if st.Last == nil || !st.Last.Stopped() || !strings.HasPrefix(st.Note, fmt.Sprintf("diverged at step %d:", st.Step)) {
 		t.Fatalf("status %+v, last %+v; want a run stopped by a loss that is not finite", st, st.Last)
 	}
-	_, _, err := s.Sample(Ours, "ąb", 5, 1, nil)
+	_, _, err := drawText(s, Ours, "ąb", 5, 1, nil)
 	if want := fmt.Sprintf("diverged at step %d", st.Step); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), want) ||
 		s.Status().Err != err.Error() {
 		t.Errorf("Sample = %v, status error %q; want ErrState with %q in both", err, s.Status().Err, want)
@@ -625,7 +625,7 @@ func TestSampleNotFinite(t *testing.T) {
 					p.W.Data[i] = float32(math.NaN())
 				}
 			}
-			if _, _, err := s.Sample(Ours, "ąb", 7, 1, nil); !errors.Is(err, ErrState) {
+			if _, _, err := drawText(s, Ours, "ąb", 7, 1, nil); !errors.Is(err, ErrState) {
 				t.Errorf("NaN parameters: Sample = %v, want ErrState", err)
 			}
 			if sc, err := s.Score(Ours, "ąb\n"); err != nil || len(sc.Losses) != 3 || slices.ContainsFunc(sc.Losses, func(l float64) bool { return !math.IsNaN(l) }) ||
@@ -635,7 +635,7 @@ func TestSampleNotFinite(t *testing.T) {
 			if err := s.Build(r); err != nil {
 				t.Fatal(err)
 			}
-			if text, _, err := s.Sample(Ours, "ąb", 7, 1, nil); err != nil || len([]rune(text)) != 7 {
+			if text, _, err := drawText(s, Ours, "ąb", 7, 1, nil); err != nil || len([]rune(text)) != 7 {
 				t.Errorf("then a model built afresh: Sample = %q, %v; want 7 characters", text, err)
 			}
 		})
@@ -676,7 +676,7 @@ func TestClose(t *testing.T) {
 	s, _ := training(t, long())
 	release := hold(t, s)
 	waiting := make(chan error, 1)
-	go func() { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); waiting <- err }()
+	go func() { _, _, err := drawText(s, Ours, "ąb", 5, 1, nil); waiting <- err }()
 	time.Sleep(10 * time.Millisecond) // for the Sample to wait for the owner, which is held
 	closed := make(chan struct{})
 	go func() { s.Close(); close(closed) }()
@@ -734,7 +734,7 @@ func TestSampleErrors(t *testing.T) {
 		{"ąb", 1, &nn.Sampler{Temp: 1}, "studio: sample: topp = 0, want 0 < p ≤ 1"},
 		{"ąb", 1, &nn.Sampler{Temp: 1, TopP: 1.5}, "studio: sample: topp = 1.5"},
 	} {
-		_, _, err := s.Sample(Ours, tt.prompt, tt.n, 1, tt.sp)
+		_, _, err := drawText(s, Ours, tt.prompt, tt.n, 1, tt.sp)
 		if err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), tt.want) || s.Status().Err != err.Error() {
 			t.Errorf("Sample(%.10q…, %d, %v) = %v, status error %q; want an error with %q in both",
 				tt.prompt, tt.n, tt.sp, err, s.Status().Err, tt.want)
@@ -744,8 +744,8 @@ func TestSampleErrors(t *testing.T) {
 		prompt string
 		n      int
 	}{{"ąb", 0}, {"ąb", maxSample}, {strings.Repeat("ąb", maxPrompt/2), 3}} {
-		text, step, err := s.Sample(Ours, tt.prompt, tt.n, 5, nil)
-		again, _, _ := s.Sample(Ours, tt.prompt, tt.n, 5, nil)
+		text, step, err := drawText(s, Ours, tt.prompt, tt.n, 5, nil)
+		again, _, _ := drawText(s, Ours, tt.prompt, tt.n, 5, nil)
 		if err != nil || len([]rune(text)) != tt.n || step != 0 || again != text || s.Status().Err != "" {
 			t.Errorf("Sample(%.10q…, %d) = %d characters, step %d, %v; status error %q", tt.prompt, tt.n, len([]rune(text)), step, err, s.Status().Err)
 		}
@@ -776,7 +776,7 @@ func TestSampleSettings(t *testing.T) {
 			}
 			var plain string
 			for _, sp := range settings {
-				text, _, err := s.Sample(Ours, "ąb", 40, 7, sp)
+				text, _, err := drawText(s, Ours, "ąb", 40, 7, sp)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -824,7 +824,7 @@ func TestSampleStories(t *testing.T) {
 	}
 	ended := map[bool]int{}
 	for seed := range uint64(10) {
-		text, _, err := s.Sample(Ours, "Ala", 200, seed, nil)
+		text, _, err := drawText(s, Ours, "Ala", 200, seed, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1013,7 +1013,7 @@ func TestSampleTokens(t *testing.T) {
 	}
 	x := recipe.New(r, c)
 	for _, prompt := range []string{"", "ł"} {
-		text, _, err := s.Sample(Ours, prompt, 200, 1, nil)
+		text, _, err := drawText(s, Ours, prompt, 200, 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1123,7 +1123,7 @@ func TestTrainOnGPU(t *testing.T) {
 	if !(math.Abs(got.Mean-want.Mean) <= tol) {
 		t.Errorf("resumed on the GPU, it scores %v, want the CPU's %v within %v", got.Mean, want.Mean, tol)
 	}
-	if _, _, err := b.Sample(Ours, "ąb", 20, 1, nil); err != nil {
+	if _, _, err := drawText(b, Ours, "ąb", 20, 1, nil); err != nil {
 		t.Error(err)
 	}
 }
@@ -1391,7 +1391,7 @@ func TestSubscribe(t *testing.T) {
 	}
 	changed, cancel := s.Subscribe()
 	defer cancel()
-	sample := func(prompt string) func() { return func() { s.Sample(Ours, prompt, 5, 1, nil) } }
+	sample := func(prompt string) func() { return func() { drawText(s, Ours, prompt, 5, 1, nil) } }
 	for _, tt := range []struct {
 		action string
 		do     func()
@@ -1450,7 +1450,7 @@ func TestRace(t *testing.T) {
 					s.Stop()
 				case 3:
 					var step int
-					if _, step, err = s.Sample(Ours, "ąb", 1+rng.IntN(50), uint64(g), nil); err == nil && step > 0 {
+					if _, step, err = drawText(s, Ours, "ąb", 1+rng.IntN(50), uint64(g), nil); err == nil && step > 0 {
 						samples.Add(1)
 					}
 				case 4:
@@ -1484,7 +1484,7 @@ func TestRace(t *testing.T) {
 					}
 				case 10:
 					if rng.IntN(2) == 0 {
-						_, _, err = s.Sample(GPT2, "ąb", 1+rng.IntN(50), uint64(g), nil)
+						_, _, err = drawText(s, GPT2, "ąb", 1+rng.IntN(50), uint64(g), nil)
 					} else {
 						_, err = s.Score(GPT2, "ąb\n")
 					}
@@ -1539,7 +1539,7 @@ func BenchmarkScore(b *testing.B) {
 		})
 		b.Run(tt.name+"/sample", func(b *testing.B) {
 			for b.Loop() {
-				if _, _, err := s.Sample(Ours, "", maxSample, 1, nil); err != nil {
+				if _, _, err := drawText(s, Ours, "", maxSample, 1, nil); err != nil {
 					b.Fatal(err)
 				}
 			}

@@ -233,14 +233,32 @@ function compare() {
   }
 }
 
-// showSample writes the sample of the model, its answer {text, step} to the
-// prompt, into the model's block.
-function showSample(model, prompt, {text, step}) {
+// showSample writes the sample of the model, its answer {prompt, text, step},
+// into the model's block: the prompt, as the server shows it, and the text,
+// each by its pieces (pieceNodes).
+function showSample(model, {prompt, text, step}) {
   const block = result("drawn", model);
   block.querySelector(".by").textContent = by(model, step);
-  block.querySelector(".prompt").textContent = prompt;
-  block.querySelector(".text").textContent = text;
+  block.querySelector(".prompt").replaceChildren(...pieceNodes(prompt));
+  block.querySelector(".text").replaceChildren(...pieceNodes(text));
   block.hidden = false;
+}
+
+// pieceNodes returns the pieces of a sample's text as nodes (studio.Piece,
+// step 11 of tasks/12-finetune.md): a run of text as a text node, and a special
+// token as a span of the class "special" that holds its name, framed apart
+// from the text, so that a text that holds the name does not look like the
+// token.
+function pieceNodes(pieces) {
+  return pieces.map(({text, special}) => {
+    if (!special) {
+      return document.createTextNode(text);
+    }
+    const span = document.createElement("span");
+    span.className = "special";
+    span.textContent = text;
+    return span;
+  });
 }
 
 // showScore writes the score sc of the model into the model's block (D18):
@@ -401,7 +419,7 @@ sampleForm.addEventListener("submit", (e) => {
   const model = modelOf(e);
   act($("sample-error"), async () => {
     const body = sampleBody(Object.fromEntries(new FormData(sampleForm)), model);
-    showSample(model, body.prompt, await call("POST", "/api/sample", body));
+    showSample(model, await call("POST", "/api/sample", body));
   });
 });
 scoreForm.addEventListener("submit", (e) => {

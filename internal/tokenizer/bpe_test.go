@@ -446,7 +446,8 @@ func TestTrainOutOfPairs(t *testing.T) {
 // TestSpecial checks D9 of tasks/06-bpe.md: the i-th special token is the id
 // 256 + K + i, right after the merges, whether there are merges or not; it
 // changes no merge and no count, and no id of a text; Decode writes it as its
-// name; and Special finds it by that name and nothing else.
+// name; Special finds it by that name and nothing else; and IsSpecial holds
+// for its id alone.
 func TestSpecial(t *testing.T) {
 	const text = "the cat sat on the mat, the rat sat on the hat"
 	for _, merges := range []int{0, 5} {
@@ -479,6 +480,11 @@ func TestSpecial(t *testing.T) {
 			for _, tt := range lookups {
 				if id, ok := b.Special(tt.name); id != tt.id || ok != tt.ok {
 					t.Errorf("Special(%q) = %d, %v, want %d, %v", tt.name, id, ok, tt.id, tt.ok)
+				}
+			}
+			for id := -1; id <= pad+1; id++ { // the bytes, the merges, the two special tokens, and past each end
+				if got, want := b.IsSpecial(id), id == eot || id == pad; got != want {
+					t.Errorf("IsSpecial(%d) = %v, want %v", id, got, want)
 				}
 			}
 

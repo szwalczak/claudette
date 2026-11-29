@@ -145,7 +145,7 @@ func TestSaveLoadResume(t *testing.T) {
 				t.Fatalf("stopped at step %d of %d: not resumable", at, r.Steps)
 			}
 			t.Logf("stopped at step %d of %d, points every %d", at, r.Steps, r.Every)
-			if _, _, err := a.Sample(Ours, "ąb", 5, 1, nil); err != nil {
+			if _, _, err := drawText(a, Ours, "ąb", 5, 1, nil); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := a.Score(Ours, "ąb"); err != nil {
@@ -269,7 +269,7 @@ func TestLoadOptions(t *testing.T) {
 			if !strings.Contains(stA.Command+" ", " "+tt.flags+" ") {
 				t.Errorf("the command %q, want it to hold %q", stA.Command, tt.flags)
 			}
-			sampleA, stepA, err := a.Sample(Ours, "ąb", 40, 1, nil)
+			sampleA, stepA, err := drawText(a, Ours, "ąb", 40, 1, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -294,7 +294,7 @@ func TestLoadOptions(t *testing.T) {
 				t.Errorf("loaded: the recipe %+v of %d parameters, %q, at step %d\nwant %+v of %d, %q, at step %d",
 					*stB.Recipe, stB.Params, stB.Command, stB.Step, r, stA.Params, stA.Command, r.Steps)
 			}
-			sampleB, stepB, err := b.Sample(Ours, "ąb", 40, 1, nil)
+			sampleB, stepB, err := drawText(b, Ours, "ąb", 40, 1, nil)
 			if err != nil || sampleB != sampleA || stepB != stepA {
 				t.Errorf("loaded, it draws %q at step %d (%v), want %q at step %d", sampleB, stepB, err, sampleA, stepA)
 			}
@@ -383,7 +383,7 @@ func TestLoadDiverged(t *testing.T) {
 	}{
 		{"save", func() error { return s.Save("again") }},
 		{"resume", func() error { return s.Resume(CPU) }},
-		{"sample from", func() error { _, _, err := s.Sample(Ours, "ąb", 5, 1, nil); return err }},
+		{"sample from", func() error { _, _, err := drawText(s, Ours, "ąb", 5, 1, nil); return err }},
 	} {
 		if err := a.do(); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), a.name+" a model that diverged at step 10") {
 			t.Errorf("%s = %v, want ErrState: it diverged at step 10", a.name, err)

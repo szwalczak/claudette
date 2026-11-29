@@ -410,9 +410,10 @@ func padOf(c *Corpus, b int, all bool) gpt.Padded {
 	return c.Chat.Template.Pad(gpt.Padded{}, convs, all)
 }
 
-// TestReplies: the positions of the replies in a chat corpus's batches are
-// those of the targets of weight 1 of their padded batches, in order: the id
-// at each is that row's target.
+// TestReplies: the positions that Targets gives of a chat corpus's batches,
+// the replies', are those of the targets of weight 1 of their padded batches,
+// in order: the id at each is that row's target. On any other corpus they are
+// the positions given.
 func TestReplies(t *testing.T) {
 	dir, _ := chatFiles(t)
 	c := mustLoad(t, dir, smallChat())
@@ -426,13 +427,17 @@ func TestReplies(t *testing.T) {
 			}
 		}
 	}
-	pos := c.replies(bs)
+	pos := c.Targets(bs)
 	got := make([]uint16, len(pos))
 	for i, q := range pos {
 		got[i] = c.IDs[q]
 	}
 	if len(want) == 0 || !slices.Equal(got, want) {
 		t.Errorf("the ids at the replies' positions are %v, want the targets of weight 1, %v", got, want)
+	}
+	plain, pos := mustLoad(t, testutil.CorpusDir(t, abText), smallGPT()), []int{9, 3, 5}
+	if got := plain.Targets(pos); !slices.Equal(got, pos) {
+		t.Errorf("Targets(%v) on characters = %v, want the same positions", pos, got)
 	}
 }
 
@@ -621,7 +626,7 @@ func TestReportChat(t *testing.T) {
 				trainIDs += len(p.W)
 			}
 		}
-		train, val := c.replies(x.TC.Sample(x.Train, x.Val)), c.replies(x.Val)
+		train, val := c.Targets(x.TC.Sample(x.Train, x.Val)), c.Targets(x.Val)
 		loss := "the replies' ids and their <|end|>"
 		if all {
 			loss = "every id but the pads (prompt-loss), the log's on the replies' ids and their <|end|>"

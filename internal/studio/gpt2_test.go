@@ -75,7 +75,7 @@ func TestGPT2Sample(t *testing.T) {
 		{"ąb\n", 60, 3, &nn.Sampler{Temp: 0.7, TopK: 20, TopP: 0.9}}, {"ąb", 0, 1, nil}, {"ąb", maxGPT2Sample, 4, nil},
 		{"a", 10, 5, nil}, {"a", 10, 6, nil}, {"a", 10, 7, nil}, {"a", 10, 8, nil}, {"a", 10, 9, nil}, {"a", 10, 10, nil},
 	} {
-		text, step, err := s.Sample(GPT2, tt.prompt, tt.n, tt.seed, tt.sp)
+		text, step, err := drawText(s, GPT2, tt.prompt, tt.n, tt.seed, tt.sp)
 		ids := nn.Take(m.Generate(tensor.NewRNG(tt.seed), gpt2.Prompt(tok, tt.prompt), tt.sp), tt.n)
 		if i := slices.Index(ids, uint16(eot)); i >= 0 {
 			ids, ended = ids[:i], ended+1
@@ -142,7 +142,7 @@ func TestGPT2Beside(t *testing.T) {
 	s, dir := built(t, smallGPT())
 	withGPT2(t, dir)
 	use := func() (string, Score, Status) {
-		text, _, err := s.Sample(Ours, "ąb", 30, 2, nil)
+		text, _, err := drawText(s, Ours, "ąb", 30, 2, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestGPT2Beside(t *testing.T) {
 		return text, sc, s.Status()
 	}
 	gpt2 := func() {
-		if _, _, err := s.Sample(GPT2, "ąb", 30, 2, nil); err != nil {
+		if _, _, err := drawText(s, GPT2, "ąb", 30, 2, nil); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.Score(GPT2, "ąb\nąb"); err != nil {
@@ -192,9 +192,9 @@ func TestGPT2Beside(t *testing.T) {
 func TestGPT2Errors(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	s := newSession(t, dir)
-	_, _, model := s.Sample("gpt3", "ąb", 1, 1, nil)
+	_, _, model := drawText(s, "gpt3", "ąb", 1, 1, nil)
 	_, scoreModel := s.Score("GPT-2", "ąb")
-	_, _, long := s.Sample(GPT2, "ąb", maxGPT2Sample+1, 1, nil)
+	_, _, long := drawText(s, GPT2, "ąb", maxGPT2Sample+1, 1, nil)
 	_, missing := s.Score(GPT2, "ąb")
 	for _, tt := range []struct {
 		err  error
@@ -216,7 +216,7 @@ func TestGPT2Errors(t *testing.T) {
 	if sc, err := s.Score(GPT2, "ąb"); err != nil || len(sc.Pieces) != 2 || s.Status().Err != "" {
 		t.Errorf("Score(GPT2) once its files are there = %+v, %v, status error %q", sc, err, s.Status().Err)
 	}
-	if text, _, err := s.Sample(GPT2, "ąb", maxGPT2Sample, 1, &nn.Sampler{Temp: 1, TopP: 1}); err != nil || !utf8.ValidString(text) {
+	if text, _, err := drawText(s, GPT2, "ąb", maxGPT2Sample, 1, &nn.Sampler{Temp: 1, TopP: 1}); err != nil || !utf8.ValidString(text) {
 		t.Errorf("Sample(GPT2) of %d ids = %q, %v", maxGPT2Sample, text, err)
 	}
 	s.Close()

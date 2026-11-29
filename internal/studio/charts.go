@@ -98,16 +98,20 @@ func ends(steps int) []float64 { return []float64{0, float64(steps)} }
 
 // lossChart draws the loss (D9): the mean minibatch loss of each bucket of
 // steps, the train and val losses of every point of the log, and the counted
-// bigram's val loss as the line to beat, across the planned steps.
+// bigram's val loss as the line to beat, across the planned steps, if there
+// is one: a fine-tune has none (newModel).
 func lossChart(w io.Writer, m model) error {
 	x, means, _ := columns(buckets(m.base, len(m.ticks), func(i int) float64 { return m.ticks[i].Loss }))
 	steps, train, val := points(m.log)
-	return plot.Lines(w, "Loss", "step", "loss (nats)", nil, []plot.Series{
+	series := []plot.Series{
 		{Name: fmt.Sprintf("minibatch (k = %d)", bucketSize(len(m.ticks))), X: x, Y: means},
 		{Name: "train", X: steps, Y: train},
 		{Name: "val", X: steps, Y: val},
-		{Name: "counted bigram, val", X: ends(m.recipe.Steps), Y: []float64{m.baseline, m.baseline}},
-	})
+	}
+	if !math.IsNaN(m.baseline) {
+		series = append(series, plot.Series{Name: "counted bigram, val", X: ends(m.recipe.Steps), Y: []float64{m.baseline, m.baseline}})
+	}
+	return plot.Lines(w, "Loss", "step", "loss (nats)", nil, series)
 }
 
 // normChart draws the global norm of the gradient before clipping (D9, D10

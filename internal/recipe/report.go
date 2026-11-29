@@ -274,7 +274,7 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		out.Printf("training stopped at step %d: the minibatch loss is not finite\n", last.Step)
 	}
 	if c.Chat != nil { // the losses of the replies of the train sample's batches and of val's
-		train, val := c.replies(sample), c.replies(x.Val)
+		train, val := c.Targets(sample), c.Targets(x.Val)
 		c.PrintPart(out, Part{Name: "train", Nats: last.Train, Pos: train, Note: fmt.Sprintf(" (the replies of %d batches, %d targets)", len(sample), len(train))})
 		c.PrintPart(out, Part{Name: "val", Nats: last.Val, Pos: val, Note: fmt.Sprintf(" (the replies of all %d batches, %d targets)", len(x.Val), len(val))})
 		return log

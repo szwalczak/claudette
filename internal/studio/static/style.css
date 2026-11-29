@@ -14,8 +14,9 @@
   --primary: #18181b;
   --primary-foreground: #fafafa;
   --destructive: #dc2626; /* red-600: white on shadcn's red-500 is 3.76 */
-  /* The logo's magenta, the one accent: links, the focus ring. It is a text
-     color on white only (4.90); on --muted it is 4.46. */
+  /* The logo's magenta, the one accent: links, the focus ring, a sample's
+     special tokens. It is a text color on white only (4.90); on --muted it is
+     4.46. */
   --brand: #ce15a6;
   /* plot's red, whose share is a scored piece's heat. It is not named --heat:
      app.js sets --heat on each piece, to that share. */
@@ -517,6 +518,18 @@ pre.sample, pre.score {
 .sample .prompt {
   background: var(--muted);
   color: var(--muted-foreground);
+}
+
+/* A special token of a sample, such as a chat model's <|end|> (step 11 of
+   tasks/12-finetune.md): its name, framed, so that it reads as one token and
+   not as the text of its name. It is white, in the prompt's grey too, so its
+   magenta is a text color on white (4.90). */
+.sample .special {
+  padding: 0 0.125rem;
+  border: 1px solid var(--brand);
+  border-radius: 0.25rem;
+  background: var(--background);
+  color: var(--brand);
 }
 
 /* A piece scored: its heat, from 0 to 100, is the share of red in its

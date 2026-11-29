@@ -147,13 +147,14 @@ func parts(t *testing.T, out string) (text, last string) {
 }
 
 // TestParse: every flag reaches the config, -temp, -topk and -topp its
-// sampler, and with none the config is D13's defaults: the sample of 400 ids
-// with the seed 1 after an empty prompt, plain, stopped at <|endoftext|>,
-// through the cache. -h gives flag.ErrHelp, and an unknown flag an error.
+// sampler, and -n says that it was given, even at its default; with none the
+// config is D13's defaults: the sample of 400 ids with the seed 1 after an
+// empty prompt, plain, stopped at <|endoftext|>, through the cache. -h gives
+// flag.ErrHelp, and an unknown flag an error.
 func TestParse(t *testing.T) {
-	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-corpus", "tinystories", "-prompt", `Tom\n`, "-n", "7", "-seed", "9",
+	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-corpus", "tinystories", "-prompt", `Tom\n`, "-chat", `Hi\n`, "-n", "7", "-seed", "9",
 		"-temp", "0.5", "-topk", "3", "-topp", "0.9", "-stop=false", "-cache=false", "-prompts", "-seeds", "4"})
-	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, corpus: "tinystories", prompt: `Tom\n`, n: 7, seed: 9,
+	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, corpus: "tinystories", prompt: `Tom\n`, chat: `Hi\n`, n: 7, nSet: true, seed: 9,
 		sampler: nn.Sampler{Temp: 0.5, TopK: 3, TopP: 0.9}, prompts: true, seeds: 4}
 	if err != nil || fmt.Sprintf("%+v", cfg) != fmt.Sprintf("%+v", want) {
 		t.Errorf("parse = %+v, %v\nwant %+v", cfg, err, want)
@@ -166,6 +167,9 @@ func TestParse(t *testing.T) {
 	stderr := os.Stderr // the flag package writes the usage there
 	os.Stderr, _ = os.Open(os.DevNull)
 	defer func() { os.Stderr = stderr }()
+	if cfg, err := parse([]string{"-n", "400"}); err != nil || !cfg.nSet || cfg.n != 400 {
+		t.Errorf("-n 400, the default: n = %d, given %v, %v", cfg.n, cfg.nSet, err)
+	}
 	if _, err := parse([]string{"-h"}); !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("-h: %v", err)
 	}
@@ -482,6 +486,9 @@ func TestRunErrors(t *testing.T) {
 		{[]string{"-prompts", "-prompt", "Tom"}, "-prompt with -prompts"},
 		{[]string{"-prompts", "-seed", "2"}, "seed = 2 with -prompts"},
 		{[]string{"-prompts", "-stop=false"}, "-stop=false with -prompts"},
+		{[]string{"-ckpt", "", "-gpt2", "-chat", "Hi"}, "-chat with -gpt2: GPT-2 has no chat template"},
+		{[]string{"-chat", "Hi", "-prompt", "Tom"}, "-prompt with -chat"},
+		{[]string{"-chat", "Hi", "-prompts"}, "-prompts with -chat"},
 	} {
 		var b strings.Builder
 		err := run(&b, parsed(t, missing, missing, tt.args...))
