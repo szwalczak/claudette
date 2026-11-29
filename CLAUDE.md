@@ -265,6 +265,7 @@ internal/         # library code, importable only from inside this module
   plot/           # CSV → SVG charts (phase 4+)
 tasks/            # the phase notes: a private repository of its own (tolk-notes), ignored here
 book/             # the book's manuscript: a private repository of its own, ignored here
+site/             # the site, szymonwalczak.dev: a public repository of its own (szwalczak.github.io), ignored here
 assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)
 data/             # downloaded datasets, and in data/tokens/ the tokenizers and token files made from them (phase 6), not in git
 checkpoints/      # saved weights, not in git

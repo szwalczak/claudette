@@ -12,9 +12,10 @@ checkpoints/
 
 .DS_Store
 
-# private repositories of their own, kept at these paths
+# repositories of their own, kept at these paths
 tasks/
 book/
+site/
 
 # personal tool settings
 .mcp.json

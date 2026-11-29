@@ -27,19 +27,20 @@ var pageTypes = map[string]string{
 	"style.css":  "text/css",
 	"app.js":     "text/javascript",
 	"logic.mjs":  "text/javascript",
+	"logo.png":   "image/png",
 	"icon.png":   "image/png",
 }
 
 // maxImage is the most bytes of an image of the page (D6 of
-// tasks/07b-studio-ux.md): the icon made for the screen is a few kB, and the
-// originals in assets/, 53 and 158 kB, must not be embedded instead.
+// tasks/07b-studio-ux.md): the copies made for the screen are a few kB, and
+// the originals in assets/, 53 and 104 kB, must not be embedded instead.
 const maxImage = 32 << 10
 
-// TestPageFiles is D12 and done-when 5: the program embeds the page's five
+// TestPageFiles is D12 and done-when 5: the program embeds the page's six
 // files and no other (not logic.test.mjs), serves each with its type, and
 // everything they load is one of them: the /static/ paths that index.html
 // names and the modules that a script imports. Every file but index.html is
-// loaded. The icon is a PNG of at most maxImage bytes. The four text
+// loaded. The two images are PNGs of at most maxImage bytes. The four text
 // files name no URL with a scheme or one that starts with //, so the page
 // loads nothing from outside the program; the help's links to Wikipedia, which
 // a reader follows and which load nothing, are the one exception

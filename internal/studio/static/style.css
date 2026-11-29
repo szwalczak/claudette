@@ -14,10 +14,11 @@
   --primary: #18181b;
   --primary-foreground: #fafafa;
   --destructive: #dc2626; /* red-600: white on shadcn's red-500 is 3.76 */
-  /* The logo's magenta, the one accent: links, the focus ring, a sample's
-     special tokens. It is a text color on white only (4.90); on --muted it is
-     4.46. */
-  --brand: #ce15a6;
+  /* The logo's blue, the one accent: links, the focus ring, a sample's special
+     tokens, the dot of a run. The logo's own, #159bce, is 3.18 on white, so
+     this is its shade of the same hue and saturation, darkened to a text
+     color on white only (4.85); on --muted it is 4.41. */
+  --brand: #117aa2;
   /* plot's red, whose share is a scored piece's heat. It is not named --heat:
      app.js sets --heat on each piece, to that share. */
   --plot-red: #e34948;
@@ -77,20 +78,14 @@ h1 {
   line-height: 2rem;
 }
 
-/* The icon, 2rem square from a picture 64 pixels square (D5), and the
-   model's name in words beside it, until a wordmark of the name Tolk is
-   drawn (tasks/rename.md). The icon's middle is on the middle of the
-   name's letters, which have no descenders. */
+/* Tolk's wordmark, 2rem tall from a picture 64 pixels tall (D5). In its
+   original, 985 rows tall, the flat feet of "l" and "k" stand 92 rows above
+   its foot, so it is lowered by 92/985 of its height, and they stand on the
+   baseline of "studio". */
 h1 img {
-  width: 2rem;
+  width: auto;
   height: 2rem;
-  margin-right: 0.25rem;
-  vertical-align: -0.4375rem;
-}
-
-h1 b {
-  color: var(--foreground);
-  font-weight: 700;
+  vertical-align: -0.1868rem;
 }
 
 /* The tabs: a grey track, on which the link of the tab shown is a white
@@ -530,7 +525,7 @@ pre.sample, pre.score {
 /* A special token of a sample, such as a chat model's <|end|> (step 11 of
    tasks/12-finetune.md): its name, framed, so that it reads as one token and
    not as the text of its name. It is white, in the prompt's grey too, so its
-   magenta is a text color on white (4.90). */
+   blue is a text color on white (4.85). */
 .sample .special {
   padding: 0 0.125rem;
   border: 1px solid var(--brand);

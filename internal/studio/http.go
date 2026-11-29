@@ -22,11 +22,11 @@ import (
 	"llm/internal/recipe"
 )
 
-//go:embed static/index.html static/style.css static/app.js static/logic.mjs static/icon.png
+//go:embed static/index.html static/style.css static/app.js static/logic.mjs static/logo.png static/icon.png
 var embedded embed.FS
 
 // static holds the page (D12): index.html, which / serves, and the files of
-// /static/, the icon among them (D5 of tasks/07b-studio-ux.md).
+// /static/, the logo and the icon among them (D5 of tasks/07b-studio-ux.md).
 // Its tests, logic.test.mjs, stay out of the program.
 var static, _ = fs.Sub(embedded, "static") // no error: "static" is a valid path
 
