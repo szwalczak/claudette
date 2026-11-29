@@ -213,4 +213,20 @@ func TestNewUpdatesPanics(t *testing.T) {
 	testutil.MustPanic(t, "a name too many", func() { NewUpdates(sgd, []string{"W", "b", "c"}, ps, 1) })
 	testutil.MustPanic(t, "every 0", func() { NewUpdates(sgd, []string{"W", "b"}, ps, 0) })
 	testutil.MustPanic(t, "every −1", func() { NewUpdates(sgd, []string{"W", "b"}, ps, -1) })
+	empty := nn.NewParam(tensor.New(0, 4))
+	testutil.MustPanicWith(t, "an empty matrix", "diag: NewUpdates: matrix e is empty", func() { NewUpdates(sgd, []string{"W", "e"}, []*nn.Param{ps[0], empty}, 1) })
+}
+
+// TestUpdatesOneCopy: recording keeps one copy of the matrices, made at the
+// first recorded step and reused: a later recorded step allocates under a
+// tenth of a copy's bytes (the appends to Steps and Ratios), where a copy of
+// its own would cost the 256 kB of the matrix.
+func TestUpdatesOneCopy(t *testing.T) {
+	a := param(tensor.NewRNG(1), 0.1, 0.01, 256, 256)
+	u := NewUpdates(optim.NewSGD([]*nn.Param{a}, 0, 0), []string{"A"}, []*nn.Param{a}, 1)
+	u.Step(0.01)
+	_, bytes := testutil.Allocated(10, func() { u.Step(0.01) })
+	if size := float64(4 * len(a.W.Data)); !(bytes < size/10) {
+		t.Errorf("a recorded step allocates %.0f bytes, want under a tenth of the copy's %.0f", bytes, size)
+	}
 }

@@ -16,7 +16,6 @@ import (
 	"llm/internal/gpt"
 	"llm/internal/gpt2/gpt2test"
 	"llm/internal/recipe"
-	"llm/internal/tensor"
 	"llm/internal/testutil"
 	"llm/internal/tokenizer"
 	"llm/internal/tokenizer/tokentest"
@@ -32,40 +31,11 @@ var chatGPT2 = gpt.Config{V: 300, T: 32, D: 16, Heads: 2, L: 2}
 
 // chatDir returns a directory with GPT-2's files of a random GPT-2 of chatGPT2,
 // and the corpus oasst in its tokenizer with the chat tokens, as cmd/tokenize
-// -corpus oasst -gpt2 writes it: 40 conversations of one to three exchanges,
-// whose turns are one to three words drawn by a seed, so that the cut to
-// T + 1 ids cuts some.
+// -corpus oasst -gpt2 writes it: 40 conversations of one to three exchanges
+// (gpt2test.Conversations), so that the cut to T + 1 ids cuts some.
 func chatDir(t *testing.T) string {
 	t.Helper()
-	f := gpt2test.Of(gpt2test.Random(chatGPT2, 3))
-	dir := f.Write(t)
-	base, err := tokenizer.ReadGPT2(bytes.NewReader(f.Vocab), bytes.NewReader(f.Merges))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok := tokenizer.GPT2Chat(base)
-	tmpl, err := chat.NewTemplate(tok)
-	if err != nil {
-		t.Fatal(err)
-	}
-	words := []string{"aa", "ab", "aaab", "b", "ba", "aaaa", "bab", "c"}
-	rng := tensor.NewRNG(5)
-	text := func() string {
-		var ws []string
-		for range 1 + rng.IntN(3) {
-			ws = append(ws, words[rng.IntN(len(words))])
-		}
-		return strings.Join(ws, " ")
-	}
-	var segs [][]uint16
-	for k := range 40 {
-		var c chat.Conversation
-		for range 1 + k%3 {
-			c = append(c, chat.Turn{Role: chat.User, Text: text()}, chat.Turn{Role: chat.Assistant, Text: text()})
-		}
-		segs = append(segs, tmpl.Encode(c))
-	}
-	tokentest.Segments(t, dir, chat.OASST, recipe.GPT2ChatTokens, tok, segs)
+	dir, _ := gpt2test.ChatFiles(t, gpt2test.Random(chatGPT2, 3), chat.OASST, recipe.GPT2ChatTokens, gpt2test.Conversations(40, 3))
 	return dir
 }
 

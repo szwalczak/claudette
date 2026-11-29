@@ -6,17 +6,22 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
 	"llm/internal/cli"
+	"llm/internal/diag"
 	"llm/internal/gpt"
+	"llm/internal/gpt2"
 	"llm/internal/gpu"
 	"llm/internal/metal"
+	"llm/internal/nn"
 	"llm/internal/optim"
 	"llm/internal/plot"
 	"llm/internal/recipe"
@@ -112,14 +117,29 @@ type clocked struct {
 	lastN        int
 }
 
-// Loss returns the passes' Loss of pos, and times it.
-func (c *clocked) Loss(ids []uint16, pos []int) float64 {
+// eval runs f, an evaluation of n positions, and counts its time and its
+// positions with the evaluations'.
+func (c *clocked) eval(n int, f func()) {
 	start := c.now()
-	c.last, c.lastN = c.Passes.Loss(ids, pos), len(pos)
+	f()
 	c.mark = c.now()
 	c.evals += c.mark.Sub(start)
-	c.evaluated += len(pos)
+	c.evaluated += n
+}
+
+// Loss returns the passes' Loss of pos, and times it.
+func (c *clocked) Loss(ids []uint16, pos []int) float64 {
+	c.eval(len(pos), func() { c.last, c.lastN = c.Passes.Loss(ids, pos), len(pos) })
 	return c.last
+}
+
+// LossPadded returns the passes' LossPadded of p, a fine-tune's batch that
+// the adapter of D9 of tasks/12-finetune.md scores for the log, and times it
+// as an evaluation of one position, a batch. Its LossGradPadded is a step's,
+// and is timed with the step.
+func (c *clocked) LossPadded(p gpt.Padded) (mean, weight float64) {
+	c.eval(1, func() { mean, weight = c.Passes.LossPadded(p) })
+	return mean, weight
 }
 
 // Step steps the optimizer at the rate lr, and ends the time of a step.
@@ -136,6 +156,7 @@ type harness struct {
 	ctx     *gpu.Context
 	c       *recipe.Corpus
 	dir     string
+	data    string    // where a fine-tune's base is read, GPT-2's files (D10 of tasks/12-finetune.md); "" for none
 	trained int       // the jobs that run has trained, not read back
 	log     io.Writer // where a report also goes as it is written; nil: nowhere
 }
@@ -164,6 +185,14 @@ func gpuContext(t *testing.T) *gpu.Context {
 // the same corpus: the same Corpus, Vocab, Cut and TrainFrac as r.
 func newHarness(t *testing.T, name string, r recipe.Recipe) *harness {
 	t.Helper()
+	return newHarnessIn(t, filepath.Join(runsDir, name), r)
+}
+
+// newHarnessIn is newHarness with its files in dir, which need not be
+// phase 11's, and a fine-tune's base read from testutil.DataDir with the
+// corpus.
+func newHarnessIn(t *testing.T, dir string, r recipe.Recipe) *harness {
+	t.Helper()
 	ctx := gpuContext(t)
 	c, err := recipe.Load(testutil.DataDir, r)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -172,11 +201,10 @@ func newHarness(t *testing.T, name string, r recipe.Recipe) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(runsDir, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return &harness{ctx: ctx, c: c, dir: dir, log: logWriter{t}}
+	return &harness{ctx: ctx, c: c, dir: dir, data: testutil.DataDir, log: logWriter{t}}
 }
 
 // logWriter writes what is written to it into t's log, a line of a report
@@ -239,10 +267,21 @@ func readLog(path string) ([]trainer.Point, error) {
 // last. So a run interrupted anywhere leaves no result, and is trained
 // again from its start (D15).
 //
+// A fine-tune (D11 of tasks/12-finetune.md) is a job on a chat corpus. If
+// its recipe has a base, the run starts from it, GPT-2 read from h.data and
+// grown into the model (fromBase), as cmd/train -base does. Its optimizer
+// is watched by diag.Updates, which records the update ratio of every
+// weight matrix (watched) at each point of the log, into
+// <j.Name>-updates.csv; and at the end of each epoch of train's batches whose
+// val is the lowest of the epochs' ends so far, its checkpoint is written
+// into <j.Name>.ckpt (bestEpoch). Both are written before the JSON. Its
+// number is the log's last val, all of val's batches, which the adapter
+// scores by LossPadded, whose time clocked counts with the evaluations'.
+//
 // It returns load's error, and trains nothing, if j's JSON file is there
 // but is not a result of j. It also returns the error of gpu.NewModel, of
-// the report's file or of writing the others, and an error if the run's
-// last Loss was not all of val.
+// the base, of the report's file or of writing the others, and an error if
+// the run's last Loss was not all of val.
 func (h *harness) run(j job) (result, error) {
 	path := filepath.Join(h.dir, j.Name)
 	if res, err := load(path, j); !errors.Is(err, fs.ErrNotExist) {
@@ -251,6 +290,11 @@ func (h *harness) run(j job) (result, error) {
 
 	x := recipe.New(j.Recipe, h.c)
 	x.TC.Seed = j.Data
+	if j.Recipe.Base != "" {
+		if err := h.fromBase(x); err != nil {
+			return result{}, fmt.Errorf("%s: %w", j.Name, err)
+		}
+	}
 	var lost []lostPoint
 	if o, ok := x.Opt.(interface{ Lost() (lost, moved int) }); ok {
 		x.TC.Report = func(p trainer.Point) {
@@ -263,7 +307,16 @@ func (h *harness) run(j job) (result, error) {
 		return result{}, err
 	}
 	defer g.Release()
-	cl := &clocked{Passes: g, Optimizer: x.Opt, now: time.Now}
+	opt := x.Opt
+	var u *diag.Updates
+	if h.c.Chat != nil {
+		names, ws := watched(x.Model.(*gpt.Model))
+		u = diag.NewUpdates(x.Opt, names, ws, j.Recipe.Every)
+		opt = u
+		x.TC.Save = bestEpoch(&recipe.Run{Recipe: x.Recipe, Model: x.Model, Opt: x.Opt}, path+".ckpt", h.c.Chat.TrainBatches)
+		debug.FreeOSMemory() // the base and New's first weights, 1 GB at GPT-2's size, as cmd/train returns them
+	}
+	cl := &clocked{Passes: g, Optimizer: opt, now: time.Now}
 	x.Passes, x.Opt, x.Clock = cl, cl, time.Now
 	f, err := os.Create(path + ".log")
 	if err != nil {
@@ -284,14 +337,22 @@ func (h *harness) run(j job) (result, error) {
 	last := log[len(log)-1]
 	res := result{Job: j, Params: x.Model.NumParams(), Taken: last.Step, Diverged: last.Diverged(),
 		Steps: cl.steps.Seconds(), Evals: cl.evals.Seconds(), Evaluated: cl.evaluated, Device: g.Device(), Lost: lost}
-	if !res.Diverged {
-		if all := h.c.Split.Val.Len(); cl.lastN != all {
-			return result{}, fmt.Errorf("%s: the run's last Loss scored %d positions, not all %d of val", j.Name, cl.lastN, all)
-		}
+	switch all := h.c.Split.Val.Len(); {
+	case res.Diverged:
+	case h.c.Chat != nil: // the adapter scores val's batches by LossPadded, and the log's last val is all of them
+		res.Val = last.Val
+	case cl.lastN != all:
+		return result{}, fmt.Errorf("%s: the run's last Loss scored %d positions, not all %d of val", j.Name, cl.lastN, all)
+	default:
 		res.Val = cl.last
 	}
 	if err := cli.ReplaceFile(path+".csv", func(w io.Writer) error { return trainer.WriteCSV(w, log) }); err != nil {
 		return result{}, err
+	}
+	if u != nil {
+		if err := cli.ReplaceFile(path+"-updates.csv", u.WriteCSV); err != nil {
+			return result{}, err
+		}
 	}
 	b, err := json.MarshalIndent(res, "", "  ")
 	if err != nil {
@@ -301,6 +362,58 @@ func (h *harness) run(j job) (result, error) {
 		_, err := w.Write(append(b, '\n'))
 		return err
 	})
+}
+
+// fromBase starts x, a fine-tune's run, from its base: GPT-2 read from
+// h.data, grown by the chat tokens into x's model (recipe.Run.FromBase), as
+// cmd/train -base gpt2 does (D10 of tasks/12-finetune.md). It returns the
+// error of reading GPT-2 or of FromBase.
+func (h *harness) fromBase(x *recipe.Run) error {
+	base, tok, err := gpt2.Load(h.data)
+	if err != nil {
+		return err
+	}
+	return x.FromBase(h.c, base, tok)
+}
+
+// watched returns the weight matrices of a GPT whose update ratios a
+// fine-tune records (step 9 of tasks/12-finetune.md), and their names: C and
+// P, then each block's Proj, Out, Fc₁ and Fc₂, "proj.0" … "fc2.11" in GPT-2's
+// order. They hold all of GPT-2's weights but its 25 norms' and 48 Linears'
+// gains and biases, which are vectors.
+func watched(m *gpt.Model) (names []string, ws []*nn.Param) {
+	names, ws = []string{"C", "P"}, []*nn.Param{m.Tok.Table, m.Pos.Table}
+	for l, b := range m.Blocks {
+		for _, w := range []struct {
+			name string
+			p    *nn.Param
+		}{{"proj", b.Attn.Proj.W}, {"out", b.Attn.Out.W}, {"fc1", b.Fc1.W}, {"fc2", b.Fc2.W}} {
+			names, ws = append(names, fmt.Sprintf("%s.%d", w.name, l)), append(ws, w.p)
+		}
+	}
+	return names, ws
+}
+
+// bestEpoch returns a trainer.Config.Save that keeps the checkpoint of D11
+// of tasks/12-finetune.md: at a point at the end of an epoch of n steps,
+// step n, 2n, …, whose val is below every earlier epoch's end, it writes
+// x's checkpoint into path (recipe.Run.WriteCheckpoint), replacing the
+// last; it passes over every other point, and over a val that is NaN. x
+// is the run as a checkpoint sees it, its AdamW whose state the file holds,
+// not the wrappers that time and watch it in training. It returns the error
+// of writing, which stops the run.
+func bestEpoch(x *recipe.Run, path string, n int) func(trainer.State) error {
+	best := math.Inf(1)
+	return func(st trainer.State) error {
+		p := st.Log[len(st.Log)-1]
+		if p.Step == 0 || p.Step%n != 0 || !(p.Val < best) {
+			return nil
+		}
+		best = p.Val
+		err := x.WriteCheckpoint(path, st)
+		debug.FreeOSMemory() // the optimizer's state as bytes, 1 GB at GPT-2's size
+		return err
+	}
 }
 
 // must returns the result of j (run), and fails t with run's error.

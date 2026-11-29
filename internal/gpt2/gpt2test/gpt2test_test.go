@@ -7,10 +7,12 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"llm/internal/dataset"
 	"llm/internal/gpt"
 	"llm/internal/safetensors"
 	"llm/internal/testutil"
@@ -132,4 +134,55 @@ func TestNamesRefusesTheOptions(t *testing.T) {
 	const kv = `gpt2test: Names of a model of 1 heads of keys and values`
 	testutil.MustPanicWith(t, "Names of a model of grouped queries", kv, func() { Names(m) })
 	testutil.MustPanicWith(t, "Of a model of grouped queries", kv, func() { Of(m) })
+}
+
+// TestChatFiles: ChatFiles writes GPT-2's four files of the model and, beside
+// them, cmd/tokenize's two of the corpus: the tokenizer with the chat tokens,
+// V = 303, and the token file of that tokenizer, a segment a conversation,
+// each of which the template returned decodes back into its conversation.
+// Conversations gives conversation k 1 + k%most exchanges, each turn one to
+// three of its words, and panics at most = 0.
+func TestChatFiles(t *testing.T) {
+	convs, words := Conversations(7, 3), []string{"aa", "ab", "aaab", "b", "ba", "aaaa", "bab", "c"}
+	dir, tmpl := ChatFiles(t, Random(gpt.Config{V: 300, T: 32, D: 16, Heads: 2, L: 2}, 3), "oasst", "gpt2-chat", convs)
+	for _, name := range []string{"gpt2", "gpt2-config", "gpt2-vocab", "gpt2-merges"} {
+		if _, err := os.Stat(Path(dir, name)); err != nil {
+			t.Error(err)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "tokens", "oasst-gpt2-chat.bpe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := tokenizer.ReadBPE(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(filepath.Join(dir, "tokens", "oasst-gpt2-chat.oasst.tok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks, err := dataset.ReadTokens(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.Size() != 303 || toks.V != 303 || toks.Tokenizer != tokenizer.Hash(tok) || len(toks.Starts) != len(convs) {
+		t.Fatalf("a tokenizer of %d ids, tokens of %d in %d segments; want 303, the tokenizer's, %d segments", tok.Size(), toks.V, len(toks.Starts), len(convs))
+	}
+	for k, c := range convs {
+		end := len(toks.IDs)
+		if k+1 < len(convs) {
+			end = toks.Starts[k+1]
+		}
+		got, err := tmpl.Decode(toks.IDs[toks.Starts[k]:end])
+		if err != nil || !slices.Equal(got, c) || len(c) != 2*(1+k%3) {
+			t.Errorf("conversation %d of %d turns: %v decoded, %v; want it back, of %d turns", k, len(c), got, err, 2*(1+k%3))
+		}
+		for _, turn := range c {
+			if ws := strings.Fields(turn.Text); len(ws) < 1 || len(ws) > 3 || slices.ContainsFunc(ws, func(w string) bool { return !slices.Contains(words, w) }) {
+				t.Errorf("conversation %d: a turn %q, want one to three of %v", k, turn.Text, words)
+			}
+		}
+	}
+	testutil.MustPanicWith(t, "most 0", "gpt2test: Conversations: at most 0 exchanges", func() { Conversations(1, 0) })
 }

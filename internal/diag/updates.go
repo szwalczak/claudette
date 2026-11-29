@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strconv"
 
 	"llm/internal/nn"
@@ -30,6 +29,12 @@ import (
 // weights, rounded to float32: exact when a step changes a weight by at most
 // half of it (Sterbenz's lemma), and otherwise within 2⁻²⁴ of the exact
 // difference, relatively.
+//
+// The copy is made at the first recorded step and reused at every later one,
+// and ΔW is written over it once std(W) is read, so recording holds one copy
+// of the matrices: at GPT-2's 124M weights it is 0.5 GB, which the shared
+// memory of a fine-tune on the GPU has to spare once, not at every record
+// (step 9 of tasks/12-finetune.md).
 type Updates struct {
 	Names  []string    // the matrices' names, as given
 	Steps  []int       // the steps recorded, counted from 0
@@ -37,19 +42,25 @@ type Updates struct {
 	opt    optim.Optimizer
 	ws     []*nn.Param
 	every  int
-	step   int // the number of the next step, from 0
+	step   int         // the number of the next step, from 0
+	before [][]float32 // the matrices before a recorded step, then their ΔW
 }
 
 // NewUpdates returns an Updates that wraps opt and records the matrices ws,
 // named names, every every steps. The params are kept, not copied: they are
 // the model's own, which opt updates.
 //
-// Panics if opt is nil, unless names and ws have the same length, or unless
-// every ≥ 1.
+// Panics if opt is nil, unless names and ws have the same length, unless
+// every ≥ 1, or if a matrix is empty, whose std has no value.
 func NewUpdates(opt optim.Optimizer, names []string, ws []*nn.Param, every int) *Updates {
 	if opt == nil || len(names) != len(ws) || every < 1 {
 		panic(fmt.Sprintf("diag: NewUpdates: optimizer %T, %d names for %d matrices, every %d; want an optimizer, a name per matrix and every ≥ 1",
 			opt, len(names), len(ws), every))
+	}
+	for k, w := range ws {
+		if len(w.W.Data) == 0 {
+			panic(fmt.Sprintf("diag: NewUpdates: matrix %s is empty, want numbers", names[k]))
+		}
 	}
 	return &Updates{Names: names, Ratios: make([][]float64, len(ws)), opt: opt, ws: ws, every: every}
 }
@@ -63,18 +74,21 @@ func (u *Updates) Step(lr float32) {
 		u.opt.Step(lr)
 		return
 	}
-	before := make([][]float32, len(u.ws))
+	if u.before == nil {
+		u.before = make([][]float32, len(u.ws))
+	}
 	for k, w := range u.ws {
-		before[k] = slices.Clone(w.W.Data)
+		u.before[k] = append(u.before[k][:0], w.W.Data...)
 	}
 	u.opt.Step(lr)
 	u.Steps = append(u.Steps, s)
 	for k, w := range u.ws {
-		delta := make([]float32, len(before[k]))
+		before := u.before[k]
+		sd := std(before, mean(before)) // Ratio's denominator, before ΔW takes its place
 		for i, x := range w.W.Data {
-			delta[i] = x - before[k][i]
+			before[i] = x - before[i]
 		}
-		u.Ratios[k] = append(u.Ratios[k], math.Log10(Ratio(delta, before[k])))
+		u.Ratios[k] = append(u.Ratios[k], math.Log10(std(before, mean(before))/sd))
 	}
 }
 

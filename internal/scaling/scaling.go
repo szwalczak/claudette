@@ -30,6 +30,14 @@
 // TestBF16Inference scores GPT-2 and the wider M with their weights, their
 // stream or both in bf16, and TestFP16Gradient counts what fp16's range
 // keeps of a gradient of M and of S, by the scale of the loss.
+//
+// Phase 12's fine-tunes of GPT-2 on OASST1's conversations run on the same
+// harness, their files in checkpoints/phase12/ (step 9 of
+// tasks/12-finetune.md): each starts from GPT-2 grown, keeps the checkpoint of
+// its best epoch and records the update ratios of its matrices.
+// TestFineTuneRate trains at four rates and picks one by D11's rule;
+// TestFineTuneMask sets the masked loss against the whole conversation's at
+// that rate over paired seeds, with D9's rule, and draws each run's replies.
 package scaling
 
 import (

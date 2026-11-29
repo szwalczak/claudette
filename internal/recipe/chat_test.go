@@ -78,23 +78,7 @@ func chatFiles(t *testing.T) (string, *chat.Template) {
 // chatFilesOf is chatFiles with the conversations convs.
 func chatFilesOf(t *testing.T, convs []chat.Conversation) (string, *chat.Template) {
 	t.Helper()
-	f := gpt2test.Of(gpt2test.Random(chatShape, 3))
-	dir := f.Write(t)
-	base, err := tokenizer.ReadGPT2(bytes.NewReader(f.Vocab), bytes.NewReader(f.Merges))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok := tokenizer.GPT2Chat(base)
-	tmpl, err := chat.NewTemplate(tok)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var segs [][]uint16
-	for _, c := range convs {
-		segs = append(segs, tmpl.Encode(c))
-	}
-	tokentest.Segments(t, dir, chat.OASST, GPT2ChatTokens, tok, segs)
-	return dir, tmpl
+	return gpt2test.ChatFiles(t, gpt2test.Random(chatShape, 3), chat.OASST, GPT2ChatTokens, convs)
 }
 
 // smallChat is a fine-tune of chatShape's GPT-2 on chatFiles' corpus, as
