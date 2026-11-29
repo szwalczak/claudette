@@ -1,9 +1,13 @@
-# Claudette
+# Tolk
 
 A language model built from scratch in Go, to understand how language models work: the
 matrix product, autograd, a tokenizer, a transformer, its training on the CPU and on the
 GPU, and fine-tuning. Understanding comes before speed. Each layer's forward pass and gradient are
 derived on paper before they are written. Every gradient is checked against finite differences.
+
+Tolk is the name of the models trained here. The word means "interpreter" in Dutch, Swedish,
+Danish and Norwegian, from a Slavic root (*tъlkъ*, "interpretation"). In Ursula K. Le Guin's
+*A Wizard of Earthsea*, it is the True Speech's word for a rock.
 
 ## Constraints
 
@@ -29,7 +33,7 @@ Phases 0 to 12 are done:
 - GPT-2 fine-tuned into a chat model on OpenAssistant's conversations, and LoRA.
 
 Next come phase 12b, the GPU's work on NVIDIA cards under Windows, and a conversation with the
-chat model, in the studio and then on the desktop. Later phases train Little Claudette, a small
+chat model, in the studio and then on the desktop. Later phases train Little Tolk, a small
 Polish and English model, and put it in a desktop app. The plan and the status of each phase are
 in [ROADMAP.md](ROADMAP.md).
 

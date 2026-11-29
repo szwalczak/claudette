@@ -77,13 +77,20 @@ h1 {
   line-height: 2rem;
 }
 
-/* The wordmark, 2rem tall from a picture 64 pixels tall (D5). Its letters
-   end 7 of its rows above its foot, so it is lowered by 7/64 of its height,
-   and they stand on the baseline of "studio". */
+/* The icon, 2rem square from a picture 64 pixels square (D5), and the
+   model's name in words beside it, until a wordmark of the name Tolk is
+   drawn (tasks/rename.md). The icon's middle is on the middle of the
+   name's letters, which have no descenders. */
 h1 img {
-  width: auto;
+  width: 2rem;
   height: 2rem;
-  vertical-align: -0.21875rem;
+  margin-right: 0.25rem;
+  vertical-align: -0.4375rem;
+}
+
+h1 b {
+  color: var(--foreground);
+  font-weight: 700;
 }
 
 /* The tabs: a grey track, on which the link of the tab shown is a white

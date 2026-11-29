@@ -98,7 +98,7 @@ The *TinyStories* paper shows that
 models this size can generate coherent simple stories in English; phase 8's 4.3M writes
 stories with a plot, and not yet with names and grammar that hold (`tasks/08-tinystories.md`).
 
-Little Claudette's budget (phases 16 to 20, decided 2026-11-23). A run of days on the GPU at
+Little Tolk's budget (phases 16 to 20, decided 2026-11-23). A run of days on the GPU at
 today's 1 TFLOPS, with the best model by Chinchilla's 20 tokens a parameter, N = √(C/120):
 
 | GPU time at 1 TFLOPS | FLOPs | Best N | Tokens |
@@ -111,9 +111,9 @@ today's 1 TFLOPS, with the best model by Chinchilla's 20 tokens a parameter, N =
 Phase 17 aims at 1.5–2 TFLOPS, which would cut every time by a third to a half. Phase 11's law
 puts the best size higher at large budgets (N ∝ C^0.63), but it was fitted on TinyStories, at
 budgets the largest of which is 600 times below a week's, and its exponents are weakly
-determined; phase 18 fits it again on Little Claudette's data. So a week buys a model of about
+determined; phase 18 fits it again on Little Tolk's data. So a week buys a model of about
 50–100M parameters, which in general English comes near GPT-2, not far past it. Where Little
-Claudette can beat GPT-2 by far is Polish (GPT-2 reads PolishStories' test at 3.09 bits per
+Tolk can beat GPT-2 by far is Polish (GPT-2 reads PolishStories' test at 3.09 bits per
 byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 
 ## Phase overview
@@ -141,13 +141,13 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
 | 15 | Releasing a model with its app         | An `.app` with a model and its model card          | ⬜      |
 | 15b | Llama's layout, from SmolLM2 *(optional side phase)* | Phase 11's options checked by trained weights | ⬜ |
-| 16 | Little Claudette's data                | PL + EN web text, code and LaTeX, deduplicated; a 32k BPE; a suite | ⬜ |
+| 16 | Little Tolk's data                     | PL + EN web text, code and LaTeX, deduplicated; a 32k BPE; a suite | ⬜ |
 | 17 | A long run's efficiency                | Fused attention, AdamW on the GPU, a run of days   | ⬜      |
 | 18 | The recipe and its ladder              | Small runs fix the recipe; a law predicts the big run | ⬜   |
-| 19 | The big run: Little Claudette-base     | ~50–100M parameters on ~1–1.5B tokens, a week of GPU | ⬜    |
-| 20 | Little Claudette-chat                  | SFT (and DPO) in PL and EN, translation, in the app | ⬜     |
+| 19 | The big run: Little Tolk-base          | ~50–100M parameters on ~1–1.5B tokens, a week of GPU | ⬜    |
+| 20 | Little Tolk-chat                       | SFT (and DPO) in PL and EN, translation, in the app | ⬜     |
 | 20b | Music *(side phase)*                  | A small model of scores, from MuseScore or MIDI    | ⬜      |
-| 21 | Claudette's editor                     | LaTeX papers, their PDF and a browser; Claudette completes and translates | ⬜ |
+| 21 | The LaTeX editor                       | LaTeX papers, their PDF and a browser; Tolk completes and translates | ⬜ |
 
 Status: ⬜ todo · 🟨 in progress · ✅ done
 
@@ -1124,7 +1124,7 @@ training, `Source` and `lm`) is what all three build on.
 
 Added on 2026-11-28 for the book, which covers phases 0 to 12: phase 10b runs only on a Mac,
 and most readers who have a GPU have an NVIDIA card under Windows. It is also the first step
-towards Big Claudette's CUDA (see Decisions). It comes after phase 12 and before phase 13.
+towards Big Tolk's CUDA (see Decisions). It comes after phase 12 and before phase 13.
 
 **Concepts:** a DLL called from Go without cgo (`syscall.LoadDLL`, `SyscallN`, the Windows x64
 calling convention, pinning Go's memory while C holds it), CUDA's driver API (a context,
@@ -1171,10 +1171,10 @@ warps and shared memory beside Metal's SIMD groups and threadgroup memory.
   read beside the MSL ones, as Metal's compiler compiles those; the reader installs the CUDA
   Toolkit or NVRTC's archive. Hand-written PTX, which needs only the driver, was the other way.
 - The T4 (Turing, sm_75) has no bf16 units, so bf16 products convert to float32 as they load, as
-  on the M3. Tensor cores wait for Big Claudette.
+  on the M3. Tensor cores wait for Big Tolk.
 - Linux is out of scope. Without cgo, a Linux process must first be set up the way cgo would set
   it up before it can call `libcuda.so` (the approach of purego's fakecgo). That is left to Big
-  Claudette's decision.
+  Tolk's decision.
 
 > From phase 12: **the fine-tune needs no kernel of its own.** Its masked loss is the
 > cross-entropy's kernel with a coefficient w_r/W a row in the place of 1/n, and a LoRA's six
@@ -1310,11 +1310,11 @@ the app and its models released apart, so that a new model needs no new app.
 with its model; the released weights load to the bits of the checkpoint's; the card's numbers
 are computed again from the released files.
 
-Phases 16 to 20 come after phase 15 (the user's decision, 2026-11-23): Little Claudette 1.0, a
+Phases 16 to 20 come after phase 15 (the user's decision, 2026-11-23): Little Tolk 1.0, a
 bilingual model of our own, Polish and English, trained from scratch on the M3's GPU and released
 into phase 15's app. Its budget is in "Compute budget" above. Phase 12 fixes the chat tokens that
 phase 16's tokenizer reserves, and phase 15 already releases a model apart from its app, so
-Little Claudette needs no new app. An app of its own comes after it: phase 21's editor of LaTeX
+Little Tolk needs no new app. An app of its own comes after it: phase 21's editor of LaTeX
 papers (the user's decision, 2026-11-27), which is why phases 16 to 19 teach it LaTeX and the
 middle of a text.
 
@@ -1326,7 +1326,7 @@ that someone else's trained weights check our forward pass with every option at 
 pairing of RoPE's dimensions (Hugging Face rotates halves, where adjacent pairs are the other
 convention), which a permutation of the rows of the query and key matrices maps between; a
 tokenizer read from `tokenizer.json`; what two trillion tokens of training buy a model of 135M
-parameters, as a reference point for Little Claudette.
+parameters, as a reference point for Little Tolk.
 
 - SmolLM2-135M (Hugging Face, Apache 2.0): 30 layers, d = 576, 9 heads of queries and 3 of keys
   and values, V = 49,152, which fits a `uint16`. Its files are fetched at a pinned revision and
@@ -1341,7 +1341,7 @@ parameters, as a reference point for Little Claudette.
 prompt is fluent English; a published score is reproduced under its protocol (chosen when
 planned); its bits per byte on our four corpora stand beside GPT-2's.
 
-## Phase 16: Little Claudette's data
+## Phase 16: Little Tolk's data
 
 **Concepts:** a corpus for a model of 50–100M parameters, about 1–1.5 billion tokens; web text
 filtered for its educational value (FineWeb-Edu) and its Polish counterpart (FineWeb-2); exact
@@ -1447,7 +1447,7 @@ before it starts.
 **Done when:** the recipe is written (layout, size, tokens, mix, rate, schedule, optimizer), and
 the predicted val loss of phase 19's run, with its interval, is written before that run starts.
 
-## Phase 19: The big run, Little Claudette-base
+## Phase 19: The big run, Little Tolk-base
 
 **Concepts:** a run of days on one laptop; nights of GPU joined by resumption; watching a long
 run: spikes of the loss, the gradient's norm, samples at checkpoints; WSD's decay at the end; a
@@ -1462,9 +1462,9 @@ prediction checked; the test split read once.
 
 **Done when:** the run's val stands against phase 18's prediction; the suite's numbers stand
 beside GPT-2's, for each source and language; the test split is read once; Little
-Claudette-base is released by phase 15's exporter with its card.
+Tolk-base is released by phase 15's exporter with its card.
 
-## Phase 20: Little Claudette-chat
+## Phase 20: Little Tolk-chat
 
 **Concepts:** phase 12's fine-tune on a base of our own: chat tokens that the tokenizer reserved,
 so no new row of the embedding; instructions and replies in Polish and English, their licenses
@@ -1503,7 +1503,7 @@ written by us.
 > - **LoRA** got 97% of the full fine-tune's fall of val with 0.36% of the numbers, 0.0113 nats
 >   worse; a model of 50–100M fine-tunes in full on this machine.
 
-**Done when:** Little Claudette-chat converses in the app in Polish and in English, and
+**Done when:** Little Tolk-chat converses in the app in Polish and in English, and
 translates between them; held-out conversations are graded by a rubric written first, beside
 phase 12's fine-tuned GPT-2; its chrF on the held-out pairs is reported in both directions; it
 is released with its card.
@@ -1518,7 +1518,7 @@ it; judging music: whether a sample parses, its bits per event against a simple 
 listening.
 
 - A small model of its own, of phase 8's sizes, about a night of GPU, not a share of Little
-  Claudette's mix: a model of 50–100M parameters holds only so much, and a law of scale needs
+  Tolk's mix: a model of 50–100M parameters holds only so much, and a law of scale needs
   one domain.
 - `archive/zip` and `encoding/xml` read MuseScore's files; a MIDI file is read and written in
   plain Go, so that a sample can be heard.
@@ -1529,7 +1529,7 @@ listening.
 **Done when:** the model's samples parse and play from a MIDI file written in Go; its bits per
 event on held-out scores stand beside a bigram's.
 
-## Phase 21: Claudette's editor
+## Phase 21: The LaTeX editor
 
 **Concepts:** an editor of scientific papers in LaTeX whose source is the truth, with a view that
 renders a known subset of it (sections, emphasis, mathematics, figures) and leaves the rest raw,
@@ -1543,17 +1543,17 @@ well; a browser as the app's one window to the network, and what its pages must 
 - A program on phase 14's stack: the Objective-C bridge without cgo, `WKWebView`, a server on the
   loopback, and phase 15's `.app`. Phase 14's calls go from Go to C only, so the editor's core
   (the cursor, the selection, undo, Polish input) lives in the page's JavaScript.
-- The editor: the source with Claudette's completion in grey, and the view of the subset beside
+- The editor: the source with Tolk's completion in grey, and the view of the subset beside
   it. LaTeX's own structure is a parser's work in Go, not the model's: environments closed,
   `\ref` from the document's labels, `\cite` from its `.bib`.
 - The PDF: a minimal TeX Live (the user's choice, 2026-11-27), such as BasicTeX, MacTeX's small
   distribution, with `tlmgr` adding the packages a paper needs. It runs as a program, outside
   `go.mod`, as Node does for the page's tests. WebKit shows the PDF, since it renders PDFs
   itself, and TeX's errors point back to lines of the source.
-- Claudette: Little Claudette served from the same process, for completion, LaTeX's fragments and
+- Tolk: Little Tolk served from the same process, for completion, LaTeX's fragments and
   the translation of terms and short sentences between Polish and English. Rewriting a paragraph,
   summarizing a paper or citing are beyond 50–100M parameters and are not offered: a small model
-  invents references. A larger model (Big Claudette) would come as a new release with no new app
+  invents references. A larger model (Big Tolk) would come as a new release with no new app
   (phase 15).
 - The browser: a simple web browser in a second `WKWebView`, for arXiv (its search, a paper's PDF
   and source) and other sources. It is the app's one window to the network; the editor's page
@@ -1563,8 +1563,8 @@ well; a browser as the app's one window to the network, and what its pages must 
   JavaScript as glue only), since an editor's core is more than glue. Decided when planned.
 
 **Done when:** a paper written in the editor compiles by TeX Live into a PDF shown beside it, and
-TeX's errors lead to their lines; Claudette's completion appears after a pause in typing, its
-delay at Little Claudette's shape measured against a budget written first; a paper found on
+TeX's errors lead to their lines; Tolk's completion appears after a pause in typing, its
+delay at Little Tolk's shape measured against a budget written first; a paper found on
 arXiv in the browser opens; the server refuses a request from a page in the browser.
 
 ---
@@ -1758,7 +1758,7 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
   (phases 13 to 15). Not a WidgetKit widget, which takes no text and is written in Swift, but a
   panel in the menu bar. WebKit is allowed as a system framework, as Metal is: `WKWebView` shows
   our own server's page on the loopback, so our calls still go from Go to C only.
-- **After phase 15 (decided 2026-11-23):** Little Claudette 1.0, a bilingual model of our own
+- **After phase 15 (decided 2026-11-23):** Little Tolk 1.0, a bilingual model of our own
   (phases 16 to 20), named so by the user because it will be small: its data, a long run's
   efficiency, a recipe fixed on a ladder of small runs, a big run of about a week of GPU, and a
   fine-tune into a conversation, released into phase 15's app.
@@ -1766,12 +1766,16 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
   English. Code is a small share of its mix (Go's own source), set by phase 18; music is a model
   of its own (phase 20b). Understanding still comes first: MinHash, fused attention, WSD, Muon
   and DPO are derived and checked as everything before them.
-- **After phase 20 (decided 2026-11-27):** Claudette's editor (phase 21), an app of its own for
+- **After phase 20 (decided 2026-11-27):** an editor (phase 21), an app of its own for
   scientific papers in LaTeX, with a simple web browser for arXiv and other sources, where Little
-  Claudette completes the text and its LaTeX and translates terms and short sentences. So LaTeX
+  Tolk completes the text and its LaTeX and translates terms and short sentences. So LaTeX
   is a share of phase 16's mix, and FIM's tokens are reserved in its tokenizer and trained from
   phase 19's first step: decided now, since a tokenizer and a big run are made once. The PDF
   comes from a minimal TeX Live, run as a program outside `go.mod`; a TeX of our own is open.
+- **The name (decided 2026-11-29):** the models are Tolk (Little Tolk, Big Tolk, Tolk-base and
+  Tolk-chat), no longer Claudette; the repository was renamed with them. Tolk names the models
+  only: an app may take a name of its own and say that Tolk drives it, and phase 21's editor is
+  named when that phase is planned.
 - **Tools:** standalone tools outside the module are allowed: `benchstat` (installed with
   `go install`), Graphviz (`dot`) for drawing graphs, and Node 20 or later for the
   studio's JavaScript tests (phase 5b). None is a module dependency, so `go.mod` stays
@@ -1787,7 +1791,7 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
 - **Code beyond Go's source** (phase 16): larger sets, such as The Stack v2, are gated behind
   terms that the user would accept.
 - **Music's format** (phase 20b): MuseScore's files or MIDI, decided when the phase is planned.
-- **Big Claudette** (after phase 20): a model of about a billion parameters, trained once on a
+- **Big Tolk** (after phase 20): a model of about a billion parameters, trained once on a
   larger machine and run on small ones. At the ~30% of peak that our kernels reach on Metal, 1B
   parameters on 20B tokens (1.2·10²⁰ FLOPs) take about four years on the M3, six months on a Mac
   Studio with the M3 Ultra (80 GPU cores, which keeps our Metal code), and five days on one
@@ -1798,7 +1802,7 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
   here is Linux's loader without cgo, the tensor cores and the all-reduce. Running it on small machines takes training past Chinchilla's 20 tokens a parameter
   (Llama 3 8B saw about 1,900), and weights quantized to 8 or 4 bits at release: 1B parameters
   in 4 bits are 0.5 GB, against about 16 bytes a parameter in training. Polish text may run short
-  at this size. Decided after phase 20, by what Little Claudette's recipe shows.
+  at this size. Decided after phase 20, by what Little Tolk's recipe shows.
 - **Images and speech** (after phase 20): the blocks, their backward passes and the GPU's kernels
   serve any sequence; what changes is what a token is. Images as patches of 16 × 16 pixels, each
   made a token by a linear layer, with attention unmasked (ViT): a small classifier on CIFAR-10
