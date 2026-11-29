@@ -14,6 +14,7 @@ import (
 	"llm/internal/chat"
 	"llm/internal/cli"
 	"llm/internal/gpt"
+	"llm/internal/gpt2"
 	"llm/internal/gpt2/gpt2test"
 	"llm/internal/recipe"
 	"llm/internal/testutil"
@@ -130,43 +131,93 @@ func chatStoppedAt(t *testing.T, cfg config, stop int, path string) string {
 // the -csv of the run straight through, to the byte, and with -save its last
 // checkpoint, to the byte, with GPT-2's files gone; steps 8 and 16 lie inside
 // the first and the second epoch of 15 batches. On the GPU too, where a run
-// gives the same bits twice (D6 of tasks/10b-gpu.md).
+// gives the same bits twice (D6 of tasks/10b-gpu.md); and by -lora 4 on both,
+// whose checkpoints hold the adapters, and whose last keeps every weight of
+// GPT-2 grown at its bits but the chat tokens' rows of C (step 12 there).
 func TestRunChatResume(t *testing.T) {
-	for _, onGPU := range []bool{false, true} {
-		t.Run(fmt.Sprint("gpu ", onGPU), func(t *testing.T) {
-			if onGPU {
-				needGPU(t)
-			}
-			dir, tmp := chatDir(t), t.TempDir()
-			file := func(name string) string { return filepath.Join(tmp, name) }
-			cfg := chatConfig(dir)
-			cfg.gpu, cfg.csv, cfg.save = onGPU, file("straight.csv"), file("straight.ckpt")
-			straight := output(t, cfg)
-			wantCSV, wantCkpt := readFile(t, cfg.csv), readFile(t, cfg.save)
-			stopped := map[int]string{}
-			for _, stop := range []int{0, 8, 16} {
-				stopped[stop] = chatStoppedAt(t, cfg, stop, file(fmt.Sprint("stopped-", stop, ".ckpt")))
-			}
-			for _, name := range []string{"gpt2", "gpt2-config", "gpt2-vocab", "gpt2-merges"} {
-				if err := os.Remove(gpt2test.Path(dir, name)); err != nil {
-					t.Fatal(err)
+	for _, lora := range []int{0, 4} {
+		for _, onGPU := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lora %d, gpu %v", lora, onGPU), func(t *testing.T) {
+				if onGPU {
+					needGPU(t)
 				}
-			}
-			for _, stop := range []int{0, 8, 16} {
-				resumed := config{data: dir, n: cfg.n, prompt: cfg.prompt, gpu: onGPU, csv: file(fmt.Sprint(stop, ".csv")), save: file(fmt.Sprint(stop, ".ckpt")),
-					resume: stopped[stop]}
-				got := output(t, resumed)
-				if !bytes.Equal(readFile(t, resumed.csv), wantCSV) {
-					t.Errorf("resumed at step %d, the log\n%s\nwant\n%s", stop, readFile(t, resumed.csv), wantCSV)
-				}
-				if !bytes.Equal(readFile(t, resumed.save), wantCkpt) {
-					t.Errorf("resumed at step %d, the last checkpoint differs from the straight run's", stop)
-				}
-				if tail := straight[strings.Index(straight, "\ntrain loss"):]; !strings.HasSuffix(got, tail) {
-					t.Errorf("resumed at step %d, the report ends\n%s\nwant\n%s", stop, got, tail)
-				}
-			}
-		})
+				chatResume(t, lora, onGPU)
+			})
+		}
+	}
+}
+
+// chatResume is TestRunChatResume's runs by a LoRA of rank lora, 0 for
+// none, on the GPU if onGPU.
+func chatResume(t *testing.T, lora int, onGPU bool) {
+	dir, tmp := chatDir(t), t.TempDir()
+	file := func(name string) string { return filepath.Join(tmp, name) }
+	cfg := chatConfig(dir)
+	cfg.recipe.LoRA = lora
+	cfg.gpu, cfg.csv, cfg.save = onGPU, file("straight.csv"), file("straight.ckpt")
+	straight := output(t, cfg)
+	wantCSV, wantCkpt := readFile(t, cfg.csv), readFile(t, cfg.save)
+	if lora > 0 {
+		frozen(t, dir, cfg.save)
+	}
+	stopped := map[int]string{}
+	for _, stop := range []int{0, 8, 16} {
+		stopped[stop] = chatStoppedAt(t, cfg, stop, file(fmt.Sprint("stopped-", stop, ".ckpt")))
+	}
+	for _, name := range []string{"gpt2", "gpt2-config", "gpt2-vocab", "gpt2-merges"} {
+		if err := os.Remove(gpt2test.Path(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, stop := range []int{0, 8, 16} {
+		resumed := config{data: dir, n: cfg.n, prompt: cfg.prompt, gpu: onGPU, csv: file(fmt.Sprint(stop, ".csv")), save: file(fmt.Sprint(stop, ".ckpt")),
+			resume: stopped[stop]}
+		got := output(t, resumed)
+		if !bytes.Equal(readFile(t, resumed.csv), wantCSV) {
+			t.Errorf("resumed at step %d, the log\n%s\nwant\n%s", stop, readFile(t, resumed.csv), wantCSV)
+		}
+		if !bytes.Equal(readFile(t, resumed.save), wantCkpt) {
+			t.Errorf("resumed at step %d, the last checkpoint differs from the straight run's", stop)
+		}
+		if tail := straight[strings.Index(straight, "\ntrain loss"):]; !strings.HasSuffix(got, tail) {
+			t.Errorf("resumed at step %d, the report ends\n%s\nwant\n%s", stop, got, tail)
+		}
+	}
+}
+
+// frozen fails t unless the checkpoint ckpt of a fine-tune by LoRA holds
+// GPT-2 grown, read from dir, at its bits but the chat tokens' rows of C,
+// which moved, and adapters whose B moved from 0 (D14 of
+// tasks/12-finetune.md).
+func frozen(t *testing.T, dir, ckpt string) {
+	t.Helper()
+	x, _, err := recipe.Resume(ckpt, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _, err := gpt2.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Grow(3)
+	m, d := x.Model.(*gpt.Model), chatGPT2.D
+	for i, p := range base.Params() {
+		got := m.Params()[i].W.Data
+		if i > 0 && !testutil.SameBits(got, p.W.Data) {
+			t.Errorf("parameter %d of GPT-2 grown moved", i)
+		}
+	}
+	first := chatGPT2.V // the chat tokens' rows, after GPT-2's
+	if !testutil.SameBits(m.Tok.Table.W.Data[:first*d], base.Tok.Table.W.Data[:first*d]) {
+		t.Error("a row of C of GPT-2's own ids moved")
+	}
+	for row := first; row < first+3; row++ {
+		if testutil.SameBits(m.Tok.Table.W.Data[row*d:(row+1)*d], base.Tok.Table.W.Data[row*d:(row+1)*d]) {
+			t.Errorf("row %d of C, a chat token's, did not move", row)
+		}
+	}
+	if ad := m.Adapters(); len(ad) == 0 || testutil.IsZero(ad[1].W.Data) {
+		t.Error("the checkpoint holds no adapters, or the first B is still 0")
 	}
 }
 

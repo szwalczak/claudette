@@ -61,8 +61,13 @@ func chatRecipe() recipe.Recipe {
 // the directory.
 func chatCheckpoint(t *testing.T, ckptDir, name string) string {
 	t.Helper()
+	return chatCheckpointOf(t, ckptDir, name, chatRecipe())
+}
+
+// chatCheckpointOf is chatCheckpoint of the fine-tune r.
+func chatCheckpointOf(t *testing.T, ckptDir, name string, r recipe.Recipe) string {
+	t.Helper()
 	dir, _ := gpt2test.ChatFiles(t, gpt2test.Random(chatShape, 3), chat.OASST, recipe.GPT2ChatTokens, gpt2test.Conversations(40, 4))
-	r := chatRecipe()
 	c, err := recipe.Load(dir, r)
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +138,39 @@ func TestPieces(t *testing.T) {
 	ids, _ := chars.Encode("ab\na")
 	if got := pieces(chars, dataset.Uint16s(ids)); !slices.Equal(got, []Piece{{"ab\na", false}}) {
 		t.Errorf("pieces on characters = %+v, want one text", got)
+	}
+}
+
+// TestLoadLoRA (step 12 of tasks/12-finetune.md): a fine-tune by LoRA loads
+// as any fine-tune, its adapters with it, and samples and scores through
+// them, unmerged: its samples are Generate's of the checkpoint's model.
+func TestLoadLoRA(t *testing.T) {
+	ckptDir := t.TempDir()
+	r := chatRecipe()
+	r.LoRA = 4
+	dir := chatCheckpointOf(t, ckptDir, "lora", r)
+	s := NewSession(dir, ckptDir)
+	t.Cleanup(s.Close)
+	if err := s.Load("lora"); err != nil {
+		t.Fatal(err)
+	}
+	x, c, err := recipe.Resume(filepath.Join(ckptDir, "lora"+ckptExt), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(x.Model.(*gpt.Model).Adapters()) == 0 {
+		t.Fatal("the checkpoint's model has no adapters")
+	}
+	start := c.Chat.Template.Prompt(chat.Conversation{{Role: chat.User, Text: "aa b"}})
+	d, err := s.Sample(Ours, "aa b", 20, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := nn.Take(x.Model.Generate(tensor.NewRNG(1), start, nn.Plain()), 20); !slices.Equal(d.Text, pieces(c.Tok, ids)) {
+		t.Errorf("Sample = %+v, want Generate's %+v", d.Text, pieces(c.Tok, ids))
+	}
+	if _, err := s.Score(Ours, "aa b"); err != nil {
+		t.Error(err)
 	}
 }
 

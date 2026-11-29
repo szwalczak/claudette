@@ -182,12 +182,12 @@ func TestRunFiles(t *testing.T) {
 // that a GPT reads: all but the model, which is the program, and an MLP's three; and
 // -epochs, which sets the steps (D10 of tasks/12-finetune.md). The others, own, are
 // -data and those of the sample, the files, the profiles and the checkpoints. The
-// recipe has a precision, a base, a budget and a prompt loss, which its JSON leaves
+// recipe has a precision, a base, a budget, a prompt loss and a LoRA, which its JSON leaves
 // out at their zero values.
 // With no flag the recipe is phase 7's, which Check accepts, with a
 // sample of 500 ids after a line break, read from data/, no epochs and no checkpoint.
 func TestRecipeFlags(t *testing.T) {
-	b, err := json.Marshal(recipe.Recipe{Precision: "bf16", Base: "gpt2", Budget: 1, PromptLoss: true})
+	b, err := json.Marshal(recipe.Recipe{Precision: "bf16", Base: "gpt2", Budget: 1, PromptLoss: true, LoRA: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestRunProfiles(t *testing.T) {
 // heads of keys and values for its eight of queries, and bf16 weights rounded
 // stochastically; sgd, adam, and a drop,
 // whose settings away from Phase7's Args has to list; and a fine-tune of GPT-2
-// with its base, budget and prompt loss.
+// with its base, budget and prompt loss, and one by LoRA of rank 8.
 func TestRecipeArgs(t *testing.T) {
 	chars := recipe.Phase7()
 	chars.Vocab, chars.Dropout, chars.Cut, chars.TrainFrac, chars.Corpus = 0, 0, 10003, 0.25, "pan-tadeusz"
@@ -295,11 +295,13 @@ func TestRecipeArgs(t *testing.T) {
 	finetune.Corpus, finetune.Base, finetune.Vocab, finetune.Context, finetune.Emb, finetune.Layers, finetune.Heads = "oasst", "gpt2", 50260, 1024, 768, 12, 12
 	finetune.Dropout, finetune.Batch, finetune.Budget, finetune.PromptLoss, finetune.LR, finetune.WD = 0, 1, 4096, true, 1e-4, 0
 	finetune.Steps, finetune.Every, finetune.Warmup = 930, 31, 28 // after -prompt-loss, which a value there would end
+	lora := finetune
+	lora.PromptLoss, lora.LoRA, lora.LR = false, 8, 1e-3
 	for _, tt := range []struct {
 		name string
 		r    recipe.Recipe
 	}{{"phase 7", recipe.Phase7()}, {"the sweep model", recipe.Phase7Sweep()}, {"characters", chars}, {"shape", shape},
-		{"sgd", sgd}, {"adam", adam}, {"drop", drop}, {"stories", stories}, {"a fine-tune", finetune}} {
+		{"sgd", sgd}, {"adam", adam}, {"drop", drop}, {"stories", stories}, {"a fine-tune", finetune}, {"LoRA", lora}} {
 		if err := tt.r.Check(); err != nil {
 			t.Fatalf("%s: Check = %v", tt.name, err)
 		}

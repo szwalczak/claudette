@@ -163,8 +163,8 @@ func readUpdates(path string) (*diag.Updates, error) {
 }
 
 // ftRead returns the fine-tune j on h, read back or trained (must), with its
-// log and its update ratios read back from its files; it fails t with their
-// errors, and if the run diverged.
+// log and its update ratios read back from its files, nil for a run by LoRA,
+// which records none; it fails t with their errors, and if the run diverged.
 func ftRead(t *testing.T, h *harness, j job) ftRun {
 	t.Helper()
 	res := h.must(t, j)
@@ -175,6 +175,9 @@ func ftRead(t *testing.T, h *harness, j job) ftRun {
 	log, err := readLog(path + ".csv")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if j.Recipe.LoRA > 0 {
+		return ftRun{res: res, log: log}
 	}
 	u, err := readUpdates(path + "-updates.csv")
 	if err != nil {
@@ -234,6 +237,38 @@ func pickRate(rates, scores []float64) int {
 		}
 	}
 	panic("pickRate: no score within the tie of the lowest") // the lowest is
+}
+
+// picked returns the rate that the runs job(lr) on h, one at each of the
+// rising rates, pick by D11's rule (pickRate), each read back or trained
+// (ftRead).
+func picked(t *testing.T, h *harness, rates []float64, job func(lr float64) job) float64 {
+	t.Helper()
+	var scores []float64
+	for _, lr := range rates {
+		r := ftRead(t, h, job(lr))
+		_, _, score, err := epochVals(r.log, ftBatches)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scores = append(scores, score)
+	}
+	return rates[pickRate(rates, scores)]
+}
+
+// fullRate returns the rate that step 9's runs of the full fine-tune pick,
+// read back from ftDir/rate/ (picked): 3·10⁻⁵.
+func fullRate(t *testing.T, h *harness) float64 {
+	t.Helper()
+	return picked(t, under(h, "rate"), ftRates, rateJob)
+}
+
+// under returns a copy of h whose files are those of the experiment name in
+// ftDir, on the same corpus: another experiment's runs, read back.
+func under(h *harness, name string) *harness {
+	o := *h
+	o.dir = filepath.Join(ftDir, name)
+	return &o
 }
 
 // TestFineTuneJobs: the jobs of step 9. Each passes Check, and its flags are
@@ -551,6 +586,48 @@ func epochRecords(u *diag.Updates, e, n int) []int {
 	return is
 }
 
+// epochReport logs the epochs of runs, the fine-tunes at rates, one at each
+// in order, from the smallest, under the title what: each run's val at step
+// 0 and at its epochs' ends, its train sample's at the same points, its best
+// epoch and score, and each epoch's gradient norms, the mean, the largest
+// and the share of the steps clipped; and D11's pick among the rates
+// (pickRate). It returns each run's vals, best epoch and score, and the
+// pick. It fails t unless there is a run at each rate, and if a run's log
+// lacks an epoch's end.
+func epochReport(t *testing.T, what string, runs []ftRun, rates []float64) (vals [][]float64, epochs []int, scores []float64, pick int) {
+	if len(runs) != len(rates) {
+		t.Fatalf("%d runs, want one at each of the %d rates", len(runs), len(rates))
+	}
+	rows := []string{"rate     val at 0  epoch 1  epoch 2  epoch 3   train 1  train 2  train 3   best  score"}
+	norms := []string{"rate     norm: epoch 1  epoch 2  epoch 3   max: epoch 1  epoch 2  epoch 3   clipped: epoch 1  epoch 2  epoch 3"}
+	for i, r := range runs {
+		v, epoch, score, err := epochVals(r.log, ftBatches)
+		if err != nil {
+			t.Fatalf("%s: %v", r.res.Job.Name, err)
+		}
+		vals, epochs, scores = append(vals, v), append(epochs, epoch), append(scores, score)
+		train := map[int]float64{}
+		var norm, most, clipped [ftEpochs]float64
+		for _, p := range r.log[1:] {
+			train[p.Step] = p.Train
+			e := (p.Step - 1) / ftBatches
+			norm[e] += p.Norm * float64(r.res.Job.Recipe.Every) / ftBatches // each point is the mean of Every steps
+			most[e] = max(most[e], p.MaxNorm)
+			clipped[e] += float64(p.Clipped) / ftBatches
+		}
+		rows = append(rows, fmt.Sprintf("%-7g  %8.4f  %7.4f  %7.4f  %7.4f   %7.4f  %7.4f  %7.4f   %4d  %.4f",
+			rates[i], r.log[0].Val, v[0], v[1], v[2], train[ftBatches], train[2*ftBatches], train[3*ftBatches], epoch, score))
+		norms = append(norms, fmt.Sprintf("%-7g        %7.3f  %7.3f  %7.3f        %7.3f  %7.3f  %7.3f            %6.1f%%  %6.1f%%  %6.1f%%",
+			rates[i], norm[0], norm[1], norm[2], most[0], most[1], most[2], 100*clipped[0], 100*clipped[1], 100*clipped[2]))
+	}
+	t.Logf("%s: val's replies and the train sample's, in nats a target, at the epochs' ends:\n%s", what, strings.Join(rows, "\n"))
+	pick = pickRate(rates, scores)
+	t.Logf("D11's pick: %g, score %.4f (the lowest %.4f; a smaller rate within %v nats of it wins)",
+		rates[pick], scores[pick], slices.Min(scores), ftTie)
+	t.Logf("the gradient's norm before clipping at 1, each epoch's mean, largest, and share of steps clipped:\n%s", strings.Join(norms, "\n"))
+	return vals, epochs, scores, pick
+}
+
 // rateReport logs the analysis of the rate's runs, one at each of ftRates
 // in order, and returns its summary; sizes are std(W₀) of the watched
 // matrices (ftBase):
@@ -572,36 +649,7 @@ func epochRecords(u *diag.Updates, e, n int) []int {
 //
 // It fails t if a run's log lacks an epoch's end.
 func rateReport(t *testing.T, runs []ftRun, sizes []float64) (s rateSummary) {
-	if len(runs) != len(ftRates) {
-		t.Fatalf("%d runs, want one at each of the %d rates", len(runs), len(ftRates))
-	}
-	rows := []string{"rate     val at 0  epoch 1  epoch 2  epoch 3   train 1  train 2  train 3   best  score"}
-	norms := []string{"rate     norm: epoch 1  epoch 2  epoch 3   max: epoch 1  epoch 2  epoch 3   clipped: epoch 1  epoch 2  epoch 3"}
-	for i, r := range runs {
-		vals, epoch, score, err := epochVals(r.log, ftBatches)
-		if err != nil {
-			t.Fatalf("%s: %v", r.res.Job.Name, err)
-		}
-		s.vals, s.epochs, s.scores = append(s.vals, vals), append(s.epochs, epoch), append(s.scores, score)
-		train := map[int]float64{}
-		var norm, most, clipped [ftEpochs]float64
-		for _, p := range r.log[1:] {
-			train[p.Step] = p.Train
-			e := (p.Step - 1) / ftBatches
-			norm[e] += p.Norm * float64(r.res.Job.Recipe.Every) / ftBatches // each point is the mean of Every steps
-			most[e] = max(most[e], p.MaxNorm)
-			clipped[e] += float64(p.Clipped) / ftBatches
-		}
-		rows = append(rows, fmt.Sprintf("%-7g  %8.4f  %7.4f  %7.4f  %7.4f   %7.4f  %7.4f  %7.4f   %4d  %.4f",
-			ftRates[i], r.log[0].Val, vals[0], vals[1], vals[2], train[ftBatches], train[2*ftBatches], train[3*ftBatches], epoch, score))
-		norms = append(norms, fmt.Sprintf("%-7g        %7.3f  %7.3f  %7.3f        %7.3f  %7.3f  %7.3f            %6.1f%%  %6.1f%%  %6.1f%%",
-			ftRates[i], norm[0], norm[1], norm[2], most[0], most[1], most[2], 100*clipped[0], 100*clipped[1], 100*clipped[2]))
-	}
-	t.Logf("the rates, masked, seed 1: val's replies and the train sample's, in nats a target, at the epochs' ends:\n%s", strings.Join(rows, "\n"))
-	s.pick = pickRate(ftRates, s.scores)
-	t.Logf("D11's pick: %g, score %.4f (the lowest %.4f; a smaller rate within %v nats of it wins)",
-		ftRates[s.pick], s.scores[s.pick], slices.Min(s.scores), ftTie)
-	t.Logf("the gradient's norm before clipping at 1, each epoch's mean, largest, and share of steps clipped:\n%s", strings.Join(norms, "\n"))
+	s.vals, s.epochs, s.scores, s.pick = epochReport(t, "the rates, masked, seed 1", runs, ftRates)
 
 	blocks := make([]int, len(sizes)-2)
 	for k := range blocks {
@@ -888,18 +936,8 @@ func drawStops(t *testing.T, ckpt, data, dir, name string, n int) drawing {
 func TestFineTuneMask(t *testing.T) {
 	testutil.LongExperiment(t)
 	h := newFineTune(t, "mask")
-	rate := *h // the rate's runs, on the same corpus
-	rate.dir = filepath.Join(ftDir, "rate")
-	var scores []float64
-	for _, lr := range ftRates {
-		r := ftRead(t, &rate, rateJob(lr))
-		_, _, score, err := epochVals(r.log, ftBatches)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scores = append(scores, score)
-	}
-	lr := ftRates[pickRate(ftRates, scores)]
+	rate := under(h, "rate") // the rate's runs, on the same corpus
+	lr := fullRate(t, h)
 	t.Logf("the rate that TestFineTuneRate's runs pick: %g", lr)
 	runs := map[bool][]ftRun{}
 	stops := map[string]drawing{}
@@ -907,7 +945,7 @@ func TestFineTuneMask(t *testing.T) {
 		for _, all := range []bool{false, true} {
 			j, on, name := maskJob(lr, s, all), h, armName(s, all)
 			if s == 1 && !all {
-				on = &rate
+				on = rate
 			}
 			t.Run(name, func(t *testing.T) {
 				r := ftRead(t, on, j)

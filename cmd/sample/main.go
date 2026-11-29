@@ -102,6 +102,7 @@ import (
 	"llm/internal/cli"
 	"llm/internal/dataset"
 	"llm/internal/fetch"
+	"llm/internal/gpt"
 	"llm/internal/gpt2"
 	"llm/internal/nn"
 	"llm/internal/recipe"
@@ -274,10 +275,12 @@ type source struct {
 // cmd/train pads it, and on a corpus of stories it follows <|endoftext|>, which
 // with -stop ends a sample; with -prompts, the corpus's evaluation prompts in
 // its place. A chat model's prompt is -chat's question in its template, as
-// onChat has it. It returns an error for a checkpoint that Resume refuses, a
-// model that diverged, a prompt that the vocabulary cannot encode, with
-// -prompts a corpus whose evaluation prompts recipe.Prompts cannot give, -chat
-// on a model that is not a chat model, and onChat's.
+// onChat has it. A fine-tune by LoRA is merged first (gpt.Model.Merge), so
+// that it samples as a GPT without adapters. It returns an error for a
+// checkpoint that Resume refuses, a model that diverged, a prompt that the
+// vocabulary cannot encode, with -prompts a corpus whose evaluation prompts
+// recipe.Prompts cannot give, -chat on a model that is not a chat model, and
+// onChat's.
 func fromCheckpoint(cfg config, prompt string, src source) (source, error) {
 	x, c, err := recipe.Resume(cfg.ckpt, cfg.data)
 	if err != nil {
@@ -289,8 +292,13 @@ func fromCheckpoint(cfg config, prompt string, src source) (source, error) {
 		return source{}, fmt.Errorf("%s: the model diverged at step %d, and its logits have no distribution to draw from", cfg.ckpt, last.Step)
 	}
 	r := x.Recipe
-	src.about = fmt.Sprintf("%s: %s on %s at step %d, %s: %d parameters",
-		cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams())
+	merged := ""
+	if r.LoRA > 0 { // derivation 7 of tasks/12-finetune.md: the same function, without the adapters' products
+		x.Model.(*gpt.Model).Merge()
+		merged = ", its LoRA merged"
+	}
+	src.about = fmt.Sprintf("%s: %s on %s at step %d, %s: %d parameters%s",
+		cfg.ckpt, strings.ToUpper(r.Model), c.Name, last.Step, r.Shape(), x.Model.NumParams(), merged)
 	src.m, src.tok, src.unit = x.Model, c.Tok, c.Unit
 	switch {
 	case c.Chat != nil:

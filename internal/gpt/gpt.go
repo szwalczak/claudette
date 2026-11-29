@@ -21,7 +21,10 @@
 // chat template's tokens (Grow, grow.go, tasks/12-finetune.md), and trains and
 // scores batches of windows given whole, conversations padded on the right,
 // with a weight on every row, the masked loss of a fine-tune (Padded,
-// LossGradPadded and LossPadded, padded.go).
+// LossGradPadded and LossPadded, padded.go), and a fine-tune by LoRA, a
+// low-rank update beside each matrix of attention, which a fine-tune trains
+// in place of the matrices and then merges into them (LoRA, Adapters, Merge,
+// lora.go).
 //
 // Conventions:
 //   - A text is a []uint16 of token ids in [0, V) (D5 of tasks/08-tinystories.md).
@@ -87,6 +90,14 @@ const defaultTableStd = 0.02
 // else, the norms, the softmax, the activations, the loss, the residual adds
 // and the embedding's lookup, stays float32, and so do the parameters. Off,
 // the zero value, every bit is as before.
+//
+// LoRA is r, the rank of a low-rank update beside Proj and Out of every block
+// (nn.LoRA, D14 and derivation 7 of tasks/12-finetune.md), at the scale
+// s = LoRAAlpha/r: 0, none, as every model before; or 1 ≤ r ≤ D. Its
+// matrices are parameters of their own, listed after all the others
+// (Params, Adapters), so that a fine-tune trains them and not the matrices
+// they sit beside. It does not go with BF16, whose rounding LoRA's products
+// do not have.
 type Config struct {
 	V, T, D, Heads, L int
 	Untied            bool
@@ -97,6 +108,7 @@ type Config struct {
 	Pos               string // "": a learned table P, GPT-2's; "rope": rotary positions, no P
 	KVHeads           int    // 0: a head of keys and values for each head, GPT-2's; else G, 1 ≤ G < Heads dividing Heads
 	BF16              bool   // the products read their operands in bf16 (D12 of tasks/11-modern.md)
+	LoRA              int    // 0: none; else r, the rank of a LoRA beside each Proj and Out (derivation 7 of tasks/12-finetune.md)
 }
 
 // The spellings of the options of Config that are not GPT-2's (D3 of
@@ -116,9 +128,10 @@ const (
 // dividing D, KVHeads 0 or a divisor of Heads below it, Dropout in [0, 1),
 // Std finite and ≥ 0, Norm "" or "rms", Act "" or "swiglu", and Pos "" or
 // "rope", the last with an even d_h = D/Heads, since RoPE turns pairs of a
-// head's numbers. KVHeads = Heads is refused, since 0 spells it. It names the
-// first field that fails by the recipe's flag, as mlp.Config.Check does, so
-// that a program can pass its message on. A norm or an activation of the
+// head's numbers, and LoRA from 0 to D, but not with BF16. KVHeads = Heads
+// is refused, since 0 spells it. It names the first field that fails by the
+// recipe's flag, as mlp.Config.Check does, so that a program can pass its
+// message on. A norm or an activation of the
 // MLP's, such as "layer" or "gelu", is refused with a message that names the
 // GPT's spellings.
 func (c Config) Check() error {
@@ -151,6 +164,10 @@ func (c Config) Check() error {
 		return fmt.Errorf(`pos = %q, want "" (GPT-2's learned table) or rope (rotary positions)`, c.Pos)
 	case c.Pos == PosRoPE && (c.D/c.Heads)%2 != 0:
 		return fmt.Errorf("pos = rope with d_h = emb/heads = %d/%d = %d, want an even d_h: RoPE turns pairs of a head's numbers", c.D, c.Heads, c.D/c.Heads)
+	case c.LoRA < 0 || c.LoRA > c.D:
+		return fmt.Errorf("lora = %d, want 0 (none) or a rank from 1 to emb = %d", c.LoRA, c.D)
+	case c.LoRA > 0 && c.BF16:
+		return fmt.Errorf("lora = %d with bf16 products: LoRA's products do not round their operands", c.LoRA)
 	}
 	return nil
 }
@@ -316,6 +333,9 @@ type Model struct {
 // models of one seed have the same C, P and blocks, as do models of one seed
 // with either norm, which draws nothing. RoPE draws P too and drops it, so its
 // C and blocks are GPT-2's layout's at one seed (D6 of tasks/11-modern.md).
+// With LoRA, the A of each block's Proj and then of its Out are drawn after
+// everything else, the masks' seed included, so that the rest of the model is
+// the one without LoRA, to the bit, and each B is 0 (addLoRA).
 // SwiGLU's Fc₁ and Fc₂ have other shapes, so with it only C, P and the first
 // block's attention are the draws of GELU's model. The biases are 0, every
 // norm's gain is 1 and a LayerNorm's bias 0. At p > 0 one more draw, the last,
@@ -348,6 +368,9 @@ func New(c Config, rng *tensor.RNG) *Model {
 	if c.Dropout > 0 {
 		m.drop = tensor.NewRNG(uint64(rng.IntN(1 << 53)))
 	}
+	if c.LoRA > 0 {
+		m.addLoRA(rng)
+	}
 	return m
 }
 
@@ -359,9 +382,11 @@ func (m *Model) Masks() *tensor.RNG { return m.drop }
 
 // Params returns the parameters in the order of derivation 1: C, P unless the
 // model has RoPE, each block's (Block.Params), LN_f's (its gain, and a
-// LayerNorm's bias), and an untied head last. A tied table is listed once.
-// They are the model's own, not copies: an update through them changes the
-// model.
+// LayerNorm's bias), and an untied head; then, with LoRA, the adapters
+// (Adapters). A tied table is listed once. They are the model's own, not
+// copies: an update through them changes the model. So the parameters of a
+// model with LoRA start with those of the model without it, in the same
+// order, which a fine-tune copies from its base.
 func (m *Model) Params() []*nn.Param {
 	ps := []*nn.Param{m.Tok.Table}
 	if m.Pos != nil {
@@ -374,7 +399,7 @@ func (m *Model) Params() []*nn.Param {
 	if m.Config.Untied {
 		ps = append(ps, m.Head)
 	}
-	return ps
+	return append(ps, m.Adapters()...)
 }
 
 // NumParams returns the number of trained numbers (derivation 1, and
@@ -390,7 +415,9 @@ func (m *Model) Params() []*nn.Param {
 //
 // which at GPT-2's layout is (V + T)·d + 2d + L·(12d² + 13d). The heads of
 // queries do not enter, they only say how the columns are cut; the heads of
-// keys and values do, through Proj's columns.
+// keys and values do, through Proj's columns. LoRA of rank r adds
+// L·r·((d + d + 2·G·d_h) + (d + d)), the A and B of Proj and of Out
+// (derivation 7 of tasks/12-finetune.md): 442,368 at GPT-2's shape and r = 8.
 func (m *Model) NumParams() int {
 	c := m.Config
 	k, w, h := c.normParams(), c.Fc1Out(), c.Hidden()
@@ -404,7 +431,7 @@ func (m *Model) NumParams() int {
 	if c.Untied {
 		n += c.V * c.D
 	}
-	return n
+	return n + loraCount(c)
 }
 
 // ZeroGrad sets the gradient of every parameter to 0.

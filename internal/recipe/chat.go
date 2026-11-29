@@ -41,9 +41,15 @@ func isChat(corpus string) bool { return corpus == chat.OASST }
 // (eval 0), all of train (train-frac 1), and a budget that holds a window of
 // T alone; and with a base, GPT-2's layout: a tied head, LayerNorm, GELU, a
 // table of positions, a head of keys and values for each head, in float32.
+// A LoRA needs a base, and neither l2 nor wd (D14 and derivation 7 there).
 func (r Recipe) checkChat() error {
 	on := isChat(r.Corpus)
 	switch {
+	case r.LoRA != 0 && r.Base == "":
+		return fmt.Errorf("lora = %d without a base: LoRA trains an update beside a base's matrices, which it keeps (D14 of tasks/12-finetune.md)", r.LoRA)
+	case r.LoRA != 0 && (r.WD != 0 || r.L2 != 0):
+		return fmt.Errorf("lora = %d with wd = %v and l2 = %v: a decay would move every row of C, whose gradient LoRA holds at 0 but on the chat tokens' rows (derivation 7 of tasks/12-finetune.md)",
+			r.LoRA, r.WD, r.L2)
 	case r.Base != "" && r.Base != BaseGPT2:
 		return fmt.Errorf(`unknown base %q: want "" (a model of its own init) or %s`, r.Base, BaseGPT2)
 	case r.Base != "" && !on:
@@ -204,12 +210,43 @@ type padder interface {
 // Run passes, padded (chat.Template.Pad). LossGrad weighs the replies, or with
 // all every id but the pads; Loss always weighs the replies, so that the log's
 // columns score the objective of D6 whichever loss trains (D11's score).
+//
+// With LoRA (D14 of tasks/12-finetune.md), Params are what the optimizer
+// trains, C and the adapters, so that the clipping reads their gradient
+// alone, and LossGrad keeps of C's gradient only the rows of the chat
+// template's tokens (mask): the other rows, and every parameter that Params
+// does not list, keep their bits.
 type batched struct {
 	padder
-	ch    *Chat
-	all   bool       // LossGrad weighs every id but the pads (Recipe.PromptLoss)
-	p     gpt.Padded // the last batch, whose memory the next reuses
-	convs [][]uint16 // its conversations' ids
+	ch     *Chat
+	all    bool        // LossGrad weighs every id but the pads (Recipe.PromptLoss)
+	p      gpt.Padded  // the last batch, whose memory the next reuses
+	convs  [][]uint16  // its conversations' ids
+	params []*nn.Param // what the optimizer trains (Run.params)
+	table  *nn.Param   // C, whose gradient the mask reads
+	rows   []uint16    // with LoRA, the rows of C whose gradient the mask keeps; nil: no mask
+	kept   []float32   // their gradients while the mask clears C's
+}
+
+// Params returns the parameters that the run trains (Run.params), which the
+// trainer clips: the padder's every parameter, or with LoRA C and the
+// adapters.
+func (a *batched) Params() []*nn.Param { return a.params }
+
+// mask sets C's gradient to 0 but on the rows a.rows, which keep theirs
+// (derivation 7 of tasks/12-finetune.md). It reads C's Grad.Data at each
+// call, which the GPU's model moves into its buffer after New (D8 of
+// tasks/10b-gpu.md).
+func (a *batched) mask() {
+	g, d := a.table.Grad.Data, a.table.W.Shape[1]
+	a.kept = a.kept[:0]
+	for _, id := range a.rows {
+		a.kept = append(a.kept, g[int(id)*d:(int(id)+1)*d]...)
+	}
+	clear(g)
+	for i, id := range a.rows {
+		copy(g[int(id)*d:], a.kept[i*d:(i+1)*d])
+	}
 }
 
 // batch returns batch b of the ids as a padded batch, with AppendWeights's
@@ -227,7 +264,10 @@ func (a *batched) batch(ids []uint16, b int, all bool) gpt.Padded {
 }
 
 // LossGrad adds the gradient of batch pos[0]'s masked loss, Σ w_r ℓ_r / W
-// (derivation 1 of tasks/12-finetune.md), and returns that loss. Panics unless
+// (derivation 1 of tasks/12-finetune.md), and returns that loss; with LoRA,
+// C's gradient is then masked to the chat tokens' rows. A step's gradients
+// start from ZeroGrad's 0, and a chat corpus's step is one batch, so the mask
+// clears this batch's gradient of the other rows alone. Panics unless
 // pos holds one batch: a chat corpus trains one a step (D7, which Check holds),
 // since a mean of two batches' means weighs the replies of the shorter one
 // above the other's.
@@ -235,7 +275,11 @@ func (a *batched) LossGrad(ids []uint16, pos []int) float64 {
 	if len(pos) != 1 {
 		panic(fmt.Sprintf("recipe: a fine-tune's step of %d batches, want one: a mean of their means is not the mean of their replies (derivation 1 of tasks/12-finetune.md)", len(pos)))
 	}
-	return a.LossGradPadded(a.batch(ids, pos[0], a.all))
+	loss := a.LossGradPadded(a.batch(ids, pos[0], a.all))
+	if a.rows != nil {
+		a.mask()
+	}
+	return loss
 }
 
 // Loss returns the mean loss of the replies of the batches pos, in evaluation
@@ -256,8 +300,10 @@ func (a *batched) Loss(ids []uint16, pos []int) float64 {
 // base loads it, GPT-2's by gpt2.Load, and tok its tokenizer; c is x's corpus.
 // The rows that c's tokenizer adds to tok's, the chat template's three, are
 // grown at the mean of base's table (gpt.Model.Grow), in base itself, and then
-// every weight of x's model is set to base's. Nothing else changes: x's
-// optimizer holds no state yet, and its model's generator of masks is New's.
+// every weight of x's model is set to base's, but a LoRA's adapters, which
+// keep New's: A drawn, B at 0, so the model is the base's function (D14
+// there). Nothing else changes: x's optimizer holds no state yet, and its
+// model's generator of masks is New's.
 // So x trains from GPT-2 grown, and its checkpoints hold the grown model,
 // which Resume builds from the recipe alone.
 //
@@ -280,7 +326,7 @@ func (x *Run) FromBase(c *Corpus, base *gpt.Model, tok *tokenizer.BPE) error {
 	}
 	m := x.Model.(*gpt.Model)
 	got, want := base.Config, m.Config
-	got.V, got.Dropout, got.Std = c.Tok.Size(), want.Dropout, want.Std
+	got.V, got.Dropout, got.Std, got.LoRA = c.Tok.Size(), want.Dropout, want.Std, want.LoRA
 	if got != want {
 		return fmt.Errorf("base %s grown to V = %d is the model %+v, and the recipe's %+v: cmd/train -base fills the recipe's shape from its base", r.Base, got.V, got, want)
 	}

@@ -31,7 +31,9 @@
 // from a base, GPT-2 grown by the chat template's tokens (Base, Run.FromBase),
 // on a chat corpus of conversations in padded batches of a budget of ids
 // (Budget), weighed on the replies or on every id (PromptLoss), by epochs
-// (chat.go).
+// (chat.go); and a fine-tune by LoRA, which trains a low-rank update beside
+// each matrix of attention and the template's new rows of C, and leaves the
+// rest of GPT-2 at its bits (LoRA).
 package recipe
 
 import (
@@ -111,6 +113,14 @@ const (
 // val, Eval 0. The JSON of all three leaves them out at their zero values, so
 // that every recipe before writes the JSON it wrote, and the studio's page,
 // which has no field for them, sends a recipe as before.
+//
+// LoRA is a fine-tune's too (D14 and derivation 7 of tasks/12-finetune.md):
+// r, the rank of a LoRA beside each block's Proj and Out (gpt.Config.LoRA),
+// which with the chat template's new rows of C is all that the optimizer
+// trains, the rest of the base kept at its bits; 0, every weight trains, as
+// every fine-tune before. It needs a base, and no decay, l2 or wd, which
+// would move the rows that the mask of C's gradient holds. Its JSON leaves it
+// out at 0, as the other fine-tune fields'.
 type Recipe struct {
 	Corpus     string  `json:"corpus"`                // shakespeare or pan-tadeusz; tinystories or polishstories, stories; oasst, conversations
 	Cut        int     `json:"cut"`                   // the characters kept from the start of the text; 0: all (D12 of tasks/04-mlp.md)
@@ -150,6 +160,7 @@ type Recipe struct {
 	Base       string  `json:"base,omitempty"`        // "" (a GPT of its own init) or gpt2, a fine-tune's start (D10 of tasks/12-finetune.md)
 	Budget     int     `json:"budget,omitempty"`      // a chat corpus's padded ids a step, B·t of each batch, at least Context (D7 there); 0 on the other corpora
 	PromptLoss bool    `json:"prompt-loss,omitempty"` // a chat corpus's loss on every id but the pads, not only on the replies (D6 there)
+	LoRA       int     `json:"lora,omitempty"`        // a fine-tune's r of a LoRA beside each Proj and Out, which trains with C's new rows alone; 0: every weight trains (D14 there)
 }
 
 // Phase4 returns phase 4's main model (D6 of tasks/04-mlp.md), which is
@@ -204,7 +215,7 @@ func (r Recipe) config(v int) mlp.Config {
 // model's own init (D6 of tasks/07-gpt.md).
 func (r Recipe) gptConfig(v int) gpt.Config {
 	return gpt.Config{V: v, T: r.Context, D: r.Emb, Heads: r.Heads, L: r.Layers, Untied: r.Untied, Dropout: float32(r.Dropout),
-		Norm: r.Norm, Act: r.Act, Pos: r.Pos, KVHeads: r.KVHeads, BF16: r.Precision == BF16}
+		Norm: r.Norm, Act: r.Act, Pos: r.Pos, KVHeads: r.KVHeads, BF16: r.Precision == BF16, LoRA: r.LoRA}
 }
 
 // Pad returns the length a prompt is padded to (D10 of tasks/07-gpt.md): the
@@ -420,6 +431,7 @@ func (r Recipe) Args() []string {
 		{"accum", itoa(r.Accum), itoa(d.Accum)},
 		{"budget", itoa(r.Budget), itoa(d.Budget)},
 		{"prompt-loss", strconv.FormatBool(r.PromptLoss), strconv.FormatBool(d.PromptLoss)},
+		{"lora", itoa(r.LoRA), itoa(d.LoRA)},
 		{"steps", itoa(r.Steps), itoa(d.Steps)},
 		{"every", itoa(r.Every), itoa(d.Every)},
 		{"eval", itoa(r.Eval), itoa(d.Eval)},
@@ -448,8 +460,9 @@ func g(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
 // dropout if any, and the options of phase 11 where they are not GPT-2's, so
 // that the reports of phases 7 to 10 stay as they were, as "T = 64, d = 128,
 // h = 4, L = 4, V = 1024, untied, dropout 0.2, RMSNorm, SwiGLU, RoPE, 1 of
-// keys and values", the last for G heads of keys and values, and ", bf16
-// products" for the precision bf16, which is the model's.
+// keys and values", the last for G heads of keys and values, ", bf16
+// products" for the precision bf16, which is the model's, and ", LoRA of
+// rank 8" for a fine-tune's LoRA.
 func (r Recipe) Shape() string {
 	if r.Model == GPT {
 		s := fmt.Sprintf("T = %d, d = %d, h = %d, L = %d", r.Context, r.Emb, r.Heads, r.Layers)
@@ -476,6 +489,9 @@ func (r Recipe) Shape() string {
 		}
 		if r.Precision == BF16 {
 			s += ", bf16 products"
+		}
+		if r.LoRA > 0 {
+			s += fmt.Sprintf(", LoRA of rank %d", r.LoRA)
 		}
 		return s
 	}
@@ -599,6 +615,8 @@ type Run struct {
 	Decay  string           // its regularization, "l2 0" or "weight decay 0.01"
 	When   string           // the schedule after the rate, ", lr/10 from step 40000" (schedule)
 	chat   *Chat            // a chat corpus's batches, which Train and Val number; nil on the other corpora
+	params []*nn.Param      // what Opt trains and the clipping reads: Model.Params(), or with LoRA C and the adapters (New)
+	rows   []uint16         // with LoRA, the rows of C whose gradient the mask keeps, the chat template's (chat.Template.Added); nil without
 }
 
 // New builds r on c, which is Load's corpus of r: the model of r's shape over
@@ -632,6 +650,11 @@ type Run struct {
 // rates. The rule stays so that phase 7's logs repeat (the second review of
 // tasks/07-gpt.md); Seed + 4 is the seed of its own that the review asked for
 // once the numbers start over.
+//
+// With LoRA (D14 of tasks/12-finetune.md) the optimizer trains C and the
+// adapters (gpt.Model.Adapters), and the run's passes keep only the chat
+// template's rows of C's gradient (batched), so that the rest of the model
+// keeps its bits; without, it trains every parameter.
 func New(r Recipe, c *Corpus) *Run {
 	if err := r.Check(); err != nil {
 		panic("recipe: New: " + err.Error())
@@ -661,8 +684,14 @@ func New(r Recipe, c *Corpus) *Run {
 			tc.TrainSample = gpt.Runs(train, g.Config.LogStride(), len(val), tc.Seed)
 		}
 	}
-	opt, name, decay := r.optimizer(m.Params())
-	return &Run{Recipe: r, Model: m, Opt: opt, Train: train, Val: val, TC: tc, Name: name, Decay: decay, When: when, chat: c.Chat}
+	params, rows := m.Params(), []uint16(nil)
+	if r.LoRA > 0 { // a base's, so a chat corpus's GPT (checkChat)
+		g := m.(*gpt.Model)
+		params, rows = append([]*nn.Param{g.Tok.Table}, g.Adapters()...), c.Chat.Template.Added()
+	}
+	opt, name, decay := r.optimizer(params)
+	return &Run{Recipe: r, Model: m, Opt: opt, Train: train, Val: val, TC: tc, Name: name, Decay: decay, When: when, chat: c.Chat,
+		params: params, rows: rows}
 }
 
 // passes returns what trains x's model and scores its log: Passes if it is
@@ -671,11 +700,12 @@ func New(r Recipe, c *Corpus) *Run {
 // tasks/12-finetune.md).
 func (x *Run) passes() trainer.Model {
 	if x.chat != nil {
-		var m padder = x.Model.(*gpt.Model)
+		g := x.Model.(*gpt.Model)
+		var m padder = g
 		if x.Passes != nil {
 			m = x.Passes
 		}
-		return &batched{padder: m, ch: x.chat, all: x.Recipe.PromptLoss}
+		return &batched{padder: m, ch: x.chat, all: x.Recipe.PromptLoss, params: x.params, table: g.Tok.Table, rows: x.rows}
 	}
 	if x.Passes != nil {
 		return x.Passes

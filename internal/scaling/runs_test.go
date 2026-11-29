@@ -272,11 +272,13 @@ func readLog(path string) ([]trainer.Point, error) {
 // grown into the model (fromBase), as cmd/train -base does. Its optimizer
 // is watched by diag.Updates, which records the update ratio of every
 // weight matrix (watched) at each point of the log, into
-// <j.Name>-updates.csv; and at the end of each epoch of train's batches whose
-// val is the lowest of the epochs' ends so far, its checkpoint is written
-// into <j.Name>.ckpt (bestEpoch). Both are written before the JSON. Its
-// number is the log's last val, all of val's batches, which the adapter
-// scores by LossPadded, whose time clocked counts with the evaluations'.
+// <j.Name>-updates.csv, unless it trains by LoRA, which leaves those
+// matrices at their bits (step 12 of tasks/12-finetune.md); and at the end
+// of each epoch of train's batches whose val is the lowest of the epochs'
+// ends so far, its checkpoint is written into <j.Name>.ckpt (bestEpoch).
+// Both are written before the JSON. Its number is the log's last val, all
+// of val's batches, which the adapter scores by LossPadded, whose time
+// clocked counts with the evaluations'.
 //
 // It returns load's error, and trains nothing, if j's JSON file is there
 // but is not a result of j. It also returns the error of gpu.NewModel, of
@@ -310,9 +312,11 @@ func (h *harness) run(j job) (result, error) {
 	opt := x.Opt
 	var u *diag.Updates
 	if h.c.Chat != nil {
-		names, ws := watched(x.Model.(*gpt.Model))
-		u = diag.NewUpdates(x.Opt, names, ws, j.Recipe.Every)
-		opt = u
+		if j.Recipe.LoRA == 0 {
+			names, ws := watched(x.Model.(*gpt.Model))
+			u = diag.NewUpdates(x.Opt, names, ws, j.Recipe.Every)
+			opt = u
+		}
 		x.TC.Save = bestEpoch(&recipe.Run{Recipe: x.Recipe, Model: x.Model, Opt: x.Opt}, path+".ckpt", h.c.Chat.TrainBatches)
 		debug.FreeOSMemory() // the base and New's first weights, 1 GB at GPT-2's size, as cmd/train returns them
 	}

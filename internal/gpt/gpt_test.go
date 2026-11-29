@@ -159,6 +159,12 @@ func TestConfigCheck(t *testing.T) {
 		{"kv-heads not dividing heads", with(func(c *Config) { c.Heads, c.KVHeads = 6, 4 }), "kv-heads = 4, want 0 (GPT-2's) or a divisor of heads = 6 below it"},
 		{"more kv-heads than heads", grouped(good, 6), "kv-heads = 6, want 0 (GPT-2's) or a divisor of heads = 3 below it"},
 		{"kv-heads on bad heads", with(func(c *Config) { c.Heads, c.KVHeads = 5, 5 }), "heads = 5, want a divisor of emb = 12"},
+		{"LoRA of rank 1", lora(good, 1), ""},
+		{"LoRA of rank d", lora(good, 12), ""},
+		{"LoRA with every option", lora(untied(rms(swiglu(rope(grouped(dropped(good), 1))))), 4), ""},
+		{"LoRA of a negative rank", lora(good, -1), "lora = -1, want 0 (none) or a rank from 1 to emb = 12"},
+		{"LoRA past d", lora(good, 13), "lora = 13, want 0 (none) or a rank from 1 to emb = 12"},
+		{"LoRA with bf16", lora(bf16(good), 2), "lora = 2 with bf16 products: LoRA's products do not round their operands"},
 	} {
 		err := tt.c.Check()
 		switch {

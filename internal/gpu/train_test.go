@@ -191,22 +191,23 @@ func TestModelGrad(t *testing.T) {
 // TestGradCheck's at L = 3, with gpt.New's weights: V = 7, T = 5, d = 12 and
 // 3 heads; tied and untied, and with each of phase 11's options and all
 // three (step 7 of tasks/11-modern.md), at GradStepSwiGLU with SwiGLU, as
-// gpt's check takes it, and with one head of keys and values (step 11
-// there), whose dK and dV add over the heads by β = 1. They take 4.5 s
-// each, so under -short three run at L = 1, untied, GPT-2's layout, all
-// three options, and one head of keys and values, as gpt's deeper checks run
-// only without it. The loss differentiated is LossGrad's without its
+// gpt's check takes it, with one head of keys and values (step 11
+// there), whose dK and dV add over the heads by β = 1, and with LoRA of rank
+// 3, its B drawn by trainedLoRA (step 12 of tasks/12-finetune.md). They take
+// 4.5 s each, so under -short four run at L = 1, untied, GPT-2's layout, all
+// three options, one head of keys and values, and LoRA, as gpt's deeper
+// checks run only without it. The loss differentiated is LossGrad's without its
 // backward pass, in an evaluation's layout, which gives LossGrad's loss to
 // the bit. No gradient is 0.
 func TestModelGradCheck(t *testing.T) {
 	ctx := testContext(t)
 	small := gpt.Config{V: 7, T: 5, D: 12, Heads: 3, L: 3}
-	untied, rms, swiglu, rope, all, grouped := small, small, small, small, allThree(small), small
-	untied.Untied, rms.Norm, swiglu.Act, rope.Pos, grouped.KVHeads = true, "rms", "swiglu", "rope", 1
-	cs := []gpt.Config{small, untied, rms, swiglu, rope, all, grouped}
+	untied, rms, swiglu, rope, all, grouped, lora := small, small, small, small, allThree(small), small, small
+	untied.Untied, rms.Norm, swiglu.Act, rope.Pos, grouped.KVHeads, lora.LoRA = true, "rms", "swiglu", "rope", 1, 3
+	cs := []gpt.Config{small, untied, rms, swiglu, rope, all, grouped, lora}
 	if testing.Short() {
 		all.Untied = true
-		cs = []gpt.Config{untied, all, grouped}
+		cs = []gpt.Config{untied, all, grouped, lora}
 		for i := range cs {
 			cs[i].L = 1
 		}
@@ -214,6 +215,7 @@ func TestModelGradCheck(t *testing.T) {
 	for _, c := range cs {
 		t.Run(shapeName(c, 3, c.T), func(t *testing.T) {
 			m := gpt.New(c, tensor.NewRNG(1))
+			trainedLoRA(m)
 			g, err := NewModel(ctx, m)
 			if err != nil {
 				t.Fatal(err)

@@ -37,9 +37,16 @@ import (
 // The bias and its column sums do not multiply, and stay as they are: db
 // sums dY itself. The layer keeps its rounded copies as buffers. W is not
 // changed: the master weights stay float32, as mixed precision keeps them.
+//
+// With a LoRA (lora.go, derivation 7 of tasks/12-finetune.md), Forward adds
+// its s·(X·A)·B to Y, after the bias, and Backward adds its gradients into A
+// and B and its dU·Aᵀ into dX, after dY·Wᵀ; dW and db are as without it.
+// Merge folds it into W. A layer with both BF16 and a LoRA panics in
+// Forward.
 type Linear struct {
 	W, B *Param
 	BF16 bool           // round the operands of the three products to bf16 (D12 of tasks/11-modern.md)
+	LoRA *LoRA          // nil: none; else a low-rank update beside W, which a caller sets (derivation 7 of tasks/12-finetune.md)
 	x    *tensor.Tensor // the input of the last Forward, for Backward (D3)
 
 	// The buffers of D10 of tasks/08-tinystories.md, kept from call to call.
@@ -67,19 +74,39 @@ func NewLinear(in, out int, std float32, rng *tensor.RNG) *Linear {
 	return &Linear{W: NewParam(w), B: NewParam(tensor.New(out))}
 }
 
-// Params returns W and b, in that order.
+// Params returns W and b, in that order: a LoRA's A and B are its own
+// (LoRA.Params), which a model lists apart, since a fine-tune trains them and
+// not W and b.
 func (l *Linear) Params() []*Param { return []*Param{l.W, l.B} }
+
+// Merge adds a LoRA's ΔW = s·A·B into W, each entry summed in float64 and
+// rounded once to float32, and removes the LoRA (derivation 7 of
+// tasks/12-finetune.md): the same function, within the rounding of W and
+// the order of the sums. It ends the last pass, so a Backward needs a
+// Forward after it. A layer without a LoRA is left as it is.
+func (l *Linear) Merge() {
+	if l.LoRA == nil {
+		return
+	}
+	l.LoRA.merge(l.W.W)
+	l.LoRA, l.x = nil, nil
+}
 
 // Forward returns Y = X·W + 1·bᵀ (B×O) for x (B×I), the layer's own tensor
 // until the next Forward, and keeps x, not a copy, for Backward: x must not
 // change until then. A view is read through MatMul, which copies it, or with
 // BF16 through its rounding. With BF16 the product reads bf(X) and bf(W).
+// With a LoRA, Y gains fl(s·((X·A)·B)), added after the bias.
 //
-// Panics unless x is a B×I matrix.
+// Panics unless x is a B×I matrix, and for a layer with both BF16 and a
+// LoRA.
 func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 	in, out := l.W.W.Shape[0], l.W.W.Shape[1]
 	if len(x.Shape) != 2 || x.Shape[1] != in {
 		panic(fmt.Sprintf("nn: Linear.Forward: x has shape %v, want B×%d", x.Shape, in))
+	}
+	if l.BF16 && l.LoRA != nil {
+		panic("nn: Linear.Forward: a LoRA with BF16, whose products LoRA does not round")
 	}
 	l.y = tensor.MatMulInto(l.y, Operand(l.BF16, &l.xr, x), Operand(l.BF16, &l.wr, l.W.W))
 	y, rows := l.y, x.Shape[0]
@@ -91,6 +118,9 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 			}
 		}
 	})
+	if l.LoRA != nil {
+		l.LoRA.forward(x, y)
+	}
 	l.x = x
 	return y
 }
@@ -101,7 +131,8 @@ func (l *Linear) Forward(x *tensor.Tensor) *tensor.Tensor {
 // sums run in float64 and are rounded once before they are added. Gradients
 // accumulate (D3): two calls with the same dy add twice, exactly. A view is read
 // through Contiguous. With BF16 the products read bf(X)ᵀ, bf(dY) and bf(W)ᵀ, and
-// the column sums dY itself.
+// the column sums dY itself. With a LoRA it adds fl(s·(Uᵀ·dY)) into B.Grad
+// and Xᵀ·dU into A.Grad, dU = fl(s·(dY·Bᵀ)), and dX is dY·Wᵀ + dU·Aᵀ.
 //
 // Panics if no Forward came before, or unless dy is B×O for the B of that
 // Forward; both are checked before anything is added.
@@ -135,9 +166,16 @@ func (l *Linear) Backward(dy *tensor.Tensor) *tensor.Tensor {
 			l.B.Grad.Data[lo+o] += float32(s)
 		}
 	})
+	var du *tensor.Tensor
+	if l.LoRA != nil {
+		du = l.LoRA.backward(l.xT, dy)
+	}
 	l.wT = tensor.TransposeInto(l.wT, l.W.W)
 	Operand(l.BF16, &l.wT, l.wT)
 	l.dx = tensor.MatMulInto(l.dx, dyr, l.wT)
+	if du != nil {
+		l.LoRA.addDx(l.dx, du)
+	}
 	return l.dx
 }
 

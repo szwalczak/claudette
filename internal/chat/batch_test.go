@@ -240,11 +240,17 @@ func TestPrompt(t *testing.T) {
 	}
 }
 
+// TestSpecial: the four tokens are the template's special ids, and the
+// three after <|endoftext|> are those it adds (Added), in the order
+// <|user|>, <|assistant|>, <|end|>.
 func TestSpecial(t *testing.T) {
 	tmpl := newTemplate(t, 0)
 	for id := range uint16(260) {
 		if got, want := tmpl.Special(id), id >= eot; got != want {
 			t.Errorf("Special(%d) = %v, want %v", id, got, want)
 		}
+	}
+	if got, want := tmpl.Added(), []uint16{eot + 1, eot + 2, eot + 3}; !slices.Equal(got, want) {
+		t.Errorf("Added() = %v, want %v", got, want)
 	}
 }

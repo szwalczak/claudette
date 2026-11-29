@@ -27,9 +27,12 @@ type modelShape struct {
 // group. The six after the first four have phase 11's options (step 7 of
 // tasks/11-modern.md): each alone, then all three, RoPE at d_h = 8 and 6;
 // then one head of keys and values for 4 heads of queries, and two with all
-// three (step 11 there). The last two are grown by gpt.Model.Grow, three
+// three (step 11 there). The next two are grown by gpt.Model.Grow, three
 // rows at the mean of their tables, tied and untied (step 4 of
-// tasks/12-finetune.md).
+// tasks/12-finetune.md). The last three have LoRA (step 12 there): at r = 8
+// and s = 1, the fine-tune's, grown as it is; at r = 3, where s = 8/3 rounds
+// every product it scales, untied with RoPE and two heads of keys and
+// values; and at r = 1 on one head.
 var modelShapes = []modelShape{
 	{gpt.Config{V: 37, T: 16, D: 32, Heads: 4, L: 2}, 3, 16, 0},
 	{gpt.Config{V: 37, T: 16, D: 32, Heads: 1, L: 2, Untied: true}, 1, 9, 0},
@@ -43,6 +46,9 @@ var modelShapes = []modelShape{
 	{allThree(gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, KVHeads: 2}), 2, 13, 0},
 	{gpt.Config{V: 40, T: 16, D: 32, Heads: 4, L: 2}, 3, 16, 3},
 	{gpt.Config{V: 73, T: 24, D: 24, Heads: 1, L: 1, Untied: true}, 3, 24, 3},
+	{gpt.Config{V: 40, T: 16, D: 32, Heads: 4, L: 2, LoRA: 8}, 3, 16, 3},
+	{gpt.Config{V: 70, T: 24, D: 24, Heads: 4, L: 3, Untied: true, Pos: "rope", KVHeads: 2, LoRA: 3}, 2, 13, 0},
+	{gpt.Config{V: 37, T: 16, D: 32, Heads: 1, L: 2, LoRA: 1}, 1, 9, 0},
 }
 
 // base is the Config of s's model before it grows: c, of c.V − grow ids.
@@ -89,6 +95,9 @@ func shapeName(c gpt.Config, b, t int) string {
 	if c.KVHeads > 0 {
 		name += fmt.Sprintf("_kv%d", c.KVHeads)
 	}
+	if c.LoRA > 0 {
+		name += fmt.Sprintf("_lora%d", c.LoRA)
+	}
 	return fmt.Sprintf("%s_%dx%d", name, b, t)
 }
 
@@ -123,7 +132,8 @@ func floorOver[F float32 | float64](m *gpt.Model, seeds []uint64, run func() []F
 // randomModel returns gpt.New's model of the shape c from seed 1, with a
 // normal draw of 0.1 from seed 5 added to every bias, β and γ. gpt.New sets
 // them to 0 and 1, the same in every layer, so a pass that skipped a bias, or
-// read one norm's in another's place, would give its bits.
+// read one norm's in another's place, would give its bits. With LoRA, every
+// B is drawn too (trainedLoRA).
 func randomModel(c gpt.Config) *gpt.Model {
 	m, rng := gpt.New(c, tensor.NewRNG(1)), tensor.NewRNG(5)
 	for _, p := range m.Params() {
@@ -133,7 +143,23 @@ func randomModel(c gpt.Config) *gpt.Model {
 			}
 		}
 	}
+	trainedLoRA(m)
 	return m
+}
+
+// trainedLoRA draws every B of m's LoRAs from N(0, (0.3/s)²) from seed 6,
+// so that s·B has the std 0.3 at any rank, as if a fine-tune had moved
+// them: gpt.New sets them to 0, where a LoRA changes nothing and A has no
+// gradient (derivation 7 of tasks/12-finetune.md). Nothing without LoRA.
+func trainedLoRA(m *gpt.Model) {
+	rng := tensor.NewRNG(6)
+	for _, b := range m.Blocks {
+		for _, l := range []*nn.Linear{b.Attn.Proj, b.Attn.Out} {
+			if l.LoRA != nil {
+				copy(l.LoRA.B.W.Data, tensor.Randn(rng, l.LoRA.B.W.Shape...).Scale(0.3/l.LoRA.Scale).Data)
+			}
+		}
+	}
 }
 
 // newModel returns randomModel of the shape c, and the GPU's model over it,
@@ -508,5 +534,30 @@ func TestModelGrowAfter(t *testing.T) {
 		if err := math.Abs(float64(x) - float64(cpu[i])); !(err <= testutil.FloorFactor*delta) {
 			t.Fatalf("logit %d: the GPU's %g, the CPU's %g, %.3g apart, past 10·Δ = %.3g", i, x, cpu[i], err, testutil.FloorFactor*delta)
 		}
+	}
+}
+
+// TestModelMergeAfter: a gpt.Model whose LoRAs are merged after NewModel has
+// fewer parameters than NewModel moved, so the GPU model's passes panic
+// before the GPU sees them (D8), as gpt.Model.Merge's contract says, rather
+// than add the LoRA a second time; the GPU's model of the merged model runs,
+// and its logits lie within 10·Δ of the unmerged model's on the GPU, Δ the
+// floor of the unmerged model (derivation 7 of tasks/12-finetune.md).
+func TestModelMergeAfter(t *testing.T) {
+	ctx := testContext(t)
+	s := modelShapes[slices.IndexFunc(modelShapes, func(s modelShape) bool { return s.c.LoRA > 0 })]
+	m := s.model()
+	ids := testutil.RandomText(tensor.NewRNG(2), s.b*s.t, s.c.V)
+	_, delta := floor(m, func() []float32 { return m.Forward(ids, s.t).Data })
+	g := gpuModel(t, ctx, m)
+	unmerged := slices.Clone(g.Forward(ids, s.t).Data)
+	m.Merge()
+	testutil.MustPanicWith(t, "a pass after Merge", "gpu: parameter count ", func() { g.Forward(ids, s.t) })
+
+	z := gpuModel(t, ctx, m).Forward(ids, s.t).Data
+	d := testutil.MaxDiff(z, unmerged)
+	t.Logf("the merged model's logits on the GPU lie %.3g from the unmerged, %.3f of 10·Δ", d, d/(testutil.FloorFactor*delta))
+	if !(d <= testutil.FloorFactor*delta) {
+		t.Errorf("the merged model's logits lie %.3g from the unmerged, past 10·Δ = %.3g", d, testutil.FloorFactor*delta)
 	}
 }

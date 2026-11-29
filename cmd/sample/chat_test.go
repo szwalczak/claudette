@@ -15,6 +15,7 @@ import (
 	"llm/internal/nn"
 	"llm/internal/recipe"
 	"llm/internal/tensor"
+	"llm/internal/testutil"
 	"llm/internal/trainer"
 )
 
@@ -29,11 +30,18 @@ var chatShape = gpt.Config{V: 300, T: 32, D: 16, Heads: 2, L: 2}
 // the window. It returns the directory and the checkpoint of the last point.
 func chatCheckpoint(t *testing.T) (dir, ckpt string) {
 	t.Helper()
+	return loraCheckpoint(t, 0)
+}
+
+// loraCheckpoint is chatCheckpoint's fine-tune by a LoRA of rank lora, 0
+// for none (D14 of tasks/12-finetune.md).
+func loraCheckpoint(t *testing.T, lora int) (dir, ckpt string) {
+	t.Helper()
 	c := chatShape
 	dir, _ = gpt2test.ChatFiles(t, gpt2test.Random(c, 3), chat.OASST, recipe.GPT2ChatTokens, gpt2test.Conversations(40, 3))
 	r := recipe.Recipe{Corpus: chat.OASST, TrainFrac: 1, Vocab: c.V + 3, Model: recipe.GPT, Context: c.T, Emb: c.D, Layers: c.L, Heads: c.Heads,
 		Opt: "adamw", LR: 1e-2, Beta2: 0.95, Sched: "cosine", Warmup: 5, Clip: 1, Batch: 1, Accum: 1, Steps: 60, Every: 60, Seed: 1,
-		Base: recipe.BaseGPT2, Budget: 2 * c.T}
+		Base: recipe.BaseGPT2, Budget: 2 * c.T, LoRA: lora}
 	corpus, err := recipe.Load(dir, r)
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +136,44 @@ func TestRunChat(t *testing.T) {
 	}
 	if endings[true] == 0 || endings[false] == 0 {
 		t.Errorf("%d replies ended and %d did not; the test needs both", endings[true], endings[false])
+	}
+}
+
+// TestRunChatLoRA (derivation 7 of tasks/12-finetune.md): a fine-tune by LoRA
+// is merged before it samples, and says so; its greedy reply is chat.Draw's
+// of the merged model, and the merged model's logits of the prompt lie within
+// the noise floor of the unmerged model's.
+func TestRunChatLoRA(t *testing.T) {
+	dir, ckpt := loraCheckpoint(t, 4)
+	x, c := resumed(t, ckpt, dir)
+	m := x.Model.(*gpt.Model)
+	start := c.Chat.Template.Prompt(chat.Conversation{{Role: chat.User, Text: "aa b"}})
+	var ws []*[]float32
+	for _, p := range m.Params() {
+		ws = append(ws, &p.W.Data)
+	}
+	before, delta := testutil.Floor(ws, testutil.Nudged(ws, 3), func() []float32 { return m.Forward(start, len(start)).Data })
+	shape := x.Recipe.Shape()
+	m.Merge()
+	if d := testutil.MaxDiff(m.Forward(start, len(start)).Data, before); !(d <= testutil.FloorFactor*delta) {
+		t.Errorf("the merged logits lie %.3g from the unmerged, past 10·Δ = %.3g", d, testutil.FloorFactor*delta)
+	}
+	greedy := nn.Sampler{TopP: 1}
+	ids, stop := chat.Draw(m, c.Chat.Template, tensor.NewRNG(1), start, chatShape.T-len(start), &greedy)
+	how := ""
+	if stop == chat.EndOfTurn {
+		how = ", ended by <|end|>"
+	}
+	drawn := len(ids)
+	if stop == chat.EndOfTurn {
+		drawn++
+	}
+	log := x.TC.From.Log
+	want := fmt.Sprintf("%s: GPT on oasst at step %d, %s: %d parameters, its LoRA merged\n", ckpt, log[len(log)-1].Step, shape, m.NumParams()) +
+		fmt.Sprintf("%v, seed 1, at most %d tokens by Generate, to the first <|end|>:\n<|endoftext|><|user|>aa b<|end|><|assistant|>▸%s\n%d tokens drawn by Generate%s\n",
+			&greedy, chatShape.T-len(start), decoded(t, c.Tok, ids), drawn, how)
+	if out := output(t, parsed(t, ckpt, dir, "-chat", "aa b", "-temp", "0")); out != want {
+		t.Errorf("the output\n%s\nwant\n%s", out, want)
 	}
 }
 

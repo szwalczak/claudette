@@ -207,6 +207,12 @@ func (t *Template) AppendWeights(dst []float32, ids []uint16, all bool) []float3
 	return dst
 }
 
+// Added returns the ids of the template's own three tokens, <|user|>,
+// <|assistant|> and <|end|>: those that tokenizer.GPT2Chat adds to GPT-2's
+// tokenizer, and a fine-tune grows GPT-2's table by (D5 of
+// tasks/12-finetune.md). <|endoftext|> is GPT-2's own.
+func (t *Template) Added() []uint16 { return []uint16{t.user, t.assistant, t.end} }
+
 // Special reports whether id is one of the template's four tokens. They are
 // no text: Decode writes none of them into a turn, and a reply's bytes count
 // none of them (D12 of tasks/12-finetune.md).

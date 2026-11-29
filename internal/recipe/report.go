@@ -11,6 +11,7 @@ import (
 	"llm/internal/bigram"
 	"llm/internal/cli"
 	"llm/internal/dataset"
+	"llm/internal/gpt"
 	"llm/internal/plot"
 	"llm/internal/tensor"
 	"llm/internal/trainer"
@@ -219,6 +220,9 @@ func (x *Run) TrainAndReport(out *cli.Printer, c *Corpus) []trainer.Point {
 		from = ", from " + r.Base
 	}
 	out.Printf("model: %s%s: %d parameters\n", r.Shape(), from, x.Model.NumParams())
+	if r.LoRA > 0 {
+		x.describeLoRA(out)
+	}
 	if x.Passes != nil {
 		out.Printf("passes on %s, the optimizer and the samples on the CPU\n", x.Passes.Device())
 	}
@@ -377,4 +381,18 @@ func (x *Run) WriteFiles(csv, svg string, c *Corpus, log []trainer.Point) error 
 	series := []plot.Series{{Name: "batch", Y: batch}, {Name: "train", Y: train}, {Name: "val", Y: val}}
 	title := fmt.Sprintf("%s on %s: %s%s, lr %v", strings.ToUpper(x.Recipe.Model), c.Name, x.Recipe.Shape(), x.named(), x.Recipe.LR)
 	return cli.WriteFile(svg, func(w io.Writer) error { return plot.Lines(w, title, "step", "loss (nats)", steps, series) })
+}
+
+// describeLoRA prints what a fine-tune by LoRA trains (D14 and derivation 7
+// of tasks/12-finetune.md): the adapters' rank, scale and numbers, and the
+// chat tokens' rows of C, whose sum is what the optimizer moves.
+func (x *Run) describeLoRA(out *cli.Printer) {
+	m := x.Model.(*gpt.Model)
+	adapters := 0
+	for _, p := range m.Adapters() {
+		adapters += len(p.W.Data)
+	}
+	rows := len(x.rows) * m.Config.D
+	out.Printf("LoRA: rank %d, s = %v, beside Proj and Out of every block: %d numbers; with the %d rows of C of the chat tokens, %d, the optimizer trains %d\n",
+		m.Config.LoRA, m.Blocks[0].Attn.Proj.LoRA.Scale, adapters, len(x.rows), rows, adapters+rows)
 }

@@ -47,7 +47,10 @@ import (
 // every product of every pass reads its operands rounded to bf16, by
 // MatMulBF16 (step 10 there, D12); and with KVHeads G heads of keys and
 // values, which the heads of queries share in groups (step 11 there,
-// derivation 8), each product of attention's heads in H/G dispatches.
+// derivation 8), each product of attention's heads in H/G dispatches. With
+// Config.LoRA, each Proj and Out adds its LoRA's s·(X·A)·B, and the backward
+// pass its gradients (adapt, step 12 of tasks/12-finetune.md), in the CPU's
+// order of roundings.
 //
 // Each kernel is within its contract of the CPU op it replaces (step 5), so
 // the model's outputs and gradients lie within derivation 6's noise floor of
@@ -86,8 +89,17 @@ type Model struct {
 type passTime struct{ record, end, gpu time.Duration }
 
 // linear is an nn.Linear's parameters as matrices of the weights' buffer:
-// W (in×out) and b (1×out).
-type linear struct{ w, b Mat }
+// W (in×out) and b (1×out); and with a LoRA, its A (in×r), its B (r×out),
+// and its scale s (derivation 7 of tasks/12-finetune.md), a and bl the zero
+// Mat without one.
+type linear struct {
+	w, b  Mat
+	a, bl Mat
+	s     float32
+}
+
+// lora reports whether l has a LoRA.
+func (l linear) lora() bool { return l.a.Buf != nil }
 
 // norm is an nn.LayerNorm's parameters, γ and β (1×d), or an nn.RMSNorm's,
 // γ alone, b being the zero Mat.
@@ -165,7 +177,12 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	mat := func(p *nn.Param, rows, cols int) Mat { return Dense(g.weights, at[p], rows, cols) }
 	lin := func(l *nn.Linear) linear {
 		in, out := l.W.W.Shape[0], l.W.W.Shape[1]
-		return linear{mat(l.W, in, out), mat(l.B, 1, out)}
+		ln := linear{w: mat(l.W, in, out), b: mat(l.B, 1, out)}
+		if a := l.LoRA; a != nil {
+			r := a.Rank()
+			ln.a, ln.bl, ln.s = mat(a.A, in, r), mat(a.B, r, out), a.Scale
+		}
+		return ln
 	}
 	ln := func(n nn.Norm) norm { // gpt builds the one or the other, by Config.Norm
 		if l, ok := n.(*nn.RMSNorm); ok {
@@ -576,6 +593,7 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 		l := a.layers[i]
 		g.normalize(b, w.ln1, l.y1, l.xhat1, l.r1, a.x)
 		g.linear(b, l.qkv, l.y1, w.proj)
+		g.adapt(b, l.qkv, l.y1, l.uproj, w.proj)
 		if g.rope != nil {
 			ctx.Rotary(b, l.qkv, c.D+kv, t, g.rope.cos, g.rope.sin)
 		}
@@ -589,6 +607,7 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 			g.matmul(b, o, s, false, v, false, 1, 0)
 		}
 		g.linear(b, a.branch, l.o, w.out)
+		g.adapt(b, a.branch, l.o, l.uout, w.out)
 		ctx.Add(b, a.x, a.x, a.branch)
 		g.normalize(b, w.ln2, l.y2, l.xhat2, l.r2, a.x)
 		g.linear(b, l.h, l.y2, w.fc1)
@@ -664,9 +683,11 @@ func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
 //	dC += the scatter of dE = dX over the ids;  dP += its scatter over the positions
 //
 // A Linear's dW += Xᵀ·dY is a product into its gradient at β = 1, recorded
-// before its dX = dY·Wᵀ, which may then take X's place: the gradients of
-// LN₁'s and LN₂'s outputs, of φ's and of Fc₁'s, and dO go into the
-// matrices of the activations they come from, which nothing after them reads.
+// before its dX = dY·Wᵀ, which may then take X's place, and so are a LoRA's
+// dU, dB and dA, with dU·Aᵀ added into dX after it (adaptBackward,
+// adaptDx): the gradients of LN₁'s and LN₂'s outputs, of φ's and of Fc₁'s,
+// and dO go into the matrices of the activations they come from, which
+// nothing after them reads.
 // Attention's four products and its softmax run by window and head (split,
 // derivation 7). With G < H heads of keys and values (derivation 8 of
 // tasks/11-modern.md), each product runs once for each member j of a group,
@@ -706,7 +727,9 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 		ctx.Add(b, l.du, l.dy, l.du)
 		// Attention's branch, from dU: Out, the heads, Proj, LN₁.
 		g.matmul(b, g.grad(w.out.w), l.o, true, l.du, false, 1, 1)
+		g.adaptBackward(b, w.out, l.o, l.du, l.uout, a.dlora)
 		g.matmul(b, l.o, l.du, false, w.out.w, true, 1, 0)
+		g.adaptDx(b, w.out, l.o, a.dlora)
 		for j := range g.members() {
 			_, _, v, p, do := g.split(l.qkv, l.s, l.o, t, j)
 			_, _, dv, da, _ := g.split(l.dqkv, a.da, l.o, t, j)
@@ -724,7 +747,9 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 			ctx.RotaryBackward(b, l.dqkv, c.D+kv, t, g.rope.cos, g.rope.sin)
 		}
 		g.matmul(b, g.grad(w.proj.w), l.y1, true, l.dqkv, false, 1, 1)
+		g.adaptBackward(b, w.proj, l.y1, l.dqkv, l.uproj, a.dlora)
 		g.matmul(b, l.y1, l.dqkv, false, w.proj.w, true, 1, 0)
+		g.adaptDx(b, w.proj, l.y1, a.dlora)
 		g.normDx(b, w.ln1, dx, l.y1, l.xhat1, l.r1)
 		ctx.Add(b, dx, l.du, dx)
 		sums = append(sums,
@@ -804,6 +829,41 @@ func (g *Model) matmul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alp
 func (g *Model) linear(b *metal.Batch, y, x Mat, l linear) {
 	g.matmul(b, y, x, false, l.w, false, 1, 0)
 	g.ctx.AddBias(b, y, l.b)
+}
+
+// adapt records the LoRA of l on the Linear's y = x·W + b, as nn.LoRA's
+// forward: u = x·A into u (n×r), and y = fl(y + fl(s·(u·B))), the product at
+// α = s and β = 1, whose kernel rounds α·Σ and then β·C + it once (step 12
+// of tasks/12-finetune.md). Nothing without a LoRA.
+func (g *Model) adapt(b *metal.Batch, y, x, u Mat, l linear) {
+	if !l.lora() {
+		return
+	}
+	g.matmul(b, u, x, false, l.a, false, 1, 0)
+	g.matmul(b, y, u, false, l.bl, false, l.s, 1)
+}
+
+// adaptBackward records the gradients of l's LoRA, as nn.LoRA's backward,
+// for the Linear's input x, its output gradient dy and the LoRA's u of the
+// forward pass: dU = fl(s·(dy·Bᵀ)) into du (n×r), then dB += fl(s·(uᵀ·dy))
+// and dA += xᵀ·dU into the gradients' buffer. It comes before the Linear's
+// dX, which may take x's place. Nothing without a LoRA.
+func (g *Model) adaptBackward(b *metal.Batch, l linear, x, dy, u, du Mat) {
+	if !l.lora() {
+		return
+	}
+	g.matmul(b, du, dy, false, l.bl, true, l.s, 0)
+	g.matmul(b, g.grad(l.bl), u, true, dy, false, l.s, 1)
+	g.matmul(b, g.grad(l.a), x, true, du, false, 1, 1)
+}
+
+// adaptDx records dx += dU·Aᵀ, after the Linear's dx = dy·Wᵀ, for du,
+// adaptBackward's dU. Nothing without a LoRA.
+func (g *Model) adaptDx(b *metal.Batch, l linear, dx, du Mat) {
+	if !l.lora() {
+		return
+	}
+	g.matmul(b, dx, du, false, l.a, true, 1, 1)
 }
 
 // rows records the pass of the windows of t ids in a.ids, and the given

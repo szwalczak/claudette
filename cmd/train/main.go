@@ -127,7 +127,10 @@
 // text. -epochs E sets -steps to E epochs of train's batches. A fine-tune's
 // checkpoint holds the grown model, so -resume needs no file of GPT-2's.
 // -test is refused: a chat corpus's test is read once, by the final model's
-// evaluation (D12). For example:
+// evaluation (D12). -lora r trains a LoRA of rank r beside each block's Proj
+// and Out, and the chat tokens' three rows of C, at s = 8/r, and keeps every
+// other weight of GPT-2 at its bits (D14 and derivation 7); it takes -wd 0,
+// and cmd/sample merges it into the matrices. For example:
 //
 //	go run ./cmd/tokenize -corpus shakespeare -vocab 1024 -out data/tokens
 //	go run ./cmd/train -csv loss.csv -svg loss.svg
@@ -144,8 +147,10 @@
 //	go run ./cmd/train -resume s.ckpt -prompts -n 0   # the continuations of a run that saved its last point in s.ckpt
 //	go run ./cmd/train -resume s.ckpt -test -n 0      # its test split
 //	go run ./cmd/train -dropout 0 -gpu                # phase 7's run without dropout, on the GPU
-//	go run ./cmd/train -base gpt2 -corpus oasst -dropout 0 -batch 1 -budget 4096 -lr 1e-4 -beta2 0.95 -wd 0 \
+//	go run ./cmd/train -base gpt2 -corpus oasst -dropout 0 -batch 1 -budget 4096 -lr 3e-5 -beta2 0.95 -wd 0 \
 //	  -warmup 28 -epochs 3 -every 31 -clip 1 -gpu -save ft.ckpt -n 0   # GPT-2 fine-tuned on OASST1's conversations
+//	go run ./cmd/train -base gpt2 -corpus oasst -dropout 0 -batch 1 -budget 4096 -lr 1e-3 -beta2 0.95 -wd 0 \
+//	  -warmup 28 -epochs 3 -every 31 -clip 1 -lora 8 -gpu -save lora.ckpt -n 0   # the same by LoRA of rank 8
 //	GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof && go tool pprof -top cpu.prof
 package main
 
@@ -279,6 +284,7 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.IntVar(&r.Accum, "accum", r.Accum, "micro-batches of B/accum windows per step, whose gradients add up to the batch's; a divisor of B")
 	fs.IntVar(&r.Budget, "budget", r.Budget, "on a chat corpus, the padded ids of a step, B·t of each batch of conversations, at least -context")
 	fs.BoolVar(&r.PromptLoss, "prompt-loss", r.PromptLoss, "on a chat corpus, train on every id but the pads, not only on the replies; the log scores the replies either way")
+	fs.IntVar(&r.LoRA, "lora", r.LoRA, "with -base, train a LoRA of this rank beside each block's attention matrices, and the chat tokens' rows of C, keeping the rest of the base; 0: train every weight")
 	fs.IntVar(&r.Steps, "steps", r.Steps, "number of training steps")
 	fs.IntVar(&cfg.epochs, "epochs", 0, "on a chat corpus, set -steps to this many epochs of its train batches; 0: -steps as given")
 	fs.IntVar(&r.Every, "every", r.Every, "steps between two lines of the log")
