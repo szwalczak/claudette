@@ -260,6 +260,35 @@ func TestModelPaddedAlone(t *testing.T) {
 	t.Logf("the gradients: the largest error is %.3g of 10·Δ", gradsWithin(t, grads(m), want, deltas))
 }
 
+// TestModelPaddedKeepsIDs: LossPadded leaves the caller's batch as it was,
+// though an evaluation after it fills the model's own batch again (the phase
+// review of tasks/12-finetune.md): the batch's ids are the same after a
+// LossAt, and a second LossPadded gives the first's loss, to the bit.
+func TestModelPaddedKeepsIDs(t *testing.T) {
+	ctx := testContext(t)
+	c := gpt.Config{V: 50, T: 32, D: 32, Heads: 4, L: 2}
+	p, _ := conversations(5, c.V, 27, []int{27, 9, 14})
+	g := gpuModel(t, ctx, randomModel(c))
+	ids := slices.Clone(p.X)
+	mean, _ := g.LossPadded(p)
+	text := make([]uint16, 3*c.T)
+	rng := tensor.NewRNG(6)
+	for i := range text {
+		text[i] = uint16(rng.IntN(c.V))
+	}
+	pos := make([]int, len(text)-1)
+	for i := range pos {
+		pos[i] = i + 1
+	}
+	g.LossAt(text, pos, c.T/2)
+	if !slices.Equal(p.X, ids) {
+		t.Fatalf("an evaluation after LossPadded changed the batch's ids")
+	}
+	if again, _ := g.LossPadded(p); again != mean {
+		t.Errorf("LossPadded after an evaluation = %v, before it %v", again, mean)
+	}
+}
+
 // TestModelPaddedZeroWeights: derivations 1 and 3 of tasks/12-finetune.md on
 // the GPU, on each small model. Other targets on the rows of weight 0, and
 // other inputs on the pads, give LossGradPadded the same loss and gradient,

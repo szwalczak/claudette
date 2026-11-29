@@ -58,9 +58,13 @@
 // writes ends, unwritten. A reply runs at most to the end of the window, T ids,
 // since past it the model would no longer read the question (D12 there), or
 // -n ids if those are fewer; without -n, to the end of the window. With
-// -stop=false the sample goes on past <|end|>, into the user's next turn that
-// the model makes up, every special token by its name. A chat model takes
-// -chat, not -prompt or -prompts, and -chat needs a chat model.
+// -stop=false the sample goes on past <|end|>, into what the model never
+// learned to write: no role's token follows, since D6 weighed those targets
+// 0, but plain text (step 11 there), every special token by its name. A chat model takes
+// -chat, not -prompt or -prompts, and -chat needs a chat model. A fine-tune by
+// LoRA (cmd/train -lora) is merged into its matrices before it draws
+// (gpt.Model.Merge), the same function without the adapters' products
+// (derivation 7 there).
 //
 // -prompts continues the corpus's evaluation prompts instead: the 44 of the
 // TinyStories paper on tinystories, and the openings of 20 val stories on

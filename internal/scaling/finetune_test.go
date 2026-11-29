@@ -389,12 +389,10 @@ func TestPickRate(t *testing.T) {
 // the jobs were written for.
 func newFineTune(t *testing.T, name string) *harness {
 	t.Helper()
+	testutil.Fetched(t, "gpt2") // GPT-2's weights, the base, or a skip that names their command
 	h := newHarnessIn(t, filepath.Join(ftDir, name), rateJob(ftRates[0]).Recipe)
 	if n := h.c.Chat.TrainBatches; n != ftBatches {
 		t.Fatalf("train cuts into %d batches, and the jobs were written for %d", n, ftBatches)
-	}
-	if _, err := os.Stat(filepath.Join(h.data, "gpt2-124m.safetensors")); errors.Is(err, os.ErrNotExist) {
-		t.Skip(err)
 	}
 	return h
 }
@@ -523,14 +521,7 @@ func moveOf(t *testing.T, h *harness, base ftBase, j job) ftMove {
 		rows[k][1] = append(rows[k][1], base.ws[0].W.Data[id*d:(id+1)*d]...)
 	}
 	mv.Unseen, mv.Seen = ratio(rows[0][0], rows[0][1]), ratio(rows[1][0], rows[1][1])
-	b, err := json.MarshalIndent(mv, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cli.ReplaceFile(path+"-move.json", func(w io.Writer) error {
-		_, err := w.Write(append(b, '\n'))
-		return err
-	}); err != nil {
+	if err := writeJSON(path+"-move.json", mv); err != nil {
 		t.Fatal(err)
 	}
 	return mv
@@ -747,8 +738,9 @@ func rateReport(t *testing.T, runs []ftRun, sizes []float64) (s rateSummary) {
 // lies within 0.01 nats of 10⁻⁴'s lowest 2.1. Each run records ratios at
 // steps 0, 31, …, 899 of 50 matrices of sizes 0.1 + 0.001k, at ρ = 0.9 for
 // C and 0.3 for the rest, but 1 at step 0: r = ρ·LR(s)/std(W₀), so each
-// epoch's ρ, which leaves out step 0, is 0.9 or 0.3 to the twelfth digit. A run without an epoch's end fails the analysis, which
-// the test does not run; it draws no chart.
+// epoch's ρ, which leaves out step 0, is 0.9 or 0.3 to the twelfth digit. A
+// run without an epoch's end fails the analysis, which the test does not
+// run; it draws no chart.
 func TestRateReport(t *testing.T) {
 	t.Setenv("LLM_CHARTS", "")
 	ends := [][]float64{{2.4, 2.3, 2.2}, {2.2, 2.105, 2.11}, {2.1, 2.12, 2.2}, {2.15, 2.3, 2.5}}
@@ -905,14 +897,7 @@ func drawStops(t *testing.T, ckpt, data, dir, name string, n int) drawing {
 	if err := os.WriteFile(path+"-replies.txt", []byte(text.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	b, err := json.MarshalIndent(d, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cli.ReplaceFile(path+"-stops.json", func(w io.Writer) error {
-		_, err := w.Write(append(b, '\n'))
-		return err
-	}); err != nil {
+	if err := writeJSON(path+"-stops.json", d); err != nil {
 		t.Fatal(err)
 	}
 	return d

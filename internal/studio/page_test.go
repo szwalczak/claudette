@@ -414,11 +414,12 @@ func kinds() [][2]string {
 // with their runs (D15), the states that each action needs (needs), the
 // most runs that the compare chart draws (maxCompare), and the scores of a
 // text by a model that has trained, by one that diverged (D18), by a GPT on
-// tokens and by GPT-2 (step 10 of tasks/10-gpt2.md). So the page's tests run on the server's keys, kinds and nulls, its
-// buttons follow the server's states, and it lets no more runs be ticked than
-// Compare draws. The statuses' numbers are made up, but each is a status that a
-// session can show (consistent), among them a run stopped that can be resumed,
-// phase 8's first model on the stories loaded from its checkpoint (step 12 of
+// tokens and by GPT-2 (step 10 of tasks/10-gpt2.md). So the page's tests run
+// on the server's keys, kinds and nulls, its buttons follow the server's
+// states, and it lets no more runs be ticked than Compare draws. The
+// statuses' numbers are made up, but each is a status that a session can show
+// (consistent), among them a run stopped that can be resumed, phase 8's first
+// model on the stories loaded from its checkpoint (step 12 of
 // tasks/08-tinystories.md), and a GPT training on the GPU (Device); so are the
 // scores' losses, of which one is past ln V.
 func TestPageData(t *testing.T) {

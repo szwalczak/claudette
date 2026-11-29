@@ -835,22 +835,8 @@ func TestFinalReadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Release()
-	var (
-		p          gpt.Padded
-		convs      [][]uint16
-		sum, total float64
-	)
 	start := time.Now()
-	for _, batch := range f.c.Chat.Batches[f.c.Chat.TrainBatches:] {
-		convs = convs[:0]
-		for _, s := range batch {
-			convs = append(convs, f.c.IDs[s.Lo:s.Hi])
-		}
-		p = f.tmpl.Pad(p, convs, false)
-		mean, w := g.LossPadded(p)
-		sum, total = sum+w*mean, total+w
-	}
-	val := sum / total
+	val, total := f.c.Chat.Loss(g, f.c.IDs, f.c.Chat.ValBatches())
 	t.Logf("val on the GPU: %.16g nats a reply target over %.0f targets in %d batches (%v); the log's %.16g",
 		val, total, len(f.c.Chat.Batches)-f.c.Chat.TrainBatches, time.Since(start).Round(time.Millisecond), last.Val)
 	if val != last.Val {

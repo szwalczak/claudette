@@ -180,8 +180,8 @@ func TestLoRA(t *testing.T) {
 	}
 	loraReport(t, lora, full)
 	ckpt := filepath.Join(h.dir, loraJob(lr, 1).Name+".ckpt")
+	mergeCheck(t, h, ckpt) // before rowsCheck, which skips without the full fine-tune's checkpoint
 	rowsCheck(t, h, ckpt, filepath.Join(ftDir, "final.ckpt"))
-	mergeCheck(t, h, ckpt)
 }
 
 // loraSummary is what loraReport finds: each arm's scores by seed, their
@@ -330,7 +330,8 @@ func mergeCheck(t *testing.T, h *harness, ckpt string) {
 			t.Fatal(err)
 		}
 		defer g.Release()
-		return valOf(c, g)
+		val, _ := c.Chat.Loss(g, c.IDs, c.Chat.ValBatches())
+		return val
 	}
 	start := time.Now()
 	unmerged := val()
@@ -453,27 +454,6 @@ func TestRowsMove(t *testing.T) {
 	if got := rowsRMS(rows, 2, 3, 2, mean); !near(got, math.Sqrt(12.5), 1e-15) {
 		t.Errorf("the third row's move %v, want √12.5", got)
 	}
-}
-
-// valOf returns the mean loss of val's replies of the chat corpus c, scored
-// by g's LossPadded over val's batches, Σ_b W_b·L_b / Σ_b W_b, as a run's log
-// scores them.
-func valOf(c *recipe.Corpus, g *gpu.Model) float64 {
-	var (
-		p          gpt.Padded
-		convs      [][]uint16
-		sum, total float64
-	)
-	for _, batch := range c.Chat.Batches[c.Chat.TrainBatches:] {
-		convs = convs[:0]
-		for _, s := range batch {
-			convs = append(convs, c.IDs[s.Lo:s.Hi])
-		}
-		p = c.Chat.Template.Pad(p, convs, false)
-		mean, w := g.LossPadded(p)
-		sum, total = sum+w*mean, total+w
-	}
-	return sum / total
 }
 
 // TestHarnessLoRA: a fine-tune by LoRA through the harness, on the GPU, a

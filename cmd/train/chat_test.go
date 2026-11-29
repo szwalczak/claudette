@@ -246,7 +246,7 @@ func TestRunChatErrors(t *testing.T) {
 		{"another vocab", func(cfg *config) {
 			cfg.recipe.Vocab, cfg.set = 300, map[string]bool{"vocab": true}
 		}, "-vocab 300 with -base gpt2, whose V with the chat tokens is 303"},
-		{"a small budget", func(cfg *config) { cfg.recipe.Budget = 20 }, "budget = 20 with context = 64"},
+		{"a small budget", func(cfg *config) { cfg.recipe.Budget = 20 }, "-base gpt2, at context = 32: budget = 20 with context = 32"},
 		{"a budget below GPT-2's T", func(cfg *config) { cfg.recipe.Budget, cfg.recipe.Context = 31, 16 }, "-base gpt2, at context = 32: budget = 31 with context = 32"},
 		{"an unknown base", func(cfg *config) { cfg.recipe.Base = "gpt3" }, `unknown base "gpt3"`},
 		{"no base", func(cfg *config) { cfg.data = empty }, "-base gpt2: "},
@@ -269,6 +269,23 @@ func TestRunChatErrors(t *testing.T) {
 		if err := run(&b, cfg); err == nil || !strings.HasPrefix(err.Error(), tt.want) || b.Len() > 0 {
 			t.Errorf("%s: run = %v after printing %q, want %q before anything", tt.name, err, b.String(), tt.want)
 		}
+	}
+}
+
+// TestRunChatBaseShape: a fine-tune's recipe is checked with its base's
+// shape, not Phase7's defaults that it replaces: a budget of 40 padded ids,
+// below the default context of 64 but above GPT-2's T, and -heads set to
+// GPT-2's own, run (the phase review of tasks/12-finetune.md).
+func TestRunChatBaseShape(t *testing.T) {
+	cfg := chatConfig(chatDir(t))
+	cfg.recipe.Budget, cfg.recipe.Heads, cfg.set = 40, chatGPT2.Heads, map[string]bool{"heads": true}
+	cfg.recipe.Steps, cfg.n = 4, 0
+	var b strings.Builder
+	if err := run(&b, cfg); err != nil {
+		t.Fatalf("run = %v, want a run at GPT-2's shape", err)
+	}
+	if out := b.String(); !strings.Contains(out, "budget 40") && !strings.Contains(out, "40 padded ids") {
+		t.Errorf("the report does not name the budget of 40:\n%s", out)
 	}
 }
 

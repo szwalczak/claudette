@@ -38,6 +38,10 @@
 // TestFineTuneRate trains at four rates and picks one by D11's rule;
 // TestFineTuneMask sets the masked loss against the whole conversation's at
 // that rate over paired seeds, with D9's rule, and draws each run's replies.
+// TestLoRARate and TestLoRA run a fine-tune by LoRA on the same harness (step
+// 12 there): four rates and D11's pick, then the pick at three seeds against
+// the full fine-tune's runs, paired, with the move of the chat tokens' rows
+// and the merge, checked on the GPU.
 package scaling
 
 import (

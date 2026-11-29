@@ -346,13 +346,12 @@ func run(w io.Writer, cfg config) (err error) {
 			return fmt.Errorf("%s: the checkpoint is of an %s, and cmd/train trains a GPT", cfg.resume, r.Model)
 		}
 	} else {
-		if err := r.Check(); err != nil {
-			return err
-		}
-		if r.Base != "" {
+		if r.Base == recipe.BaseGPT2 { // the base fixes the shape: the recipe is checked once startBase has filled it
 			if r, base, baseTok, err = startBase(cfg.data, r, cfg.set); err != nil {
 				return err
 			}
+		} else if err := r.Check(); err != nil {
+			return err
 		}
 		if c, err = recipe.Load(cfg.data, r); err != nil {
 			return err
@@ -454,9 +453,11 @@ func run(w io.Writer, cfg config) (err error) {
 // flag of the shape that set holds, as Args writes them, must say the base's
 // own. Its errors are gpt2.Load's, which name the command that fetches a
 // missing file; a flag of the shape set to another value; and Check's of the
-// recipe so filled, such as a budget below its T.
+// recipe so filled, such as a budget below its T. run checks a fine-tune's
+// recipe here alone, since its other shape is Phase7's defaults, which a
+// budget or a rank of LoRA need not fit.
 func startBase(dir string, r recipe.Recipe, set map[string]bool) (recipe.Recipe, *gpt.Model, *tokenizer.BPE, error) {
-	m, tok, err := gpt2.Load(dir) // Check has let only BaseGPT2 through
+	m, tok, err := gpt2.Load(dir) // run calls it for BaseGPT2 alone
 	if err != nil {
 		return r, nil, nil, fmt.Errorf("-base %s: %w", r.Base, err)
 	}

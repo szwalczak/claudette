@@ -103,9 +103,9 @@ func (t *Template) Ended(ids []uint16) ([]uint16, Stop) {
 // The plain template's labels, and the text by which a reply in it ends (D12
 // of tasks/12-finetune.md).
 const (
-	UserLabel      = "User:"
-	AssistantLabel = "Assistant:"
-	PlainEnd       = "\n" + UserLabel
+	userLabel      = "User:"
+	assistantLabel = "Assistant:"
+	plainEnd       = "\n" + userLabel
 )
 
 // Plain is the plain template of GPT-2's baseline (D12 of
@@ -117,7 +117,7 @@ const (
 // after the <|endoftext|> that opens every text, each turn is its role's label,
 // a space and its text, and a newline; the conversation ends with the label
 // of the user, which a reply's end needs. A reply ends where the model writes
-// PlainEnd, the next user's label, or <|endoftext|>. Each of the label, the
+// plainEnd, the next user's label, or <|endoftext|>. Each of the label, the
 // space with the text, and the newline is encoded alone, as Encode encodes a
 // turn's text alone, so that a reply's ids are its own. A Plain never changes
 // after it is made, so it is safe for concurrent use.
@@ -153,9 +153,9 @@ func (p *Plain) encode(s string) []uint16 {
 func label(role Role, k int) string {
 	switch role {
 	case User:
-		return UserLabel
+		return userLabel
 	case Assistant:
-		return AssistantLabel
+		return assistantLabel
 	}
 	panic(fmt.Sprintf("chat: Plain: turn %d has the role %v, want User or Assistant", k, role))
 }
@@ -177,14 +177,14 @@ func (p *Plain) write(c Conversation) (ids []uint16, texts []dataset.Range) {
 // Replies returns the ids of c in the plain template, the user's label after
 // its last turn, and where each reply lies in them: its text, the ids of the
 // space and the text after its label, and its end, the newline and the next
-// turn's label, which is PlainEnd when the user speaks next, as OASST's turns
+// turn's label, which is plainEnd when the user speaks next, as OASST's turns
 // alternate. The bytes of a reply are its text's, without the space, as in
 // Template's.
 //
 // Panics if a turn's role is neither User nor Assistant.
 func (p *Plain) Replies(c Conversation) ([]uint16, []Reply) {
 	ids, texts := p.write(c)
-	ids = append(ids, p.encode(UserLabel)...)
+	ids = append(ids, p.encode(userLabel)...)
 	var rs []Reply
 	for k, turn := range c {
 		if turn.Role != Assistant {
@@ -205,17 +205,18 @@ func (p *Plain) Replies(c Conversation) ([]uint16, []Reply) {
 // Panics if a turn's role is neither User nor Assistant.
 func (p *Plain) Prompt(c Conversation) []uint16 {
 	ids, _ := p.write(c)
-	return append(ids, p.encode(AssistantLabel)...)
+	return append(ids, p.encode(assistantLabel)...)
 }
 
 // Ended returns the reply of ids, drawn after a Prompt, and how it ended (D12
-// of tasks/12-finetune.md): at the first PlainEnd in the text before any
+// of tasks/12-finetune.md): at the first plainEnd in the text before any
 // <|endoftext|>, the ids before the one that holds its newline, and
 // EndOfTurn; else at the first <|endoftext|>, the ids before it, and
 // EndOfText; else all of ids, and Open. Whitespace before the newline, in the
 // same id, goes with the end.
 //
-// Panics if an id is outside the tokenizer's V.
+// Panics if an id before the first <|endoftext|> is outside the tokenizer's
+// V; the ids after it are not read.
 func (p *Plain) Ended(ids []uint16) ([]uint16, Stop) {
 	e := slices.Index(ids, p.eot)
 	if e < 0 {
@@ -225,7 +226,7 @@ func (p *Plain) Ended(ids []uint16) ([]uint16, Stop) {
 	if err != nil {
 		panic("chat: Plain.Ended: " + err.Error())
 	}
-	if i := strings.Index(text, PlainEnd); i >= 0 {
+	if i := strings.Index(text, plainEnd); i >= 0 {
 		n, bytes := 0, 0
 		for ; ; n++ { // ids[n] holds byte i, the newline
 			piece, _ := p.tok.Decode([]int{int(ids[n])}) // ids[:e] decoded

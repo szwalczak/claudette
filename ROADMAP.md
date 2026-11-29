@@ -135,7 +135,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 10 | Verification with GPT-2 (124M) weights | Our code + official weights = sensible text        | ✅      |
 | 10b | The GPU, through Metal *(side phase)*  | Training and evaluation on the M3's GPU, no cgo   | ✅      |
 | 11 | Modern improvements *(optional)*       | RoPE, RMSNorm, SwiGLU, mini scaling laws           | ✅      |
-| 12 | Fine-tuning                            | SFT, chat format                                   | 🟨      |
+| 12 | Fine-tuning                            | SFT, chat format                                   | ✅      |
 | 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | ⬜      |
 | 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | ⬜      |
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
@@ -996,6 +996,14 @@ with RoPE are optional steps; after step 8 the user chose both.
 - SFT on instruction → response data; loss masking on the prompt; a chat template.
 - Optionally LoRA.
 
+**Done when:** GPT-2's tokenizer has the chat template's three tokens, which no text encodes to;
+GPT-2 grows by their rows at the mean within derivation 2's bound; the masked loss on padded
+batches passes the gradient check on the CPU and on the GPU, and gives each conversation's loss
+as that conversation alone; `cmd/train -base gpt2 -corpus oasst -gpu` fine-tunes and resumes to
+the bit; the rate and the mask are decided by rules written before the runs; the final model is
+measured against GPT-2 in a plain template on held-out replies, its stops, a rubric graded blind
+and what it forgot; `cmd/sample -chat` answers a question and stops at `<|end|>`.
+
 Plan: `tasks/12-finetune.md`. No longer optional, since phases 13 to 15 converse with
 its model. GPT-2 (124M) is fine-tuned on OASST1's English conversations (Apache 2.0), the best
 path of each tree, split by tree before any run. The template is three special tokens,
@@ -1066,6 +1074,47 @@ an optional step.
 > - **The studio trains on the GPU.** Its switch takes any GPT at a dropout of 0, so a fine-tune
 >   in the studio can run there.
 
+> Measured in phase 12:
+> - **The data.** OASST1's 10,364 ready trees give 3,668 English best paths, 1.48M ids in GPT-2's
+>   tokens with the chat tokens, 86.8% of the targets in replies. Cut to their whole exchanges in
+>   T + 1 ids, 3,617 conversations and 1.31M ids remain, split by tree 3,302, 183 and 183 before
+>   any run. GPT-2 cuts 2,047 of their 6,621 characters outside ASCII into more than one id.
+> - **A step of GPT-2's shape on the GPU,** at 4,096 padded ids: 1,830 to 2,070 ids a second, and
+>   10.7 GB at t = 1,024, the process's peak plus the device's buffers, since Metal wires the
+>   pages of its buffers out of the resident size. The masked step costs what a plain one does,
+>   within 1.2%, and a fine-tune of three epochs, 930 steps, takes 41 to 43 minutes.
+> - **New rows at the mean cost nothing measurable.** GPT-2 grown by three rows at the mean of its
+>   table scores Shakespeare 1.8·10⁻⁷ nats higher, 330 times under the bound ln(1 + 3/V). The same
+>   rows at 0 cost 112.8 nats, the prediction from LSE(z) exactly: GPT-2's logits sit far below 0,
+>   with a median LSE of −102 nats.
+> - **The masked loss is one weighted pass.** A padded batch gives each conversation's loss as that
+>   conversation alone, to the bit on the CPU. On the GPU the cross-entropy's kernel already read a
+>   coefficient a row, 1/n, and now reads w_r/W: no kernel changed.
+> - **The rate and the mask, by rules written first.** Of four rates from 10⁻⁵ to 3·10⁻⁴, 3·10⁻⁵
+>   takes val's replies from 2.5105 to 2.1240 nats, best after the second of three epochs: 3,253
+>   train conversations overfit within three epochs at any rate above 10⁻⁵. The loss on the whole
+>   conversation hurts, by 0.0013 nats [+0.0006, +0.0021] over three paired seeds, so the mask
+>   stays. A fine-tune's noise by the order of its batches is σ = 0.0011 nats, a fifth of phase
+>   11's σ_data from scratch. Adam's step is noise to each weight (ρ = 0.23, 1/√19), and the
+>   matrices move by 0.6% of their scale at the rate picked.
+> - **The final model** (`checkpoints/phase12/final.ckpt`) against GPT-2 in a plain template: val's
+>   replies at 0.6740 bits a byte against 0.7599, and test's, read once, at 0.6880 against 0.7764,
+>   11% lower, paired by conversation. 91.6% of 500 replies end with `<|end|>` [89.1, 94.1], below
+>   the bar of 95%, against GPT-2's 58%. Graded blind by a rubric written first, 34 of 52 replies
+>   pass against GPT-2's 1, and 2 have their facts right: SFT taught the form of a reply, not
+>   knowledge. Its sampler, chosen on val, is τ = 1 at top-p 0.95, since sharper settings loop.
+> - **What it forgot is what it never read.** Shakespeare's val fell by 9.35% and TinyStories' by
+>   3.56%, since OASST's replies are English prose broken into lines. The ids that train never
+>   targets rose by 0.65 to 1.27 nats each, and through them alone the Polish corpora by 2%. LAMBADA
+>   lost 44 of its 1,678 correct, its perplexity ×1.052.
+> - **LoRA** of rank 8 beside each Proj and Out, with the chat tokens' rows of C, trains 0.36% of
+>   the numbers. At its rate, 10⁻³, it gets 97% of the full fine-tune's fall of val and is 0.0113
+>   nats worse [+0.0078, +0.0149] over three paired seeds; it overfits less, and a step is 7–8%
+>   faster. Merged into the matrices, its val moves by 7.2·10⁻⁸ nats, 0.23 of the noise floor's
+>   10·Δ.
+> - **`cmd/sample -chat`** asks the final model a question and stops at its `<|end|>`. The studio
+>   loads it, samples a continuation of its template, and shows each special token by its name.
+
 Phases 13 to 15 come after phase 12 (the user's decision, 2026-11-16): a conversation with the
 fine-tuned model, then on the desktop, then released as an app. Phase 10's skipped step 10, the
 studio's GPT-2, was done right after phase 10b's review: its seam (a model in the studio without
@@ -1084,9 +1133,10 @@ modules, streams, a kernel's launch), CUDA C compiled at run time by NVRTC witho
 warps and shared memory beside Metal's SIMD groups and threadgroup memory.
 
 - **Windows first, on the CPU.** The whole module builds and its tests pass on windows/amd64.
-  Today `GOOS=windows go vet ./...` fails only on `testutil.MaxRSS`, which has no Windows
-  version. The CPU's product runs the generic Go kernel there; it is measured, and a kernel for
-  amd64 comes only if the numbers ask for one.
+  `GOOS=windows go vet ./...` passes since phase 12's review: `testutil.MaxRSS` has no Windows
+  version, so the tests that read it build on darwin and linux alone, and a Windows version of
+  it, from `GetProcessMemoryInfo`'s peak, is this phase's. The CPU's product runs the generic Go
+  kernel there; it is measured, and a kernel for amd64 comes only if the numbers ask for one.
 - `internal/cuda`: the driver API (`nvcuda.dll`, which NVIDIA's driver installs) and NVRTC
   (`nvrtc64_*.dll`, from the CUDA Toolkit or NVIDIA's redistributable archive), through
   `syscall`, on windows/amd64 only, with a stub elsewhere. No cuBLAS, and no CUDA runtime API.
@@ -1126,6 +1176,14 @@ warps and shared memory beside Metal's SIMD groups and threadgroup memory.
   it up before it can call `libcuda.so` (the approach of purego's fakecgo). That is left to Big
   Claudette's decision.
 
+> From phase 12: **the fine-tune needs no kernel of its own.** Its masked loss is the
+> cross-entropy's kernel with a coefficient w_r/W a row in the place of 1/n, and a LoRA's six
+> products go through the one general product, so phase 12's runs come to CUDA with phase 10b's
+> kernels. At GPT-2's shape and 4,096 padded ids the device's buffers are 7.7 GB at t = 1,024
+> (weights, gradients and the arena), within a T4's 16 GB; AdamW's moments stay on the CPU. The
+> GPU's masked pass is checked as phase 10b's are: each window of a padded batch as alone, to the
+> bit, and the gradient within 10·Δ (`TestModelPaddedAlone`, `TestModelPadded`).
+
 Plan: `tasks/12b-cuda.md`, written when the phase starts.
 
 ## Phase 13: Conversation
@@ -1162,6 +1220,32 @@ page.
 >   GPT-2 has twelve, and its cache fits in memory either way.
 > - **The studio samples by `Generate`,** phase 9's shift past T. Whether a conversation with a
 >   model with RoPE rolls is this phase's choice.
+
+> From phase 12:
+> - **The model and its template.** `checkpoints/phase12/final.ckpt` is GPT-2 grown by `<|user|>`,
+>   `<|assistant|>` and `<|end|>` (ids 50,257 to 50,259), fine-tuned with the loss on the replies.
+>   A conversation is `<|endoftext|>`, then each turn as its role's token, its text and `<|end|>`
+>   (`chat.Template.Encode`); a reply is drawn after `<|assistant|>` until `<|end|>` (`chat.Draw`,
+>   `cmd/sample -chat`). Training cut each conversation to its whole exchanges in T + 1 ids, so
+>   the model has always read a conversation from its start, never from a turn cut in two.
+> - **Its sampler is τ = 1 at top-p 0.95,** chosen by step 10's sweep on val. Phase 9's τ = 0.7
+>   loops: a reply has no cut but the window, so a loop costs the rest of it. At the pick 91.6%
+>   of replies stop, at a median of 171 ids, near OASST's 154. Of those that ran to the window a
+>   third loop word for word, and the rest ramble, count up or write code; a prompt with nothing
+>   to answer ("hello") ran to the window most often. A cap on a reply and a stop from the page
+>   are this phase's.
+> - **It is fluent, not right.** 34 of 52 replies pass the rubric, and 2 have their facts right:
+>   the capital of France "has no definitive answer". Asked "Hi! Who are you?", it once said "I'm
+>   Jean Paul." The page says what a model of 124M parameters is, and its identity is asked at
+>   several seeds.
+> - **The studio already loads it** (step 11 of `tasks/12-finetune.md`): a fine-tune's checkpoint
+>   samples a continuation of its template, and `/api/sample` answers pieces, each special token
+>   on its own and framed, so that a text holding a token's name stays text
+>   (`tokenizer.BPE.IsSpecial`). It is loaded, sampled and scored, never resumed or trained there.
+>   A LoRA's checkpoint is merged before `cmd/sample` draws (`gpt.Model.Merge`).
+> - **GPT-2's learned table cannot roll,** so past the window a conversation with it shifts and
+>   prefills, as phase 9's samples do. OASST's conversations were cut to whole exchanges for
+>   training, and the oldest turns going whole is the same rule.
 
 **Done when:** a conversation of several turns with phase 12's model runs in the studio, each
 reply streamed as it is drawn; a reply drawn with the cache kept across turns is, at the same
@@ -1210,6 +1294,17 @@ the app and its models released apart, so that a new model needs no new app.
 > `tasks/11-modern.md`). Our safetensors reader parses a BF16 tensor's header but reads F32
 > alone, so a release in bf16 needs BF16 in the reader and in the writer, widened by
 > `tensor.BF16.Float32`.
+
+> From phase 12:
+> - **The model to release** is `final.ckpt`'s weights alone: 124,442,112 float32s, 498 MB, where
+>   the checkpoint's 1.49 GB holds AdamW's two moments too. Its tokenizer is GPT-2's with the chat
+>   tokens (`tokenizer.GPT2Chat`), its sampler τ = 1 at top-p 0.95.
+> - **Its card's numbers** are measured: val's and test's replies at 0.6740 and 0.6880 bits a
+>   byte, against GPT-2's 0.7599 and 0.7764 in a plain template; 91.6% of replies stop; 34 of 52
+>   pass the rubric, 2 with their facts right; and what it forgot: Shakespeare and TinyStories
+>   lower by 9.35% and 3.56%, the Polish corpora 2% higher, LAMBADA 1,634 correct against
+>   GPT-2's 1,678. Its licenses are GPT-2's weights' (OpenAI's modified MIT) and OASST1's
+>   (Apache 2.0).
 
 **Done when:** the `.app` built from a clean checkout starts on the user's Mac and converses
 with its model; the released weights load to the bits of the checkpoint's; the card's numbers
@@ -1286,6 +1381,14 @@ the first run.
   environments and braces balance, by a check of our own; for FIM, the bits per byte of held-out
   middles of prose, code and LaTeX given both of their sides. GPT-2 and phase 8's M are its first
   rows, FIM's aside, since they know none of its tokens.
+
+> From phase 12: **a row that training never targets drifts down.** In 930 steps of the fine-tune
+> every id that train never targets lost 0.65 to 1.27 nats on each corpus, `<|endoftext|>` among
+> them, which train reads only as a conversation's first id (+1.82 nats on TinyStories). Phase
+> 16's reserved chat tokens are never a target before phase 20, so the big run may push their
+> rows far down. Phase 19 measures where they end, and phase 20 can set them to the mean of the
+> table first, as phase 12's `Grow` does, at the cost derivation 2 of `tasks/12-finetune.md`
+> bounds.
 
 **Done when:** every source is fetched against its SHA-256 and cleaned, with what each filter
 removed; the splits are written, and train shares no long n-gram with val, test or the suite
@@ -1381,6 +1484,24 @@ written by us.
   checked when planned.
 - DPO is decided after SFT's replies are read.
 - The model goes into phase 15's app as a new release, with no new app.
+
+> From phase 12:
+> - **The recipe that carries over:** the loss on the replies alone, since the whole conversation
+>   hurt by 0.0013 nats; whole conversations in batches sorted by length within a budget of
+>   padded ids, 0.5% of them pads; the best of three epochs, since 3,253 conversations overfit
+>   by the third at any rate above 10⁻⁵; settings compared over three seeds of the order, paired,
+>   whose noise is σ = 0.0011 nats. GPT-2's rate was 3·10⁻⁵. A base of another size measures its
+>   own, as phase 11 found the rate depends on the size.
+> - **A fine-tune forgets what it never reads.** English conversations made GPT-2's English better
+>   (Shakespeare −9.35%) and its Polish 2% worse, all of it at the ids that train never targets,
+>   the bytes of ą, ę, ś and ż. Conversations in both languages keep both read.
+> - **The stop is learned; the bar is hard.** From 0 of 100 replies that stopped before the
+>   fine-tune to 91.6% after, below D12's 95%: a reply runs as long as OASST's people write them,
+>   and a few never end. Phase 9's sharper sampler loops.
+> - **SFT teaches the form, not knowledge.** 34 of 52 replies pass the rubric and 2 are right: a
+>   fluent, wrong reply passes a rubric that does not grade the facts, so phase 20's grades them.
+> - **LoRA** got 97% of the full fine-tune's fall of val with 0.36% of the numbers, 0.0113 nats
+>   worse; a model of 50–100M fine-tunes in full on this machine.
 
 **Done when:** Little Claudette-chat converses in the app in Polish and in English, and
 translates between them; held-out conversations are graded by a rubric written first, beside
@@ -1619,6 +1740,20 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
     every option.
   - **The studio** shows a GPT's norm, activation, positions and G, not its precision, and at the
     user's request trains on the GPU (D16). See `tasks/11-modern.md`.
+- **Fine-tuning (phase 12):**
+  - **GPT-2 is the base, OASST1 the data:** the English best path of each ready tree, split by
+    tree before any run (D1 to D3). The chat template is three special tokens after GPT-2's
+    `<|endoftext|>`, Phi-3's, whose rows start at the mean of GPT-2's table (D4, D5).
+  - **One weighted pass a step:** conversations given whole, padded on the right, sorted by
+    length into batches of at most 4,096 padded ids; the loss a mean weighted on the replies' ids
+    and their `<|end|>`, so short replies weigh no more than long ones (D6, D7, derivation 1).
+  - **Every run three epochs,** its best epoch's checkpoint kept, so the winning run is the
+    final model; the rate and the mask decided by rules written first, as phase 11's (D11).
+  - **The final model and its sampler:** `checkpoints/phase12/final.ckpt`, the masked run at
+    3·10⁻⁵ after its second epoch, sampled at τ = 1 and top-p 0.95 (D12, derivation 11). It is
+    the model of phases 13 to 15.
+  - **LoRA was taken** (the user's choice after step 10, 2026-11-29), and the full fine-tune stays
+    the final model, since LoRA is 0.0113 nats worse. See `tasks/12-finetune.md`.
 - **After phase 12 (decided 2026-11-16):** a conversation, then on the desktop, then a release
   (phases 13 to 15). Not a WidgetKit widget, which takes no text and is written in Swift, but a
   panel in the menu bar. WebKit is allowed as a system framework, as Metal is: `WKWebView` shows
@@ -1724,10 +1859,14 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
 - Hu et al. 2024, *MiniCPM* (WSD); Hägele et al. 2024, *Scaling Laws and Compute-Optimal Training
   Beyond Fixed Training Durations*; Yang et al. 2022, *Tensor Programs V* (μP); K. Jordan et al.
   2024, *Muon* (phase 18)
+- Wei et al. 2021, *Finetuned Language Models Are Zero-Shot Learners* (FLAN); Zhou et al. 2023,
+  *LIMA: Less Is More for Alignment*; Köpf et al. 2023, *OpenAssistant Conversations*; Shi et
+  al. 2024, *Instruction Tuning With Loss Over Instructions*; Hu et al. 2021, *LoRA: Low-Rank
+  Adaptation of Large Language Models* (phase 12)
 - Ouyang et al. 2022, *Training language models to follow instructions with human feedback*;
   Rafailov et al. 2023, *Direct Preference Optimization*; Popović 2015, *chrF: character n-gram
   F-score for automatic MT evaluation*; Tiedemann 2012, *Parallel Data, Tools and Interfaces in
-  OPUS* (phase 20)
+  OPUS* (phase 20; InstructGPT's SFT also phase 12's)
 - Huang et al. 2018, *Music Transformer*; Huang & Yang 2020, *Pop Music Transformer* (REMI);
   Long et al. 2024, *PDMX* (phase 20b)
 - Bavarian et al. 2022, *Efficient Training of Language Models to Fill in the Middle* (FIM,

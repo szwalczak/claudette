@@ -29,7 +29,12 @@
 //     -gpu trains with, and whose time a profile reads by kind of kernel
 //     (step 8); with phase 11's RMSNorm, SwiGLU and rotary positions, each
 //     alone or together (step 7 of tasks/11-modern.md), and with every
-//     product in bf16 (step 10 there).
+//     product in bf16 (step 10 there); and a fine-tune's masked pass on
+//     padded batches, LossGradPadded and LossPadded, each row weighed by its
+//     coefficient w_r/W in the cross-entropy's kernel (step 6 of
+//     tasks/12-finetune.md, derivation 8 there), and a LoRA's six products
+//     beside each Proj and Out, two forward and four backward (step 12
+//     there).
 //   - arena.go: the matrices of a pass, laid out in one buffer that grows to
 //     the largest pass (derivation 9).
 //

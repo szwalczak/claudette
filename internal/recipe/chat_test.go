@@ -317,13 +317,24 @@ func TestLoadChatErrors(t *testing.T) {
 	}
 }
 
+// TestChatBaseline: a chat corpus has no counted bigram, whose table of V²
+// counts would take 20 GB at GPT-2's V: Baseline gives NaN and NaN.
+func TestChatBaseline(t *testing.T) {
+	dir, _ := chatFiles(t)
+	c := mustLoad(t, dir, smallChat())
+	if val, alpha := c.Baseline(); !math.IsNaN(val) || !math.IsNaN(alpha) {
+		t.Errorf("Baseline of a chat corpus = %v, %v, want NaN, NaN", val, alpha)
+	}
+}
+
 // TestBatched (D9 of tasks/12-finetune.md): the adapter's LossGrad of a batch
 // is the model's LossGradPadded of its conversations padded, with the weights
 // of the replies, or with PromptLoss of every id but the pads; its Loss always
-// weighs the replies, and over several batches is the weighted mean of their
-// replies, Σ_b W_b·L_b / Σ_b W_b, which is the mean of one batch of all their
-// conversations, within float64's sums. It refuses a step of two batches and a
-// position past them.
+// weighs the replies, and over several batches, of train and of val, is the
+// weighted mean of their replies, Σ_b W_b·L_b / Σ_b W_b, which is the mean of
+// one batch of all their conversations, within float64's sums; Chat.Loss gives
+// val's so, with the weight Σ_b W_b of that batch. It refuses a step of two
+// batches and a position past them.
 func TestBatched(t *testing.T) {
 	dir, tmpl := chatFiles(t)
 	for _, all := range []bool{false, true} {
@@ -363,10 +374,14 @@ func TestBatched(t *testing.T) {
 				t.Errorf("all = %v, batch %d: Loss = %v, want LossPadded's of the replies, %v", all, b, got, replies)
 			}
 		}
-		val := x.Val
-		whole, _ := m.LossPadded(tmpl.Pad(gpt.Padded{}, convs(val...), false))
-		if got := a.Loss(c.IDs, val); !(math.Abs(got-whole) <= 1e-12) {
-			t.Errorf("all = %v: Loss of val's %d batches = %v, want that of one batch of all their conversations, %v", all, len(val), got, whole)
+		several := append([]int{0, 3}, x.Val...) // two of train's batches and val's
+		whole, _ := m.LossPadded(tmpl.Pad(gpt.Padded{}, convs(several...), false))
+		if got := a.Loss(c.IDs, several); !(math.Abs(got-whole) <= 1e-12) {
+			t.Errorf("all = %v: Loss of %d batches = %v, want that of one batch of all their conversations, %v", all, len(several), got, whole)
+		}
+		val, weight := m.LossPadded(tmpl.Pad(gpt.Padded{}, convs(x.Val...), false))
+		if got, w := c.Chat.Loss(m, c.IDs, c.Chat.ValBatches()); !(math.Abs(got-val) <= 1e-12) || w != weight {
+			t.Errorf("all = %v: Chat.Loss of val = %v of weight %v, want that of one batch of val's conversations, %v of %v", all, got, w, val, weight)
 		}
 	}
 	x, c := startChat(t, dir, smallChat())
@@ -383,7 +398,7 @@ func TestNewChat(t *testing.T) {
 	dir, _ := chatFiles(t)
 	x, c := startChat(t, dir, smallChat())
 	n := c.Chat.TrainBatches
-	if x.Train.Len() != n || x.Train.At(0) != 0 || x.Train.At(n-1) != n-1 || !slices.Equal(x.Val, c.Chat.valBatches()) || x.Val[0] != n ||
+	if x.Train.Len() != n || x.Train.At(0) != 0 || x.Train.At(n-1) != n-1 || !slices.Equal(x.Val, c.Chat.ValBatches()) || x.Val[0] != n ||
 		len(x.Val) != len(c.Chat.Batches)-n || !x.TC.Epochs || x.TC.TrainSample != nil || x.TC.Batch != 1 {
 		t.Errorf("Train %v, Val %v, Epochs %v, TrainSample %v; want [0, %d), the rest, true and nil", x.Train.Runs(), x.Val, x.TC.Epochs, x.TC.TrainSample, n)
 	}
@@ -476,8 +491,9 @@ func TestFromBase(t *testing.T) {
 }
 
 // TestFromBaseErrors: FromBase refuses a recipe without a base, a run that
-// resumes, a corpus in another tokenizer, and a recipe whose shape is not the
-// base's, leaving the base and the run's model as they were.
+// resumes, a corpus in another tokenizer, a base of another V than its
+// tokenizer's, and a recipe whose shape is not the base's, leaving the base
+// and the run's model as they were.
 func TestFromBaseErrors(t *testing.T) {
 	dir, _ := chatFiles(t)
 	base, tok, err := gpt2.Load(dir)
@@ -489,18 +505,25 @@ func TestFromBaseErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wider, _, err := gpt2.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wider.Grow(1)
 	for _, tt := range []struct {
 		name   string
 		change func(r *Recipe)
 		tok    *tokenizer.BPE
 		from   bool
 		want   string
+		base   *gpt.Model // nil: GPT-2 as loaded
 	}{
-		{"no base", func(r *Recipe) { r.Base = "" }, tok, false, "the recipe has no base to start from"},
-		{"resumed", func(r *Recipe) {}, tok, true, "the run resumes at step 4, from its checkpoint's weights"},
-		{"another tokenizer", func(r *Recipe) {}, other, false, "the tokenizer of oasst is not gpt2's with the chat tokens (run go run ./cmd/tokenize -corpus oasst -gpt2 -out data/tokens)"},
-		{"another shape", func(r *Recipe) { r.Emb, r.Heads = 8, 2 }, tok, false, "base gpt2 grown to V = 303 is the model"},
-		{"another window", func(r *Recipe) { r.Context = 16 }, tok, false, "base gpt2 grown to V = 303 is the model"},
+		{"no base", func(r *Recipe) { r.Base = "" }, tok, false, "the recipe has no base to start from", nil},
+		{"resumed", func(r *Recipe) {}, tok, true, "the run resumes at step 4, from its checkpoint's weights", nil},
+		{"another tokenizer", func(r *Recipe) {}, other, false, "the tokenizer of oasst is not gpt2's with the chat tokens (run go run ./cmd/tokenize -corpus oasst -gpt2 -out data/tokens)", nil},
+		{"another shape", func(r *Recipe) { r.Emb, r.Heads = 8, 2 }, tok, false, "base gpt2 grown to V = 303 is the model", nil},
+		{"another window", func(r *Recipe) { r.Context = 16 }, tok, false, "base gpt2 grown to V = 303 is the model", nil},
+		{"another V", func(r *Recipe) {}, tok, false, "base gpt2 has V = 301 and its tokenizer 300 ids", wider},
 	} {
 		r := smallChat()
 		tt.change(&r)
@@ -513,7 +536,11 @@ func TestFromBaseErrors(t *testing.T) {
 		for _, p := range x.Model.Params() {
 			before = append(before, slices.Clone(p.W.Data))
 		}
-		if err := x.FromBase(c, base, tt.tok); err == nil || !strings.HasPrefix(err.Error(), tt.want) {
+		b := base
+		if tt.base != nil {
+			b = tt.base
+		}
+		if err := x.FromBase(c, b, tt.tok); err == nil || !strings.HasPrefix(err.Error(), tt.want) {
 			t.Errorf("%s: FromBase = %v, want %q", tt.name, err, tt.want)
 		}
 		for i, p := range x.Model.Params() {
@@ -714,7 +741,7 @@ func TestRealChat(t *testing.T) {
 		train[b] = b
 	}
 	ids, rows := ch.padded(train)
-	vids, vrows := ch.padded(c.Chat.valBatches())
+	vids, vrows := ch.padded(c.Chat.ValBatches())
 	t.Logf("kept %v, dropped %v; batches: train %d, %d padded ids, %.2f%% pads, %d an epoch's mean; val %d, %d padded ids, %.2f%% pads",
 		kept, dropped, ch.TrainBatches, ids, 100*float64(ids-rows)/float64(ids), ids/ch.TrainBatches,
 		len(ch.Batches)-ch.TrainBatches, vids, 100*float64(vids-vrows)/float64(vids))

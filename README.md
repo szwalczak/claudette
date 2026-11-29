@@ -18,18 +18,20 @@ derived on paper before they are written. Every gradient is checked against fini
 
 ## Where it stands
 
-Phases 0 to 11 are done:
+Phases 0 to 12 are done:
 - tensors and a scalar autograd;
 - a bigram model, an MLP and a GPT, with BPE;
 - training on TinyStories, in English and Polish;
 - sampling with a KV cache;
 - GPT-2's weights;
 - the GPU through Metal;
-- RoPE, RMSNorm, SwiGLU and small scaling laws.
+- RoPE, RMSNorm, SwiGLU and small scaling laws;
+- GPT-2 fine-tuned into a chat model on OpenAssistant's conversations, and LoRA.
 
-Phase 12, fine-tuning GPT-2 into a chat model, is under way. Later phases train Little
-Claudette, a small Polish and English model, and put it in a desktop app. The plan and the
-status of each phase are in [ROADMAP.md](ROADMAP.md).
+Next come phase 12b, the GPU's work on NVIDIA cards under Windows, and a conversation with the
+chat model, in the studio and then on the desktop. Later phases train Little Claudette, a small
+Polish and English model, and put it in a desktop app. The plan and the status of each phase are
+in [ROADMAP.md](ROADMAP.md).
 
 ## Running it
 

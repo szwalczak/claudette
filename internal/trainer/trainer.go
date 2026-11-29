@@ -473,18 +473,25 @@ func (e *epochs) fill(step int, batch []int) {
 }
 
 // permutation returns a uniform permutation of 0 … n−1 drawn with rng, in the
-// memory of dst: Fisher–Yates from the front, j = i + rng.IntN(n−i) for
-// i = 0 … n−2, as trainSample shuffles.
+// memory of dst: shuffle's first n − 1 swaps, the last of which would draw
+// nothing.
 func permutation(rng *tensor.RNG, n int, dst []int) []int {
 	dst = dst[:0]
 	for i := range n {
 		dst = append(dst, i)
 	}
-	for i := range n - 1 {
-		j := i + rng.IntN(n-i)
-		dst[i], dst[j] = dst[j], dst[i]
-	}
+	shuffle(rng, dst, n-1)
 	return dst
+}
+
+// shuffle draws the first k of s's places in a Fisher–Yates shuffle from the
+// front, with rng: j = i + rng.IntN(len(s)−i), and s[i] and s[j] swapped, for
+// i = 0 … k−1. The rest of s is left in some order.
+func shuffle(rng *tensor.RNG, s []int, k int) {
+	for i := range k {
+		j := i + rng.IntN(len(s)-i)
+		s[i], s[j] = s[j], s[i]
+	}
 }
 
 // epochSeed returns the seed of epoch e's permutation in a run whose batches'
@@ -523,10 +530,7 @@ func trainSample(rng *tensor.RNG, train dataset.Ranges, n int) []int {
 	if n >= len(s) {
 		return s
 	}
-	for i := range n {
-		j := i + rng.IntN(len(s)-i)
-		s[i], s[j] = s[j], s[i]
-	}
+	shuffle(rng, s, n)
 	s = s[:n]
 	slices.Sort(s)
 	return s

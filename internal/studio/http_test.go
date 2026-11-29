@@ -446,11 +446,11 @@ func TestCheckpointsRoute(t *testing.T) {
 // TestSampleRoute: /api/sample answers what Sample draws for the prompt, n,
 // seed and sampler of its body, with the step it was drawn at: the prompt and
 // the text, each a list of pieces, on characters one text each, and an empty
-// prompt or text none, never null. A setting left out is plain sampling's (D14 of tasks/09-inference.md). On the untrained
-// model, each setting that the body names draws the most probable id, where
-// plain sampling would not, so that each is seen to reach Sample. Then, at the
-// steps of a run done, two seeds draw two texts, so that the seed is seen to
-// reach Sample.
+// prompt or text none, never null. A setting left out is plain sampling's
+// (D14 of tasks/09-inference.md). On the untrained model, each setting that
+// the body names draws the most probable id, where plain sampling would not,
+// so that each is seen to reach Sample. Then, at the steps of a run done, two
+// seeds draw two texts, so that the seed is seen to reach Sample.
 func TestSampleRoute(t *testing.T) {
 	s, _ := built(t, small())
 	srv := serve(t, s)
@@ -579,9 +579,10 @@ func TestGPT2Route(t *testing.T) {
 // TestEvents: the stream of /api/events (D8). Its first event is the status
 // at once. While a run trains, each event comes at least D8's 250 ms after
 // the one before (at most 4 a second), here allowing half of it for the
-// delivery, and its steps have grown since the one before; once the run is stopped, the last event is the
-// status of the run done. Every event is a consistent status. When the
-// client goes, the handler ends, and its subscription with it.
+// delivery, and its steps have grown since the one before; once the run is
+// stopped, the last event is the status of the run done. Every event is a
+// consistent status. When the client goes, the handler ends, and its
+// subscription with it.
 func TestEvents(t *testing.T) {
 	s, _ := built(t, long())
 	srv := serve(t, s)

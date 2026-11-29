@@ -170,9 +170,9 @@ func (ch *Chat) trainBatches() dataset.Ranges {
 	return dataset.NewRanges(dataset.Range{Lo: 0, Hi: ch.TrainBatches})
 }
 
-// valBatches returns val's batches as trainer.Run's val positions, after
-// train's.
-func (ch *Chat) valBatches() []int {
+// ValBatches returns val's batches as trainer.Run's val positions, after
+// train's: the batches that a log's val scores.
+func (ch *Chat) ValBatches() []int {
 	val := make([]int, len(ch.Batches)-ch.TrainBatches)
 	for i := range val {
 		val[i] = ch.TrainBatches + i
@@ -194,13 +194,53 @@ func (ch *Chat) padded(bs []int) (ids, rows int) {
 	return ids, rows
 }
 
+// PaddedScorer scores a padded batch: its weighted mean loss and its weight
+// (gpt.Model.LossPadded, and the GPU's model's).
+type PaddedScorer interface {
+	LossPadded(p gpt.Padded) (mean, weight float64)
+}
+
 // padder is a GPT's masked passes on padded batches (D9 of
 // tasks/12-finetune.md): gpt.Model's own, and the GPU's through Passes.
 type padder interface {
 	Params() []*nn.Param
 	ZeroGrad()
 	LossGradPadded(p gpt.Padded) float64
-	LossPadded(p gpt.Padded) (mean, weight float64)
+	PaddedScorer
+}
+
+// pad returns batch b of ids as a padded batch, in the memory of p, with
+// AppendWeights's weights at all, and the ids of its conversations, in the
+// memory of convs. Panics unless b is one of ch's batches.
+func (ch *Chat) pad(p gpt.Padded, convs [][]uint16, ids []uint16, b int, all bool) (gpt.Padded, [][]uint16) {
+	if b < 0 || b >= len(ch.Batches) {
+		panic(fmt.Sprintf("recipe: a fine-tune's position %d, want a batch in [0, %d)", b, len(ch.Batches)))
+	}
+	convs = convs[:0]
+	for _, s := range ch.Batches[b] {
+		convs = append(convs, ids[s.Lo:s.Hi])
+	}
+	return ch.Template.Pad(p, convs, all), convs
+}
+
+// Loss returns the mean loss of the replies of the batches bs of ids on m,
+// in evaluation mode, and its weight: Σ_b W_b·L_b / Σ_b W_b over each batch's
+// mean L_b and weight W_b (LossPadded), the mean over all their reply ids, not
+// a mean of the batches' means (D9 of tasks/12-finetune.md), and Σ_b W_b. On
+// ValBatches it is a log's val, which a checkpoint's model gives again on
+// either device. Panics as pad does.
+func (ch *Chat) Loss(m PaddedScorer, ids []uint16, bs []int) (mean, weight float64) {
+	var (
+		p          gpt.Padded
+		convs      [][]uint16
+		sum, total float64
+	)
+	for _, b := range bs {
+		p, convs = ch.pad(p, convs, ids, b, false)
+		l, w := m.LossPadded(p)
+		sum, total = sum+w*l, total+w
+	}
+	return sum / total, total
 }
 
 // batched is the trainer.Model of a fine-tune (D9 of tasks/12-finetune.md): a
@@ -250,16 +290,9 @@ func (a *batched) mask() {
 }
 
 // batch returns batch b of the ids as a padded batch, with AppendWeights's
-// weights at all. Panics unless b is one of ch's batches.
+// weights at all, in the memory of the last. Panics as Chat.pad does.
 func (a *batched) batch(ids []uint16, b int, all bool) gpt.Padded {
-	if b < 0 || b >= len(a.ch.Batches) {
-		panic(fmt.Sprintf("recipe: a fine-tune's position %d, want a batch in [0, %d)", b, len(a.ch.Batches)))
-	}
-	a.convs = a.convs[:0]
-	for _, s := range a.ch.Batches[b] {
-		a.convs = append(a.convs, ids[s.Lo:s.Hi])
-	}
-	a.p = a.ch.Template.Pad(a.p, a.convs, all)
+	a.p, a.convs = a.ch.pad(a.p, a.convs, ids, b, all)
 	return a.p
 }
 
@@ -282,17 +315,11 @@ func (a *batched) LossGrad(ids []uint16, pos []int) float64 {
 	return loss
 }
 
-// Loss returns the mean loss of the replies of the batches pos, in evaluation
-// mode: Σ_b W_b·L_b / Σ_b W_b over each batch's mean L_b and weight W_b
-// (LossPadded), the mean over all their reply ids, not a mean of the batches'
-// means (D9 of tasks/12-finetune.md).
+// Loss returns the mean loss of the replies of the batches pos (Chat.Loss),
+// whichever loss trains.
 func (a *batched) Loss(ids []uint16, pos []int) float64 {
-	var sum, total float64
-	for _, b := range pos {
-		mean, w := a.LossPadded(a.batch(ids, b, false))
-		sum, total = sum+w*mean, total+w
-	}
-	return sum / total
+	mean, _ := a.ch.Loss(a.padder, ids, pos)
+	return mean
 }
 
 // FromBase starts the model of x, a fresh run of a recipe with a base, from
@@ -323,6 +350,9 @@ func (x *Run) FromBase(c *Corpus, base *gpt.Model, tok *tokenizer.BPE) error {
 	}
 	if ours, ok := c.Tok.(*tokenizer.BPE); !ok || tokenizer.Hash(ours) != tokenizer.Hash(tokenizer.GPT2Chat(tok)) {
 		return fmt.Errorf("the tokenizer of %s is not %s's with the chat tokens (run %s)", c.Name, r.Base, TokenizeCommand(c.Name, GPT2ChatTokens))
+	}
+	if base.Config.V != tok.Size() {
+		return fmt.Errorf("base %s has V = %d and its tokenizer %d ids", r.Base, base.Config.V, tok.Size())
 	}
 	m := x.Model.(*gpt.Model)
 	got, want := base.Config, m.Config

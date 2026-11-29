@@ -188,8 +188,8 @@ func TestPlainReplies(t *testing.T) {
 	if got, _ := m.tok.Decode(dataset.Ints(ids[rs[0].Text.Lo:rs[0].Text.Hi])); got != " A number." {
 		t.Errorf("with 60 merges: the reply's ids decode to %q, want %q", got, " A number.")
 	}
-	if got, _ := m.tok.Decode(dataset.Ints(ids[rs[0].End.Lo:rs[0].End.Hi])); got != PlainEnd {
-		t.Errorf("with 60 merges: the reply's end decodes to %q, want %q", got, PlainEnd)
+	if got, _ := m.tok.Decode(dataset.Ints(ids[rs[0].End.Lo:rs[0].End.Hi])); got != plainEnd {
+		t.Errorf("with 60 merges: the reply's end decodes to %q, want %q", got, plainEnd)
 	}
 	testutil.MustPanicWith(t, "Replies of Role(2)", "chat: Plain: turn 1 has the role Role(2)", func() {
 		p.Replies(Conversation{{User, "a"}, {2, "b"}})
@@ -591,14 +591,14 @@ func TestGPT2Plain(t *testing.T) {
 		t.Errorf("Replies = %v, want the whole text's %v", ids, want)
 	}
 	for _, r := range rs {
-		if end, _ := gpt2.Decode(dataset.Ints(ids[r.End.Lo:r.End.Hi])); r.End.Hi-r.End.Lo != 3 || end != PlainEnd {
-			t.Errorf("a reply's end is %v, %q; want 3 ids of %q", ids[r.End.Lo:r.End.Hi], end, PlainEnd)
+		if end, _ := gpt2.Decode(dataset.Ints(ids[r.End.Lo:r.End.Hi])); r.End.Hi-r.End.Lo != 3 || end != plainEnd {
+			t.Errorf("a reply's end is %v, %q; want 3 ids of %q", ids[r.End.Lo:r.End.Hi], end, plainEnd)
 		}
 	}
 	for _, s := range []struct {
 		label string
 		n     int
-	}{{UserLabel, 2}, {AssistantLabel, 2}} {
+	}{{userLabel, 2}, {assistantLabel, 2}} {
 		if got := p.encode(s.label); len(got) != s.n {
 			t.Errorf("%q encodes to %v, want %d ids", s.label, got, s.n)
 		}

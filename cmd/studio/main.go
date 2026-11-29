@@ -7,7 +7,10 @@
 // model is saved as a checkpoint, loaded, and its run resumed, with the files of
 // cmd/train's -save and -resume (step 12 of tasks/08-tinystories.md). Beside the
 // session's model, GPT-2 samples and scores, read from -data as cmd/fetch
-// downloads it, without training (step 10 of tasks/10-gpt2.md).
+// downloads it, without training (step 10 of tasks/10-gpt2.md). A fine-tune's
+// checkpoint loads too, a chat model, which samples a continuation of its
+// chat template, each special token shown by its name; the fine-tune itself
+// trains in cmd/train (step 11 of tasks/12-finetune.md).
 //
 // Usage:
 //
@@ -17,13 +20,15 @@
 // loopback address but no other (D11): the studio has no login. It prints
 // the page's address and, with -open (the default), opens it in the default
 // browser (D13). The corpora and GPT-2 are read from -data, which cmd/fetch
-// fills, and the corpora's tokens from -data/tokens, which cmd/tokenize fills. The checkpoints are
-// the files name.ckpt of -checkpoints, which the page's Save creates if needed.
+// fills, and the corpora's tokens from -data/tokens, which cmd/tokenize
+// fills. The checkpoints are the files name.ckpt of -checkpoints, which the
+// page's Save creates if needed.
 // The session and its models live in memory: Ctrl+C stops a run, shuts the
 // server down, and loses them, but for the checkpoints saved. For example:
 //
 //	go run ./cmd/studio
 //	go run ./cmd/studio -addr 127.0.0.1:9000 -open=false
+//	go run ./cmd/studio -checkpoints checkpoints/phase12   # phase 12's chat model, final.ckpt, to Load
 package main
 
 import (

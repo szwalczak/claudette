@@ -4,7 +4,10 @@
 // histograms), the ratio of two standard deviations (a gradient or an update
 // to its weights), and the update-to-weight ratio of chosen matrices over a
 // training run, which a wrapper around an optimizer records (updates.go). The
-// plan and derivations are in tasks/05-deep.md (D4, derivation 13).
+// plan and derivations are in tasks/05-deep.md (D4, derivation 13). Since
+// phase 12 the wrapper keeps one copy of the matrices, reused at every
+// record, which a model of 124M weights needs (step 9 of
+// tasks/12-finetune.md).
 //
 // Conventions:
 //   - Values are float32, as the model's; every statistic is computed in

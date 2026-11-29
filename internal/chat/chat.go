@@ -9,7 +9,9 @@
 // padded pass's windows (D7). Step 8 added the replies as an evaluation reads
 // them (reply.go): a Format, the chat template or the plain one of GPT-2's
 // baseline; the losses of a conversation's replies and of their ends; and a
-// reply drawn until the format's end (D12).
+// reply drawn until the format's end (D12). Step 12 added the ids of the
+// template's own three tokens, whose rows of C a fine-tune by LoRA trains
+// (Added, D14).
 package chat
 
 import (

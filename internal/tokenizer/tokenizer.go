@@ -5,7 +5,8 @@
 // stories on every core, is tasks/08-tinystories.md's. ReadGPT2, which reads
 // GPT-2's own tokenizer from its files into a BPE, is tasks/10-gpt2.md's.
 // GPT2Chat, GPT-2's tokenizer with the three tokens of a chat template, is
-// tasks/12-finetune.md's.
+// tasks/12-finetune.md's, and so is BPE.IsSpecial, which tells a special
+// token's id from a text's.
 //
 // Conventions:
 //   - Ids are dense: a tokenizer with Size() = V decodes exactly the ids

@@ -40,7 +40,7 @@ func spelled(s string) []uint16 {
 // ids keep both in 14, the first alone in 8 to 13, and none in 7, where the
 // first reply's <|end|> does not fit. A user's turn after the last reply goes,
 // even where it fits; a reply opens a conversation too; and ids without a
-// reply's <|end|> keep nothing.
+// reply's <|end|> keep nothing. n < 0 panics.
 func TestFit(t *testing.T) {
 	tmpl := newTemplate(t, 0)
 	two := "E Ua N Abc N Ud N Ae N"
@@ -62,6 +62,7 @@ func TestFit(t *testing.T) {
 			t.Errorf("Fit(%q, %d) = %d, want %d", tt.ids, tt.n, got, tt.want)
 		}
 	}
+	testutil.MustPanicWith(t, "Fit at n = -1", "chat: Fit: n = -1, want ≥ 0", func() { tmpl.Fit(spelled(two), -1) })
 }
 
 // TestFitContract: on conversations of one to four exchanges encoded by the

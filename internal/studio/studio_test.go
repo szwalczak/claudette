@@ -1418,13 +1418,13 @@ func TestSubscribe(t *testing.T) {
 }
 
 // TestRace is done-when 4, under go test -race: 8 goroutines build, train,
-// stop, sample, score, subscribe and read the status, the charts, the compare chart
-// of the runs that have ended and the log of one session, and sample and score
-// GPT-2 (step 10 of tasks/10-gpt2.md), in a random order for 2 s. Every error is either nil or wraps
-// ErrState, and every status they read is consistent. So that the test is
-// not one of refusals, at least one run has started, one has been stopped,
-// one sample has been drawn from a model that has trained, and one text has
-// been scored by one.
+// stop, sample, score, subscribe and read the status, the charts, the
+// compare chart of the runs that have ended and the log of one session, and
+// sample and score GPT-2 (step 10 of tasks/10-gpt2.md), in a random order for
+// 2 s. Every error is either nil or wraps ErrState, and every status they
+// read is consistent. So that the test is not one of refusals, at least one
+// run has started, one has been stopped, one sample has been drawn from a
+// model that has trained, and one text has been scored by one.
 func TestRace(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	withGPT2(t, dir)

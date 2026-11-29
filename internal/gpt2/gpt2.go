@@ -20,6 +20,12 @@
 // Metrics gives the accuracy and the perplexity (derivation 6). ScoreLAMBADA
 // takes any Scorer, the GPU's model too, and gives each passage's margin
 // (phase 10b, tasks/10b-gpu.md).
+//
+// Its tests weigh phase 12's fine-tune against GPT-2 (tasks/12-finetune.md):
+// GPT-2 on val's replies, in a plain template and grown in the chat template
+// (chat_experiments_test.go, step 8), and the final model's replies, its
+// sampler, its stops, its replies graded blind and what it forgot
+// (final_experiments_test.go, step 10).
 package gpt2
 
 import (

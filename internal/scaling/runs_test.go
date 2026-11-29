@@ -358,11 +358,18 @@ func (h *harness) run(j job) (result, error) {
 			return result{}, err
 		}
 	}
-	b, err := json.MarshalIndent(res, "", "  ")
+	return res, writeJSON(path+".json", res)
+}
+
+// writeJSON writes v into path as indented JSON and a newline, replacing the
+// file by a rename once written (cli.ReplaceFile), so that a run killed while
+// writing keeps the file before.
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return result{}, err
+		return err
 	}
-	return res, cli.ReplaceFile(path+".json", func(w io.Writer) error {
+	return cli.ReplaceFile(path, func(w io.Writer) error {
 		_, err := w.Write(append(b, '\n'))
 		return err
 	})

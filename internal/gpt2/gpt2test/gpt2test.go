@@ -6,7 +6,9 @@
 // logits, to the bit. The names are written from the model's fields by
 // derivation 3's table, and not taken from package gpt2, so that the tests of
 // gpt2 check its Names rather than repeat them; and gpt2test does not import
-// gpt2, so that those tests can import gpt2test.
+// gpt2, so that those tests can import gpt2test. For the tests of a
+// fine-tune it also writes a chat corpus beside them, of conversations that it
+// makes up (ChatFiles, Conversations; step 9 of tasks/12-finetune.md).
 package gpt2test
 
 import (

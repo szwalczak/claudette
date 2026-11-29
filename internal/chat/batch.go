@@ -28,7 +28,12 @@ import (
 //   - a user's turn after the last reply that fits goes with the rest, even
 //     one that ends the conversation: it has no reply to learn (D3)
 //   - Fit never grows as n falls, and is 0 for ids that hold no reply
+//
+// Panics if n < 0.
 func (t *Template) Fit(ids []uint16, n int) int {
+	if n < 0 {
+		panic(fmt.Sprintf("chat: Fit: n = %d, want ≥ 0", n))
+	}
 	fit, reply := 0, false // reply: whether the turn at hand opened with <|assistant|>; in Encode's ids its <|end|> closes it
 	for i, id := range ids[:min(n, len(ids))] {
 		switch id {
@@ -117,10 +122,12 @@ func (t *Template) Pad(p gpt.Padded, convs [][]uint16, all bool) gpt.Padded {
 	}
 	p.X, p.Y, p.W = p.X[:0], p.Y[:0], p.W[:0]
 	for _, c := range convs {
-		pad := slices.Repeat([]uint16{t.eot}, p.T-(len(c)-1))
-		p.X = append(append(p.X, c[:len(c)-1]...), pad...)
-		p.Y = append(append(p.Y, c[1:]...), pad...)
-		p.W = append(t.AppendWeights(p.W, c, all), make([]float32, len(pad))...)
+		p.X, p.Y = append(p.X, c[:len(c)-1]...), append(p.Y, c[1:]...)
+		pads := p.T - (len(c) - 1)
+		for range pads {
+			p.X, p.Y = append(p.X, t.eot), append(p.Y, t.eot)
+		}
+		p.W = append(t.AppendWeights(p.W, c, all), make([]float32, pads)...)
 	}
 	return p
 }

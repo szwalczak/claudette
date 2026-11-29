@@ -33,7 +33,10 @@
 // (Budget), weighed on the replies or on every id (PromptLoss), by epochs
 // (chat.go); and a fine-tune by LoRA, which trains a low-rank update beside
 // each matrix of attention and the template's new rows of C, and leaves the
-// rest of GPT-2 at its bits (LoRA).
+// rest of GPT-2 at its bits (LoRA). Phase 9's words and repeated 4-grams,
+// which the final model's tests count too, are exported (Words, Repeats), and
+// so are the positions that a log scores, a fine-tune's the replies', which
+// the studio scores in bits per byte (Corpus.Targets).
 package recipe
 
 import (
@@ -595,8 +598,7 @@ type Scorer interface {
 type Passes interface {
 	trainer.Model
 	Scorer
-	LossGradPadded(p gpt.Padded) float64
-	LossPadded(p gpt.Padded) (mean, weight float64)
+	padder
 	Device() string
 }
 
@@ -666,7 +668,7 @@ func New(r Recipe, c *Corpus) *Run {
 	var val []int
 	switch {
 	case c.Chat != nil: // a fine-tune, whose positions are batches (D9 of tasks/12-finetune.md)
-		m, train, val = gpt.New(r.gptConfig(c.Tok.Size()), rng), c.Chat.trainBatches(), c.Chat.valBatches()
+		m, train, val = gpt.New(r.gptConfig(c.Tok.Size()), rng), c.Chat.trainBatches(), c.Chat.ValBatches()
 		tc.Epochs = true
 	case r.Model == GPT:
 		m, train = gpt.New(r.gptConfig(c.Tok.Size()), rng), gpt.Windows(c.Train, r.Context)

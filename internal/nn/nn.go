@@ -14,7 +14,10 @@
 // Linear and of attention's heads with their operands in bf16 (BF16), are
 // phase 11's (tasks/11-modern.md). The first ids of a generator up to a stop of
 // the caller's (TakeUntil), the end of a story or of a reply, came with the
-// chat model's draws (phase 12, tasks/12-finetune.md).
+// chat model's draws (phase 12, tasks/12-finetune.md), and a low-rank update
+// beside a Linear, which a fine-tune by LoRA trains and then merges into W
+// (LoRA, Linear.Merge, lora.go), with its fine-tune (D14 and derivation 7
+// there).
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in

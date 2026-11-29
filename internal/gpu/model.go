@@ -391,11 +391,13 @@ func (g *Model) LossGradPadded(p gpt.Padded) float64 {
 // gpt.Padded.Check's, the CPU's to the bit. A row's logits do not depend on
 // the other rows that go through the head, nor on the pass's layout, so L
 // is LossGradPadded's loss, to the bit, and lies within the floor of the
-// CPU's LossPadded. Panics as LossGradPadded does.
+// CPU's LossPadded. Panics as LossGradPadded does. It copies p.X into the
+// evaluation's batch, whose ids the next evaluation's batches overwrite, so
+// that the caller's batch keeps its ids.
 func (g *Model) LossPadded(p gpt.Padded) (mean, weight float64) {
 	weight = p.Check(g.m.Config)
 	b := &g.batch
-	b.IDs, b.T = p.X, p.T
+	b.IDs, b.T = append(b.IDs[:0], p.X...), p.T
 	b.Rows, b.Targets, g.rowWeights = b.Rows[:0], b.Targets[:0], g.rowWeights[:0]
 	for r, w := range p.W {
 		if w > 0 {

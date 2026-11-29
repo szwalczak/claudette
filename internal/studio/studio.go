@@ -581,13 +581,10 @@ func (s *Session) Build(r recipe.Recipe) error {
 // make it, with what the status shows of it before it trains: its counted
 // bigram, and what 1 nat is in bits per byte at its train and val columns, at
 // the positions they score (recipe.Corpus.Targets). A chat corpus has no
-// counted bigram, whose V² counts at GPT-2's V would take 20 GB, so its
-// baseline is NaN, as a report has none (step 11 of tasks/12-finetune.md).
+// counted bigram (Baseline's NaN), as a report has none (step 11 of
+// tasks/12-finetune.md).
 func newModel(x *recipe.Run, c *recipe.Corpus) *model {
-	baseline := math.NaN()
-	if c.Chat == nil {
-		baseline, _ = c.Baseline()
-	}
+	baseline, _ := c.Baseline()
 	return &model{lm: ours(x, c), recipe: x.Recipe, command: commandLine(x.Recipe, CPU), corpus: c, run: x,
 		params: x.Model.NumParams(), baseline: baseline, trainBits: c.BitsPerNat(c.Targets(x.TC.Sample(x.Train, x.Val))),
 		valBits: c.BitsPerNat(c.Targets(x.Val))}

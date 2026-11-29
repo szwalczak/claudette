@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -359,8 +360,13 @@ func (c *Corpus) Prompt(text string, n int) ([]uint16, error) {
 // bigram.Baseline's numbers): the line that the model has to beat. It reads the
 // ids and the runs of train and val as they are, so it copies nothing, and on
 // TinyStories its cost is the table of V² counts (step 7 of
-// tasks/08-tinystories.md).
+// tasks/08-tinystories.md). A chat corpus has none, NaN and NaN: at GPT-2's V
+// the table would take 20 GB, and its log scores the replies alone (step 11
+// of tasks/12-finetune.md).
 func (c *Corpus) Baseline() (val, alpha float64) {
+	if c.Chat != nil {
+		return math.NaN(), math.NaN()
+	}
 	return bigram.BaselineRanges(c.IDs, c.Train, c.Split.Val, c.Tok.Size())
 }
 
