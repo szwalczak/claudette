@@ -88,6 +88,16 @@ func scoreReplies(t *testing.T, name string, m *gpt.Model, f chat.Format, convs 
 	return s
 }
 
+// lengths writes the median and the 90th percentile of the lengths xs, which
+// it sorts (quantile): "median 154, 90% 412", or "-" for none.
+func lengths(xs []float64) string {
+	if len(xs) == 0 {
+		return "-"
+	}
+	slices.Sort(xs)
+	return fmt.Sprintf("median %.0f, 90%% %.0f", quantile(xs, 0.5), quantile(xs, 0.9))
+}
+
 // drawReplies draws a reply from m to the first user's turn of each of convs,
 // written by f, each with a generator of replySeed of its own and by
 // replySampler, until f's end or the window is full (D12); logs how they
@@ -125,18 +135,12 @@ func drawReplies(t *testing.T, name string, m *gpt.Model, tok *tokenizer.BPE, f 
 			k+1, stop, len(reply), len(prompt), want, c[0].Text, decode(reply), decode(ids[rs[0].Text.Lo:rs[0].Text.Hi]))
 	}
 	took := time.Since(start)
-	slices.Sort(ended)
-	slices.Sort(wants)
 	n := len(convs)
-	lengths := "-"
-	if len(ended) > 0 {
-		lengths = fmt.Sprintf("median %.0f, 90%% %.0f", quantile(ended, 0.5), quantile(ended, 0.9))
-	}
 	t.Logf("%s: of %d replies, %d ended (%.0f%%): %d by the end of a turn, %d by %s; %d ran to the window. "+
-		"The replies that ended: %s ids; the true first replies of the %d prompts: median %.0f, 90%% %.0f. "+
+		"The replies that ended: %s ids; the true first replies of the %d prompts: %s. "+
 		"Drawn in %v, %d reply ids, %.1f ms a reply id",
 		name, n, n-stops[chat.Open], 100*float64(n-stops[chat.Open])/float64(n), stops[chat.EndOfTurn], stops[chat.EndOfText], tokenizer.EndOfText,
-		stops[chat.Open], lengths, n, quantile(wants, 0.5), quantile(wants, 0.9), took.Round(time.Second), drawn, 1e3*took.Seconds()/float64(max(drawn, 1)))
+		stops[chat.Open], lengths(ended), n, lengths(wants), took.Round(time.Second), drawn, 1e3*took.Seconds()/float64(max(drawn, 1)))
 	dir := filepath.Join(testutil.CheckpointDir, "phase12", "step8")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -197,24 +201,7 @@ func TestChatBaselines(t *testing.T) {
 	}
 
 	_, val, _ := chat.Parts(len(c.Starts))
-	var convs []chat.Conversation
-	shorter, dropped := 0, 0 // the conversations that the plain template cuts further than ours alone, and those that neither keeps
-	for _, k := range val {
-		span := dataset.SegmentSpan(c.Starts, len(c.IDs), k)
-		whole, err := tmpl.Decode(c.IDs[span.Lo:span.Hi])
-		if err != nil {
-			t.Fatal(err)
-		}
-		cut, ours := chat.Cut(whole, m.Config.T+1, tmpl, plain), chat.Cut(whole, m.Config.T+1, tmpl)
-		if len(cut) < len(ours) {
-			shorter++
-		}
-		if cut == nil {
-			dropped++
-			continue
-		}
-		convs = append(convs, cut)
-	}
+	convs, shorter, dropped := cutConvs(t, c, tmpl, plain, val, m.Config.T+1)
 	t.Logf("val: %d conversations, %d kept, each cut to its whole exchanges in T + 1 = %d ids in both templates; %d of them cut further than in ours alone, %d dropped",
 		len(val), len(convs), m.Config.T+1, shorter, dropped)
 

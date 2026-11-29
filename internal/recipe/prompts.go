@@ -205,7 +205,7 @@ func (c *Corpus) PrintContinuations(out *cli.Printer, prompts []string, pad, n, 
 	never := c.unseen(texts)
 	all, count := 0, 0 // the words of the continuations, and those that train never contains
 	for _, text := range texts {
-		for w := range words(text) {
+		for w := range Words(text) {
 			if _, ok := slices.BinarySearch(never, w); ok {
 				count++
 			}
@@ -279,9 +279,11 @@ func percent(k, n int) string {
 	return fmt.Sprintf("%.1f%%", 100*float64(k)/float64(n))
 }
 
-// words yields the words of text (wordSpans) in order, each lowercased, so that
-// the first word of a sentence is the word it is elsewhere.
-func words(text string) iter.Seq[string] {
+// Words yields the words of text (wordSpans) in order, each lowercased, so that
+// the first word of a sentence is the word it is elsewhere: phase 9's word, by
+// which its proxies count (D12 of tasks/09-inference.md), and phase 12's
+// (derivation 11 of tasks/12-finetune.md).
+func Words(text string) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		for lo, hi := range wordSpans(text) {
 			if !yield(strings.ToLower(text[lo:hi])) {
@@ -289,6 +291,21 @@ func words(text string) iter.Seq[string] {
 			}
 		}
 	}
+}
+
+// Repeats returns how many 4-grams ws holds, four of its words in a row, and
+// how many of those occurred earlier in ws: phase 9's repetition (D12 of
+// tasks/09-inference.md), repeated/grams. Fewer than four words hold none.
+func Repeats(ws []string) (grams, repeated int) {
+	seen := map[[4]string]bool{}
+	for i := 3; i < len(ws); i++ {
+		g := [4]string(ws[i-3 : i+1])
+		if seen[g] {
+			repeated++
+		}
+		seen[g] = true
+	}
+	return max(len(ws)-3, 0), repeated
 }
 
 // wordSpans yields the words of text in order, each as the bytes [lo, hi) that
@@ -323,7 +340,7 @@ func wordSpans(text string) iter.Seq2[int, int] {
 func (c *Corpus) unseen(texts []string) []string {
 	seen := map[string]bool{} // the words of texts, true once a train text holds one
 	for _, text := range texts {
-		for w := range words(text) {
+		for w := range Words(text) {
 			seen[w] = false
 		}
 	}
@@ -333,7 +350,7 @@ func (c *Corpus) unseen(texts []string) []string {
 	}
 	var b []byte // the train text being read
 	scan := func() {
-		for w := range words(string(b)) {
+		for w := range Words(string(b)) {
 			if _, ok := seen[w]; ok {
 				seen[w] = true
 			}

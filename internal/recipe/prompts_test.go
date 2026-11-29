@@ -43,17 +43,39 @@ func TestWords(t *testing.T) {
 		{"x\xffy", []string{"x", "y"}},
 		{"🌸end🦋", []string{"end"}},
 	} {
-		if got := slices.Collect(words(tt.text)); !slices.Equal(got, tt.want) {
-			t.Errorf("words(%q) = %q, want %q", tt.text, got, tt.want)
+		if got := slices.Collect(Words(tt.text)); !slices.Equal(got, tt.want) {
+			t.Errorf("Words(%q) = %q, want %q", tt.text, got, tt.want)
 		}
 	}
 	var first []string
-	for w := range words("one two three") {
+	for w := range Words("one two three") {
 		first = append(first, w)
 		break
 	}
 	if !slices.Equal(first, []string{"one"}) {
 		t.Errorf("the words before a break: %q", first)
+	}
+}
+
+// TestRepeats: a 4-gram is four words in a row, and it is repeated each time
+// it comes again, overlapping or not; three words or fewer hold none.
+func TestRepeats(t *testing.T) {
+	for _, tt := range []struct {
+		text            string
+		grams, repeated int
+	}{
+		{"", 0, 0},
+		{"one two three", 0, 0},
+		{"one two three four", 1, 0},
+		{"a b c d a b c d", 5, 1},
+		{"a a a a a a", 3, 2},
+		{"x y z w x y z v x y z w", 9, 1},
+		{"the cat sat on the mat and the cat sat on the hat", 10, 2},
+	} {
+		grams, repeated := Repeats(slices.Collect(Words(tt.text)))
+		if grams != tt.grams || repeated != tt.repeated {
+			t.Errorf("Repeats(%q) = %d, %d; want %d, %d", tt.text, grams, repeated, tt.grams, tt.repeated)
+		}
 	}
 }
 
@@ -149,7 +171,7 @@ func TestPrintPrompts(t *testing.T) {
 	train := map[string]bool{} // the words of the train stories, from their texts
 	for k, s := range stories {
 		if inTrainPart(c, k) {
-			for w := range words(s) {
+			for w := range Words(s) {
 				train[w] = true
 			}
 		}
@@ -177,7 +199,7 @@ func TestPrintPrompts(t *testing.T) {
 			}
 			text = strings.ToValidUTF8(text, "\uFFFD")
 			blocks = append(blocks, fmt.Sprintf("\n%d. %d tokens, %s:\n%s▸%s\n", k+1, end, how, p, text))
-			for w := range words(text) {
+			for w := range Words(text) {
 				all++
 				if !train[w] {
 					never[w] = true
@@ -646,7 +668,7 @@ func TestRealPolishPrompts(t *testing.T) {
 		t.Errorf("%d prompts, want %d distinct", len(prompts), PolishPrompts)
 	}
 	for i, p := range prompts {
-		if n := len(slices.Collect(words(p))); n != OpeningWords {
+		if n := len(slices.Collect(Words(p))); n != OpeningWords {
 			t.Errorf("prompt %d has %d words, want %d: %q", i+1, n, OpeningWords, p)
 		}
 		k := slices.IndexFunc(stories, func(s string) bool { return strings.HasPrefix(s, p) })

@@ -167,21 +167,15 @@ func score(nm *namer, never []string, samples []sample) proxies {
 		if s.ended {
 			p.ended++
 		}
-		ws := slices.Collect(words(s.text))
+		ws := slices.Collect(Words(s.text))
 		p.words += len(ws)
-		seen := map[[4]string]bool{} // the 4-grams of this sample so far
-		for i, w := range ws {
+		for _, w := range ws {
 			if _, ok := slices.BinarySearch(never, w); ok {
 				p.unseen++
 			}
-			if i >= 3 {
-				g := [4]string(ws[i-3 : i+1])
-				if seen[g] {
-					p.repeated++
-				}
-				seen[g], p.grams = true, p.grams+1
-			}
 		}
+		grams, repeated := Repeats(ws)
+		p.grams, p.repeated = p.grams+grams, p.repeated+repeated
 		p.names += newNames(nm, s.start, s.ids)
 	}
 	return p
@@ -229,7 +223,7 @@ func diversity(samples []sample, k int) (pairs, distinct int) {
 	for j := 0; j < len(samples); j += k {
 		set := map[[2]string]bool{}
 		for _, s := range samples[j : j+k] {
-			ws := slices.Collect(words(s.text))
+			ws := slices.Collect(Words(s.text))
 			for i := 1; i < len(ws); i++ {
 				set[[2]string(ws[i-1:i+1])] = true
 				pairs++

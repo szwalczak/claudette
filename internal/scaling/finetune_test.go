@@ -434,14 +434,32 @@ func ftBaseOf(t *testing.T, h *harness) ftBase {
 // train reads and of those it never reads, each over the rows' numbers;
 // and the step of the checkpoint.
 type ftMove struct {
-	step                    int
-	blocks, p, seen, unseen float64
+	Step   int     `json:"step"`
+	Blocks float64 `json:"blocks"`
+	P      float64 `json:"p"`
+	Seen   float64 `json:"seen"`
+	Unseen float64 `json:"unseen"`
 }
 
-// moveOf returns the ftMove of j's best checkpoint on h, against base.
+// moveOf returns the ftMove of j's best checkpoint on h, against base: read
+// back from h.dir/<name>-move.json, or else measured on the checkpoint and
+// written there through a .part file (cli.ReplaceFile), so that the analysis
+// outlives the checkpoint, which step 10 of tasks/12-finetune.md deletes
+// (D11). It fails t if the file cannot be read or decoded, and with
+// recipe.Resume's errors and those of writing.
 func moveOf(t *testing.T, h *harness, base ftBase, j job) ftMove {
 	t.Helper()
-	x, _, err := recipe.Resume(filepath.Join(h.dir, j.Name)+".ckpt", h.data)
+	path := filepath.Join(h.dir, j.Name)
+	var mv ftMove
+	if b, err := os.ReadFile(path + "-move.json"); err == nil {
+		if err := json.Unmarshal(b, &mv); err != nil {
+			t.Fatalf("%s-move.json: %v", path, err)
+		}
+		return mv
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	x, _, err := recipe.Resume(path+".ckpt", h.data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,12 +471,12 @@ func moveOf(t *testing.T, h *harness, base ftBase, j job) ftMove {
 		}
 		return diag.Ratio(d, w0)
 	}
-	mv := ftMove{step: x.TC.From.Step, p: ratio(ws[1].W.Data, base.ws[1].W.Data)}
+	mv = ftMove{Step: x.TC.From.Step, P: ratio(ws[1].W.Data, base.ws[1].W.Data)}
 	var logs float64
 	for k := 2; k < len(ws); k++ {
 		logs += math.Log10(ratio(ws[k].W.Data, base.ws[k].W.Data))
 	}
-	mv.blocks = math.Pow(10, logs/float64(len(ws)-2))
+	mv.Blocks = math.Pow(10, logs/float64(len(ws)-2))
 	d := base.ws[0].W.Shape[1]
 	var rows [2][2][]float32 // [unseen, seen][W, W₀]
 	for id, seen := range base.seen {
@@ -469,7 +487,17 @@ func moveOf(t *testing.T, h *harness, base ftBase, j job) ftMove {
 		rows[k][0] = append(rows[k][0], ws[0].W.Data[id*d:(id+1)*d]...)
 		rows[k][1] = append(rows[k][1], base.ws[0].W.Data[id*d:(id+1)*d]...)
 	}
-	mv.unseen, mv.seen = ratio(rows[0][0], rows[0][1]), ratio(rows[1][0], rows[1][1])
+	mv.Unseen, mv.Seen = ratio(rows[0][0], rows[0][1]), ratio(rows[1][0], rows[1][1])
+	b, err := json.MarshalIndent(mv, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.ReplaceFile(path+"-move.json", func(w io.Writer) error {
+		_, err := w.Write(append(b, '\n'))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	return mv
 }
 
@@ -621,7 +649,7 @@ func rateReport(t *testing.T, runs []ftRun, sizes []float64) (s rateSummary) {
 	t.Logf("ρ = r·std(W₀)/LR(s), Adam's step in units of the rate, the geometric mean over each epoch's records but step 0's; derivation 10: 0.23 for noise, 1 for a constant sign:\n%s",
 		strings.Join(rho, "\n"))
 
-	if runs[0].move.step > 0 {
+	if runs[0].move.Step > 0 {
 		var blockSize float64 // the geometric mean of the blocks' std(W₀)
 		for _, k := range blocks {
 			blockSize += math.Log10(sizes[k])
@@ -631,12 +659,12 @@ func rateReport(t *testing.T, runs []ftRun, sizes []float64) (s rateSummary) {
 		for i, r := range runs {
 			lr := schedule(r.res.Job.Recipe)
 			var sum, squares float64
-			for s := range r.move.step {
+			for s := range r.move.Step {
 				sum, squares = sum+float64(lr(s)), squares+float64(lr(s))*float64(lr(s))
 			}
 			mv := r.move
-			moves = append(moves, fmt.Sprintf("%-7g  %4d  %7.4f  (%.4f, %.4f)  %7.4f  %11.4f  %17.4f  (%.4f, %.4f)", ftRates[i], mv.step,
-				mv.blocks, math.Sqrt(squares)/blockSize, sum/blockSize, mv.p, mv.seen, mv.unseen, math.Sqrt(squares)/sizes[0], sum/sizes[0]))
+			moves = append(moves, fmt.Sprintf("%-7g  %4d  %7.4f  (%.4f, %.4f)  %7.4f  %11.4f  %17.4f  (%.4f, %.4f)", ftRates[i], mv.Step,
+				mv.Blocks, math.Sqrt(squares)/blockSize, sum/blockSize, mv.P, mv.Seen, mv.Unseen, math.Sqrt(squares)/sizes[0], sum/sizes[0]))
 		}
 		t.Logf("the move std(W − W₀)/std(W₀) at the best checkpoint, against derivation 10's walk √(Σ LR²)/std(W₀) and drift Σ LR/std(W₀) over the steps to it (the blocks' the geometric mean of their 48):\n%s",
 			strings.Join(moves, "\n"))
@@ -1175,7 +1203,8 @@ func TestBestEpoch(t *testing.T) {
 //     that train reads are std(W − W₀)/std(W₀) by sums in float64 to 10⁻⁵,
 //     W₀ GPT-2 grown, whose std(W₀) are those sums' too; the other rows move;
 //     the rows read are those of the ids of train's conversations, the chat
-//     tokens among them but not every id.
+//     tokens among them but not every id. The move is written beside the
+//     run, and read back from there the same once the checkpoint is gone.
 //   - The ratios are recorded at every step, for C, P and each block's four
 //     matrices (watched). At step 0 a block's matrix moves by ∓LR(0) in
 //     every weight (derivation 10), so its log₁₀ r is log₁₀(LR(0)/std(W₀))
@@ -1285,10 +1314,19 @@ func TestHarnessFineTune(t *testing.T) {
 		}
 	}
 	p, seen := moved(yws[1].W.Data, ws[1].W.Data), moved(rows, rows0)
-	if mv.step != 10*epoch || !near(mv.p, p, 1e-5) || !near(mv.blocks, blocks, 1e-5) || !near(mv.seen, seen, 1e-5) ||
-		!(mv.unseen > 0) || !(read[v-3] && read[v-2] && read[v-1]) || len(read) == v {
+	if mv.Step != 10*epoch || !near(mv.P, p, 1e-5) || !near(mv.Blocks, blocks, 1e-5) || !near(mv.Seen, seen, 1e-5) ||
+		!(mv.Unseen > 0) || !(read[v-3] && read[v-2] && read[v-1]) || len(read) == v {
 		t.Errorf("the move %+v of %d of %d ids read; want the best epoch's step %d, P's move %v, the blocks' %v, the read rows' %v, the others' above 0, the chat tokens read and not every id",
 			mv, len(read), v, 10*epoch, p, blocks, seen)
+	}
+	if err := os.Rename(path+".ckpt", path+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if got := moveOf(t, h, b, masked); got != mv {
+		t.Errorf("the move read back without the checkpoint: %+v, want %+v", got, mv)
+	}
+	if err := os.Rename(path+".away", path+".ckpt"); err != nil {
+		t.Fatal(err)
 	}
 
 	n := len(c.Chat.Parts[1])

@@ -57,7 +57,7 @@ func promptStarts(t *testing.T, c *Corpus, prompts []string, pad int) [][]uint16
 func unseenCounts(never []string, samples []sample) []string {
 	counts := map[string]int{}
 	for _, s := range samples {
-		for w := range words(s.text) {
+		for w := range Words(s.text) {
 			if _, ok := slices.BinarySearch(never, w); ok {
 				counts[w]++
 			}
