@@ -5,6 +5,15 @@ matrix product, autograd, a tokenizer, a transformer, its training on the CPU an
 GPU, and fine-tuning. Understanding comes before speed. Each layer's forward pass and gradient are
 derived on paper before they are written. Every gradient is checked against finite differences.
 
+[The site](https://szymonwalczak.dev/tolk/) ·
+[the book, *LLMs in Go. From scratch*](https://leanpub.com/llmsingofromscratch) ·
+[Sponsor](https://github.com/sponsors/szwalczak)
+
+![The training studio: a GPT's recipe on the left; its run and its losses charted on the right](assets/studio.png)
+
+*The training studio, a local page served by Go: a GPT of 208,320 parameters trained on
+Shakespeare's characters, on the GPU, in 38 seconds.*
+
 Tolk is the name of the models trained here. The word means "interpreter" in Dutch, Swedish,
 Danish and Norwegian, from a Slavic root (*tъlkъ*, "interpretation"). In Ursula K. Le Guin's
 *A Wizard of Earthsea*, it is the True Speech's word for a rock.
@@ -65,6 +74,23 @@ Comments, tests and error messages cite derivations and decisions in `tasks/NN-*
 example "D7 of tasks/10b-gpu.md". Those files are the notes of each phase: its derivations,
 experiments and takeaways. For now they are kept in a private repository, as the raw material of a
 book, *LLMs in Go. From scratch*.
+
+## The book
+
+*LLMs in Go. From scratch* follows Tolk step by step: the math derived by hand, the Go code that
+mirrors it, and an experiment you can run. It is published
+[on Leanpub](https://leanpub.com/llmsingofromscratch) chapter by chapter, while it is being written.
+
+## Support
+
+Tolk is free and open. [Sponsorship on GitHub](https://github.com/sponsors/szwalczak) pays for
+what it costs beyond time: Claude, which writes the code; Apple's developer program, to sign the
+desktop app; the domain; and later, GPU hours for a larger model.
+
+## Contributing
+
+Issues and Discussions are welcome. Pull requests are not accepted for now; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

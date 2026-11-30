@@ -121,7 +121,7 @@ go run ./cmd/tokenize -corpus pan-tadeusz -text 'Zażółć gęślą jaźń'  # 
 go run ./cmd/tokenize -corpus tinystories -vocab 4096 -out data/tokens  # the stories, <|endoftext|> after each, on all cores (about 40 s, 7.6 GB; polishstories about 2 s)
 go run ./cmd/tokenize -corpus tinystories -gpt2 -out data/tokens  # a corpus in GPT-2's tokens, read from data/, not trained (phase 10; about 20 s, 8.1 GB; the others 1 s each)
 go test -run '^$' -fuzz '^FuzzRoundTrip$' -fuzztime 10m ./internal/tokenizer  # fuzz one target; also FuzzPieces and FuzzReadBPE here, FuzzReadTokens in ./internal/dataset, FuzzReadStrings and FuzzSnappy in ./internal/parquet, FuzzRead in ./internal/safetensors, FuzzChat and FuzzReadOASST in ./internal/chat; under a few minutes add -fuzzminimizetime 10x, or minimizing takes the run
-go run ./cmd/train                             # phase 7's GPT on Shakespeare's tokens at V = 1024, from cmd/tokenize's files: val in bits per byte, a sample (about 27 min)
+go run ./cmd/train                             # phase 7's GPT on Shakespeare's tokens at V = 1024, from cmd/tokenize's files: val in bits per byte, a sample (about 7 min)
 go run ./cmd/train -vocab 0 -csv loss.csv -svg loss.svg  # the same GPT on characters, its log and chart
 go run ./cmd/train -corpus pan-tadeusz -dropout 0.2 -prompt '🙂\n'  # the poem's tokens (cmd/tokenize -corpus pan-tadeusz first); a sample after a character no corpus has
 go run ./cmd/train -corpus tinystories -vocab 4096 -context 256 -dropout 0 -beta2 0.95 -wd 0.1 \
@@ -266,7 +266,7 @@ internal/         # library code, importable only from inside this module
 tasks/            # the phase notes: a private repository of its own (tolk-notes), ignored here
 book/             # the book's manuscript: a private repository of its own, ignored here
 site/             # the site, szymonwalczak.dev: a public repository of its own (szwalczak.github.io), ignored here
-assets/           # the logo's originals, from which the studio's copies are scaled (phase 7b)
+assets/           # the logo's originals, from which the studio's and the site's copies are scaled (phase 7b); the README's picture of the studio
 data/             # downloaded datasets, and in data/tokens/ the tokenizers and token files made from them (phase 6), not in git
 checkpoints/      # saved weights, not in git
 ```
