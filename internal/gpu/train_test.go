@@ -6,12 +6,12 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The GPU's model is a trainer.Model.

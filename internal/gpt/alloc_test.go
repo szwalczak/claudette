@@ -5,9 +5,9 @@ import (
 	"runtime"
 	"testing"
 
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // allocShapes are the shapes at which a step must allocate no tensor (step 3 of

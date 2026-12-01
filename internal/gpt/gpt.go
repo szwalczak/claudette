@@ -50,9 +50,9 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // defaultTableStd is GPT-2's σ, which the tables of a Config that leaves Std 0

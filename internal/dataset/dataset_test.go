@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/testutil"
 )
 
 func TestCleanPanTadeusz(t *testing.T) {

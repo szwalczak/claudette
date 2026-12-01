@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"math"
 
-	"llm/internal/trainer"
+	"tolk/internal/trainer"
 )
 
 // The JSON of the API (D10). JSON has no NaN and no ±Inf, and a status holds

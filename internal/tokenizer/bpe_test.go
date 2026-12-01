@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // trainOn trains a tokenizer of the given number of merges on the texts, each

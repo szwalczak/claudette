@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The bf16 training of phase 11, step 10 of tasks/11-modern.md (D12, D9,

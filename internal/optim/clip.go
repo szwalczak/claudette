@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/nn"
+	"tolk/internal/nn"
 )
 
 // GradNorm returns the global norm of the gradients of params (derivation

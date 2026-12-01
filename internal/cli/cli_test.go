@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestPrinter: text comes out as fmt.Fprintf formats it, the first failed write

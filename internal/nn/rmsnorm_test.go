@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The tests of RMSNorm, derivation 1 of tasks/11-modern.md (step 4). Those that

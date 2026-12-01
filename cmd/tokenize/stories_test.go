@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/recipe"
-	"llm/internal/tokenizer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/recipe"
+	"tolk/internal/tokenizer"
 )
 
 // The tests of the corpora of stories (step 7 of tasks/08-tinystories.md).

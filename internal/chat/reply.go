@@ -6,11 +6,11 @@ import (
 	"slices"
 	"strings"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
 )
 
 // The replies of a conversation as a model reads and writes them (D12 of

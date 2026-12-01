@@ -5,9 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/optim"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
 )
 
 // The tests of Config.Epochs (D8 and derivation 5 of tasks/12-finetune.md).

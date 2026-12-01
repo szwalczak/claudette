@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // sweepSettings are the 13 settings of D12 of tasks/09-inference.md, in its

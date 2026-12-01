@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/mlp"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/mlp"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/trainer"
 )
 
 // A model trains by trainer.Run, which gpt itself does not import.

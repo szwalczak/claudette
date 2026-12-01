@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // prompts are the 12 prompts of D12 of tasks/12-finetune.md, the text that

@@ -3,7 +3,7 @@ package micrograd
 import (
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // XOR returns the four points of the XOR problem (derivation 7) and their

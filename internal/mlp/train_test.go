@@ -5,11 +5,11 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiments of this package write some of their loops by hand and

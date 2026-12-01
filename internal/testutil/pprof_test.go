@@ -220,7 +220,7 @@ func TestReadProfileOfRuntime(t *testing.T) {
 	for _, d := range p.Flat {
 		sum += d
 	}
-	own := p.Flat["llm/internal/testutil.spin"]
+	own := p.Flat["tolk/internal/testutil.spin"]
 	t.Logf("total %v, spin %v (x = %d)", p.Total, own, x)
 	if !(p.Total >= 50*time.Millisecond) || sum != p.Total || !(own >= p.Total/2) {
 		t.Errorf("total %v, flat %v in all and %v in spin; want ≥ 50ms, the total, and at least half", p.Total, sum, own)
@@ -247,7 +247,7 @@ func TestReadLabeledProfileOfRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	own := p.Flat["llm/internal/testutil.spin"]
+	own := p.Flat["tolk/internal/testutil.spin"]
 	t.Logf("whole %v, labeled %v, spin in it %v (x = %d)", whole.Total, p.Total, own, x)
 	if !(p.Total >= 50*time.Millisecond) || !(p.Total <= whole.Total-50*time.Millisecond) || !(own >= p.Total/2) {
 		t.Errorf("labeled %v of %v, spin %v; want ≥ 50ms, at least 50ms less than the whole, and spin at least half", p.Total, whole.Total, own)

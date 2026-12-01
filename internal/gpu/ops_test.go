@@ -6,10 +6,10 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/metal"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // shapes2 are the rows×cols of the tests of step 5's kernels (D13): none,

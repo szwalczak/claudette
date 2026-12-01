@@ -11,8 +11,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
 )
 
 // OASST1's conversations (D3 of tasks/12-finetune.md): the English best path

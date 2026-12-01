@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // phase10bS is the log of phase 10b's run of S on the GPU (step 9 of

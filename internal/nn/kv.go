@@ -3,7 +3,7 @@ package nn
 import (
 	"fmt"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // KV is the cache of one sequence in one layer of attention (D5 of

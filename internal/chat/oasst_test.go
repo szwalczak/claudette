@@ -14,9 +14,9 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/testutil"
 )
 
 // The trees of these tests are written by hand, in the file's own field

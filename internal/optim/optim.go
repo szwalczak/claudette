@@ -25,7 +25,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/nn"
+	"tolk/internal/nn"
 )
 
 // Optimizer updates every parameter it was built with from its Grad, at the

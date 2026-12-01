@@ -22,12 +22,12 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/fetch"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/safetensors/safetest"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
+	"tolk/internal/fetch"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/safetensors/safetest"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
 )
 
 // Random returns a model of the shape c whose every number is drawn from

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // LoRA is a low-rank update beside a Linear's weights (Hu et al. 2021,

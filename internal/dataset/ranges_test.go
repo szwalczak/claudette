@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
 )
 
 type r = dataset.Range

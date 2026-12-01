@@ -6,12 +6,12 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/chat"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/tokenizer"
+	"tolk/internal/chat"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/tokenizer"
 )
 
 // A fine-tune's corpus and run (D7, D9 and D10 of tasks/12-finetune.md): the

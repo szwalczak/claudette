@@ -17,9 +17,9 @@ import (
 	"strconv"
 	"testing"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/tokenizer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/tokenizer"
 )
 
 // Files writes what cmd/tokenize -vocab v -out dir/tokens writes of text, a corpus

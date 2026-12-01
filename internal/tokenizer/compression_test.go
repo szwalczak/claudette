@@ -9,8 +9,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/plot"
-	"llm/internal/testutil"
+	"tolk/internal/plot"
+	"tolk/internal/testutil"
 )
 
 // The experiments of step 7 of tasks/06-bpe.md: what the four tokenizers of D15

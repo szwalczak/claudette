@@ -85,11 +85,11 @@ import (
 	"strings"
 	"time"
 
-	"llm/internal/chat"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpt2"
-	"llm/internal/tokenizer"
+	"tolk/internal/chat"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt2"
+	"tolk/internal/tokenizer"
 )
 
 // config holds the flag values.

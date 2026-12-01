@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // everyPairText is 2,000 ids drawn from a fixed 4×4 chain with no zero, so

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/metal"
+	"tolk/internal/metal"
 )
 
 // The checks of step 5's kernels, which read and write dense matrices: each

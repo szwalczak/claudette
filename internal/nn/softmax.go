@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // SoftmaxCrossEntropy is softmax followed by cross-entropy, fused into one

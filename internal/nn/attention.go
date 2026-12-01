@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Attention is multi-head self-attention, in GPT-2's form (D1 and derivation 5

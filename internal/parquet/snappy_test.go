@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // TestSnappyTable decodes blocks written by hand from the format's

@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The decisions and derivations these tests cite are those of

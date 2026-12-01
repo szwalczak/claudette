@@ -9,13 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/mlp"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/gpt"
+	"tolk/internal/mlp"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb", 12,000 characters in 16,000 bytes; V = 3

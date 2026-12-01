@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/gpt"
-	"llm/internal/scaling"
-	"llm/internal/testutil"
+	"tolk/internal/gpt"
+	"tolk/internal/scaling"
+	"tolk/internal/testutil"
 )
 
 // The measurement of step 1 of tasks/12-finetune.md (D1, derivation 4): a

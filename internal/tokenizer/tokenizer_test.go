@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/testutil"
 )
 
 // TestTokenizers checks the contract of Tokenizer (D10 of tasks/06-bpe.md) on

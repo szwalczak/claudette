@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // gpt2Shape is the shape of GPT-2 (124M), as ReadConfig reads it.

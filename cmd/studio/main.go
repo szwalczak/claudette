@@ -45,7 +45,7 @@ import (
 	"runtime"
 	"time"
 
-	"llm/internal/studio"
+	"tolk/internal/studio"
 )
 
 // config holds the flag values.

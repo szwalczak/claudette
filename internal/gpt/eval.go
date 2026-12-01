@@ -6,9 +6,9 @@ import (
 	"maps"
 	"slices"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // lossBatch is the most windows of an evaluation that run at once (D8 of

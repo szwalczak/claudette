@@ -22,8 +22,8 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/dataset"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
 )
 
 // Tokenizer is what code that takes either tokenizer uses (D10 of

@@ -39,13 +39,13 @@ import (
 	"slices"
 	"strings"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/safetensors"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/safetensors"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
 )
 
 // blockNames are the names of a block's parameters in GPT-2's file, after

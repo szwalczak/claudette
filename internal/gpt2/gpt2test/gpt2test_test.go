@@ -12,11 +12,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/safetensors"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/safetensors"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // floats returns the numbers of x, a tensor of F32.

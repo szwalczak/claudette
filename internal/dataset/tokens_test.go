@@ -17,8 +17,8 @@ import (
 	"testing/iotest"
 	"unsafe"
 
-	"llm/internal/dataset"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/testutil"
 )
 
 // The offsets in smallFile, from the sizes of the fields of D13 of

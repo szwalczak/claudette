@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // stateful is an optimizer whose state a checkpoint saves (D12 of

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Activation is the nonlinearity that a model puts between two Linears: Tanh

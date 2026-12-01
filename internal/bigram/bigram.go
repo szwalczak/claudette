@@ -28,9 +28,9 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // Counts is the count matrix of a text (derivation 1): C[i*V+j] is how many

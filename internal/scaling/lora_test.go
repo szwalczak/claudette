@@ -14,14 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpu"
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpu"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiment of step 12 of tasks/12-finetune.md (D14, derivation 12):

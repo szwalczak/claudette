@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/recipe"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
 )
 
 //go:embed static/index.html static/style.css static/app.js static/logic.mjs static/logo.png static/icon.png

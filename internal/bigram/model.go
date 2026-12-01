@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"slices"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // Pairs is the training data of a bigram model: the examples (X[k], Y[k]),

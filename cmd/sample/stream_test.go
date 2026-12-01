@@ -5,8 +5,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/cli"
-	"llm/internal/tensor"
+	"tolk/internal/cli"
+	"tolk/internal/tensor"
 )
 
 // fakeTokens is a tokenizer's table of the bytes of each id, which splits "ł"

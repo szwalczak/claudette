@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // resumed returns the run of the checkpoint file name in

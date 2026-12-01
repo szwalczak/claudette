@@ -5,9 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // pairSets is the text ids as both kinds of pairs of D7, by name.

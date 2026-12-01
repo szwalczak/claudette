@@ -7,14 +7,14 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/diag"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/diag"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiment of step 3 of tasks/05-deep.md, and the instruments of its D4

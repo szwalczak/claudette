@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiments of step 8 of tasks/04-mlp.md: training the main model of

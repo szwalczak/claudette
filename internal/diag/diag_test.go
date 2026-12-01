@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // nan and inf are float32 NaN and +Inf, for the tables.

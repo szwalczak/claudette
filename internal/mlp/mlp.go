@@ -36,9 +36,9 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // MaxContext is the longest context of the phase (D1 of tasks/04-mlp.md). New

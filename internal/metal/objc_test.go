@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // The class and the selectors that only the tests use. They are in the

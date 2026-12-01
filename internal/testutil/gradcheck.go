@@ -3,7 +3,7 @@ package testutil
 import (
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // GradStep and GradTol are the step and the tolerance of GradCheck for a

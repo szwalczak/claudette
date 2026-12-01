@@ -1,8 +1,8 @@
 package gpt
 
 import (
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // LoRAAlpha is α of LoRA's scale s = α/r (derivation 7 of

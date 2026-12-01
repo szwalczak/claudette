@@ -166,13 +166,13 @@ import (
 	"strings"
 	"time"
 
-	"llm/internal/cli"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpu"
-	"llm/internal/recipe"
-	"llm/internal/tokenizer"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpu"
+	"tolk/internal/recipe"
+	"tolk/internal/tokenizer"
+	"tolk/internal/trainer"
 )
 
 // config holds the flag values, and the clock of the progress lines.

@@ -1,9 +1,9 @@
 package gpu
 
 import (
-	"llm/internal/gpt"
-	"llm/internal/metal"
-	"llm/internal/tensor"
+	"tolk/internal/gpt"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
 )
 
 // The arena: the matrices of a pass of the Model, one after another in one

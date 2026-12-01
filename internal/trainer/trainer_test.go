@@ -13,14 +13,14 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/mlp"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/mlp"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // small returns the model of most tests, the configuration of the gradient

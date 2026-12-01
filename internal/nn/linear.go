@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Linear is the affine layer of derivation 2 of tasks/04-mlp.md. A batch X of

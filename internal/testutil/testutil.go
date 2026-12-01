@@ -45,9 +45,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/tensor"
 )
 
 // DataDir is the data directory, seen from a test in internal/<pkg> or

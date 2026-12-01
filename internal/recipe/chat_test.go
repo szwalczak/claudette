@@ -14,17 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/chat"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/chat"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // The tests of a fine-tune (D7, D9 and D10 of tasks/12-finetune.md), on a

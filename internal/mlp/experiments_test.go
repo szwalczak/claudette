@@ -6,11 +6,11 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/bigram"
-	"llm/internal/dataset"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/bigram"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // The experiments of step 6 of tasks/04-mlp.md, and the corpus that every

@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // The hand-computed text. Sorted by code point its characters are

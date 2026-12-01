@@ -14,16 +14,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/gpu"
-	"llm/internal/metal"
-	"llm/internal/nn"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpu"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb", 12,000 characters; V = 3 ("\n" = 0, b = 1,

@@ -6,9 +6,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestAdamStepByHand (D8; derivations 9 and 10): two steps of Adam with L2

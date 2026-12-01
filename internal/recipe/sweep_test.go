@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer/tokentest"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer/tokentest"
 )
 
 // TestSweepSettings: the 13 settings of D12 pass Check and have the names of

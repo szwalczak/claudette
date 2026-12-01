@@ -5,9 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestSGDStepByHand (D8; derivation 8, and derivation 8 of tasks/04-mlp.md):

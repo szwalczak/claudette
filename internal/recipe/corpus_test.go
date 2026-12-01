@@ -16,13 +16,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/bigram"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/mlp"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
+	"tolk/internal/bigram"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/mlp"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
 )
 
 // TestLoad: the corpus of a recipe, cut and split as D1 and D12 of

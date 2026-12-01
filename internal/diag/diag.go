@@ -24,7 +24,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Summary is the mean, the standard deviation and the range of a set of

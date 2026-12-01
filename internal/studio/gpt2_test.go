@@ -9,14 +9,14 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // smallGPT2 is the shape of the GPT-2 that these tests write: V = 300 is the

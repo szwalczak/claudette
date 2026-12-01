@@ -53,7 +53,7 @@ import (
 	"fmt"
 	"sync"
 
-	"llm/internal/metal"
+	"tolk/internal/metal"
 )
 
 // The MSL of the package's kernels, compiled into one library.

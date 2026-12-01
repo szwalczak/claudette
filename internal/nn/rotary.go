@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // RotaryBase is the base of Rotary's frequencies, 10,000, as Su et al. (2021)

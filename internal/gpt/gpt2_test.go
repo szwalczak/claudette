@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestGPT2Cache (D7 (4) of tasks/10-gpt2.md): on GPT-2's weights, whose stream

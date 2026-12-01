@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // The noise floor of a model (derivation 6 of tasks/10b-gpu.md): how far a

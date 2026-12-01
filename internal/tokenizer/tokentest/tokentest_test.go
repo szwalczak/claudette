@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
+	"tolk/internal/dataset"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
 )
 
 // TestFiles: what Files writes reads back, as recipe.Load reads it: the tokenizer of

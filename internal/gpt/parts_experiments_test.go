@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiment of step 7 of tasks/07-gpt.md: what each part of a GPT gives, on the

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // TestSameAtWorkers: f runs first on the serial loops at GOMAXPROCS 1, then

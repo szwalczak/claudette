@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/dataset"
+	"tolk/internal/dataset"
 )
 
 // Padded is a batch of B windows that are given whole, not cut from one text

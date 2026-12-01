@@ -6,10 +6,10 @@ import (
 	"slices"
 	"time"
 
-	"llm/internal/gpt"
-	"llm/internal/metal"
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/gpt"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // Model is a gpt.Model on the GPU (D7, D8 of tasks/10b-gpu.md). NewModel

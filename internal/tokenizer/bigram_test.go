@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/bigram"
-	"llm/internal/dataset"
-	"llm/internal/testutil"
+	"tolk/internal/bigram"
+	"tolk/internal/dataset"
+	"tolk/internal/testutil"
 )
 
 // The experiment of step 8 of tasks/06-bpe.md: what a tokenizer does to a model

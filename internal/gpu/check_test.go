@@ -4,9 +4,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/metal"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // arena is a test's buffer for step 5's kernels: dense matrices one after

@@ -5,9 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // lora returns c with a LoRA of rank r beside each Proj and Out (derivation 7

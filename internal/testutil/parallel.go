@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Workers are the numbers of goroutines at which a parallel op must give the

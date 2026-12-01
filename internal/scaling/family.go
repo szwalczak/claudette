@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/gpt"
+	"tolk/internal/gpt"
 )
 
 // The family of sizes of the isoFLOP runs (D10 of tasks/11-modern.md).

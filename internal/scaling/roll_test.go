@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
 )
 
 // The experiment of step 12 of tasks/11-modern.md: a cache that rolls past T

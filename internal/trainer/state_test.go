@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/mlp"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/mlp"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // snapshot is a run at a point, kept in memory as a checkpoint keeps it (D12 of

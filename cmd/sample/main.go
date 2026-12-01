@@ -103,15 +103,15 @@ import (
 	"strings"
 	"time"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/nn"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
 )
 
 // config holds the flag values, and the clock of the last line.

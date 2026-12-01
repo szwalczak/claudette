@@ -11,16 +11,16 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/nn"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
 )
 
 // smallGPT2 is the shape of the random GPT that the tests write as GPT-2's

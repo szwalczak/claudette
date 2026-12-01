@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/nn"
+	"tolk/internal/nn"
 )
 
 // SGD is stochastic gradient descent with momentum and L2 regularization (D8;

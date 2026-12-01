@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/scaling"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/scaling"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiments of step 8 of tasks/10b-gpu.md (derivation 11): a whole

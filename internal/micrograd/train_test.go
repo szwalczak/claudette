@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // experiment skips t under go test -short. Experiments take seconds; they log

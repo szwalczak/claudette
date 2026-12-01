@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"sync"
 
-	"llm/internal/bigram"
-	"llm/internal/chat"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/tokenizer"
+	"tolk/internal/bigram"
+	"tolk/internal/chat"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/tokenizer"
 )
 
 // Corpus is a recipe's text, cleaned, cut and split: its ids, characters or

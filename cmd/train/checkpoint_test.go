@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // stoppedAt writes the checkpoint of r's run on the corpus in dir, stopped after

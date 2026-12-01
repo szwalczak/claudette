@@ -14,10 +14,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // storyDir returns a new data directory with the files of the fetch sources

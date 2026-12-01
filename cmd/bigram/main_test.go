@@ -14,8 +14,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/bigram"
-	"llm/internal/testutil"
+	"tolk/internal/bigram"
+	"tolk/internal/testutil"
 )
 
 // abText is 40 lines "ąb": 120 characters in 160 bytes, since ą takes two.

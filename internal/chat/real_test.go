@@ -13,8 +13,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // gpt2T is GPT-2's window. A conversation fits it whole if it has at most

@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/recipe"
-	"llm/internal/testutil"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
 )
 
 // timeout is how long a test waits for run before it fails.

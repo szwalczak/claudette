@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // Grouped-query attention of phase 11, step 11 of tasks/11-modern.md

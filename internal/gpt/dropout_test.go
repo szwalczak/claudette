@@ -5,12 +5,12 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // dropped returns c at the p of the plan's gradient checks, 0.2, the larger of D12's.

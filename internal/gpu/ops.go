@@ -3,7 +3,7 @@ package gpu
 import (
 	"fmt"
 
-	"llm/internal/metal"
+	"tolk/internal/metal"
 )
 
 // The ops of one entry at a time (step 5), each a thread an entry of its

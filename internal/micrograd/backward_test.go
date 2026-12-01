@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // TestBackwardExample checks every gradient of derivation 1's example against

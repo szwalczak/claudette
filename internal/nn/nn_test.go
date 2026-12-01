@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // ones returns a new tensor of the shape filled with 1.

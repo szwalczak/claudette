@@ -5,10 +5,10 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // conversations returns a Padded of windows of the given lengths at T = t,

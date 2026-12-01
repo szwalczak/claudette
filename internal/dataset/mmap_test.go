@@ -14,9 +14,9 @@ import (
 	"time"
 	"unsafe"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/testutil"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/testutil"
 )
 
 // sink keeps the compiler from dropping a read whose value nothing uses.

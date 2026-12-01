@@ -13,15 +13,15 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // TestWords: a word is a run of letters, of any script, lowercased; anything

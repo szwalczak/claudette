@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Embedding is the lookup table of derivation 3 of tasks/04-mlp.md: a V×d

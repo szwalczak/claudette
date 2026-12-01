@@ -9,7 +9,7 @@ Plan and phase status: [ROADMAP.md](ROADMAP.md).
 ## Hard constraints
 
 - Go 1.27 and the standard library only: no `require` in `go.mod`, no cgo, no Python.
-  Module path is `llm`; `go.mod` pins `go 1.27.3`, and `GOTOOLCHAIN=auto` fetches that toolchain
+  Module path is `tolk`; `go.mod` pins `go 1.27.3`, and `GOTOOLCHAIN=auto` fetches that toolchain
   even if the system Go is older.
 - No ready-made implementations (BLAS, gonum, etc.). If something seems to need a library,
   we write it ourselves or ask first.

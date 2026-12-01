@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The controlled experiment of phase 11, step 8 of tasks/11-modern.md (D8,

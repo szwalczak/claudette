@@ -9,7 +9,7 @@ import (
 	"time"
 	"weak"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // guard is the float32s of canaries before and after the data of a guarded

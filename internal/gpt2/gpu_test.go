@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpu"
-	"llm/internal/metal"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpu"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // GPT-2 on the GPU (step 6 of tasks/10b-gpu.md), against GPT-2 on the CPU,

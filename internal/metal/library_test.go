@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestCompileError: a source that does not compile gives no library and an

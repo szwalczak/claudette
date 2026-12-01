@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // gpt2Pattern is GPT-2's pattern for Go's regexp, one group per alternative,

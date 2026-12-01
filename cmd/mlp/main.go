@@ -86,11 +86,11 @@ import (
 	"os"
 	"strings"
 
-	"llm/internal/cli"
-	"llm/internal/mlp"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/recipe"
+	"tolk/internal/cli"
+	"tolk/internal/mlp"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/recipe"
 )
 
 // config holds the flag values.

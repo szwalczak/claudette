@@ -17,16 +17,16 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/gpt"
-	"llm/internal/recipe"
-	"llm/internal/studio"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/gpt"
+	"tolk/internal/recipe"
+	"tolk/internal/studio"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb", 12,000 characters in 16,000 bytes; V = 3. Its 12

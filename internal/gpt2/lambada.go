@@ -12,10 +12,10 @@ import (
 	"strings"
 	"unicode"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // Passage is one passage of LAMBADA in a tokenizer's ids, as lm-eval's task

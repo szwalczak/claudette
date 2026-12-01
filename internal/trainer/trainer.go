@@ -26,10 +26,10 @@ import (
 	"strconv"
 	"strings"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
 )
 
 // Model is what Run asks of a model (D9 of tasks/07-gpt.md). A text is a

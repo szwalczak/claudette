@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/testutil"
 )
 
 // The counting baselines of phase 4 (step 1 of tasks/04-mlp.md): the models of

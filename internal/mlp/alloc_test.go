@@ -3,9 +3,9 @@ package mlp
 import (
 	"testing"
 
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestStepAllocatesNoTensor (D10 of tasks/08-tinystories.md): after the first

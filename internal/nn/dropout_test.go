@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestDropoutOff: a nil rng and p = 0 return x itself, and draw nothing: the next

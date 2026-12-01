@@ -10,9 +10,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // numChunks returns how many chunks of the given size the ascending positions

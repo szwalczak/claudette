@@ -6,9 +6,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/micrograd"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/micrograd"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The gradient check of SoftmaxCrossEntropy is testutil.GradCheck at

@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"llm/internal/recipe"
+	"tolk/internal/recipe"
 )
 
 // The checkpoints of a session (D17 of tasks/08-tinystories.md): the files

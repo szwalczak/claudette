@@ -15,7 +15,7 @@ import (
 	"testing/iotest"
 	"time"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // smallFile is the file of smallBPE, written by hand from D11 of

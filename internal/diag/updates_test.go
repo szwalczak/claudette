@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // param returns a Param of the shape with W drawn from N(0, w²) and Grad from

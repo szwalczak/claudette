@@ -6,7 +6,7 @@ import (
 	"slices"
 	"unsafe"
 
-	"llm/internal/metal"
+	"tolk/internal/metal"
 )
 
 // The sums that give the CPU's bits (steps 5 and 7, D6, D12, derivations 8

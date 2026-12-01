@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The products in bf16 of D12 of tasks/11-modern.md: with BF16, every product

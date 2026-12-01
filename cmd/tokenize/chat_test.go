@@ -11,11 +11,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/chat"
-	"llm/internal/dataset"
-	"llm/internal/gpt2"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/chat"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt2"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // The tests of -corpus oasst (D3, D4 and D10 of tasks/12-finetune.md).

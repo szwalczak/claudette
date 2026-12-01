@@ -3,7 +3,7 @@ package optim
 import (
 	"sync/atomic"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // BF16 stores the parameters of an Adam in bf16 (D12 and derivation 7 of

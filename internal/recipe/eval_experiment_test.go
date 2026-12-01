@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // storyLoss is one story of val as an evaluation of all of val scores it: the

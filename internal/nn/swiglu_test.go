@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // siluByBC holds SiLU(a) and SiLU′(a) at the gates of TestSwiGLUByHand, worked

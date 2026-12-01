@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/safetensors/safetest"
+	"tolk/internal/safetensors/safetest"
 )
 
 // readBytes reads file with Read.

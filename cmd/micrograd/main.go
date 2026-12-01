@@ -27,8 +27,8 @@ import (
 	"strconv"
 	"strings"
 
-	"llm/internal/micrograd"
-	"llm/internal/tensor"
+	"tolk/internal/micrograd"
+	"tolk/internal/tensor"
 )
 
 // config holds the flag values.

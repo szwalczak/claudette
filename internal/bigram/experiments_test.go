@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 var corpora = []string{"shakespeare", "pan-tadeusz"}

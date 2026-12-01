@@ -10,9 +10,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/testutil"
 )
 
 // TestRealCorpora checks the cleaned corpora against the figures of D1.

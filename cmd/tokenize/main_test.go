@@ -13,10 +13,10 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // lineText is 1,100 lines of 10 characters: 11 chunks of 1,000, each of 100

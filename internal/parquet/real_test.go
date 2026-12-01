@@ -7,8 +7,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/parquet"
-	"llm/internal/testutil"
+	"tolk/internal/parquet"
+	"tolk/internal/testutil"
 )
 
 // readReal returns the column of the real file of PolishStories (D2 of

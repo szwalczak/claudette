@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestOps checks what New and each primitive op record (decision D2): the

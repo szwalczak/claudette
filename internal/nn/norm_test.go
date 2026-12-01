@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // newTestLayerNorm returns a LayerNorm of rows of h numbers whose γ is drawn

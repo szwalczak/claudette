@@ -6,12 +6,12 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/diag"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/diag"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiments of step 8 of tasks/05-deep.md: SGD, momentum and Adam at

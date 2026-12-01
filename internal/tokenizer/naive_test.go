@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // trainNaive is step 2's trainer, the reference for TrainBPE (D6 of

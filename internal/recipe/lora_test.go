@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/cli"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/nn"
-	"llm/internal/testutil"
+	"tolk/internal/cli"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/nn"
+	"tolk/internal/testutil"
 )
 
 // The tests of a fine-tune by LoRA (D14 and derivation 7 of

@@ -43,7 +43,7 @@ import (
 	"fmt"
 	"slices"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // The units of the parallel ops (D8 of tasks/08-tinystories.md). A unit runs

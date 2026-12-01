@@ -17,8 +17,8 @@ package chat
 import (
 	"fmt"
 
-	"llm/internal/dataset"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/tokenizer"
 )
 
 // Role is who writes a turn.

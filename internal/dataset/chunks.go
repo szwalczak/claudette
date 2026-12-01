@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Phase 4's split (D1 of tasks/04-mlp.md), on which every model is compared:

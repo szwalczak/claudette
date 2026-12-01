@@ -9,15 +9,15 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpu"
-	"llm/internal/metal"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpu"
+	"tolk/internal/metal"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // needGPU skips t where there is no Metal, as the tests of internal/gpu skip

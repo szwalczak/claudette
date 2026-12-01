@@ -7,9 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The tests of a cache that rolls: step 12 and derivation 9 of

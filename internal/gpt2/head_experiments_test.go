@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/diag"
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/scaling"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/diag"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/scaling"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The measurements of GPT-2 that step 1 of tasks/12-finetune.md takes (D1):

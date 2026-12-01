@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestMeanSD: MeanSD on numbers worked by hand.

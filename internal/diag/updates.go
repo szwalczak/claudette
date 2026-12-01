@@ -7,8 +7,8 @@ import (
 	"math"
 	"strconv"
 
-	"llm/internal/nn"
-	"llm/internal/optim"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
 )
 
 // Updates is an optim.Optimizer that wraps another and records, for chosen

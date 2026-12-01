@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // evalStride is the stride at which GPT-2 is scored, T/2 (D11 of

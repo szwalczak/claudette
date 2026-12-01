@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/recipe"
-	"llm/internal/trainer"
+	"tolk/internal/recipe"
+	"tolk/internal/trainer"
 )
 
 // show returns st as text that two statuses share exactly when they are

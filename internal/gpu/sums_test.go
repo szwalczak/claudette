@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/metal"
-	"llm/internal/tensor"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
 )
 
 // float64Src is TestFloat64's kernels, over sums.metal's functions: the

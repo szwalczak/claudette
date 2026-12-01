@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt2"
-	"llm/internal/nn"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt2"
+	"tolk/internal/nn"
+	"tolk/internal/testutil"
 )
 
 // gpt2Workers is how many copies of GPT-2 draw TestGPT2Sweep's continuations at

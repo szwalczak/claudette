@@ -14,17 +14,17 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/bigram"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/mlp"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/trainer"
+	"tolk/internal/bigram"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/mlp"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/trainer"
 )
 
 // abText is 4,000 lines "ąb": 12,000 characters in 16,000 bytes, since ą

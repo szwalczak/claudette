@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestGPT2ByteIDs checks π and bytes_to_unicode against the values of D4 of

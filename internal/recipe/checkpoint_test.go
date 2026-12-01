@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/cli"
-	"llm/internal/gpt"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/gpt"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // ckptRecipes are the recipes of the tests of checkpoints (done-when 4 of

@@ -3,8 +3,8 @@ package gpu
 import (
 	"fmt"
 
-	"llm/internal/metal"
-	"llm/internal/nn"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
 )
 
 // The ops of one row at a time (step 5), and RMSNorm (step 7 of

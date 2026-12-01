@@ -6,12 +6,12 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/diag"
-	"llm/internal/optim"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/diag"
+	"tolk/internal/optim"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiments of step 5 of tasks/05-deep.md: LayerNorm in the deep

@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiment of step 8 of tasks/07-gpt.md: the main model of D12 on BPE tokens,

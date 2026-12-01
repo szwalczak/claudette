@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // encodeRune returns the UTF-8 bytes of the code point r by the table of

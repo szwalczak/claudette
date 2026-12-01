@@ -15,16 +15,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/nn"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // storiesV is the V of the tokenizer of the stories that the tests write.

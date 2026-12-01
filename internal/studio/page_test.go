@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // pageTypes are the files of the page (D12, and D5 of

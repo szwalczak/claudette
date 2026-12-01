@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/metal"
+	"tolk/internal/metal"
 )
 
 // testContext returns the package's Context, and skips t where there is no

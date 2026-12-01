@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden files in testdata")

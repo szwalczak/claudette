@@ -3,8 +3,8 @@ package gpt
 import (
 	"fmt"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // Grow appends k rows to the table C, and k rows of its own to an untied

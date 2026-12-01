@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // byHand is design note 5 done by hand: n steps of a run, the i-th of which

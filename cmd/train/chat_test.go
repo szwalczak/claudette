@@ -11,16 +11,16 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/chat"
-	"llm/internal/cli"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/chat"
+	"tolk/internal/cli"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // The tests of a fine-tune (D10 of tasks/12-finetune.md): -base gpt2 on the

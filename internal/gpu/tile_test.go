@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/metal"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // sweepTiles are the tiles of step 4's sweep (derivation 4): a SIMD group's

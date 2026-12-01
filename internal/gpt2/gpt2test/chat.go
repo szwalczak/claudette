@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/chat"
-	"llm/internal/gpt"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
+	"tolk/internal/chat"
+	"tolk/internal/gpt"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
 )
 
 // ChatFiles writes into a new directory of t GPT-2's files of m (Of), and

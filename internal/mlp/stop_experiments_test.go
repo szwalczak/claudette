@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"testing"
 
-	"llm/internal/plot"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/plot"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiment of step 2 of tasks/05b-studio.md: what stopping a run costs

@@ -13,10 +13,10 @@ import (
 	"slices"
 	"strings"
 
-	"llm/internal/cli"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/trainer"
 )
 
 // ckptMagic starts a checkpoint file; its digit is the format's version.

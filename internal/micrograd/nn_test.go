@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestNewMLP checks the shape of a new MLP: one layer per entry of nouts, each

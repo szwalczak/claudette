@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/metal"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // canary is the bits of every float32 of a test's buffer that holds no

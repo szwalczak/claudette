@@ -36,11 +36,11 @@ import (
 	"math"
 	"os"
 
-	"llm/internal/bigram"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
+	"tolk/internal/bigram"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
 )
 
 const (

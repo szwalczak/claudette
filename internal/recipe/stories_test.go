@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/bigram"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/mlp"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
-	"llm/internal/tokenizer/tokentest"
+	"tolk/internal/bigram"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/mlp"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
+	"tolk/internal/tokenizer/tokentest"
 )
 
 // storiesV is the V of the tokenizer of the tests on stories: the 256 bytes,

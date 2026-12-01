@@ -1,3 +1,3 @@
-module llm
+module tolk
 
 go 1.27.3

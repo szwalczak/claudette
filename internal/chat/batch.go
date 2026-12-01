@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"llm/internal/gpt"
+	"tolk/internal/gpt"
 )
 
 // The batches of a fine-tune (D7 of tasks/12-finetune.md): each conversation

@@ -3,12 +3,12 @@ package trainer
 import (
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/mlp"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/gpt"
+	"tolk/internal/mlp"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // numbers returns every number of a log and then every weight of params, for

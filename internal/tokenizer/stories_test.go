@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // randomStories returns n stories drawn with seed from words of both languages,

@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/fetch"
-	"llm/internal/tensor"
+	"tolk/internal/dataset"
+	"tolk/internal/fetch"
+	"tolk/internal/tensor"
 )
 
 // TestFailAfter: the first N writes succeed and report all their bytes, and from

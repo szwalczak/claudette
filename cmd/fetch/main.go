@@ -21,7 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 
-	"llm/internal/fetch"
+	"tolk/internal/fetch"
 )
 
 func main() {

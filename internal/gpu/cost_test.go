@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/metal"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // stepKernel is a kernel of step 5 as a pass of a model runs it: its name,

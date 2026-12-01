@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/metal"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/gpt"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // modelShape is a small random model of modelShapes, and its batch.

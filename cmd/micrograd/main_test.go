@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/micrograd"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/micrograd"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // TestParseWidths checks the -hidden values: positive integers separated by

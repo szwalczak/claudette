@@ -3,8 +3,8 @@ package gpt
 import (
 	"slices"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // Block is the pre-norm transformer block of derivation 6 of tasks/07-gpt.md

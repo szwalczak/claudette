@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // param returns a Param of the shape with W and Grad drawn N(0, 1) from rng.

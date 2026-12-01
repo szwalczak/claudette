@@ -7,12 +7,12 @@ import (
 	"strings"
 	"unicode"
 
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
+	"tolk/internal/trainer"
 )
 
 // How a model continues the evaluation prompts of a corpus of stories (D15 of

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // The selectors of a buffer that only the tests send.

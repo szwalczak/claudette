@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // TestByRowsScratch: on the parallel path every block of rows gets w numbers of

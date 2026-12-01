@@ -12,15 +12,15 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/chat"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/nn"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/chat"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // The tests of step 10's instruments (final_experiments_test.go), on made-up

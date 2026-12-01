@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/gpt"
-	"llm/internal/safetensors"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/gpt"
+	"tolk/internal/safetensors"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // costPrompts are the lengths of the prompts after which TestGPT2SampleCost

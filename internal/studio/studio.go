@@ -34,16 +34,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpu"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpu"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
+	"tolk/internal/trainer"
 )
 
 // State is where a session is in the life of its model (D3): Empty before

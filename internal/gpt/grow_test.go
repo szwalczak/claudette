@@ -6,9 +6,9 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // growModels are the models of Grow's tests (step 4 of tasks/12-finetune.md):

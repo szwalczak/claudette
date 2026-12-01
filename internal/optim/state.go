@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"llm/internal/nn"
+	"tolk/internal/nn"
 )
 
 // The bytes of an optimizer's state (D12 of tasks/08-tinystories.md), which

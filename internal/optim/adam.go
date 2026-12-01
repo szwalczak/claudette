@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/nn"
-	"llm/internal/tensor"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
 )
 
 // The constants of Adam (D8; Kingma & Ba 2014): the decay rates of the two

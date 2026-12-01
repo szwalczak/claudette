@@ -1617,7 +1617,7 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
   gradcheck and from the GPT-2 weights in phase 10.
 - **Data:** English and Polish. EN: Tiny Shakespeare → TinyStories. PL: Wolne Lektury, with
   the large corpus chosen in phase 8.
-- **Go:** module path `llm`, Go 1.27.3 pinned in `go.mod`.
+- **Go:** module path `tolk` (it was `llm` until 2026-12-01), Go 1.27.3 pinned in `go.mod`.
 - **Layout:** `cmd/` + `internal/`, no `src/` (see `tasks/00-foundation.md`).
 - **Data location:** `data/` (not in git), every file verified against a pinned SHA-256.
 - **Tensor:** strided views (transpose, reshape and broadcasting without copying); compute

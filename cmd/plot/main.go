@@ -31,7 +31,7 @@ import (
 	"slices"
 	"strings"
 
-	"llm/internal/plot"
+	"tolk/internal/plot"
 )
 
 // config holds the flag values and the argument.

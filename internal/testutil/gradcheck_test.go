@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // linear returns f(x) = Σᵢ cᵢxᵢ, summed in float64. For the values of these

@@ -11,12 +11,12 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt2"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // The tests of -gpt2 (D11 of tasks/10-gpt2.md).

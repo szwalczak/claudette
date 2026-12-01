@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // bf is x rounded to bf16 to nearest, a new contiguous tensor: the operand

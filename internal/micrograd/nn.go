@@ -3,7 +3,7 @@ package micrograd
 import (
 	"fmt"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Activation is the function a neuron applies to its weighted sum z.

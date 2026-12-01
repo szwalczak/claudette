@@ -6,7 +6,7 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/metal"
+	"tolk/internal/metal"
 )
 
 // Mat is N1×N2 matrices of Rows×Cols float32s in a buffer, as MatMul reads

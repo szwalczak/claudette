@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // products counts the FLOPs of a token's forward pass through m from the

@@ -11,15 +11,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"llm/internal/bigram"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer/tokentest"
-	"llm/internal/trainer"
+	"tolk/internal/bigram"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer/tokentest"
+	"tolk/internal/trainer"
 )
 
 // reported returns what TrainAndReport writes of r on c, and the log.

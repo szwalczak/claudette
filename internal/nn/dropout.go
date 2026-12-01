@@ -3,7 +3,7 @@ package nn
 import (
 	"fmt"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // Dropout is derivation 12 of tasks/07-gpt.md (D11), for a tensor of any shape.

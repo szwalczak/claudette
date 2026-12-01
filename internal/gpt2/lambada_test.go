@@ -10,11 +10,11 @@ import (
 	"testing/iotest"
 	"unicode"
 
-	"llm/internal/gpt"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/gpt"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // TestSplitLAMBADA: lm-eval's lambada_openai and _encode_pair on cases by

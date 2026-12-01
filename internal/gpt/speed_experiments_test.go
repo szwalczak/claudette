@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The experiment of step 1 of tasks/08-tinystories.md (D1, derivation 1): where
@@ -229,12 +229,12 @@ func TestAmdahl(t *testing.T) {
 // TestSampleCost and TestGenerateCost fail if that is more than maxOther of a
 // profile (logParts): a function of a part was renamed, or a new one runs.
 var sampleParts = []part{
-	{"transposes (Hᵀ, Kᵀ)", []string{"llm/internal/tensor.TransposeInto"}},
-	{"products, NEON", []string{"llm/internal/tensor.neonBlocks"}},
-	{"products, NEON of one row", []string{"llm/internal/tensor.neonRows"}},
-	{"products, Go kernel", []string{"llm/internal/tensor.matmulIKJBlock", "llm/internal/tensor.matmulBlockedCols"}},
-	{"softmaxes", []string{"llm/internal/nn.expShifted", "llm/internal/nn.causalSoftmax", "llm/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
-	{"GELU", []string{"math.tanh", "llm/internal/nn.(*GELU).Forward.func1"}},
+	{"transposes (Hᵀ, Kᵀ)", []string{"tolk/internal/tensor.TransposeInto"}},
+	{"products, NEON", []string{"tolk/internal/tensor.neonBlocks"}},
+	{"products, NEON of one row", []string{"tolk/internal/tensor.neonRows"}},
+	{"products, Go kernel", []string{"tolk/internal/tensor.matmulIKJBlock", "tolk/internal/tensor.matmulBlockedCols"}},
+	{"softmaxes", []string{"tolk/internal/nn.expShifted", "tolk/internal/nn.causalSoftmax", "tolk/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
+	{"GELU", []string{"math.tanh", "tolk/internal/nn.(*GELU).Forward.func1"}},
 	{"the heap's pages", []string{"runtime.madvise", "runtime.mmap", "runtime.memclrNoHeapPointers"}},
 	{"preemptions", []string{"runtime.asyncPreempt"}},
 }
@@ -479,7 +479,7 @@ func TestSampleParts(t *testing.T) {
 // waits are the idle threads', which a profile on more cores than one counts
 // as work (D1 of tasks/08-tinystories.md).
 var evalParts = append(slices.Clone(sampleParts),
-	part{"LayerNorm", []string{"llm/internal/nn.(*LayerNorm).Forward.func1"}},
+	part{"LayerNorm", []string{"tolk/internal/nn.(*LayerNorm).Forward.func1"}},
 	part{"copies", []string{"runtime.memmove"}},
 	part{"waits", waits},
 )

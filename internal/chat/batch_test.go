@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/gpt"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The tests of the batches (D7 of tasks/12-finetune.md), on newTemplate's

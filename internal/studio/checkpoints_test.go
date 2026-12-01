@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // stopped runs r on the corpus of dir as recipe.New and trainer.Run do, stopped

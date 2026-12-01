@@ -14,11 +14,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // distTaus are the temperatures at which item 1 of D11 of tasks/09-inference.md

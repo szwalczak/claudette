@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // vocabulary returns the characters of c in id order.

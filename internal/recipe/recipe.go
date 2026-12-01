@@ -47,13 +47,13 @@ import (
 	"strconv"
 	"time"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/mlp"
-	"llm/internal/nn"
-	"llm/internal/optim"
-	"llm/internal/tensor"
-	"llm/internal/trainer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/mlp"
+	"tolk/internal/nn"
+	"tolk/internal/optim"
+	"tolk/internal/tensor"
+	"tolk/internal/trainer"
 )
 
 // FirstTarget completes the split of D1 of tasks/04-mlp.md, whose constants

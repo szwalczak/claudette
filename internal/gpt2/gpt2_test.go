@@ -15,14 +15,14 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/safetensors"
-	"llm/internal/safetensors/safetest"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
-	"llm/internal/tokenizer"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/safetensors"
+	"tolk/internal/safetensors/safetest"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
+	"tolk/internal/tokenizer"
 )
 
 // small is the shape of step 4's random model (tasks/10-gpt2.md): V = 300 is

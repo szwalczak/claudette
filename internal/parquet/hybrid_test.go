@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // TestHybridTable decodes runs written by hand: the example of Parquet's

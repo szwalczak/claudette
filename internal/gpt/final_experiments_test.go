@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/cli"
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
-	"llm/internal/trainer"
+	"tolk/internal/cli"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
+	"tolk/internal/trainer"
 )
 
 // The experiment of step 10 of tasks/07-gpt.md: the GPT against everything, at S = 1,

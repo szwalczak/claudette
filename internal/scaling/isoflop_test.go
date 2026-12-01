@@ -12,11 +12,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // The isoFLOP runs of step 3 of tasks/11-modern.md (D10, derivation 6), and

@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // TestXORData checks the four points and their labels: −1 where the

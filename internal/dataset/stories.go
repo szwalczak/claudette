@@ -12,8 +12,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"llm/internal/fetch"
-	"llm/internal/parquet"
+	"tolk/internal/fetch"
+	"tolk/internal/parquet"
 )
 
 // The corpora of stories (D3 and D4 of tasks/08-tinystories.md). A story is

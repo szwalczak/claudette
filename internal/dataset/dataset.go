@@ -31,7 +31,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"llm/internal/fetch"
+	"tolk/internal/fetch"
 )
 
 // cleaners holds the cleaning rule of every corpus (D1). Tiny Shakespeare is

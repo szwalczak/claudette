@@ -6,10 +6,10 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/metal"
-	"llm/internal/nn"
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/metal"
+	"tolk/internal/nn"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // ins is the float32s xs as exact inputs of a kernel.

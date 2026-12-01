@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestDraw inverts the cumulative sum by hand: for the row (¼, ¼, ½) the sums

@@ -3,7 +3,7 @@ package main
 import (
 	"unicode/utf8"
 
-	"llm/internal/cli"
+	"tolk/internal/cli"
 )
 
 // stream writes a text that arrives in pieces, the bytes of one token each, a

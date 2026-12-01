@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/plot"
-	"llm/internal/recipe"
-	"llm/internal/testutil"
+	"tolk/internal/plot"
+	"tolk/internal/recipe"
+	"tolk/internal/testutil"
 )
 
 // The experiments of step 9 of tasks/07-gpt.md: what dropout gives on tokens, at

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"llm/internal/tensor"
+	"tolk/internal/tensor"
 )
 
 // NormEps is the ε of a normalization, GPT-2's (D5 of tasks/05-deep.md). It

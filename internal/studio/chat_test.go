@@ -9,17 +9,17 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/chat"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/gpt2"
-	"llm/internal/gpt2/gpt2test"
-	"llm/internal/nn"
-	"llm/internal/recipe"
-	"llm/internal/tensor"
-	"llm/internal/tokenizer"
-	"llm/internal/trainer"
+	"tolk/internal/chat"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/gpt2"
+	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/nn"
+	"tolk/internal/recipe"
+	"tolk/internal/tensor"
+	"tolk/internal/tokenizer"
+	"tolk/internal/trainer"
 )
 
 // joined returns the text of the pieces ps in a row, each special token by its

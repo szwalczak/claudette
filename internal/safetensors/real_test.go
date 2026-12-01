@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestGPT2File: the header of GPT-2's file as the Reference values of

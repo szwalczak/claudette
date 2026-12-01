@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"llm/internal/testutil"
+	"tolk/internal/testutil"
 )
 
 // TestConstant: the same rate at every step.

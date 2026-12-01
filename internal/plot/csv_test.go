@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/bigram"
+	"tolk/internal/bigram"
 )
 
 // sameFloats reports whether a and b hold the same numbers to the bit, NaN

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 var negInf = float32(math.Inf(-1))

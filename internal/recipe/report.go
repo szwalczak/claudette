@@ -8,13 +8,13 @@ import (
 	"strings"
 	"time"
 
-	"llm/internal/bigram"
-	"llm/internal/cli"
-	"llm/internal/dataset"
-	"llm/internal/gpt"
-	"llm/internal/plot"
-	"llm/internal/tensor"
-	"llm/internal/trainer"
+	"tolk/internal/bigram"
+	"tolk/internal/cli"
+	"tolk/internal/dataset"
+	"tolk/internal/gpt"
+	"tolk/internal/plot"
+	"tolk/internal/tensor"
+	"tolk/internal/trainer"
 )
 
 // Part is a line of the losses that end a report: the mean loss Nats of the

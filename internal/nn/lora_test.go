@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"llm/internal/tensor"
-	"llm/internal/testutil"
+	"tolk/internal/tensor"
+	"tolk/internal/testutil"
 )
 
 // newTestLoRA returns newTestLinear's layer, batch and probe with a LoRA of

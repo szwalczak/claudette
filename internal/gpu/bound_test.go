@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"llm/internal/metal"
-	"llm/internal/tensor"
+	"tolk/internal/metal"
+	"tolk/internal/tensor"
 )
 
 // Derivation 10's bounds, by which the tests of the row ops and of GELU

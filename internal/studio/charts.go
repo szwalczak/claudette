@@ -6,8 +6,8 @@ import (
 	"math"
 	"slices"
 
-	"llm/internal/plot"
-	"llm/internal/trainer"
+	"tolk/internal/plot"
+	"tolk/internal/trainer"
 )
 
 // maxBuckets is the most points that a series of a run's steps has on a
