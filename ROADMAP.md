@@ -147,6 +147,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 19 | The big run: Little Tolk-base          | ~50–100M parameters on ~1–1.5B tokens, a week of GPU | ⬜    |
 | 20 | Little Tolk-chat                       | SFT (and DPO) in PL and EN, translation, in the app | ⬜     |
 | 20b | Music *(side phase)*                  | A small model of scores, from MuseScore or MIDI    | ⬜      |
+| 20c | Past Llama's layout *(optional side phase)* | MoE, MLA, multi-token prediction, a longer context, GRPO, speculative decoding | ⬜ |
 | 21 | The LaTeX editor                       | LaTeX papers, their PDF and a browser; Tolk completes and translates | ⬜ |
 
 Status: ⬜ todo · 🟨 in progress · ✅ done
@@ -1432,6 +1433,10 @@ before it starts.
   `tasks/11-modern.md`, written before its runs.
 - Phase 11's options weighed again on the new data: RoPE helped there, RMSNorm and SwiGLU were
   within the noise, and one head of keys and values hurt.
+- The layout's small changes of 2024–2026, each a candidate weighed by D9's rule: QK-norm (an
+  RMSNorm on the queries and keys before their product, as in OLMo 2, Gemma 3 and Qwen 3), which
+  lets a larger rate train stably; no biases; untied embeddings of the input and the output; a
+  z-loss on the logits; WSD against the cosine; Muon on the matrices with AdamW on the rest.
 - The mix: the shares of Polish, English, code and LaTeX, judged by the whole suite, each
   language's bits per byte among them, not by one loss.
 - FIM: the share of documents trained in its order (Bavarian et al. train at half of them), and
@@ -1528,6 +1533,36 @@ listening.
 
 **Done when:** the model's samples parse and play from a MIDI file written in Go; its bits per
 event on held-out scores stand beside a bigram's.
+
+## Phase 20c: Past Llama's layout *(optional side phase)*
+
+**Concepts:** what separates the models of 2024–2026 from Llama's layout of phase 11, each
+derived on paper, written with its backward pass and gradient check, and weighed against Little
+Tolk's recipe over seeds at a fixed budget of FLOPs, not by adding layers:
+
+- **Mixture of experts:** a router's top-k of several MLPs, a shared expert, and the load
+  balanced without an auxiliary loss, by a bias in the router (DeepSeek-V3). At this machine's
+  scale, about 8 experts of a few million parameters each.
+- **Multi-head latent attention (MLA):** keys and values compressed into a latent of low rank,
+  a stronger form of phase 11's G heads of keys and values, its cache measured beside theirs.
+- **Multi-token prediction:** extra heads that predict the ids after the next (DeepSeek-V3), a
+  denser signal in training and a draft for speculative decoding.
+- **A longer context:** sliding-window attention interleaved with global layers (Gemma 3), which
+  shrinks the cache, and RoPE stretched after training (NTK, YaRN), against phase 11's rolling
+  cache (`TestRolling`).
+- **Speculative decoding:** a small model drafts, the large one checks several ids in one pass,
+  and the sampled distribution stays exactly the large model's.
+- **Reinforcement learning with a verifiable reward:** GRPO after phase 20's SFT and DPO, on
+  tasks a program can grade (arithmetic, code checked by tests).
+
+- Each item is its own step, chosen and ordered when the phase is planned; none is needed by
+  phases 13–21. The proposed order: MoE first, the largest change of the layout in these years.
+- Sources: the papers of DeepSeek-V2 and V3, Gemma 3, OLMo 2, YaRN, Leviathan et al. 2023
+  (speculative decoding), DeepSeekMath (GRPO); pinned in References when planned.
+
+**Done when:** each change taken has its derivation, its gradient check on the CPU and the GPU,
+and a comparison over seeds against Little Tolk's recipe at the same FLOPs, written before its
+runs.
 
 ## Phase 21: The LaTeX editor
 
