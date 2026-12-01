@@ -15,8 +15,7 @@ derived on paper before they are written. Every gradient is checked against fini
 Shakespeare's plays character by character, on the GPU, in 38 seconds.*
 
 Tolk is the name of the models trained here. The word means "interpreter" in Dutch, Swedish,
-Danish and Norwegian, from a Slavic root (*tъlkъ*, "interpretation"). In Ursula K. Le Guin's
-*A Wizard of Earthsea*, it is the True Speech's word for a rock.
+Danish and Norwegian, from a Slavic root (*tъlkъ*, "interpretation").
 
 ## Constraints
 
