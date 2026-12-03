@@ -21,3 +21,6 @@ site/
 .mcp.json
 rag.config.json
 .claude/settings.local.json
+
+#scientific papers
+papers
