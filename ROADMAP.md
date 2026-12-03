@@ -137,6 +137,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 11 | Modern improvements *(optional)*       | RoPE, RMSNorm, SwiGLU, mini scaling laws           | ✅      |
 | 12 | Fine-tuning                            | SFT, chat format                                   | ✅      |
 | 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | ⬜      |
+| 12c | The optimizer along the symmetries *(research side phase)* | What AdamW does where the loss cannot see; a horizontal AdamW | ⬜ |
 | 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | ⬜      |
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
 | 15 | Releasing a model with its app         | An `.app` with a model and its model card          | ⬜      |
@@ -1137,7 +1138,10 @@ warps and shared memory beside Metal's SIMD groups and threadgroup memory.
   `GOOS=windows go vet ./...` passes since phase 12's review: `testutil.MaxRSS` has no Windows
   version, so the tests that read it build on darwin and linux alone, and a Windows version of
   it, from `GetProcessMemoryInfo`'s peak, is this phase's. The CPU's product runs the generic Go
-  kernel there; it is measured, and a kernel for amd64 comes only if the numbers ask for one.
+  kernel there, at about a tenth of what a core can do, and unfused: Go fuses a multiply-add on
+  arm64 and not on amd64, so the CPU's bits differ by architecture. A kernel in AVX2 and FMA,
+  beside phase 8's NEON, gives back both the speed and arm64's bits of the product (the user's
+  decision, 2026-12-03).
 - `internal/cuda`: the driver API (`nvcuda.dll`, which NVIDIA's driver installs) and NVRTC
   (`nvrtc64_*.dll`, from the CUDA Toolkit or NVIDIA's redistributable archive), through
   `syscall`, on windows/amd64 only, with a stub elsewhere. No cuBLAS, and no CUDA runtime API.
@@ -1162,9 +1166,15 @@ warps and shared memory beside Metal's SIMD groups and threadgroup memory.
 - A rented Windows VM with a T4 (AWS's g4dn.xlarge or Azure's NC4as_T4_v3, about 0.5–0.6 USD an
   hour as of November 2026, plus Windows's licence), started for a session and stopped after it.
   New cloud accounts usually start with a GPU quota of 0, so the quota is raised first.
+- Or another machine with an NVIDIA card under Windows, which the user may find instead: an RTX
+  reached remotely, or a friend's machine (2026-12-03). The plan holds for any card of compute
+  capability 7.5 or more.
+- The user runs the commands on the Windows machine. Each run is one archive, one script and one
+  log (D2 of `tasks/12b-cuda.md`).
 - Later, if it pays: GitHub's Windows runner with a T4 (0.102 USD a minute, for organizations
   on the Team plan), to run the GPU's tests on each change; or a PC with an RTX card, which can
-  also boot Linux.
+  also boot Linux. CI without a GPU, on Windows and Linux, is not wanted for now (the user's
+  decision, 2026-12-03).
 
 **Decisions:**
 
@@ -1185,7 +1195,84 @@ warps and shared memory beside Metal's SIMD groups and threadgroup memory.
 > GPU's masked pass is checked as phase 10b's are: each window of a padded batch as alone, to the
 > bit, and the gradient within 10·Δ (`TestModelPaddedAlone`, `TestModelPadded`).
 
-Plan: `tasks/12b-cuda.md`, written when the phase starts.
+Plan: `tasks/12b-cuda.md` (written 2026-12-03): step 1 splits `internal/gpu` on the Mac alone,
+steps 2 and 3 bring Windows's CPU and the AVX2 kernel, steps 4 to 8 bring CUDA, and step 9 wraps
+up.
+
+## Phase 12c: The optimizer along the symmetries *(research side phase)*
+
+Added on 2026-12-03 at the user's request, from the side thread of `tasks/geometry.md`, which
+reads a GPT through the user's own field: foliations, warped foliations and metric diffusion.
+Research rather than a model: each step predicts a number before it measures it, and each waits
+for the user's go-ahead. It comes after phase 12b and the book's drafts, and needs only phases
+0–12's code, their checkpoints and GPT-2. It may run beside phases 13–17, none of which needs
+it; phase 18 brings Muon to the same measurements.
+
+**Concepts:** the symmetries of a GPT's parametrization foliate its parameters into leaves, each
+of one function: a head's (W_V, W_O) ↦ (W_V·A, A⁻¹·W_O) under GL(d_h), its (W_Q, W_K) under
+GL(d_h) or, with RoPE, a complex scale for each pair of channels, and LoRA's (B, A) under GL(r).
+The loss cannot see a move along a leaf; the optimizer's later path and a quantized model's
+error can. Weight decay pulls each point toward its leaf's balanced points, one orbit of the
+symmetry's compact part (O(d_h), T^{d_h/2}, O(r)), and sets the rate at which a scale-invariant
+matrix turns, as the warping factor of a warped foliation. SGD's step is orthogonal to these
+compact leaves, and an optimizer that commutes with their rotations (Muon) keeps their Haar
+measure. AdamW's rates per coordinate commute only with signed permutations, so its update has
+a part along the leaves: a drift whose invariant measure is not Haar, a privileged basis.
+
+1. **Weight decay as warping, on what we have.**
+   - Gradient flow keeps each head's balance W_VᵀW_V + b_Vᵀb_V − W_O·W_Oᵀ (and LoRA's
+     BᵀB − AAᵀ). Phase 12's fine-tunes ran at λ = 0, so there it should not move from its start,
+     GPT-2's weights or LoRA's init rebuilt from the run's seed. Decoupled decay, which skips
+     the bias, shrinks it by about (1 − η_tλ)² a step: phase 8's runs at λ = 0.1, predicted from
+     the init and the schedule. Each is read from the checkpoints; what is left is AdamW's part
+     and the finite step's.
+   - The angle by which a step turns each matrix, against √(2ηλ) (Kosson et al. 2024), on a
+     run of S that logs it: which of a pre-norm GPT's matrices are scale-invariant enough for
+     it to hold.
+2. **The part of an update along a leaf.** A head's update split into its part along the
+   O(d_h)-orbit of (W_V, W_O) and, with RoPE, along the T^{d_h/2}-orbit of (W_Q, W_K): a linear
+   system of d_h(d_h−1)/2 unknowns (d_h/2 for the torus), in closed form at balanced points.
+   Tested where the answer is known: none of SGD's update, to rounding, and all of a pure
+   rotation. Then its share of AdamW's update along a run of S.
+3. **A toy where a leaf is a circle.** A factorization V·O ≈ M with d_h = 2, trained by AdamW
+   on noisy samples: each compact leaf is a circle, and AdamW's motion on it a drift with
+   noise, whose stationary density has a closed form on a circle. The density predicted from
+   the measured drift and noise, against the histogram of the angle over many seeds. The
+   mathematics here is worked out with the user.
+4. **Is a head's basis privileged?** A head's basis means nothing to its function. If the
+   optimizer commutes with the head's rotations, so does the law of its weights, and the
+   spread of diag(W_VᵀW_V) over the head's coordinates then has a mean that the matrix's
+   eigenvalues give in closed form. The ratio of the spread to that mean over every head of a
+   model: about 1 at the init and under SGD (tested), measured for AdamW on phase 8's and 12's
+   checkpoints and on GPT-2; with RoPE, the same for each pair of channels on phase 11's M.
+5. **Horizontal AdamW.** AdamW with step 2's part removed at every step, derived and tested as
+   every optimizer has been. S at 5 seeds against AdamW by D9's rule of `tasks/11-modern.md`:
+   val, step 4's ratio, and the error of W_V and W_O rounded to int8 and int4 with a scale per
+   channel. Either outcome teaches: if it loses, AdamW's drift along the leaves was doing
+   useful work, as SOAP's rotation into a basis of the curvature suggests.
+6. *Optional:* **which tokens can win.** After ln_f the last hidden state lies on an ellipsoid
+   (the norm's sphere, scaled by γ and moved by β), and token i wins on a cell of an
+   arrangement of round spheres on it, which the de Sitter model of the sphere's conformal
+   geometry describes (Czarnecki–Walczak 2013). A row grown at the mean of C, as phase 12 grew
+   the chat tokens, can never win: its logit is the mean of the others. Whether a token can
+   win is settled from both sides, "never" by a convex relaxation to the ball and "can" by a
+   point found on the sphere: the chat tokens before and after phase 12's fine-tune, then
+   GPT-2's 50,257 (Grivas et al. 2022 found such tokens rare).
+7. *Optional:* **seeds modulo symmetry.** Two seeds of S compared on the leaf space, heads
+   aligned by O(d_h) and units by a linear assignment, with the loss along the straight path
+   between them before and after (Entezari et al. 2021; Git Re-Basin). LoRA's leaf space under
+   O(r) carries the Bures–Wasserstein distance, by which phase 12's three seeds of LoRA
+   compare. It needs our own SVD (Jacobi's) and Hungarian algorithm.
+
+**Done when:** steps 1–5 each report a number predicted before it was measured, beside a test
+where the answer is known; horizontal AdamW is weighed against AdamW by D9's rule;
+`tasks/12c-symmetry.md` says what held and what did not.
+
+**Open:** whether steps 6 and 7 are taken; what the literature already has for each step, checked
+before the plan, since the side thread's references are from memory.
+
+Plan: `tasks/12c-symmetry.md`, written when the phase starts; the derivations so far are in
+`tasks/geometry.md` (4.3, 4.6 and 4.8).
 
 ## Phase 13: Conversation
 
@@ -1437,6 +1524,8 @@ before it starts.
   RMSNorm on the queries and keys before their product, as in OLMo 2, Gemma 3 and Qwen 3), which
   lets a larger rate train stably; no biases; untied embeddings of the input and the output; a
   z-loss on the logits; WSD against the cosine; Muon on the matrices with AdamW on the rest.
+  If phase 12c ran, its horizontal AdamW is a candidate too, and Muon's part along the leaves
+  is measured as AdamW's was there.
 - The mix: the shares of Polish, English, code and LaTeX, judged by the whole suite, each
   language's bits per byte among them, not by one loss.
 - FIM: the share of documents trained in its order (Bavarian et al. train at half of them), and
