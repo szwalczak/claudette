@@ -469,3 +469,123 @@ func matrixSizes(r recipe.Recipe) map[string]int {
 	}
 	return sizes
 }
+
+// orbitWindows are the stretches of S27's steps over which step 2 reads the
+// logged run's Drift: step 1's windows of ‖u‖², the warmup's first hundred
+// steps, its rest, the peak's first stretch and the cosine's descent, and
+// the last hundred.
+var orbitWindows = [][2]int{{0, 100}, {100, 330}, {330, 1000}, {1000, 3300}, {3200, 3300}}
+
+// headNulls returns Null of a head's values and of its scores in a GPT of
+// the recipe r's width and heads (symmetry.Pair.Null, which reads only the
+// shapes), the scores' on RoPE's torus if r has it.
+func headNulls(r recipe.Recipe) (values, scores float64) {
+	d, dh := r.Emb, r.Emb/r.Heads
+	v := symmetry.Pair{X: make([]float64, (d+1)*dh), Y: make([]float64, dh*d), N: d + 1, K: dh, M: d}
+	s := symmetry.Pair{X: make([]float64, (d+1)*dh), Y: make([]float64, dh*(d+1)), N: d + 1, K: dh, M: d + 1, Torus: r.Pos == gpt.PosRoPE}
+	return v.Null(), s.Null()
+}
+
+// TestHeadNulls: headNulls at S27's shape gives the plan's reference values,
+// 496/8224 for the values and 496/8256 for the scores, and with RoPE the
+// scores' torus, 16/8256.
+func TestHeadNulls(t *testing.T) {
+	r := warpingJob().Recipe
+	if v, s := headNulls(r); v != 496.0/8224 || s != 496.0/8256 {
+		t.Errorf("S27: Null %v and %v, want 496/8224 and 496/8256", v, s)
+	}
+	r.Pos = gpt.PosRoPE
+	if v, s := headNulls(r); v != 496.0/8224 || s != 16.0/8256 {
+		t.Errorf("S27 with RoPE: Null %v and %v, want 496/8224 and 16/8256", v, s)
+	}
+}
+
+// TestWarpingOrbit (step 2 of tasks/12c-symmetry.md, along a run): the
+// logged run's Drift of every pair at every step, Watch's share, first and
+// sin2 columns, from warpingJob's files, which it trains as TestWarping does
+// if they are not there. Per kind of pair and window of steps, the least,
+// median and largest over the heads of each head's mean over the window of
+// share/Null, First/Null, sin²θ and share over step 2's model
+// (1 − sin²θ)·First + sin²θ·Null; and the share of pair-steps above Null.
+// With LLM_CHARTS, the medians over the heads of share/Null and of sin²θ
+// against the step (orbit-share.svg). The numbers are a measurement: it
+// fails only if the files cannot be read.
+func TestWarpingOrbit(t *testing.T) {
+	testutil.LongExperiment(t)
+	h := newHarnessIn(t, warpingDir, s27())
+	h.wrap = watchWrapper
+	j := warpingJob()
+	h.must(t, j)
+	w, err := readWatch(filepath.Join(h.dir, j.Name) + "-watch.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nv, ns := headNulls(j.Recipe)
+	steps := len(w.cols["step"])
+	var series []plot.Series
+	for _, kind := range []struct {
+		name string
+		null float64
+	}{{"values", nv}, {"scores", ns}} {
+		var share, first, sin2, model [][]float64 // per head, per step
+		for _, name := range w.names {
+			base, ok := strings.CutSuffix(name, ".share")
+			if !ok || !strings.HasPrefix(base, kind.name+".") {
+				continue
+			}
+			s, f, q := w.cols[name], w.cols[base+".first"], w.cols[base+".sin2"]
+			sn, fn, ms := make([]float64, steps), make([]float64, steps), make([]float64, steps)
+			for i := range ms {
+				sn[i], fn[i], ms[i] = s[i]/kind.null, f[i]/kind.null, s[i]/((1-q[i])*f[i]+q[i]*kind.null)
+			}
+			share, first, sin2, model = append(share, sn), append(first, fn), append(sin2, q), append(model, ms)
+		}
+		var above int
+		for _, s := range share {
+			for _, x := range s {
+				if x > 1 {
+					above++
+				}
+			}
+		}
+		t.Logf("%s ×%d: Null %.4g; %d of %d pair-steps above Null. Each head's mean over a window, least / median / largest over the heads:",
+			kind.name, len(share), kind.null, above, len(share)*steps)
+		for _, win := range orbitWindows {
+			row := fmt.Sprintf("  steps %4d–%4d:", win[0], win[1]-1)
+			for _, col := range []struct {
+				name string
+				xs   [][]float64
+			}{{"share/Null", share}, {"First/Null", first}, {"sin²θ", sin2}, {"share/model", model}} {
+				var means []float64
+				for _, xs := range col.xs {
+					means = append(means, mean(xs, win[0], win[1]))
+				}
+				lo, mid, hi := quantile3(means)
+				row += fmt.Sprintf("  %s %.3g / %.3g / %.3g", col.name, lo, mid, hi)
+			}
+			t.Logf("%s", row)
+		}
+		series = append(series, plot.Series{Name: kind.name + " share/Null", Y: medianOverHeads(share)}, plot.Series{Name: kind.name + " sin²θ", Y: medianOverHeads(sin2)})
+	}
+	xs := make([]float64, steps)
+	for s := range xs {
+		xs[s] = float64(s)
+	}
+	testutil.DrawChart(t, "orbit-share", func(out io.Writer) error {
+		return plot.Lines(out, "AdamW's step along the leaf: S27 at seed 1, the median head", "step", "share/Null and sin²θ", xs, series)
+	})
+}
+
+// medianOverHeads returns, at each step, the median over the heads of
+// xs[head][step].
+func medianOverHeads(xs [][]float64) []float64 {
+	med := make([]float64, len(xs[0]))
+	at := make([]float64, len(xs))
+	for s := range med {
+		for h := range xs {
+			at[h] = xs[h][s]
+		}
+		_, med[s], _ = quantile3(at)
+	}
+	return med
+}

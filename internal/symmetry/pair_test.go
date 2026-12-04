@@ -295,6 +295,14 @@ func TestPairPanics(t *testing.T) {
 	testutil.MustPanicWith(t, "omega", "symmetry: Tangent: 2 numbers, want k² = 4", func() { p.Tangent(make([]float64, 2)) })
 	testutil.MustPanicWith(t, "act", "symmetry: Act: 4 and 3 numbers, want k² = 4", func() { p.Act(make([]float64, 4), make([]float64, 3)) })
 	testutil.MustPanicWith(t, "algebra", "symmetry: InAlgebra: 3 numbers, want k² = 4", func() { p.InAlgebra(make([]float64, 3)) })
+	six, seven := make([]float64, 6), make([]float64, 7)
+	testutil.MustPanicWith(t, "drift's U_X", "symmetry: Drift: a velocity of 7 and 6 numbers", func() { p.Drift(seven, six, six, six) })
+	testutil.MustPanicWith(t, "drift's U_Y", "symmetry: Drift: a velocity of 6 and 7 numbers", func() { p.Drift(six, seven, six, six) })
+	testutil.MustPanicWith(t, "drift's M_X", "symmetry: Drift: a velocity of 7 and 6 numbers", func() { p.Drift(six, six, seven, six) })
+	testutil.MustPanicWith(t, "drift's M_Y", "symmetry: Drift: a velocity of 6 and 7 numbers", func() { p.Drift(six, six, six, seven) })
+	bad := Pair{X: make([]float64, 5), Y: six, N: 3, K: 2, M: 3}
+	testutil.MustPanicWith(t, "null", "symmetry: Null: X of 5", func() { bad.Null() })
+	testutil.MustPanicWith(t, "null's variance", "symmetry: NullVariance: X of 5", func() { bad.NullVariance() })
 	for _, bad := range []Pair{
 		{X: nil, Y: make([]float64, 6), N: 0, K: 2, M: 3},
 		{X: nil, Y: nil, N: 3, K: 0, M: 3},

@@ -13,6 +13,11 @@
 //   - the part of a velocity along the compact orbit through a pair, O(k) or
 //     with RoPE the torus T^{d_h/2}, in closed form (Orbit, derivations 3 and
 //     4), the orbit's tangent (Tangent) and the group's action (Act)
+//   - what a step of an optimizer does along the leaves: the balance's change
+//     in its three parts (BalanceStep, derivation 2), what Adam's step puts
+//     along the orbit beside its first moment's and the isotropic null
+//     (Drift, Null), a run's every step measured (Watch, Matrices), and
+//     what decay alone predicts (Shrink, AnglePath, derivations 2 and 5)
 //   - the numerics they need, our own: cyclic Jacobi for a symmetric matrix's
 //     eigenvalues and one-sided Jacobi for the SVD (Eigen, SVD, derivation
 //     12), and orthogonal matrices drawn from Haar measure (Haar)

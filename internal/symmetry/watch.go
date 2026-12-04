@@ -32,14 +32,19 @@ import (
 //     decay of a matrix), summed over the steps watched, with their Floors,
 //     and D after the step, so that D_{t+1} − D_0 = Σ Optimizer + Σ Decay +
 //     Σ Finite within Σ Floor (derivation 2). D_0 is the balance before the
-//     first step that Watch takes: a run's init, or the point it resumed at.
+//     first step that Watch takes: a run's init, or the point it resumed at;
+//
+//   - every head's two pairs again: what the step puts along the leaf
+//     through each (Pair.Drift of Adam's direction and its first moment m,
+//     step 2 of tasks/12c-symmetry.md).
 //
 // Each step writes one CSV row: step, the step's index from 0 as a Schedule
 // counts it; lr; then for each matrix name.norm, name.u, name.cos and
 // name.angle, of the weights before the step; then for each pair name.dD,
 // ‖D_{t+1} − D_0‖, name.opt, name.decay and name.finite, the Frobenius norms
 // of the three sums through this step, name.res, ‖D_{t+1} − D_0 − Σ parts‖,
-// and name.floor, Σ Floor through this step. The pairs are named
+// name.floor, Σ Floor through this step, and name.share, name.first and
+// name.sin2, the step's Drift at the weights before it. The pairs are named
 // values.l.h and scores.l.h, the matrices as Matrices names them. Every
 // number is written in the shortest form that reads back as the same
 // float64.
@@ -72,12 +77,8 @@ type Watch struct {
 // heads' pairs are read from them.
 func NewWatch(a *optim.Adam, m *gpt.Model, w io.Writer) *Watch {
 	layoutOf("NewWatch", m) // GQA and LoRA panic here
-	ps := a.Params()
-	x := &Watch{adam: a, model: m, index: make(map[*nn.Param]int, len(ps)), dir: make([][]float64, len(ps))}
-	for k, p := range ps {
-		x.index[p] = k
-		x.dir[k] = make([]float64, len(p.W.Data))
-	}
+	x := &Watch{adam: a, model: m}
+	x.index, x.dir = places(a.Params())
 	names, mats := Matrices(m)
 	for i, p := range mats {
 		k, ok := x.index[p]
@@ -96,6 +97,16 @@ func NewWatch(a *optim.Adam, m *gpt.Model, w io.Writer) *Watch {
 		x.out = csv.NewWriter(w)
 	}
 	return x
+}
+
+// places returns the place of each of ps among them, and a zero direction
+// of each one's size: an Adam's parameters, and Moments' buffers for them.
+func places(ps []*nn.Param) (map[*nn.Param]int, [][]float64) {
+	index, dir := make(map[*nn.Param]int, len(ps)), make([][]float64, len(ps))
+	for k, p := range ps {
+		index[p], dir[k] = k, make([]float64, len(p.W.Data))
+	}
+	return index, dir
 }
 
 // Matrices returns the weight matrices of m that Watch measures, and their
@@ -145,6 +156,9 @@ func (x *Watch) pairs() []Pair { return flatten(Heads(x.model)) }
 // direction returns Moments' direction of the parameter p, one of the Adam's.
 func (x *Watch) direction(p *nn.Param) []float64 { return x.dir[x.index[p]] }
 
+// first returns the first moment m of the parameter p, one of the Adam's.
+func (x *Watch) first(p *nn.Param) []float32 { return x.adam.FirstMoment(x.index[p]) }
+
 // Step takes the Adam's step at the rate lr, measuring it before the
 // weights move, and writes its row.
 func (x *Watch) Step(lr float32) {
@@ -155,9 +169,11 @@ func (x *Watch) Step(lr float32) {
 	}
 	eta := float64(lr)
 	parts := make([]Parts, len(before))
-	dirs := flatten(heads(x.model, x.direction))
+	drifts := make([]Drift, len(before))
+	dirs, firsts := flatten(heads(x.model, x.direction)), flatten(heads(x.model, x.first))
 	tensor.ParallelFor(len(before), func(i int) {
 		parts[i] = before[i].BalanceStep(dirs[i].X, dirs[i].Y, eta, x.lambda)
+		drifts[i] = before[i].Drift(dirs[i].X, dirs[i].Y, firsts[i].X, firsts[i].Y)
 	})
 	row := []string{strconv.Itoa(x.step), format(eta)}
 	ps := x.adam.Params()
@@ -170,7 +186,8 @@ func (x *Watch) Step(lr float32) {
 	after := x.pairs()
 	stats := make([][]string, len(after))
 	tensor.ParallelFor(len(after), func(i int) {
-		stats[i] = x.add(i, parts[i], after[i])
+		d := drifts[i]
+		stats[i] = append(x.add(i, parts[i], after[i]), format(d.Share), format(d.First), format(d.Sin2))
 	})
 	for _, s := range stats {
 		row = append(row, s...)
@@ -213,7 +230,7 @@ func (x *Watch) start(before []Pair) {
 	}
 	_, names := HeadPairs(Heads(x.model))
 	for _, n := range names {
-		header = append(header, n+".dD", n+".opt", n+".decay", n+".finite", n+".res", n+".floor")
+		header = append(header, n+".dD", n+".opt", n+".decay", n+".finite", n+".res", n+".floor", n+".share", n+".first", n+".sin2")
 	}
 	x.write(header)
 }

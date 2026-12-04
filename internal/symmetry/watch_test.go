@@ -112,11 +112,24 @@ func TestWatchSameBits(t *testing.T) {
 	}
 }
 
+// perMatrix and perPair are the columns that Watch's contract writes for each
+// matrix and each pair, after step and lr: a matrix's norm, u, cos and angle,
+// a pair's six of the balance and then its Drift's share, first and sin2.
+const (
+	perMatrix = 4
+	perPair   = 9
+)
+
+// pairColumn returns the column of pair p's first number in a row of
+// Watch's CSV for a model of mats matrices; p = the number of pairs gives
+// the row's length.
+func pairColumn(mats, p int) int { return 2 + perMatrix*mats + perPair*p }
+
 // checkWatchCSV holds a Watch's CSV of watchSteps steps of the small GPT c:
 // the header's columns, one row per step numbered from 0, a rate in (0,
 // 10⁻²], cosines in [−1, 1], angles in [0, π], and on every pair at every
 // step the identity of derivation 2, res ≤ floor, the residual of the sums
-// within their Floors.
+// within their Floors, and a Drift of shares and sin² in [0, 1].
 func checkWatchCSV(t *testing.T, c gpt.Config, file []byte) {
 	t.Helper()
 	rows, err := csv.NewReader(bytes.NewReader(file)).ReadAll()
@@ -126,12 +139,17 @@ func checkWatchCSV(t *testing.T, c gpt.Config, file []byte) {
 	m := newModel(c, 1)
 	names, _ := Matrices(m)
 	pairs := 2 * c.L * c.Heads
-	if want := 2 + 4*len(names) + 6*pairs; len(rows) != watchSteps+1 || len(rows[0]) != want {
+	if want := pairColumn(len(names), pairs); len(rows) != watchSteps+1 || len(rows[0]) != want {
 		t.Fatalf("%+v: %d rows of %d columns, want %d of %d", c, len(rows), len(rows[0]), watchSteps+1, want)
 	}
 	h := rows[0]
-	if h[0] != "step" || h[1] != "lr" || h[2] != "C.norm" || h[5] != "C.angle" || h[len(h)-6] != "scores.1.3.dD" || h[len(h)-1] != "scores.1.3.floor" {
+	if h[0] != "step" || h[1] != "lr" || h[2] != "C.norm" || h[5] != "C.angle" {
 		t.Errorf("%+v: the header %v", c, h)
+	}
+	for j, s := range []string{"dD", "opt", "decay", "finite", "res", "floor", "share", "first", "sin2"} {
+		if got := h[len(h)-perPair+j]; got != "scores.1.3."+s {
+			t.Errorf("%+v: the last pair's column %d is %q, want scores.1.3.%s", c, j, got, s)
+		}
 	}
 	var worst float64
 	for s, row := range rows[1:] {
@@ -145,14 +163,19 @@ func checkWatchCSV(t *testing.T, c gpt.Config, file []byte) {
 			t.Errorf("%+v: row %d is step %v at the rate %v", c, s, v[0], v[1])
 		}
 		for j := range names {
-			cos, angle := v[2+4*j+2], v[2+4*j+3]
+			cos, angle := v[2+perMatrix*j+2], v[2+perMatrix*j+3]
 			if !(cos >= -1 && cos <= 1) || !(angle >= 0 && angle <= math.Pi) {
 				t.Errorf("%+v, step %d, %s: cos %v and angle %v", c, s, names[j], cos, angle)
 			}
 		}
 		for p := range pairs {
-			at := 2 + 4*len(names) + 6*p
+			at := pairColumn(len(names), p)
 			res, floor := v[at+4], v[at+5]
+			for _, x := range v[at+6 : at+perPair] {
+				if !(x >= 0 && x <= 1) {
+					t.Errorf("%+v, step %d, %s: share, first and sin² %v, want each in [0, 1]", c, s, strings.TrimSuffix(h[at], ".dD"), v[at+6:at+perPair])
+				}
+			}
 			worst = max(worst, res/floor)
 			if !(res <= floor) {
 				t.Errorf("%+v, step %d, %s: res %.3g, want ≤ floor %.3g", c, s, strings.TrimSuffix(h[at], ".dD"), res, floor)
@@ -169,7 +192,11 @@ func checkWatchCSV(t *testing.T, c gpt.Config, file []byte) {
 // atan2(‖w ∧ w'‖, w·w'), within the rounding of the stored w': its
 // tangent moves by at most u₃₂·‖w'‖/‖w‖ relative to the turn, so the
 // tolerance is 4·u₃₂·‖w‖/(η‖u‖) of the angle, plus 10⁻¹². Start's D_0 is the
-// balance before; Sums' parts add to D after − D_0 within Σ Floor.
+// balance before; Sums' parts add to D after − D_0 within Σ Floor. Each
+// pair's share, first and sin² are its Drift at the weights before, of
+// Moments' direction and the Adam's m, to the bit; and since the first
+// moment of a first step is (1 − β₁)·g, its First is a gradient's, within
+// step 0's bound 2(c·u₃₂·s)²/(p_min·‖G‖²) (TestMomentOfGradient).
 func TestWatchMeasures(t *testing.T) {
 	c := models[0]
 	m := newModel(c, 1)
@@ -196,9 +223,9 @@ func TestWatchMeasures(t *testing.T) {
 	}
 	eta := float64(float32(lr))
 	for i, p := range mats {
-		got := make([]float64, 4)
+		got := make([]float64, perMatrix)
 		for j := range got {
-			got[j], _ = strconv.ParseFloat(rows[1][2+4*i+j], 64)
+			got[j], _ = strconv.ParseFloat(rows[1][2+perMatrix*i+j], 64)
 		}
 		before, after := float64s(befores[i]), float64s(p.W.Data)
 		u := w.dir[w.index[p]]
@@ -212,6 +239,7 @@ func TestWatchMeasures(t *testing.T) {
 			t.Errorf("%s: angle %.6g, the weights turned by %.6g, want within %.3g", names[i], got[3], turn, tol)
 		}
 	}
+	grads, dirs, firsts := flatten(HeadGrads(m)), flatten(heads(m, w.direction)), flatten(heads(m, w.first))
 	after := flatten(Heads(m))
 	for i, p := range pairs {
 		d0 := p.Balance()
@@ -221,6 +249,18 @@ func TestWatchMeasures(t *testing.T) {
 		s := w.Sums()[i]
 		if res := norm(minus(minus(after[i].Balance(), d0), s.Sum())); !(res <= s.Floor) {
 			t.Errorf("pair %d: ‖D' − D_0 − Σ parts‖ = %.3g, want ≤ %.3g", i, res, s.Floor)
+		}
+		at := pairColumn(len(mats), i)
+		var got [3]float64
+		for j := range got {
+			got[j], _ = strconv.ParseFloat(rows[1][at+6+j], 64)
+		}
+		d := p.Drift(dirs[i].X, dirs[i].Y, firsts[i].X, firsts[i].Y)
+		if got != [3]float64{d.Share, d.First, d.Sin2} {
+			t.Errorf("pair %d: share, first and sin² %v, want the Drift %+v", i, got, d)
+		}
+		if top := gradientShareTop(&p, &grads[i]); !(d.First <= top) {
+			t.Errorf("pair %d: the first moment's share %.3g at the first step, want a gradient's, ≤ %.3g", i, d.First, top)
 		}
 	}
 }

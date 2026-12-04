@@ -160,6 +160,31 @@ func TestApplyDirection(t *testing.T) {
 	}
 }
 
+// TestFirstMoment: FirstMoment is the Adam's own m of each parameter, the
+// slice that its steps write: after Moments of a first step it holds the
+// float32 rounding of (1 − β₁)·g, and after a second step Step's moments.
+func TestFirstMoment(t *testing.T) {
+	rng := tensor.NewRNG(4)
+	params := []*nn.Param{param(rng, 2, 3), param(rng, 3)}
+	o := NewAdamW(params, AdamBeta1, AdamBeta2, 0.1)
+	o.Moments(directions(params))
+	for k, p := range params {
+		m := o.FirstMoment(k)
+		for i, g := range p.Grad.Data {
+			if want := float32((1 - AdamBeta1) * float64(g)); m[i] != want {
+				t.Errorf("parameter %d [%d]: m = %v after one step, want %v", k, i, m[i], want)
+			}
+		}
+	}
+	redraw(rng, params)
+	o.Step(1e-2)
+	for k := range params {
+		if m := o.FirstMoment(k); &m[0] != &o.m[k][0] || !slices.Equal(m, o.m[k]) {
+			t.Errorf("parameter %d: FirstMoment is not the Adam's own m after Step", k)
+		}
+	}
+}
+
 // TestMomentsPanics: Moments refuses directions that are not one of every
 // parameter's size, and Apply a parameter that o does not have or a
 // direction of another size; neither changes the moments or the weights.
@@ -178,6 +203,8 @@ func TestMomentsPanics(t *testing.T) {
 		{"Apply, parameter −1", "optim: Apply:", func() { o.Apply(-1, 0.1, make([]float64, 6)) }},
 		{"Apply, parameter 2", "optim: Apply:", func() { o.Apply(2, 0.1, make([]float64, 3)) }},
 		{"Apply, a long direction", "optim: Apply:", func() { o.Apply(1, 0.1, make([]float64, 4)) }},
+		{"FirstMoment, parameter −1", "optim: FirstMoment:", func() { o.FirstMoment(-1) }},
+		{"FirstMoment, parameter 2", "optim: FirstMoment:", func() { o.FirstMoment(2) }},
 	} {
 		testutil.MustPanicWith(t, tt.name, tt.prefix, tt.call)
 	}

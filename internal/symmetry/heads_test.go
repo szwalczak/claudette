@@ -18,6 +18,15 @@ import (
 // 0's Results from the float32 sums that the two terms of N(G) go through.
 const momentC = 100
 
+// gradientShareTop returns step 0's bound on the share along the orbit through
+// p of a float32 gradient g: 2·(c·u₃₂·s)²/(p_min·‖G‖²), c = momentC, s =
+// ‖X‖‖G_X‖ + ‖G_Y‖‖Y‖ and p_min the low end of extremes (TestMomentOfGradient).
+func gradientShareTop(p, g *Pair) float64 {
+	bound := momentC * u32 * (norm(p.X)*norm(g.X) + norm(g.Y)*norm(p.Y))
+	low, _ := extremes(p)
+	return 2 * bound * bound / (low * (dot(g.X, g.X) + dot(g.Y, g.Y)))
+}
+
 // config returns the small GPT of the tests: d = 32, H = 4 (d_h = 8), L = 2,
 // T = 8, at dropout 0, where every symmetry holds for every batch
 // (derivation 1).
@@ -245,8 +254,7 @@ func TestMomentOfGradient(t *testing.T) {
 			_, sq := p.Orbit(g.X, g.Y)
 			gg := dot(g.X, g.X) + dot(g.Y, g.Y)
 			share = max(share, sq/gg)
-			low, _ := extremes(p)
-			if top := 2 * bound * bound / (low * gg); !(sq/gg <= top) {
+			if top := gradientShareTop(p, g); !(sq/gg <= top) {
 				t.Errorf("%+v, %s: the gradient's share along the orbit is %.3g, want ≤ %.3g", c, names[i], sq/gg, top)
 			}
 		}

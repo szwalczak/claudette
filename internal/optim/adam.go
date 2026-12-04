@@ -198,6 +198,19 @@ func (o *Adam) l2(p *nn.Param) float64 {
 // Params returns the parameters that o updates, the slice it was built with.
 func (o *Adam) Params() []*nn.Param { return o.params }
 
+// FirstMoment returns m of parameter k as the last step left it, Step's or
+// Moments': o's own slice, which the caller must not change. Its direction
+// m̂ = m/(1 − β₁ᵗ) is the step's before the division by √v̂ + ε, so it tells
+// what the preconditioner turned (step 2 of tasks/12c-symmetry.md).
+//
+// Panics unless k is a parameter of o.
+func (o *Adam) FirstMoment(k int) []float32 {
+	if k < 0 || k >= len(o.params) {
+		panic(fmt.Sprintf("optim: FirstMoment: parameter %d of %d", k, len(o.params)))
+	}
+	return o.m[k]
+}
+
 // Steps returns t, the steps taken: those of Step, and of the state that
 // UnmarshalBinary set. BF16's stochastic bits read it (D12 of
 // tasks/11-modern.md).
