@@ -121,7 +121,16 @@ func rotation(app, aqq, apq float64) (c, s, t float64) {
 // them orthogonal, and V the same way. It turns unless |γ| ≤ √r·u·√(αβ)
 // (LAPACK's dgesvj uses the same, from memory): γ is recomputed each time,
 // and its rounding for orthogonal columns is about u/√2 of √(αβ), a few times
-// below it. Then
+// below it. It stops after a sweep that turns nothing, or whose turns were all
+// of columns orthogonal within the floor (r + 2)·u: columns whose entries each
+// lie within u of an exactly orthogonal pair have |x·y| ≤ 2u·‖x‖‖y‖, and the
+// dot product's r roundings add r·u·‖x‖‖y‖ (Higham's γ_r), so a γ below the
+// floor cannot tell them from orthogonal and a turn by it only stirs the
+// rounding. With few terms that rounding can sit above √r·u, and the turns
+// then flip γ's sign without end: 2×2 cores of step 3's toy did at 1.73·u,
+// and between 2.19·u and 2.46·u, the latter past dgesvj's second rule too
+// (|γ|/√(αβ) ≤ √c·√r·u and c·|γ|/√(αβ)·|s| ≤ √r·u, from memory), which cycled
+// on 330 of 2·10⁷ cores like the toy's where the floor cycles on none. Then
 // s_j = ‖a_j‖ and U's column a_j/s_j. A column of exactly 0 gives s_j = 0, and
 // U's column is completed by Gram–Schmidt from the standard basis, so U stays
 // orthonormal. a is left as it is.
@@ -148,6 +157,7 @@ func SVD(a []float64, r, c int) (uu, s, v []float64) {
 			panic(fmt.Sprintf("symmetry: SVD: no convergence in %d sweeps at %d×%d", maxSweeps, r, c))
 		}
 		turned := false
+		var worst float64 // the sweep's largest |γ|/√(αβ) of a turn
 		for p := range c {
 			for q := p + 1; q < c; q++ {
 				var alpha, beta, gamma float64
@@ -160,11 +170,12 @@ func SVD(a []float64, r, c int) (uu, s, v []float64) {
 				}
 				turned = true
 				cs, sn, _ := rotation(alpha, beta, gamma)
+				worst = max(worst, math.Abs(gamma)/(math.Sqrt(alpha)*math.Sqrt(beta)))
 				turn(w, r, c, p, q, cs, sn)
 				turn(v, c, c, p, q, cs, sn)
 			}
 		}
-		if !turned {
+		if !turned || worst <= float64(r+2)*u {
 			break
 		}
 	}

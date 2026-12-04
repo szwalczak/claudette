@@ -40,6 +40,15 @@ func Haar(rng *tensor.RNG, k int) []float64 {
 	return q
 }
 
+// gaussian returns n draws of rng.Normal times scale.
+func gaussian(rng *tensor.RNG, n int, scale float64) []float64 {
+	x := make([]float64, n)
+	for i := range x {
+		x[i] = scale * rng.Normal()
+	}
+	return x
+}
+
 // identity returns the k×k identity matrix.
 func identity(k int) []float64 {
 	m := make([]float64, k*k)

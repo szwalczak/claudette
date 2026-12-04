@@ -14,15 +14,6 @@ import (
 // derivations 1, 3 and 4 of tasks/12c-symmetry.md, with the tolerances that
 // step 0's Results fixed before the tests ran.
 
-// gaussian returns n draws of rng.Normal times scale.
-func gaussian(rng *tensor.RNG, n int, scale float64) []float64 {
-	x := make([]float64, n)
-	for i := range x {
-		x[i] = scale * rng.Normal()
-	}
-	return x
-}
-
 // randomPair returns a pair of Gaussian X (n×k) and Y (k×m).
 func randomPair(rng *tensor.RNG, n, k, m int, torus bool) Pair {
 	return Pair{X: gaussian(rng, n*k, 1), Y: gaussian(rng, k*m, 1), N: n, K: k, M: m, Torus: torus}

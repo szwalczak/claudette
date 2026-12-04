@@ -266,6 +266,56 @@ func TestSVDClosedForms(t *testing.T) {
 	}
 }
 
+// TestSVDRoundingCycle: the 2×2 cores of step 3's toy on which SVD turned
+// forever: the first with only its first rule, γ flipping between
+// ±1.73·u·√(αβ) by sines of ±1.3·10⁻¹⁶; the other twelve, from twelve of the
+// 20 long runs at η = 0.1, past dgesvj's second rule too, γ between 2.19·u and
+// 2.46·u. Then a million cores like the toy's, on about 16 of which that rule
+// cycles, and 200,000 Gaussian matrices of two rows or two columns: each
+// within checkSVD's bounds and without a panic.
+func TestSVDRoundingCycle(t *testing.T) {
+	for i, bits := range [][4]uint64{
+		{0x3ff753955362c6e3, 0xbfde40ae240f2a2e, 0xbfdff6ed1f5ce173, 0x3ff8a5e575b21608},
+		{0x3ff1792bf9c4163c, 0xbfd830429a770840, 0xbfd5a1b3d72558a6, 0x3ff1eb647b50a077},
+		{0x3ff1933d4223c562, 0xbfde22d3a683ca6f, 0xbfd48966d68f1065, 0x3ff26666245665e5},
+		{0x3ff22676869102d2, 0x3fd76c7a41712366, 0x3fdb60f8fe990fc8, 0x3ff22e9caf00f47b},
+		{0x3ff2f5e6ad1329a4, 0x3fd67e2871f82fb4, 0x3fd41452878100e6, 0x3ff22077d88ec66f},
+		{0x3ff258e71df6b3f4, 0x3fe082ad526a344f, 0x3fcc6c41ea1888a0, 0x3ff316f9d26e73ba},
+		{0x3ff2f0af2188d56c, 0xbfcc49362147652c, 0xbfe072b44cf9fec6, 0x3ff0b93c1571b972},
+		{0x3ff2029af8bf25d7, 0xbfdfb1ece6d0974e, 0xbfd05cae68742d7d, 0x3ff35943d7fe3331},
+		{0x3ff2690a31d44819, 0x3fd98e37099a9db5, 0x3fd6f4a46cb7b2c6, 0x3ff28905a326d1d9},
+		{0x3ff3ad9f13247595, 0x3fcb034eb2e29ef3, 0x3fdf32d68b7c1485, 0x3ff1047a0bcd0a07},
+		{0x3ff1dd844240acf7, 0x3fdd23805470ef05, 0x3fd1e209b29261da, 0x3ff2ef1c13eb3065},
+		{0x3ff2fef84621bd85, 0x3fd63746d6493f5a, 0x3fdb68f0ee40a022, 0x3ff38a86e6d63419},
+		{0x3ff224fd3c2ee4fb, 0x3fdd465120ca79fb, 0x3fd1e98618d1a246, 0x3ff3b03098118964},
+	} {
+		core := make([]float64, 4)
+		for j, b := range bits {
+			core[j] = math.Float64frombits(b)
+		}
+		checkSVD(t, fmt.Sprintf("the toy's core %d", i), core, 2, 2, nil)
+	}
+	rng := tensor.NewRNG(9)
+	for i := range 1000000 {
+		z := gaussian(rng, 4, 1)
+		core := []float64{1.1 + 0.15*z[0], 0.35 * z[1], 0.35 * z[2], 1.1 + 0.15*z[3]}
+		checkSVD(t, fmt.Sprintf("a core like the toy's, %d", i), core, 2, 2, nil)
+		if t.Failed() {
+			return
+		}
+	}
+	for i := range 200000 {
+		r, c := 2, 2+i%3
+		if i%2 == 1 {
+			r, c = c, r
+		}
+		checkSVD(t, fmt.Sprintf("Gaussian %d, %d×%d", i, r, c), gaussian(rng, r*c, 1), r, c, nil)
+		if t.Failed() {
+			return
+		}
+	}
+}
+
 // firstColumns returns the first n columns of the rows×cols matrix q.
 func firstColumns(q []float64, rows, n int) []float64 {
 	cols := len(q) / rows
