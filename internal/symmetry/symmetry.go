@@ -18,6 +18,15 @@
 //     along the orbit beside its first moment's and the isotropic null
 //     (Drift, Null), a run's every step measured (Watch, Matrices), and
 //     what decay alone predicts (Shrink, AnglePath, derivations 2 and 5)
+//   - a toy pair whose leaf is a circle, its AdamW and its angle (Toy, ToyRun,
+//     Angle), and the law of an angle on a circle: histograms, W₁, Kramers
+//     and Moyal's drift and noise, a diffusion's stationary law (Hist, W1,
+//     KramersMoyal, Stationary, derivation 7)
+//   - whether a head's basis is privileged: the spread of a Gram matrix's
+//     diagonal against a basis drawn from Haar measure (Ratio, PairRatios,
+//     RatioNull, derivation 6), and the kurtosis of a head's value
+//     coordinates on text against its exact null (Kurtosis, KurtosisNull,
+//     ValueKurtosis)
 //   - the numerics they need, our own: cyclic Jacobi for a symmetric matrix's
 //     eigenvalues and one-sided Jacobi for the SVD (Eigen, SVD, derivation
 //     12), and orthogonal matrices drawn from Haar measure (Haar)
