@@ -1269,12 +1269,12 @@ a part along the leaves: a drift whose invariant measure is not Haar, a privileg
 where the answer is known; horizontal AdamW is weighed against AdamW by D9's rule;
 `tasks/12c-symmetry.md` says what held and what did not.
 
-**Open:** whether steps 6 and 7 are taken (the plan's D10 recommends both reduced, at the end,
-since the literature checked on 2026-12-04 already covers most of step 7).
+Steps 6 and 7 are taken, reduced and at the end (the plan's D10, since the literature checked on
+2026-12-04 already covers most of step 7).
 
 Plan: `tasks/12c-symmetry.md` (written and reviewed 2026-12-04, while phase 12b waits for AWS's
-GPU quota). It needs only the Mac. Its decisions D1 to D11 await the user, D1 listing what
-planning corrected in `tasks/geometry.md` (4.3, 4.6 and 4.8).
+GPU quota). It needs only the Mac. Its decisions D1 to D11 were accepted as recommended on
+2026-12-04, D1 listing what planning corrected in `tasks/geometry.md` (4.3, 4.6 and 4.8).
 
 ## Phase 13: Conversation
 
