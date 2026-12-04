@@ -159,7 +159,15 @@ type harness struct {
 	data    string    // where a fine-tune's base is read, GPT-2's files (D10 of tasks/12-finetune.md); "" for none
 	trained int       // the jobs that run has trained, not read back
 	log     io.Writer // where a report also goes as it is written; nil: nowhere
+	wrap    wrapper   // if not nil, what wraps a run's optimizer (phase 12c); never a fine-tune's
 }
+
+// wrapper wraps the optimizer of x, a run whose files start at path, for
+// training, as Watch does (step 1 of tasks/12c-symmetry.md): it returns the
+// optimizer to train with, whose steps must be x.Opt's to the bit, and a
+// function that run calls once the training is done, before the run's CSV
+// and JSON, to write the wrapper's files; or an error, which stops the run.
+type wrapper func(x *recipe.Run, path string) (optim.Optimizer, func() error, error)
 
 // gpuContext returns the GPU's Context, or skips t where there is no Metal,
 // with its error, as the tests of internal/gpu skip (D3 of
@@ -280,10 +288,14 @@ func readLog(path string) ([]trainer.Point, error) {
 // of val's batches, which the adapter scores by LossPadded, whose time
 // clocked counts with the evaluations'.
 //
+// With h.wrap, a run that is not a fine-tune trains with the optimizer that
+// h.wrap returns, and its files are written by the function it returns once
+// the training is done, before the CSV and the JSON (phase 12c).
+//
 // It returns load's error, and trains nothing, if j's JSON file is there
 // but is not a result of j. It also returns the error of gpu.NewModel, of
-// the base, of the report's file or of writing the others, and an error if
-// the run's last Loss was not all of val.
+// the base, of the report's file, of the wrapper or of writing the others,
+// and an error if the run's last Loss was not all of val.
 func (h *harness) run(j job) (result, error) {
 	path := filepath.Join(h.dir, j.Name)
 	if res, err := load(path, j); !errors.Is(err, fs.ErrNotExist) {
@@ -320,6 +332,15 @@ func (h *harness) run(j job) (result, error) {
 		x.TC.Save = bestEpoch(&recipe.Run{Recipe: x.Recipe, Model: x.Model, Opt: x.Opt}, path+".ckpt", h.c.Chat.TrainBatches)
 		debug.FreeOSMemory() // the base and New's first weights, 1 GB at GPT-2's size, as cmd/train returns them
 	}
+	finish := func() error { return nil }
+	if h.wrap != nil {
+		if h.c.Chat != nil {
+			return result{}, fmt.Errorf("%s: a wrapper of a fine-tune's optimizer", j.Name)
+		}
+		if opt, finish, err = h.wrap(x, path); err != nil {
+			return result{}, err
+		}
+	}
 	cl := &clocked{Passes: g, Optimizer: opt, now: time.Now}
 	x.Passes, x.Opt, x.Clock = cl, cl, time.Now
 	f, err := os.Create(path + ".log")
@@ -333,7 +354,7 @@ func (h *harness) run(j job) (result, error) {
 	out := cli.NewPrinter(w)
 	out.Printf("job %s: the initialization's seed %d, the data's %d\n", j.Name, j.Recipe.Seed, j.Data)
 	log := x.TrainAndReport(out, h.c)
-	if err := errors.Join(out.Err(), f.Close()); err != nil {
+	if err := errors.Join(out.Err(), f.Close(), finish()); err != nil {
 		return result{}, err
 	}
 	h.trained++
@@ -450,6 +471,22 @@ func TestS27(t *testing.T) {
 	}
 }
 
+// smallText returns the corpus text of the harness's small jobs: 40,000
+// characters drawn from seed 7, the 26 letters and a newline each 1/27 of
+// the time.
+func smallText() string {
+	rng := tensor.NewRNG(7)
+	text := make([]byte, 40000)
+	for i := range text {
+		if c := rng.IntN(27); c < 26 {
+			text[i] = byte('a' + c)
+		} else {
+			text[i] = '\n'
+		}
+	}
+	return string(text)
+}
+
 // smallJob is a job of a small GPT on the characters of the corpus in a data
 // directory of TestHarness: T = 8, d = 8, two heads and one block, 6 steps of
 // 4 windows in 2 micro-batches, a point every 3 steps, and the log's columns
@@ -486,16 +523,7 @@ func smallJob(name string, init, data uint64, eval int) job {
 //     file that does not parse, and neither trains.
 func TestHarness(t *testing.T) {
 	ctx := gpuContext(t)
-	rng := tensor.NewRNG(7)
-	text := []byte(strings.Repeat(" ", 40000))
-	for i := range text {
-		if c := rng.IntN(27); c < 26 {
-			text[i] = byte('a' + c)
-		} else {
-			text[i] = '\n'
-		}
-	}
-	c, err := recipe.Load(testutil.CorpusDir(t, string(text)), smallJob("", 1, 2, 0).Recipe)
+	c, err := recipe.Load(testutil.CorpusDir(t, smallText()), smallJob("", 1, 2, 0).Recipe)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -83,31 +83,120 @@ func newAdam(what string, params []*nn.Param, beta1, beta2, lambda float64, deco
 // lr, and leaves Grad as it is.
 func (o *Adam) Step(lr float32) {
 	o.t++
-	c1 := 1 - math.Pow(o.beta1, float64(o.t))
-	c2 := 1 - math.Pow(o.beta2, float64(o.t))
+	c1, c2 := o.corrections()
 	eta := float64(lr)
 	for k, p := range o.params {
-		var l2, decay float64 // λ inside the moments or outside them; 0 for a vector
-		if Decayed(p) {
-			if o.decoupled {
-				decay = o.lambda
-			} else {
-				l2 = o.lambda
-			}
-		}
+		l2, decay := o.l2(p), o.WeightDecay(p) // λ inside the moments or outside them; 0 for a vector
 		m, v := o.m[k], o.v[k]
 		tensor.ForChunks(len(p.Grad.Data), func(lo, hi int) {
 			for i := lo; i < hi; i++ {
 				w := float64(p.W.Data[i])
-				g := float64(p.Grad.Data[i]) + l2*w
-				mi := o.beta1*float64(m[i]) + (1-o.beta1)*g
-				vi := o.beta2*float64(v[i]) + (1-o.beta2)*g*g
-				m[i], v[i] = float32(mi), float32(vi)
-				p.W.Data[i] = float32(w - eta*(mi/c1/(math.Sqrt(vi/c2)+AdamEps)+decay*w))
+				u := o.moment(float64(p.Grad.Data[i])+l2*w, &m[i], &v[i], c1, c2)
+				p.W.Data[i] = float32(w - eta*(u+decay*w))
 			}
 		})
 	}
 }
+
+// moment updates one element's moments m and v by its gradient g, the L2's
+// λ·w added for Adam, rounding them to float32, and returns its direction
+// m̂/(√v̂ + ε), computed from the moments in float64 before they round, with
+// c1 = 1 − β₁ᵗ and c2 = 1 − β₂ᵗ. Step and Moments share it, so the direction
+// is one expression in both (D5 of tasks/12c-symmetry.md).
+func (o *Adam) moment(g float64, m, v *float32, c1, c2 float64) float64 {
+	mi := o.beta1*float64(*m) + (1-o.beta1)*g
+	vi := o.beta2*float64(*v) + (1-o.beta2)*g*g
+	*m, *v = float32(mi), float32(vi)
+	return mi / c1 / (math.Sqrt(vi/c2) + AdamEps)
+}
+
+// corrections returns the bias corrections of step t, c1 = 1 − β₁ᵗ and
+// c2 = 1 − β₂ᵗ.
+func (o *Adam) corrections() (c1, c2 float64) {
+	return 1 - math.Pow(o.beta1, float64(o.t)), 1 - math.Pow(o.beta2, float64(o.t))
+}
+
+// Moments takes the moments of step t + 1: t += 1, then m and v of every
+// element from its Grad (with Adam's L2, Grad + λ·w), and it writes the
+// element's direction m̂/(√v̂ + ε) into dir, one slice per parameter of its
+// size, which the caller owns. It changes no weight and leaves Grad as it is.
+//
+// It is the first half of Step, split for a caller that reads or changes the
+// direction before the weights move (D5 of tasks/12c-symmetry.md): Moments,
+// and then Apply of every parameter k with dir[k], take the step that Step
+// takes, to the bit. The direction is written here rather than read later by
+// a Direction of its own, since it comes from the moments in float64 before
+// they round to float32, as Step computes it: a later Direction would need a
+// float64 copy of both moments.
+//
+// Panics unless dir has a slice of every parameter's size.
+func (o *Adam) Moments(dir [][]float64) {
+	if len(dir) != len(o.params) {
+		panic(fmt.Sprintf("optim: Moments: %d directions for %d parameters", len(dir), len(o.params)))
+	}
+	for k, p := range o.params {
+		if len(dir[k]) != len(p.W.Data) {
+			panic(fmt.Sprintf("optim: Moments: a direction of %d numbers for parameter %d of %d", len(dir[k]), k, len(p.W.Data)))
+		}
+	}
+	o.t++
+	c1, c2 := o.corrections()
+	for k, p := range o.params {
+		l2 := o.l2(p)
+		m, v, d := o.m[k], o.v[k], dir[k]
+		tensor.ForChunks(len(p.Grad.Data), func(lo, hi int) {
+			for i := lo; i < hi; i++ {
+				d[i] = o.moment(float64(p.Grad.Data[i])+l2*float64(p.W.Data[i]), &m[i], &v[i], c1, c2)
+			}
+		})
+	}
+}
+
+// Apply moves parameter k along the direction u at the rate lr, with AdamW's
+// decay of a decayed parameter (WeightDecay):
+//
+//	w ← w − η·(u + λ·w)
+//
+// in float64, rounded to float32 once, as Step moves it. u is Moments'
+// direction, or one the caller made of it.
+//
+// Panics unless k is a parameter of o and u has its size.
+func (o *Adam) Apply(k int, lr float32, u []float64) {
+	if k < 0 || k >= len(o.params) || len(u) != len(o.params[k].W.Data) {
+		panic(fmt.Sprintf("optim: Apply: parameter %d of %d, a direction of %d numbers", k, len(o.params), len(u)))
+	}
+	p, eta := o.params[k], float64(lr)
+	decay := o.WeightDecay(p)
+	tensor.ForChunks(len(u), func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			w := float64(p.W.Data[i])
+			p.W.Data[i] = float32(w - eta*(u[i]+decay*w))
+		}
+	})
+}
+
+// WeightDecay returns the λ by which a step of o shrinks p outside the
+// direction, w ← w − η·(u + λ·w): AdamW's decay for a decayed parameter, and 0
+// for a vector and for Adam, whose L2 is inside the moments.
+func (o *Adam) WeightDecay(p *nn.Param) float64 {
+	if o.decoupled && Decayed(p) {
+		return o.lambda
+	}
+	return 0
+}
+
+// l2 returns the λ that a step of o adds to p's gradient as λ·w, inside the
+// moments: Adam's L2 for a decayed parameter, and 0 for a vector and for
+// AdamW, whose decay is outside them (WeightDecay).
+func (o *Adam) l2(p *nn.Param) float64 {
+	if !o.decoupled && Decayed(p) {
+		return o.lambda
+	}
+	return 0
+}
+
+// Params returns the parameters that o updates, the slice it was built with.
+func (o *Adam) Params() []*nn.Param { return o.params }
 
 // Steps returns t, the steps taken: those of Step, and of the state that
 // UnmarshalBinary set. BF16's stochastic bits read it (D12 of

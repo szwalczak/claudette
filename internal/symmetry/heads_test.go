@@ -14,10 +14,6 @@ import (
 // The tests of a model's pairs: step 0 of tasks/12c-symmetry.md, at the
 // tolerances that its Results fixed before the tests ran.
 
-// u32 is the unit roundoff of float32, 2⁻²⁴, in which the bounds on a
-// model's float32 gradient are written.
-const u32 = 0x1p-24
-
 // momentC is c of the moment map's bound ‖N(G)‖ ≤ c·u₃₂·s, derived in step
 // 0's Results from the float32 sums that the two terms of N(G) go through.
 const momentC = 100

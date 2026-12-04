@@ -48,6 +48,10 @@ func HeadGrads(m *gpt.Model) []Head { return heads(m, grads) }
 func weights(p *nn.Param) []float32 { return p.W.Data }
 func grads(p *nn.Param) []float32   { return p.Grad.Data }
 
+// number is what a parameter's numbers can be read as: its float32 weights
+// and gradients, or an optimizer's float64 direction (Watch).
+type number interface{ float32 | float64 }
+
 // layout is where a model's heads live: d, d_h and Proj's 3d columns, and
 // whether the scores are Torus.
 type layout struct {
@@ -66,7 +70,7 @@ func layoutOf(what string, m *gpt.Model) layout {
 }
 
 // heads is Heads of the numbers that of picks from each parameter.
-func heads(m *gpt.Model, of func(*nn.Param) []float32) []Head {
+func heads[F number](m *gpt.Model, of func(*nn.Param) []F) []Head {
 	l := layoutOf("Heads", m)
 	d, dh := l.d, l.dh
 	var hs []Head
@@ -124,7 +128,7 @@ func (h *Head) Put(m *gpt.Model) {
 
 // columns returns [W[:, col : col+d_h]; b[col : col+d_h]], (d+1)×d_h, from a
 // Proj of d rows and l.cols columns.
-func columns(w, b []float32, l layout, col int) []float64 {
+func columns[F number](w, b []F, l layout, col int) []float64 {
 	x := make([]float64, (l.d+1)*l.dh)
 	for i := range l.d {
 		for j := range l.dh {
@@ -176,7 +180,7 @@ func LoRAs(m *gpt.Model) []Pair { return loras(m, weights) }
 func LoRAGrads(m *gpt.Model) []Pair { return loras(m, grads) }
 
 // loras is LoRAs of the numbers that of picks from each parameter.
-func loras(m *gpt.Model, of func(*nn.Param) []float32) []Pair {
+func loras[F number](m *gpt.Model, of func(*nn.Param) []F) []Pair {
 	var ps []Pair
 	for _, b := range m.Blocks {
 		for _, lin := range []*nn.Linear{b.Attn.Proj, b.Attn.Out} {
@@ -196,7 +200,7 @@ func loras(m *gpt.Model, of func(*nn.Param) []float32) []Pair {
 }
 
 // float64s returns a float64 copy of x.
-func float64s(x []float32) []float64 {
+func float64s[F number](x []F) []float64 {
 	y := make([]float64, len(x))
 	for i, v := range x {
 		y[i] = float64(v)
