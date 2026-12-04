@@ -1226,12 +1226,13 @@ a part along the leaves: a drift whose invariant measure is not Haar, a privileg
      the bias, shrinks it by about (1 − η_tλ)² a step: phase 8's runs at λ = 0.1, predicted from
      the init and the schedule. Each is read from the checkpoints; what is left is AdamW's part
      and the finite step's.
-   - The angle by which a step turns each matrix, against √(2ηλ) (Kosson et al. 2024), on a
-     run of S that logs it: which of a pre-norm GPT's matrices are scale-invariant enough for
-     it to hold.
+   - The angle by which a step turns each matrix, against √(2ηλ·(1−β₁)/(1+β₁)) (Kosson et al.
+     2024), on a run of S that logs it: which of a pre-norm GPT's matrices are scale-invariant
+     enough for it to hold.
 2. **The part of an update along a leaf.** A head's update split into its part along the
-   O(d_h)-orbit of (W_V, W_O) and, with RoPE, along the T^{d_h/2}-orbit of (W_Q, W_K): a linear
-   system of d_h(d_h−1)/2 unknowns (d_h/2 for the torus), in closed form at balanced points.
+   O(d_h)-orbit of (W_V, W_O) and, with RoPE, along the T^{d_h/2}-orbit of (W_Q, W_K): in
+   closed form at every point, by one eigendecomposition of S + R (a diagonal system for the
+   torus).
    Tested where the answer is known: none of SGD's update, to rounding, and all of a pure
    rotation. Then its share of AdamW's update along a run of S.
 3. **A toy where a leaf is a circle.** A factorization V·O ≈ M with d_h = 2, trained by AdamW
@@ -1268,11 +1269,12 @@ a part along the leaves: a drift whose invariant measure is not Haar, a privileg
 where the answer is known; horizontal AdamW is weighed against AdamW by D9's rule;
 `tasks/12c-symmetry.md` says what held and what did not.
 
-**Open:** whether steps 6 and 7 are taken; what the literature already has for each step, checked
-before the plan, since the side thread's references are from memory.
+**Open:** whether steps 6 and 7 are taken (the plan's D10 recommends both reduced, at the end,
+since the literature checked on 2026-12-04 already covers most of step 7).
 
-Plan: `tasks/12c-symmetry.md`, written when the phase starts; the derivations so far are in
-`tasks/geometry.md` (4.3, 4.6 and 4.8).
+Plan: `tasks/12c-symmetry.md` (written and reviewed 2026-12-04, while phase 12b waits for AWS's
+GPU quota). It needs only the Mac. Its decisions D1 to D11 await the user, D1 listing what
+planning corrected in `tasks/geometry.md` (4.3, 4.6 and 4.8).
 
 ## Phase 13: Conversation
 
