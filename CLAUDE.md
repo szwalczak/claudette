@@ -238,6 +238,7 @@ LLM_LONG=1 LLM_CHARTS=tasks/12c-symmetry go test -v -timeout 0 -run 'TestWarping
 go test -v -run 'TestCircle|TestToy|TestW1|TestStationary|TestKramers|TestSmooth|TestSVDRoundingCycle|TestQR2' ./internal/symmetry  # phase 12c step 3's toy: its angle, Adam's symmetry to the bit, SGD's uniform law, the estimator on known diffusions, the full batch's KKT points (about 12 s)
 LLM_LONG=1 go test -v -timeout 0 -run 'TestCirclePrediction$' ./internal/symmetry  # the toy's 20 long runs at η = 0.03 and 0.1: drift and noise by Kramers–Moyal, the predicted laws; files in checkpoints/phase12c/circle/ (step 3, about 5.5 min)
 LLM_LONG=1 LLM_CHARTS=tasks/12c-symmetry go test -v -timeout 0 -run 'TestCircleDensity$' ./internal/symmetry  # 1,000 seeds of the toy at each rate against those predictions (step 3, about 7 min)
+LLM_LONG=1 go test -v -timeout 0 -run 'TestD11' ./internal/symmetry  # D11 at η = 0.1: the interventions on v̂, the laws' crossings, the drift free of the jitter's bias, its theory to second order, the pinned angle (step 3, about 22 min)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```
