@@ -95,7 +95,7 @@ func loadPriv(t *testing.T, c privCase) privModel {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.windows = valWindows(corpus, p.m.Config.T, privRows)
+		p.windows = ValWindows(corpus.IDs, corpus.Split.Val.Runs(), p.m.Config.T, privRows)
 	}
 	return p
 }
@@ -116,29 +116,9 @@ func resumePriv(t *testing.T, c privCase) privModel {
 		p.sumRate += float64(x.TC.LR(s))
 	}
 	if corpus.Chat == nil {
-		p.windows = valWindows(corpus, p.m.Config.T, privRows)
+		p.windows = ValWindows(corpus.IDs, corpus.Split.Val.Runs(), p.m.Config.T, privRows)
 	}
 	return p
-}
-
-// valWindows returns windows of c's val ids: the first min(len, t) ids of
-// every s-th run of val, s the stride that spreads rows rows over all of
-// them, until rows rows are taken or the runs end.
-func valWindows(c *recipe.Corpus, t, rows int) [][]uint16 {
-	runs := c.Split.Val.Runs()
-	total := 0
-	for _, r := range runs {
-		total += min(r.Hi-r.Lo, t)
-	}
-	stride := max(1, total/rows)
-	var ws [][]uint16
-	n := 0
-	for i := 0; i < len(runs) && n < rows; i += stride {
-		r := runs[i]
-		w := c.IDs[r.Lo : r.Lo+min(r.Hi-r.Lo, t)]
-		ws, n = append(ws, w), n+len(w)
-	}
-	return ws
 }
 
 // privNulls holds one RatioNull for each k that step 4 meets, drawn on first
@@ -217,7 +197,7 @@ func TestPrivileged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		windows := valWindows(corpus, r.Context, privRows)
+		windows := ValWindows(corpus.IDs, corpus.Split.Val.Runs(), r.Context, privRows)
 		var kurts []float64
 		for seed := uint64(1); seed <= 3; seed++ {
 			h, _ := ValueKurtosis(sInit(seed), windows)

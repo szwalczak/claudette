@@ -3,6 +3,7 @@ package symmetry
 import (
 	"fmt"
 
+	"tolk/internal/dataset"
 	"tolk/internal/gpt"
 	"tolk/internal/tensor"
 )
@@ -261,6 +262,27 @@ func ValueKurtosis(m *gpt.Model, windows [][]uint16) (heads, stream []float64) {
 		}
 	}
 	return means(hk), means(sk)
+}
+
+// ValWindows returns the windows of ValueKurtosis from the runs of a
+// corpus's val, runs of ids's positions: the first min(len, t) ids of every
+// s-th run, s the stride that spreads rows rows over all of them, until rows
+// rows are taken or the runs end. Each window is a slice of ids (step 4 of
+// tasks/12c-symmetry.md).
+func ValWindows(ids []uint16, runs []dataset.Range, t, rows int) [][]uint16 {
+	total := 0
+	for _, r := range runs {
+		total += min(r.Hi-r.Lo, t)
+	}
+	stride := max(1, total/rows)
+	var ws [][]uint16
+	n := 0
+	for i := 0; i < len(runs) && n < rows; i += stride {
+		r := runs[i]
+		w := ids[r.Lo : r.Lo+min(r.Hi-r.Lo, t)]
+		ws, n = append(ws, w), n+len(w)
+	}
+	return ws
 }
 
 // checkWindows panics unless windows holds a window and each holds 1 to c.T

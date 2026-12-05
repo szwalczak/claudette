@@ -263,7 +263,8 @@ func TestMomentOfGradient(t *testing.T) {
 }
 
 // TestHeadsPanics: GQA and LoRA have no heads here (D4), and Put refuses a
-// head that is not the model's or a pair of another shape.
+// head that is not the model's, a pair of another shape, and a pair whose
+// slices do not fit its own shape.
 func TestHeadsPanics(t *testing.T) {
 	gqa := config(false, "", 0)
 	gqa.KVHeads = 2
@@ -284,6 +285,8 @@ func TestHeadsPanics(t *testing.T) {
 		{"scores' N", "symmetry: Put: values 33×8·8×32 and scores 32×8·8×33", func(h *Head) { h.Scores.N, h.Scores.X = 32, h.Scores.X[:32*8] }},
 		{"scores' K", "symmetry: Put: values 33×8·8×32 and scores 33×4·4×33", func(h *Head) { h.Scores.K, h.Scores.X, h.Scores.Y = 4, h.Scores.X[:33*4], h.Scores.Y[:4*33] }},
 		{"scores' M", "symmetry: Put: values 33×8·8×32 and scores 33×8·8×32", func(h *Head) { h.Scores = h.Values }},
+		{"values' X", "symmetry: Put: X of 263 and Y of 256 numbers", func(h *Head) { h.Values.X = h.Values.X[:263] }},
+		{"scores' Y", "symmetry: Put: X of 264 and Y of 263 numbers", func(h *Head) { h.Scores.Y = h.Scores.Y[:263] }},
 	} {
 		h := Heads(m)[0]
 		c.change(&h)

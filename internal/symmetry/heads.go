@@ -103,24 +103,30 @@ func heads[F number](m *gpt.Model, of func(*nn.Param) []F) []Head {
 //
 // Panics as Heads does, unless h is a head of m and its pairs have the shapes
 // that Heads gives.
-func (h *Head) Put(m *gpt.Model) {
-	l := layoutOf("Put", m)
+func (h *Head) Put(m *gpt.Model) { put(m, h, weights, "Put") }
+
+// put writes h's pairs into the numbers that of picks from block h.Layer's
+// Proj and Out, the inverse of heads: Put's into the weights, rounded to
+// float32, and Horizontal's and Rotated's into a direction of float64, to
+// the bit, or into the gradients. what names the caller for a panic, which
+// put raises as Put does.
+func put[F number](m *gpt.Model, h *Head, of func(*nn.Param) []F, what string) {
+	l := layoutOf(what, m)
 	d, dh := l.d, l.dh
 	if h.Layer < 0 || h.Layer >= len(m.Blocks) || h.Index < 0 || h.Index >= m.Config.Heads {
-		panic(fmt.Sprintf("symmetry: Put: head %d of block %d, want one of %d heads of %d blocks", h.Index, h.Layer, m.Config.Heads, len(m.Blocks)))
+		panic(fmt.Sprintf("symmetry: %s: head %d of block %d, want one of %d heads of %d blocks", what, h.Index, h.Layer, m.Config.Heads, len(m.Blocks)))
 	}
 	v, s := &h.Values, &h.Scores
-	v.check("Put", nil, nil)
-	s.check("Put", nil, nil)
+	v.check(what, nil, nil)
+	s.check(what, nil, nil)
 	if v.N != d+1 || v.K != dh || v.M != d || s.N != d+1 || s.K != dh || s.M != d+1 {
-		panic(fmt.Sprintf("symmetry: Put: values %d×%d·%d×%d and scores %d×%d·%d×%d, want %d×%d·%d×%d and %d×%d·%d×%d", v.N, v.K, v.K, v.M, s.N, s.K, s.K, s.M, d+1, dh, dh, d, d+1, dh, dh, d+1))
+		panic(fmt.Sprintf("symmetry: %s: values %d×%d·%d×%d and scores %d×%d·%d×%d, want %d×%d·%d×%d and %d×%d·%d×%d", what, v.N, v.K, v.K, v.M, s.N, s.K, s.K, s.M, d+1, dh, dh, d, d+1, dh, dh, d+1))
 	}
 	b := m.Blocks[h.Layer]
-	proj, out := b.Attn.Proj.W.W.Data, b.Attn.Out.W.W.Data
-	bias := b.Attn.Proj.B.W.Data
+	proj, out, bias := of(b.Attn.Proj.W), of(b.Attn.Out.W), of(b.Attn.Proj.B)
 	putColumns(v.X, proj, bias, l, 2*d+h.Index*dh)
 	for i, x := range v.Y {
-		out[h.Index*dh*d+i] = float32(x)
+		out[h.Index*dh*d+i] = F(x)
 	}
 	putColumns(s.X, proj, bias, l, h.Index*dh)
 	putColumns(transpose(s.Y, dh, d+1), proj, bias, l, d+h.Index*dh)
@@ -142,15 +148,15 @@ func columns[F number](w, b []F, l layout, col int) []float64 {
 }
 
 // putColumns is the inverse of columns: it writes x ((d+1)×d_h) into those
-// columns of w and entries of b, rounded to float32.
-func putColumns(x []float64, w, b []float32, l layout, col int) {
+// columns of w and entries of b, rounded to F.
+func putColumns[F number](x []float64, w, b []F, l layout, col int) {
 	for i := range l.d {
 		for j := range l.dh {
-			w[i*l.cols+col+j] = float32(x[i*l.dh+j])
+			w[i*l.cols+col+j] = F(x[i*l.dh+j])
 		}
 	}
 	for j := range l.dh {
-		b[col+j] = float32(x[l.d*l.dh+j])
+		b[col+j] = F(x[l.d*l.dh+j])
 	}
 }
 

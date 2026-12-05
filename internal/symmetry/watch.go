@@ -1,7 +1,6 @@
 package symmetry
 
 import (
-	"encoding/csv"
 	"fmt"
 	"io"
 	"math"
@@ -39,7 +38,8 @@ import (
 //     step 2 of tasks/12c-symmetry.md).
 //
 // Each step writes one CSV row: step, the step's index from 0 as a Schedule
-// counts it; lr; then for each matrix name.norm, name.u, name.cos and
+// counts it, the steps the Adam took before it (a resumed run's among them);
+// lr; then for each matrix name.norm, name.u, name.cos and
 // name.angle, of the weights before the step; then for each pair name.dD,
 // ‖D_{t+1} − D_0‖, name.opt, name.decay and name.finite, the Frobenius norms
 // of the three sums through this step, name.res, ‖D_{t+1} − D_0 − Σ parts‖,
@@ -53,18 +53,13 @@ import (
 // so a checkpoint resumes a run under Watch or under the Adam alone, either
 // way.
 type Watch struct {
-	adam   *optim.Adam
-	model  *gpt.Model
-	lambda float64           // the Adam's decay of a matrix: AdamW's λ, 0 for Adam
-	dir    [][]float64       // Moments' direction, one per parameter of the Adam
-	index  map[*nn.Param]int // a parameter's place in the Adam's
-	mats   []int             // the places of the matrices measured, in Matrices order
-	names  []string          // their names
-	d0     [][]float64       // D_0 of every pair: a head's values, then its scores
-	sums   []Parts           // Σ of each part of every pair, and Σ Floor
-	out    *csv.Writer       // nil: no CSV
-	err    error             // the first error of writing
-	step   int               // the index of the next step, from 0
+	split
+	rows
+	lambda float64     // the Adam's decay of a matrix: AdamW's λ, 0 for Adam
+	mats   []int       // the places of the matrices measured, in Matrices order
+	names  []string    // their names
+	d0     [][]float64 // D_0 of every pair: a head's values, then its scores
+	sums   []Parts     // Σ of each part of every pair, and Σ Floor
 }
 
 // NewWatch returns a Watch over a, an Adam built from m's parameters (or
@@ -76,9 +71,7 @@ type Watch struct {
 // matrix of Matrices and every Proj's bias is among a's parameters: the
 // heads' pairs are read from them.
 func NewWatch(a *optim.Adam, m *gpt.Model, w io.Writer) *Watch {
-	layoutOf("NewWatch", m) // GQA and LoRA panic here
-	x := &Watch{adam: a, model: m}
-	x.index, x.dir = places(a.Params())
+	x := &Watch{split: newSplit("NewWatch", a, m), rows: newRows(w)}
 	names, mats := Matrices(m)
 	for i, p := range mats {
 		k, ok := x.index[p]
@@ -87,26 +80,8 @@ func NewWatch(a *optim.Adam, m *gpt.Model, w io.Writer) *Watch {
 		}
 		x.mats, x.names = append(x.mats, k), append(x.names, names[i])
 	}
-	for l, b := range m.Blocks {
-		if _, ok := x.index[b.Attn.Proj.B]; !ok {
-			panic(fmt.Sprintf("symmetry: NewWatch: the bias of block %d's Proj is not one of the Adam's parameters", l))
-		}
-	}
 	x.lambda = a.WeightDecay(m.Blocks[0].Attn.Proj.W)
-	if w != nil {
-		x.out = csv.NewWriter(w)
-	}
 	return x
-}
-
-// places returns the place of each of ps among them, and a zero direction
-// of each one's size: an Adam's parameters, and Moments' buffers for them.
-func places(ps []*nn.Param) (map[*nn.Param]int, [][]float64) {
-	index, dir := make(map[*nn.Param]int, len(ps)), make([][]float64, len(ps))
-	for k, p := range ps {
-		index[p], dir[k] = k, make([]float64, len(p.W.Data))
-	}
-	return index, dir
 }
 
 // Matrices returns the weight matrices of m that Watch measures, and their
@@ -153,16 +128,13 @@ func HeadPairs(hs []Head) (ps []Pair, names []string) {
 // pairs returns the pairs of the model's weights, in Start's order.
 func (x *Watch) pairs() []Pair { return flatten(Heads(x.model)) }
 
-// direction returns Moments' direction of the parameter p, one of the Adam's.
-func (x *Watch) direction(p *nn.Param) []float64 { return x.dir[x.index[p]] }
-
 // first returns the first moment m of the parameter p, one of the Adam's.
 func (x *Watch) first(p *nn.Param) []float32 { return x.adam.FirstMoment(x.index[p]) }
 
 // Step takes the Adam's step at the rate lr, measuring it before the
 // weights move, and writes its row.
 func (x *Watch) Step(lr float32) {
-	before := x.pairs()
+	step, before := x.adam.Steps(), x.pairs()
 	x.adam.Moments(x.dir)
 	if x.d0 == nil {
 		x.start(before)
@@ -175,14 +147,12 @@ func (x *Watch) Step(lr float32) {
 		parts[i] = before[i].BalanceStep(dirs[i].X, dirs[i].Y, eta, x.lambda)
 		drifts[i] = before[i].Drift(dirs[i].X, dirs[i].Y, firsts[i].X, firsts[i].Y)
 	})
-	row := []string{strconv.Itoa(x.step), format(eta)}
+	row := []string{strconv.Itoa(step), format(eta)}
 	ps := x.adam.Params()
 	for _, k := range x.mats {
 		row = append(row, x.matrix(ps[k].W.Data, x.dir[k], eta)...)
 	}
-	for k := range ps {
-		x.adam.Apply(k, lr, x.dir[k])
-	}
+	x.apply(lr)
 	after := x.pairs()
 	stats := make([][]string, len(after))
 	tensor.ParallelFor(len(after), func(i int) {
@@ -193,7 +163,6 @@ func (x *Watch) Step(lr float32) {
 		row = append(row, s...)
 	}
 	x.write(row)
-	x.step++
 }
 
 // add adds the parts p of pair i's step to its sums, and returns its six
@@ -252,20 +221,6 @@ func (x *Watch) matrix(w []float32, u []float64, eta float64) []string {
 	return []string{format(nw), format(nu), format(cos), format(angle)}
 }
 
-// write writes one row, keeping the first error, and flushes it, so that a
-// run's CSV is whole up to its last step.
-func (x *Watch) write(row []string) {
-	if x.out == nil || x.err != nil {
-		return
-	}
-	x.out.Write(row)
-	x.out.Flush()
-	x.err = x.out.Error()
-}
-
-// Err returns the first error of writing the CSV, nil if none.
-func (x *Watch) Err() error { return x.err }
-
 // Start returns D_0 of every pair, a head's values and then its scores in
 // the order of Heads, and Sums the three parts of each summed over the steps
 // taken, with Σ Floor; nil before a step. They are Watch's own: the caller
@@ -274,12 +229,3 @@ func (x *Watch) Start() [][]float64 { return x.d0 }
 
 // Sums returns the parts summed; see Start.
 func (x *Watch) Sums() []Parts { return x.sums }
-
-// MarshalBinary returns the Adam's state (optim.Adam.MarshalBinary).
-func (x *Watch) MarshalBinary() ([]byte, error) { return x.adam.MarshalBinary() }
-
-// UnmarshalBinary sets the Adam's state (optim.Adam.UnmarshalBinary).
-func (x *Watch) UnmarshalBinary(b []byte) error { return x.adam.UnmarshalBinary(b) }
-
-// format writes v as Watch's CSV writes every number.
-func format(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }

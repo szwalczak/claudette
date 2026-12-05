@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"errors"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -11,11 +12,8 @@ import (
 	"testing"
 
 	"tolk/internal/gpt"
-	"tolk/internal/gpu"
-	"tolk/internal/metal"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
-	"tolk/internal/tensor"
 	"tolk/internal/testutil"
 	"tolk/internal/trainer"
 )
@@ -26,31 +24,8 @@ import (
 // watchSteps is the length of the tests' runs.
 const watchSteps = 12
 
-// watchRun trains m by trainer.Run for watchSteps steps of AdamW (λ = 0.1,
-// β₂ = 0.95, a warmup and a cosine, clipped at 1) on a random text of c's
-// vocabulary, its passes those of passes (m itself, or the GPU's over m's
-// memory), and returns the log and the weights after it. With watch it wraps
-// the AdamW in a Watch whose CSV it returns too.
-func watchRun(t *testing.T, c gpt.Config, m *gpt.Model, passes trainer.Model, watch bool) ([]trainer.Point, [][]float32, []byte) {
-	t.Helper()
-	text := testutil.RandomText(tensor.NewRNG(2), 40*c.T, c.V)
-	train := gpt.Windows(testutil.SpanRanges(1, len(text)), c.T)
-	val := train.List()[:6]
-	tc := trainer.Config{Batch: 4, Accum: 2, Steps: watchSteps, Every: 4, LR: optim.WarmupCosine(1e-2, 1e-3, 3, watchSteps), Clip: 1, Seed: 3}
-	adam := optim.NewAdamW(m.Params(), optim.AdamBeta1, 0.95, 0.1)
-	var opt optim.Optimizer = adam
-	var buf bytes.Buffer
-	var w *Watch
-	if watch {
-		w = NewWatch(adam, m, &buf)
-		opt = w
-	}
-	log := trainer.Run(passes, text, train, val, opt, tc)
-	if w != nil && w.Err() != nil {
-		t.Fatal(w.Err())
-	}
-	return log, weightsCopy(m), buf.Bytes()
-}
+// watchWrap is the wrap of a Watch.
+func watchWrap(a *optim.Adam, m *gpt.Model, w io.Writer) optim.Optimizer { return NewWatch(a, m, w) }
 
 // logCSV returns log as trainer.WriteCSV writes it, every number in the
 // shortest form that reads back as the same float64: two logs of the same
@@ -69,13 +44,7 @@ func logCSV(log []trainer.Point) string {
 // first point's NaNs are not equal to themselves. Watch's CSV holds what
 // checkWatchCSV checks.
 func TestWatchSameBits(t *testing.T) {
-	ctx, err := gpu.New()
-	if errors.Is(err, metal.ErrUnsupported) {
-		t.Log(err, ": the GPU's runs are skipped")
-		ctx = nil
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	ctx := gpuOrNil(t)
 	for _, c := range []gpt.Config{models[0], models[3]} {
 		for _, device := range []string{"CPU", "GPU"} {
 			if device == "GPU" && ctx == nil {
@@ -84,18 +53,9 @@ func TestWatchSameBits(t *testing.T) {
 			var logs [][]trainer.Point
 			var weights [][][]float32
 			var file []byte
-			for _, watch := range []bool{false, true} {
+			for _, with := range []wrap{nil, watchWrap} {
 				m := newModel(c, 1)
-				var passes trainer.Model = m
-				if device == "GPU" {
-					g, err := gpu.NewModel(ctx, m)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer g.Release()
-					passes = g
-				}
-				log, ws, csv := watchRun(t, c, m, passes, watch)
+				log, ws, csv, _ := stepRun(t, c, m, passesOn(t, ctx, device, m), with, nil)
 				logs, weights, file = append(logs, log), append(weights, ws), csv
 			}
 			if a, b := logCSV(logs[0]), logCSV(logs[1]); a != b {

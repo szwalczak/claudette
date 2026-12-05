@@ -206,7 +206,7 @@ func TestWarping(t *testing.T) {
 	j := warpingJob()
 	res := h.must(t, j)
 	path := filepath.Join(h.dir, j.Name)
-	archSameAsBase(t, path, res)
+	archSameAsBase(t, path, res, 1)
 	b, err := os.ReadFile(path + "-balance.json")
 	if err != nil {
 		t.Fatal(err)
@@ -222,14 +222,14 @@ func TestWarping(t *testing.T) {
 	warpReport(t, bal, cols, j.Recipe)
 }
 
-// archSameAsBase checks the logged run, whose files are path.csv and the
-// others and whose result is res, against phase 11's baseline at seed 1, the
-// same job under another name: the same val to the bit, and the same log to
-// the byte. It logs instead that it cannot if that run is not there.
-func archSameAsBase(t *testing.T, path string, res result) {
+// archSameAsBase checks a run under Watch, whose files are path.csv and the
+// others and whose result is res, against phase 11's baseline at its seed,
+// the same job under another name: the same val to the bit, and the same log
+// to the byte. It logs instead that it cannot if that run is not there.
+func archSameAsBase(t *testing.T, path string, res result, seed uint64) {
 	t.Helper()
-	base := filepath.Join(runsDir, "architectures", archJob(archVariants[0], 1).Name)
-	old, err := load(base, archJob(archVariants[0], 1))
+	base := filepath.Join(runsDir, "architectures", archJob(archVariants[0], seed).Name)
+	old, err := load(base, archJob(archVariants[0], seed))
 	if errors.Is(err, fs.ErrNotExist) {
 		t.Logf("%v: the run is not compared with phase 11's baseline", err)
 		return
@@ -247,7 +247,7 @@ func archSameAsBase(t *testing.T, path string, res result) {
 	case diff != "":
 		t.Errorf("the run under Watch: its log is not phase 11's baseline's: %s", diff)
 	default:
-		t.Logf("the run under Watch is phase 11's baseline at seed 1: val %.6f to the bit, its log to the byte", res.Val)
+		t.Logf("the run under Watch is phase 11's baseline at seed %d: val %.6f to the bit, its log to the byte", seed, res.Val)
 	}
 }
 

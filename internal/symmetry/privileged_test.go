@@ -3,8 +3,10 @@ package symmetry
 import (
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
+	"tolk/internal/dataset"
 	"tolk/internal/gpt"
 	"tolk/internal/optim"
 	"tolk/internal/tensor"
@@ -575,6 +577,41 @@ func TestRatioSGD(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// TestValWindows: windows of runs of lengths 5, 3, 10, 2, 7 and 4 (with gaps
+// between them), cut at t = 4, so 4, 3, 4, 2, 4 and 4 ids, 21 in all. For
+// 7 rows the stride is 3: runs 0 and 3, then the runs end at 6 ids. For 5
+// rows it is 4: runs 0 and 4, stopping at 8 ids, past 5. For 11 rows it is
+// 1, where a total of 22 would give 2: runs 0, 1 and 2, stopping at 11 ids.
+// For 100 rows it is 1 (21/100 = 0): every run, all 21 ids. Each window is a slice of ids
+// itself, the first min(len, t) ids of its run.
+func TestValWindows(t *testing.T) {
+	var runs []dataset.Range
+	lo := 0
+	for _, n := range []int{5, 3, 10, 2, 7, 4} {
+		runs = append(runs, dataset.Range{Lo: lo, Hi: lo + n})
+		lo += n + 1
+	}
+	ids := make([]uint16, lo)
+	for i := range ids {
+		ids[i] = uint16(i)
+	}
+	for _, tt := range []struct {
+		rows int
+		want []int // the runs taken
+	}{{7, []int{0, 3}}, {5, []int{0, 4}}, {11, []int{0, 1, 2}}, {100, []int{0, 1, 2, 3, 4, 5}}} {
+		ws := ValWindows(ids, runs, 4, tt.rows)
+		if len(ws) != len(tt.want) {
+			t.Fatalf("%d rows: %d windows, want runs %v", tt.rows, len(ws), tt.want)
+		}
+		for i, r := range tt.want {
+			lo, n := runs[r].Lo, min(runs[r].Hi-runs[r].Lo, 4)
+			if !slices.Equal(ws[i], ids[lo:lo+n]) || &ws[i][0] != &ids[lo] {
+				t.Errorf("%d rows: window %d is %v, want run %d's first %d ids, a slice of ids", tt.rows, i, ws[i], r, n)
+			}
 		}
 	}
 }
