@@ -27,6 +27,13 @@
 //     RatioNull, derivation 6), and the kurtosis of a head's value
 //     coordinates on text against its exact null (Kurtosis, KurtosisNull,
 //     ValueKurtosis)
+//   - AdamW without the part of its step along each pair's orbit
+//     (Horizontal, derivation 8), Adam in a random Haar basis of each pair
+//     (Rotated, D9), and a matrix rounded by output column to b bits beside
+//     derivation 9's prediction of its error (Quantize)
+//   - which rows of a head can win behind its LayerNorm: a point where a row's
+//     margin is positive, or weights of the other rows whose bound shows it
+//     never is (CanWin, derivation 10)
 //   - the numerics they need, our own: cyclic Jacobi for a symmetric matrix's
 //     eigenvalues and one-sided Jacobi for the SVD (Eigen, SVD, derivation
 //     12), and orthogonal matrices drawn from Haar measure (Haar)
